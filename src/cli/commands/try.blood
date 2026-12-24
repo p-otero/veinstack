@@ -40,33 +40,89 @@ priv fn commands_text(commands: Vec<nf.board.AcceptedCommand>) -> str {
 /// The commands as the person has to read them before accepting them.
 priv fn command_text(app: nf.board.TrialAppView, worktree: str) -> str {
     let commands = app.prepare.clone()
+    if app.database is .Some(database) { for one in [database.migrate.clone(), database.seed.clone()] { if one is .Some(command) { commands.push(command.clone()) } } }
     for part in app.parts { commands.push(nf.board.AcceptedCommand { part: .Some(part.name.clone()), folder: part.folder.clone(), command: part.command.clone(), scripts: part.scripts.clone() }) }
     let before = if app.acceptedBefore is .Some(old) { "what you accepted before was:\n${commands_text(old)}" } else { "" }
     "${app.name}, in $worktree:\n${commands_text(commands)}$before"
 }
 
-/// Whether a person at a terminal says yes. Anything else is a no.
-priv fn person_accepts(question: str) -> bool needs { std.sys.Stdio } {
+priv fn person_says(question: str) -> str needs { std.sys.Stdio } {
     write_err(question)
     let typed = std.bytes.Bytes.new()
     let _: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut typed)
-    let said = nf.domain.js_lower(nf.domain.js_trim(std.bytes.Bytes.into_str_lossy(move typed)))
+    nf.domain.js_lower(nf.domain.js_trim(std.bytes.Bytes.into_str_lossy(move typed)))
+}
+
+/// Whether a person at a terminal says yes. Anything else is a no.
+priv fn person_accepts(question: str) -> bool needs { std.sys.Stdio } {
+    let said = person_says(question)
     said == "y" || said == "yes" || said == "s" || said == "si" || said == "sí"
 }
 
-/// Starts it, asking first when a command is new. Only a terminal can answer.
-priv fn start_asking(cli: Cli, caller: nf.board.Caller, plan: nf.board.TrialPlan, restart: bool) needs { System } fails { nf.contracts.NfError } {
-    provide { nf.board.Keepers.Processes(caller) } {
-        let tried: Result<(), nf.contracts.NfError> = try nf.board.start_trial(caller, plan, nf.board.StartAsk { restart })
-        let .Err(e) = tried else { return }
-        let person = !cli.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
-        if e.code != "command_not_accepted" { fail e.clone() }
-        if !person { fail nf.contracts.NfError { code: e.code.clone(), message: "${e.message}\nnf: accept it on the board, or run nf try in a terminal to be asked" } }
-        let .Some(app) = nf.board.trial_view(caller.home, plan, .Here).app else { fail e.clone() }
-        let question = "nf has not run these commands before, or the branch has changed them:\n${command_text(app, plan.worktree ?? "")}They run with your permissions. Run them? [y/N] "
-        if !person_accepts(question) { fail nf.contracts.NfError { code: "not_accepted", message: "not accepted; nothing was started" } }
-        nf.board.start_trial(caller, plan, nf.board.StartAsk { restart, accept: .Some(app.fingerprint.clone()) })?
+/// What each choice does, in the words of the person who makes it.
+priv fn choice_text(view: nf.board.DatabaseView, choice: nf.board.DatabaseChoice) -> str {
+    let shared = view.shared ?? "the shared database"
+    let own = view.own ?? "a new one"
+    match choice {
+        .Copy => "$own, a copy of $shared for this worktree alone",
+        .Empty => "$own, empty${if view.seed is .Some(_) { " but for the project's test data" } else { "" }}, for this worktree alone",
+        .Shared => {
+            let others = view.users.len()
+            "migrates $shared${if others == 0 { "" } else { ", which ${plural(others, "more worktree")} use" }}; nf cannot undo it"
+        },
+        .Unmigrated => "uses $shared as it is; what needs the change will fail",
     }
+}
+
+priv fn database_question(view: nf.board.DatabaseView) -> str {
+    let out = "This branch brings ${plural(view.migrations.len(), "migration")}: ${std.text.join([one.name.clone() for one in view.migrations], ", ")}.\nNothing changes a database until you choose where they run:\n"
+    for option in view.options { out.push("  ${pad_end(nf.contracts.Literal.text(option.choice), 8)}${if option.problem is .Some(why) { "not possible: $why" } else { choice_text(view, option.choice) }}\n") }
+    for user in view.users { if user.running { out.push("${user.task ?? user.name} is running on the shared one now\n") } }
+    "${out}Where? "
+}
+
+/// The choice that the command line or the person makes for the migrations in `view`.
+priv fn chosen_database(view: nf.board.DatabaseView, wanted: Option<nf.board.DatabaseChoice>, fresh: bool, person: bool) -> nf.board.DatabaseAsk needs { std.sys.Stdio } fails { nf.contracts.NfError } {
+    let choice = wanted
+    if choice is .None {
+        let names = std.text.join([one.name.clone() for one in view.migrations], ", ")
+        if !person { fail nf.contracts.NfError { code: "choose_database", message: "this branch brings $names, and nf changes no database until the person chooses where; choose on the board, or with --database copy, empty or none" } }
+        let said = person_says(database_question(view))
+        choice = nf.contracts.parse<nf.board.DatabaseChoice>(said)
+    }
+    let .Some(found) = choice else { fail nf.contracts.NfError { code: "not_chosen", message: "nothing was chosen; nothing was started" } }
+    if found is .Shared {
+        if !person { fail nf.contracts.NfError { code: "choose_database", message: "only a person migrates the shared database: on the board, or with nf try in a terminal" } }
+        if !person_accepts("Migrating ${view.shared ?? "the shared database"} changes it for every worktree that uses it, and nf cannot undo it. Go on? [y/N] ") { fail nf.contracts.NfError { code: "not_chosen", message: "nothing was changed and nothing was started" } }
+    }
+    let far: Option<str> = .None
+    if view.far is .Some(host) && !(found is .Unmigrated) && person { far = .Some(person_says("That database is at $host, outside this computer and its network. Type its name to go on: ")) }
+    nf.board.DatabaseAsk { choice: found, seen: view.seen.clone(), fresh, far }
+}
+
+priv struct TryWish {
+    restart: bool,
+    database: Option<nf.board.DatabaseChoice> = .None,
+    fresh: bool = false,
+}
+
+/// Starts it, asking first when a command is new or a migration has no database chosen. Only a terminal
+/// can answer.
+priv fn start_asking(cli: Cli, caller: nf.board.Caller, plan: nf.board.TrialPlan, wish: TryWish) needs { System } fails { nf.contracts.NfError } {
+    let person = !cli.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    let ask = nf.board.StartAsk { restart: wish.restart }
+    let app = nf.board.trial_view(caller.home, plan, .Here).app
+    if app is .Some(found) && !found.accepted && plan.setup is .Some(_) {
+        if !person { fail nf.contracts.NfError { code: "command_not_accepted", message: "the commands of '${found.name}' have not been accepted\nnf: accept them on the board, or run nf try in a terminal to be asked" } }
+        let question = "nf has not run these commands before, or the branch has changed them:\n${command_text(found, plan.worktree ?? "")}They run with your permissions. Run them? [y/N] "
+        if !person_accepts(question) { fail nf.contracts.NfError { code: "not_accepted", message: "not accepted; nothing was started" } }
+        ask.accept = .Some(found.fingerprint.clone())
+    }
+    let database: Option<nf.board.DatabaseView> = if app is .Some(found) { found.database.clone() } else { .None }
+    if database is .Some(view) {
+        if view.pending || wish.database is .Some(_) { ask.database = .Some(chosen_database(view, wish.database, wish.fresh, person)?) }
+    } else if wish.database is .Some(_) { fail nf.contracts.NfError { code: "no_migrations", message: "this branch brings no migration, so there is no database to choose" } }
+    provide { nf.board.Keepers.Processes(caller) } { nf.board.start_trial(caller, plan, ask)? }
 }
 
 priv fn missing_text(missing: Vec<nf.board.MissingKey>) -> str { if missing.is_empty() { "" } else { "\n  without a value: ${std.text.join(["${one.key} (${one.file})" for one in missing], ", ")}; give it on the board" } }
@@ -81,6 +137,7 @@ priv fn is_on(state: nf.board.TrialState) -> bool { state is .Preparing || state
 
 priv fn run_text(run: nf.board.TrialRun) -> str {
     let out = "${run.task} ${run.app}: ${run.state.text()}"
+    if run.databaseStep is .Some(step) { out.push(", ${match step { .Copy => "copying the database", .Create => "making its database", .Migrate => "running the migrations", .Seed => "loading the test data" }}") }
     if is_on(run.state) && run.url is .Some(url) { out.push(" at $url") }
     if run.sharedUrl is .Some(url) { out.push(", on your phone at $url") }
     if run.reason is .Some(reason) { out.push("\n  ${reason.message}") }
@@ -103,7 +160,12 @@ priv fn await_run(home: str, task: str) -> nf.board.TrialRun needs { System } fa
 priv fn try_app(cli: Cli, a: Args) needs { Work } fails { ExitStatus, nf.contracts.NfError } {
     let plan = asked_plan(cli, a)?
     let caller = board_caller(cli, .None)
-    start_asking(cli, caller, plan, a.flag("restart"))?
+    let database: Option<nf.board.DatabaseChoice> = .None
+    if a.text("database") is .Some(said) {
+        database = nf.contracts.parse<nf.board.DatabaseChoice>(said)
+        if database is .None { fail nf.contracts.NfError { code: "usage", message: "--database is ${allowed<nf.board.DatabaseChoice>()}, not '$said'" } }
+    } else if a.flag("fresh") { fail nf.contracts.NfError { code: "usage", message: "--fresh goes with --database copy or empty" } }
+    start_asking(cli, caller, plan, TryWish { restart: a.flag("restart"), database, fresh: a.flag("fresh") })?
     if !cli.json && nf.board.trial_run(caller.home, plan.task) is .Some(run) && (run.state is .Starting || run.state is .Preparing) {
         write_err("${run.task} ${run.app}: ${run.state.text()}; nf try logs ${run.task} shows what it prints\n")
     }
@@ -124,8 +186,17 @@ priv fn view_text(view: nf.board.TrialView) -> str {
         for step in app.prepare { out.push("\n    first: ${step.command}${if step.folder == "." { "" } else { "  (in ${step.folder})" }}") }
         for part in app.parts { out.push("\n    ${part.name} (${part.kind.text()}, ${part.folder}): ${part.command}${if part.url is .Some(url) { "  $url" } else { "" }}") }
         out.push(missing_text(app.missing))
+        if app.database is .Some(database) { out.push("\n  ${database_text(database)}") }
     }
     out
+}
+
+priv fn database_text(view: nf.board.DatabaseView) -> str {
+    let brings = "brings ${plural(view.migrations.len(), "migration")}: ${std.text.join([one.name.clone() for one in view.migrations], ", ")}"
+    if view.pending { return "$brings; nobody has chosen where they run" }
+    let .Some(chosen) = view.chosen else { return brings }
+    let where = match chosen.choice { .Copy | .Empty => "its own database, ${view.own ?? ""}", .Shared => "the shared database, ${view.shared ?? ""}", .Unmigrated => "the shared database without migrating it" }
+    "$brings; on $where${if chosen.failure is .Some(failure) { "\n    ${failure.message}" } else { "" }}"
 }
 
 @derive(std.Json)
@@ -136,6 +207,7 @@ priv struct TryRuns {
 priv fn try_status(cli: Cli, a: Args) needs { Work } fails { nf.contracts.NfError } {
     let caller = board_caller(cli, .None)
     nf.board.tidy_shares(caller.home, caller.env)
+    for line in nf.board.tidy_databases(caller.home) { write_err("nf: $line\n") }
     if a.positionals.is_empty() {
         let runs = nf.board.trial_runs(caller.home)
         let human = if runs.is_empty() { "no app was tried yet" } else { std.text.join([run_text(run) for run in runs], "\n") }

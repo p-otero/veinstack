@@ -1,0 +1,259 @@
+/// Which database the migrations of a branch are tried on: what the person may choose, what they chose and
+/// what has to be there before the app starts.
+namespace nf.board
+
+/// What the person chose, with what they had in front of them.
+@derive(Eq, Show)
+pub struct DatabaseAsk {
+    pub choice: DatabaseChoice,
+    pub seen: str,
+    /// Its own database is made again from nothing.
+    pub fresh: bool = false,
+    /// The name of a server that is not on this network, said back to accept it.
+    pub far: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MigrationView {
+    pub name: str,
+    /// It was there before and the branch changes it.
+    pub changed: bool,
+}
+
+/// What a task does to the database, for whoever reviews it.
+@derive(std.Json, Eq, Show)
+pub struct TaskMigrations {
+    pub tool: Option<str>,
+    pub migrations: Vec<MigrationView>,
+    /// Whether the agent said so when it delivered; none while it has not.
+    pub marked: Option<bool>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DatabaseOption {
+    pub choice: DatabaseChoice,
+    /// Why it cannot be chosen, none when it can.
+    pub problem: Option<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DatabaseChosen {
+    pub choice: DatabaseChoice,
+    pub at: i64,
+    pub migratedAt: Option<i64>,
+    pub failure: Option<DatabaseFailure>,
+}
+
+/// Another worktree that uses the shared database.
+@derive(std.Json, Eq, Show)
+pub struct DatabaseUser {
+    pub name: str,
+    pub task: Option<str>,
+    pub running: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DatabaseView {
+    pub tool: Option<str>,
+    pub engine: Option<Engine>,
+    pub variable: str,
+    pub migrations: Vec<MigrationView>,
+    /// Sent back with the choice.
+    pub seen: str,
+    /// Nobody has chosen for these migrations, so the app does not start without a choice.
+    pub pending: bool,
+    /// Whether the agent said its result changes the database; none when it has not delivered.
+    pub marked: Option<bool>,
+    /// The shared one: its name, or the name of its file.
+    pub shared: Option<str>,
+    /// Its server, none for a file.
+    pub place: Option<str>,
+    /// The server when it is outside this network: choosing it asks for its name.
+    pub far: Option<str>,
+    /// The one of its own, that there is or that there would be.
+    pub own: Option<str>,
+    pub ownReady: bool,
+    pub options: Vec<DatabaseOption>,
+    pub users: Vec<DatabaseUser>,
+    pub chosen: Option<DatabaseChosen>,
+    pub migrate: Option<AcceptedCommand>,
+    pub seed: Option<AcceptedCommand>,
+    /// Why nf does not know which one is the shared one.
+    pub problem: Option<str>,
+}
+
+priv fn step_command(step: Option<PrepareStep>) -> Option<AcceptedCommand> {
+    let .Some(found) = step else { return .None }
+    .Some(AcceptedCommand { part: .None, folder: found.folder.clone(), command: found.command.clone(), scripts: found.scripts.clone() })
+}
+
+priv fn found_shared(setup: EnvSetup, settled: SettledEnv, plan: DatabasePlan) -> Result<SharedDatabase, NoShared> needs { std.sys.Fs } { try shared_database(setup, settled, plan) }
+
+/// Why each choice cannot be made.
+priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<SharedDatabase, NoShared>, choice: DatabaseChoice) -> Option<str> needs { std.sys.Fs } {
+    if choice is .Unmigrated {
+        return if plan.migrating_part is .Some(part) { .Some("the command of '$part' migrates by itself") } else { Option<str>.None }
+    }
+    if choice is .Shared { return if plan.migrate is .None && plan.migrating_part is .None { .Some(NO_MIGRATE) } else { Option<str>.None } }
+    match shared {
+        .Err(e) => .Some(if plan.written_in is .Some(file) { "$file has the address of the database written in it; it has to read it from ${plan.variable}" } else { e.why.clone() }),
+        .Ok(found) => {
+            if own_problem(setup, plan, found) is .Some(why) { return .Some(why.clone()) }
+            if choice is .Copy && found.address.engine is .Sqlite && !exists(found.base) { .Some("there is no ${file_name(found.base)} in the main checkout yet") } else { .None }
+        }
+    }
+}
+
+priv fn covers(chosen: ChosenDatabase, plan: DatabasePlan) -> bool {
+    for mark in plan.marks() { if !chosen.covered.contains(mark) { return false } }
+    true
+}
+
+/// The other worktrees of the project that nf knows to use the shared database.
+priv fn shared_users(home: str, setup: EnvSetup, environment: Environment) -> Vec<DatabaseUser> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let main = environment_id(setup.place.main)
+    let notes = read_notes(home)?
+    let runs = trial_runs(home)
+    let out: Vec<DatabaseUser> = []
+    for one in read_environments(home)? {
+        if one.id == environment.id || environment_id(one.main) != main || !exists(one.worktree) { continue }
+        if choice_of(notes, one.id) is .Some(chosen) && chosen.choice.is_own() { continue }
+        let running = false
+        for run in runs { if is_running(run.state) && environment_id(run.worktree) == one.id { running = true } }
+        out.push(DatabaseUser { name: one.name.clone(), task: one.task.clone(), running })
+    }
+    out
+}
+
+/// The name an own database would have, as a person reads it.
+priv fn own_label(engine: Engine, base: str, word: str, turn: i64) -> str { if engine is .Sqlite { "${own_name(file_stem(base), word, turn)}.db" } else { own_name(base, word, turn) } }
+
+priv fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    let at: Option<u64> = try std.text.rfind(name, ".")
+    if at is .Some(end) && end > 0 { "${name[0..end]}" } else { name }
+}
+
+pub fn database_view(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan) -> DatabaseView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let shared = found_shared(setup, settled, plan)
+    let notes = read_notes(home)?
+    let chosen = choice_of(notes, environment.id)
+    let made = made_for(notes, environment.id)
+    let view = DatabaseView {
+        tool: plan.tool.clone(), engine: .None, variable: plan.variable.clone(),
+        migrations: [MigrationView { name: one.name.clone(), changed: one.changed } for one in plan.brought],
+        seen: plan.seen(), pending: true, marked: plan.marked, shared: .None, place: .None, far: .None, own: .None, ownReady: false,
+        options: [DatabaseOption { choice, problem: option_problem(setup, plan, shared, choice) } for choice in [DatabaseChoice.Copy, .Empty, .Shared, .Unmigrated]],
+        users: shared_users(home, setup, environment)?, chosen: .None, migrate: step_command(plan.migrate), seed: step_command(plan.seed), problem: .None,
+    }
+    if chosen is .Some(own) {
+        view.pending = !covers(own, plan)
+        view.chosen = .Some(DatabaseChosen { choice: own.choice, at: own.at, migratedAt: own.migratedAt, failure: own.failure.clone() })
+    }
+    match shared {
+        .Err(e) => view.problem = .Some(e.why.clone()),
+        .Ok(found) => {
+            view.engine = .Some(found.address.engine)
+            view.shared = .Some(if found.address.engine is .Sqlite { file_name(found.base) } else { found.base.clone() })
+            if !(found.address.engine is .Sqlite) {
+                view.place = .Some(found.address.place())
+                if !is_near(found.address.host) { view.far = .Some(found.address.host.clone()) }
+            }
+            if own_problem(setup, plan, found) is .None { view.own = .Some(own_label(found.address.engine, found.base, task_word(environment), 1)) }
+        }
+    }
+    if made is .Some(there) {
+        view.own = .Some(file_name(there.name))
+        view.ownReady = there.ready
+    }
+    view
+}
+
+/// What a start does with the databases before it, all of it checked and nothing done yet.
+priv struct DatabaseDecision {
+    chosen: ChosenDatabase,
+    /// One that is nf's and is no longer wanted.
+    drop: Option<MadeDatabase> = .None,
+    make: Option<MadeDatabase> = .None,
+}
+
+/// The first name of its own that nobody has.
+priv fn free_database(home: str, notes: DatabaseNotes, environment: Environment, shared: SharedDatabase, names: Vec<str>) -> str needs { std.sys.Fs } {
+    let turn: i64 = 1
+    loop {
+        let label = own_label(shared.address.engine, shared.base, task_word(environment), turn)
+        let name = if shared.address.engine is .Sqlite { child_path(databases_dir(home, environment.id), label) } else { label }
+        let taken = names.contains(name) || exists(name)
+        for one in notes.made { if one.name == name { taken = true } }
+        if !taken { return name }
+        turn += 1
+    }
+}
+
+/// Looks at the server before anything is stopped or started: what is wrong there is said at once.
+priv fn check_server(shared: SharedDatabase, choice: DatabaseChoice) -> ServerLook needs { DatabaseServers } fails { nf.contracts.NfError } {
+    let address = shared.address
+    let look = try { look_at_server(address)? } catch { e => fail fault_error(address, e) }
+    if !look.may_create { fail no("database_not_allowed", "'${address.user}' may not create databases at ${address.place()}; whoever runs that server can allow it with ALTER ROLE ${pg_name(address.user)} CREATEDB, or choose the shared one") }
+    if choice is .Copy && !look.names.contains(address.name) { fail no("no_database", "there is no database '${address.name}' at ${address.place()} yet; start with an empty one") }
+    look
+}
+
+/// A database made for the same thing serves again, whatever the migrations are now.
+priv fn serves(made: MadeDatabase, choice: DatabaseChoice, shared: SharedDatabase) -> bool {
+    made.kind == choice && made.engine == shared.address.engine && made.base == shared.base && (made.engine is .Sqlite || same_server(made.host, made.port, shared.address))
+}
+
+/// The gate every start of a branch with migrations passes: nothing runs without a choice for them.
+priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan, ask: Option<DatabaseAsk>, seat: Seat) -> Option<DatabaseDecision> needs { DatabaseServers } fails { nf.contracts.NfError } {
+    let notes = read_notes(home)?
+    let before = choice_of(notes, environment.id)
+    let .Some(asked) = ask else {
+        if before is .Some(old) && covers(old, plan) { return .None }
+        if !plan.asks() { return .None }
+        fail no("choose_database", "this branch brings ${std.text.join([one.name.clone() for one in plan.brought], ", ")}, and nf changes no database until you choose where: in Try it, on the page of its task, or with nf try in its folder")
+    }
+    if !plan.asks() { fail no("no_migrations", "this branch brings no migration, so there is nothing to choose") }
+    if asked.seen != plan.seen() { fail no("database_changed", "the migrations of the branch have changed since you looked; look at them again") }
+    let shared = found_shared(setup, settled, plan)
+    if option_problem(setup, plan, shared, asked.choice) is .Some(why) { fail no("database_unavailable", why) }
+    if shared is .Ok(found) && !(asked.choice is .Unmigrated) && !(found.address.engine is .Sqlite) && !is_near(found.address.host) {
+        let host = found.address.host.clone()
+        if seat is .Phone { fail no("accept_on_computer", "the database is at $host, outside your network; choose it on the computer") }
+        if asked.far != .Some(host.clone()) { fail no("database_far", "the database is at $host, which is not on this computer or its network; say its name to go on") }
+    }
+    let kept = if before is .Some(old) { old.choice == asked.choice && !asked.fresh } else { false }
+    let chosen = ChosenDatabase { environment: environment.id.clone(), choice: asked.choice, covered: plan.marks(), at: now_ms(), migrated: [], whole: .None, migratedAt: .None, failure: .None }
+    if kept && before is .Some(old) {
+        chosen.migrated = old.migrated.clone()
+        chosen.whole = old.whole.clone()
+        chosen.migratedAt = old.migratedAt
+    }
+    let .Ok(found) = shared else { return .Some(DatabaseDecision { chosen }) }
+    if !asked.choice.is_own() {
+        if found.address.engine is .Sqlite { chosen.path = .Some(found.base.clone()) }
+        return .Some(DatabaseDecision { chosen })
+    }
+    let look = ServerLook { may_create: true, version: 0, names: [], identity: "" }
+    if found.address.engine is .Postgres { look = check_server(found, asked.choice)? }
+    let made = made_for(notes, environment.id)
+    if made is .Some(there) && !asked.fresh && serves(there, asked.choice, found) { return .Some(DatabaseDecision { chosen }) }
+    chosen.migrated = []
+    chosen.whole = .None
+    chosen.migratedAt = .None
+    let make = MadeDatabase {
+        environment: environment.id.clone(), worktree: setup.place.worktree.clone(), label: environment.name.clone(), main: setup.place.main.clone(),
+        engine: found.address.engine, kind: asked.choice, host: found.address.host.clone(), port: found.address.port, base: found.base.clone(),
+        name: free_database(home, notes, environment, found, look.names), staging: new_staging()?, server: look.identity, oid: .None, ready: false, seeded: false,
+        variable: plan.variable.clone(), file: found.file.clone(), at: now_ms(),
+    }
+    .Some(DatabaseDecision { chosen, drop: made, make: .Some(make) })
+}
+
+/// Notes what was decided, with the app of the worktree already stopped. Its old database goes first, so
+/// that a worktree never has two.
+priv fn apply_decision(home: str, decision: DatabaseDecision) needs { DatabaseServers } fails { nf.contracts.NfError } {
+    if decision.drop is .Some(old) { delete_made(home, old)? }
+    if decision.make is .Some(made) { note_database(home, .Made(made.clone()))? }
+    note_database(home, .Choice(decision.chosen.clone()))?
+}

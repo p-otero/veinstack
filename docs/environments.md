@@ -132,6 +132,7 @@ try:
   order: [api, web]
   env: { DATABASE_URL: "postgres://localhost/tienda_{task}" }
   keep: [PUBLIC_SITE_URL]
+  database: { seed: npm run db:seed }   # ver «La base de datos y las migraciones»
 ```
 
 **Aviso:** solo la NF en Blood entiende `try`. La NF en TypeScript rechaza las claves que no conoce, así que escribirla
@@ -140,16 +141,71 @@ mientras se usan las dos rompe la segunda.
 **Preparación.** NF instala los paquetes si hay un fichero de versiones en git y faltan o ha cambiado. Uno que no está en
 git no cuenta: lo acaba de crear la propia instalación. Las demás órdenes las escribe la persona y corren en cada arranque.
 
-**Base de datos.** Una común para todas las tareas, y una propia en la que toque migraciones (P): se cambia `DATABASE_URL`
-solo en su worktree. Migrar la común puede romper las demás tareas, que siguen con el código anterior. Por eso (P):
+## La base de datos y las migraciones
 
-- El agente marca al entregar que su tarea trae migraciones, y quien la revisa lo ve. NF lo avisa también si la rama
-  cambia ficheros de migración y nadie lo marcó.
-- Al arrancar una tarea así, la persona elige: migrar una base propia, migrar la común o arrancar sin migrar. Ninguna
-  migración corre sin esa elección.
+Hay una base común para todas las tareas: la que nombran los `.env` comunes. Si la rama de una tarea trae migraciones,
+**ninguna corre hasta que la persona elige dónde** (P):
 
-**Sin hacer todavía.** Hoy una migración solo corre si la persona la escribe en `prepare`, y entonces lo hace en cada
-arranque.
+| Opción | Qué hace |
+|---|---|
+| Una copia de la común | Crea una base propia con lo que la común tiene ahora, y la migra |
+| Una vacía | Crea una base propia, la migra y, si se sabe con qué orden, le pone datos de prueba |
+| La común | La migra. Avisa de qué worktrees la usan y cuáles están en marcha; una migración no se deshace |
+| Sin migrar | Arranca con la común tal como está |
+
+- La respuesta se guarda para ese worktree. Si la rama añade o cambia otra migración, vuelve a preguntar.
+- Se puede cambiar antes de cualquier arranque. Si sigue con la base propia que ya tiene, elige entre conservarla o hacerla
+  de nuevo. Cambiar de copia a vacía, o al revés, borra la anterior, y lo dice antes.
+- También se elige desde el móvil, salvo con un servidor de fuera de la red local.
+
+**Qué es una migración de la rama:** un fichero de migración que la rama añade o cambia respecto de aquella en la que acaba,
+esté o no en un commit. NF reconoce Prisma, Drizzle, Knex, Alembic, Flyway y las carpetas `migrations` habituales, en la
+raíz y en cada paquete. De la herramienta saca la variable con la dirección y la orden que migra; un script del proyecto
+que haga lo mismo (`db:migrate`) va antes. Una orden de `prepare` que migra deja de correr en cada arranque y pasa a ser
+esa orden. Lo que no acierte se corrige en `try.database`:
+
+```yaml
+try:
+  database:
+    variable: DATABASE_URL        # la que lleva la dirección
+    folder: packages/db           # dónde corren sus órdenes
+    migrations: [packages/db/sql] # ficheros o carpetas; [] apaga todo esto
+    migrate: npm run db:migrate
+    seed: npm run db:seed         # datos de prueba, solo para una vacía
+```
+
+Las dos órdenes se aceptan con las demás de la app. La pantalla del proyecto conserva este bloque, pero no lo edita.
+
+**El agente lo marca** al entregar: `nf attempt report … --migrations "0014_berth_layers"`, o `none`. Quien revisa la tarea
+ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
+
+**Cómo se hace la copia.** En SQLite, con su propia copia de seguridad: sirve aunque alguien esté escribiendo. En Postgres:
+
+1. `CREATE DATABASE … TEMPLATE`, que solo funciona si nadie usa la común.
+2. Si alguien la usa, `pg_dump` y `pg_restore` de este PC, de una versión igual o posterior a la del servidor.
+3. Si no están, los del contenedor de Docker que publica ese puerto.
+
+NF nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. MySQL se reconoce, pero
+solo con la común o sin migrar.
+
+**Dónde está cada una.** En Postgres, en el mismo servidor y con otro nombre: `tienda_tdw_005`. En SQLite, en
+`~/.veinstack/environments/databases/<id>/`. El worktree recibe su dirección como un valor de NF (`nf`) en todas las
+variables que nombraban la común: si una se quedara atrás, la migración cambiaría la que no es. Si la común es un fichero con
+ruta relativa y se elige la común, recibe la ruta del checkout principal.
+
+**Si algo falla,** la app no arranca (`database_failed`), y la pantalla dice en qué paso: copiar, crear, migrar o datos de
+prueba. «Try again» sigue donde se quedó. La común no se toca, salvo que se eligiera migrarla.
+
+**Límites:**
+
+- NF solo borra las bases que creó: están apuntadas en `~/.veinstack/environments/databases.json`, y en Postgres además se
+  comprueba que sigue siendo la misma y no otra con su nombre. La común nunca se borra ni se vacía.
+- La base propia se borra cuando desaparece su worktree. Se avisa al elegirla; la borra el tablero, que mira cada diez minutos,
+  o `nf try status`, que lo dice. `nf clean` las lista y las borra. Con el servidor apagado, se queda apuntada y se borra otro día.
+- Un servidor de fuera de este PC y de la red local pide escribir su nombre, en el PC. El móvil solo puede arrancar sin
+  migrar.
+- Un agente no elige la común ni un servidor de fuera: `nf try --database shared` pide una persona en una terminal.
+- La contraseña no sale en errores, registros ni respuestas. No se guarda: se lee del `.env` común cada vez.
 
 ## Quién decide qué se ejecuta
 
@@ -195,11 +251,11 @@ nf try / ventana / web ──▶ launch.json ──▶ guardián (`nf` sin conso
 | `stopped` | La paró la persona |
 
 `reason.code`: `prepare_failed`, `cannot_start`, `exit_code`, `ended_early` (acabó sin error antes de estar lista),
-`not_ready` (10 minutos sin responder), `wrong_port`, `part_ended` (una parte acabó y se pararon las demás), `keeper_lost`
+`not_ready` (10 minutos sin responder), `database_failed` (no se pudo copiar, crear o migrar la base), `wrong_port`, `part_ended` (una parte acabó y se pararon las demás), `keeper_lost`
 (alguien cerró el guardián) y `restarted` (se reinició el PC).
 
 **Registros.** 1 MB por tarea como mucho. Se leen por partes de hasta 64 KB con un cursor. Cada línea es
-`{app, stderr, text}`: `app` es la parte, o `prepare`; `stderr` no siempre es un error; `text` conserva los colores del
+`{app, stderr, text}`: `app` es la parte, `prepare` o `database`; `stderr` no siempre es un error; `text` conserva los colores del
 terminal y ningún otro código.
 
 ## Desde el móvil
@@ -229,9 +285,12 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | Orden | Qué hace |
 |---|---|
 | `nf try [<tarea>] [--restart] [--no-open]` | Arranca la app y espera a que esté lista. Sin tarea, la del worktree en que se está |
+| `nf try --database copy\|empty\|shared\|none [--fresh]` | Dónde corren las migraciones de la rama. Sin la opción, en una terminal lo pregunta. `--fresh` hace de nuevo la base propia |
 | `nf try status`, `nf try stop`, `nf try logs [--from <cursor>]` | Estado, parar y registros |
 | `nf env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `nf run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
+| `nf attempt report … --migrations "<nombres>"` | El agente dice que su resultado cambia la base, o `none` |
+| `nf clean [--yes]` | Entre otras cosas, las bases de worktrees que ya no existen |
 
 ## La pantalla del proyecto
 
@@ -257,7 +316,8 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `GET /api/try` | Las apps arrancadas. Es la barata para refrescar: no mira git |
 | `GET …/try` | `{task, state, worktree, name, problem, app, run, mayStart, mayAccept}` |
 | `GET …/try/log?from=<cursor>` | Líneas y el cursor siguiente |
-| `POST …/try/start` `{accept?, restart?}` | La vista. `accept` es la `fingerprint` que se enseñó |
+| `POST …/try/start` `{accept?, restart?, database?}` | La vista. `accept` es la `fingerprint` que se enseñó. `database` es `{choice, seen, fresh?, far?}`: `choice` es `copy`, `empty`, `shared` o `none`; `seen`, el de `app.database`; `far`, el nombre del servidor si está fuera de la red |
+| `GET /api/tasks/<TAREA>/migrations` | `{tool, migrations: [{name, changed}], marked}` para quien revisa. `marked`: si el agente lo dijo; `null` si aún no ha entregado |
 | `POST …/try/stop`, `…/try/open` | La vista; al abrir, `{kind, url, shown}` |
 | `GET …/env` | `{id, name, addresses, files, missing, …}` |
 | `POST …/env/change` `{changes: [{file, key, scope, action, value?}]}` | `{behind, environment}`. `scope`: `worktree` o `all`. `action`: `set`, `remove` o `reset` (volver al común) |
@@ -270,9 +330,14 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `POST /api/environments/port?project=` `{port, worktree}` | Da el puerto fijo; `worktree: null` lo suelta. `{restarted, notRestarted, environments}` |
 
 - **`app`**: `fingerprint`, `accepted`, `acceptedBefore`, `prepare`, `parts` (con `command`, `scripts`, `port`, `fixedPort`,
-  `hasFixedPort`, `url`, `phoneNote`), `missing` y `phoneProblem`.
+  `hasFixedPort`, `url`, `phoneNote`), `missing`, `phoneProblem` y `database`.
+- **`app.database`**: `null` si la rama no trae migraciones. Lleva `tool`, `engine`, `variable`, `migrations`, `seen`,
+  `pending` (falta elegir), `marked`, `shared`, `place`, `far`, `own`, `ownReady`, `options` (`choice` y `problem`, que dice
+  por qué no se puede), `users` (`name`, `task`, `running`), `chosen` (`choice`, `at`, `migratedAt`, `failure`), `migrate`,
+  `seed` y `problem`.
 - **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated` y `changedKeys` (falta reiniciar),
-  `startedAt`, `readyAt`, `endedAt`, `reason`, `tail` y `parts`.
+  `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts` y `databaseStep` (`copy`, `create`, `migrate` o `seed`
+  mientras se hace).
 - **Fichero de `env`**: `state` es `written`, `git`, `not_ignored` o `main`. Cada clave lleva `source` (`git`, `common`,
   `worktree`, `nf`), `changed`, `shared`, `template` y, si NF halló el fichero escrito a mano, `found` (`kept`, `same`,
   `replaced`, `added`).
@@ -283,6 +348,10 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 |---|---|
 | `command_not_accepted`, `unreadable_command` | Hay que enseñar las órdenes y mandar su huella; una no se puede enseñar bien |
 | `env_missing` | Faltan valores: están en `app.missing` |
+| `choose_database`, `database_changed` | Falta elegir la base, o las migraciones han cambiado desde que se miró |
+| `no_migrations`, `database_unavailable`, `database_far` | No hay nada que elegir, esa opción no se puede (el mensaje dice por qué), o falta escribir el nombre del servidor |
+| `no_database`, `database_unreachable`, `database_refused`, `database_not_allowed` | La común no existe, no responde, no deja entrar o no deja crear bases |
+| `database_not_connected`, `app_running` | La variable no llevaría a la base propia, así que no se migra; o la app está en marcha y hay que reiniciarla para cambiar de base |
 | `port_in_use`, `no_port`, `worktree_busy` | Otro programa tiene el puerto fijo, no quedan libres, o ya corre otra app en ese worktree |
 | `no_worktree`, `no_app`, `no_environment`, `no_project`, `no_part`, `unknown_part` | Falta lo que se pide o no existe |
 | `not_ready`, `no_window`, `cannot_start`, `unsupported` | No se puede abrir o arrancar |
@@ -297,6 +366,10 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 
 `node --no-warnings src/web/check/environments.mjs <nf.exe>` lo recorre entero con una tienda inventada (Vite y Node),
 Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y parar. Instala Vite desde npm en una carpeta temporal.
+
+`node --no-warnings src/web/check/databases.mjs <nf.exe> [--postgres <dirección>]` recorre las migraciones: marcadas y sin marcar,
+copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con SQLite; con la dirección
+de un Postgres de pruebas, también con él y con un Docker falso.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 

@@ -68,6 +68,8 @@ pub struct TrialAppView {
     pub missing: Vec<MissingKey>,
     /// Why a phone could not use it even while it runs.
     pub phoneProblem: Option<str>,
+    /// Only while the branch changes the database.
+    pub database: Option<DatabaseView>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -104,6 +106,8 @@ pub struct TrialRun {
     pub readyAt: Option<i64>,
     pub endedAt: Option<i64>,
     pub reason: Option<TrialReason>,
+    /// What is being done with the database before the app starts.
+    pub databaseStep: Option<DatabaseStep>,
     /// The last lines of the log, only for an app that failed.
     pub tail: Vec<LogLine>,
     pub parts: Vec<TrialPartRun>,
@@ -139,6 +143,8 @@ pub struct StartAsk {
     /// Stop the app first if it runs, to give it new values or the addresses of whoever asks.
     pub restart: bool = false,
     pub seat: Seat = .Here,
+    /// Where the migrations of the branch go, when the person has just chosen.
+    pub database: Option<DatabaseAsk> = .None,
 }
 
 priv fn job_name(run: str) -> str { "Local\\nf-try-$run" }
@@ -222,6 +228,7 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         readyAt: kept.readyAt,
         endedAt: kept.endedAt,
         reason: kept.reason.clone(),
+        databaseStep: if kept.state is .Preparing { kept.databaseStep } else { .None },
         tail: if kept.state is .Failed { last_lines(trial_dir(home, task), TAIL_LINES) } else { [] },
         parts: [TrialPartRun { name: part.name.clone(), kind: part.kind, state: part_state(kept, part.name), command: part.command.clone(), port: part.port, url: address_at(host, part.port, part.path) } for part in launch.parts],
     }
@@ -255,7 +262,16 @@ priv fn surroundings(home: str, setup: EnvSetup) -> Surroundings needs { std.sys
     Surroundings { environment, settled }
 }
 
-priv fn app_view(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>, seat: Seat) -> TrialAppView needs { std.sys.Fs } {
+priv fn app_database(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>) -> Option<DatabaseView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let .Some(database) = app.database else { return .None }
+    let .Some(setup) = plan.setup else { return .None }
+    let .Some(there) = around else { return .None }
+    if !database.asks() { return .None }
+    let view: Result<DatabaseView, nf.contracts.NfError> = try database_view(home, setup, there.environment, there.settled, database)
+    if view is .Ok(found) { .Some(found.clone()) } else { .None }
+}
+
+priv fn app_view(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>, seat: Seat) -> TrialAppView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
     let accepted = read_accepted(home, plan.project)
     let print = fingerprint(app)
     let known = is_accepted(accepted, print)
@@ -285,10 +301,11 @@ priv fn app_view(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surro
         fingerprint: print,
         accepted: known,
         acceptedBefore: if known { .None } else { accepted_before(accepted) },
-        prepare: [one.clone() for one in app_commands(app) if one.part is .None],
+        prepare: [AcceptedCommand { part: .None, folder: step.folder.clone(), command: step.command.clone(), scripts: step.scripts.clone() } for step in app.prepare],
         parts,
         missing,
         phoneProblem: if main is .Some(part) && part.kind is .Desktop { .Some(DESKTOP_ON_PHONE) } else { .None },
+        database: app_database(home, plan, app, around),
     }
 }
 
@@ -441,7 +458,9 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
         })
     }
     let steps: Vec<LaunchStep> = []
-    for step in app.prepare { steps.push(LaunchStep { command: words.fill(step.command, .None, "'${step.command}'")?, folder: step.folder.clone(), lockFile: step.lock_file.clone() }) }
+    for step in app.prepare { steps.push(filled_step(words, step)?) }
+    let database = launch_database(home, setup, environment, settled, app, words)?
+    if database is .Some(found) { give_database(mut values, setup, environment, settled, app.database, found)? }
     let at = now_ms()
     let launch = Launch {
         run: "${plan.task}-$at",
@@ -457,19 +476,71 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
         marks,
         prepare: steps,
         parts,
+        database,
     }
     Prepared { launch, values }
 }
 
+priv fn filled_step(words: TemplateWords, step: PrepareStep) -> LaunchStep fails { nf.contracts.NfError } {
+    LaunchStep { command: words.fill(step.command, .None, "'${step.command}'")?, folder: step.folder.clone(), lockFile: step.lock_file.clone() }
+}
+
+/// What the keeper does with the database, none when nothing was chosen or nothing is left to do.
+priv fn launch_database(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, app: TrialApp, words: TemplateWords) -> Option<LaunchDatabase> needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let notes = read_notes(home)?
+    let .Some(chosen) = choice_of(notes, environment.id) else { return .None }
+    let plan = app.database ?? DatabasePlan {}
+    let half = if chosen.choice.is_own() && made_for(notes, environment.id) is .Some(made) { !made.ready } else { false }
+    if !plan.asks() && !half { return .None }
+    let migrate: Option<LaunchStep> = .None
+    let seed: Option<LaunchStep> = .None
+    // Without migrations nobody has accepted their commands.
+    if plan.asks() {
+        if plan.migrate is .Some(step) { migrate = .Some(filled_step(words, step)?) }
+        if plan.seed is .Some(step) { seed = .Some(filled_step(words, step)?) }
+    }
+    .Some(LaunchDatabase { choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: plan.variable.clone(), migrate, seed })
+}
+
+/// The variables of the commands of the database. One that would not get the address of the worktree's own
+/// is not run: it would change the shared one.
+priv fn give_database(mut values: LaunchValues, setup: EnvSetup, environment: Environment, settled: SettledEnv, known: Option<DatabasePlan>, launch: LaunchDatabase) needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let plan = known ?? DatabasePlan {}
+    let shared = found_shared(setup, settled, plan)
+    values.database = process_values(setup, environment, settled, plan.folder, .None, false)?
+    if shared is .Ok(found) {
+        values.shared = .Some(found.text.clone())
+        let pairs: Vec<EnvPair> = [EnvPair { key: plan.variable.clone(), value: found.text.clone() }]
+        swap_pairs(mut pairs, settled.database)
+        put_pair(mut values.database, plan.variable, pairs[0].value)
+    }
+    if !launch.choice.is_own() { return }
+    let .Some(swap) = settled.database else { fail no("database_failed", "nf lost track of the database of this worktree; choose again") }
+    let given = parse_address(pair_value(values.database, plan.variable) ?? "")
+    let reached = if given is .Some(address) { if swap.engine is .Sqlite { path_key(address.name) == path_key(swap.name) } else { address.name == swap.name } } else { false }
+    if !reached { fail no("database_not_connected", "${plan.variable} does not lead to ${file_name(swap.name)}, so the migrations could reach the shared database; nf does not run them") }
+}
+
+/// What the start does with the databases, none when it goes on with what was chosen before.
+priv fn database_decision(home: str, setup: EnvSetup, app: TrialApp, ask: StartAsk) -> Option<DatabaseDecision> needs { DatabaseServers } fails { nf.contracts.NfError } {
+    let .Some(plan) = app.database else { return .None }
+    let environment = reserve_environment(home, setup.place, port_names(setup.parts))?
+    decide_database(home, setup, environment, look_at_env(home, setup, environment, .None)?, plan, ask.database, ask.seat)?
+}
+
 /// With the task's lock held: two starts at once make one run.
-priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSetup, phone: Option<str>) needs { Keepers, WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { nf.contracts.NfError } {
+priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSetup, phone: Option<str>, decision: Option<DatabaseDecision>) needs { Keepers, WindowsProcesses, DatabaseServers } fails { nf.contracts.NfError } {
     let home = caller.home.clone()
     if seen_now(home, plan.task) is .Some(seen) {
-        if is_running(seen.kept.state) { return }
+        if is_running(seen.kept.state) {
+            if decision is .Some(_) { fail no("app_running", "'${app.name}' is running with the database it has; start it again to change it") }
+            return
+        }
         await_leaving(seen.kept.keeper, LEAVE_WAIT_MS)
     }
     if unshare_ports(home, plan.task, caller.env) is .Some(problem) { fail no("still_shared", problem) }
     check_worktree(home, plan)?
+    if decision is .Some(found) { apply_decision(home, found)? }
     let Prepared { launch, values } = prepared_launch(home, plan, app, setup, phone)?
     for old in [TrialFile.Stop, TrialFile.Share, TrialFile.State] { remove_file(trial_file(home, plan.task, old))? }
     clear_log(trial_dir(home, plan.task))
@@ -488,12 +559,13 @@ priv fn host_for_seat(caller: Caller, seat: Seat) -> Option<str> needs { std.sys
 
 /// Starts the app and answers without waiting for it to be ready. One already running is left as it is
 /// unless it is asked to start again.
-pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepers, WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { nf.contracts.NfError } {
+pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepers, WindowsProcesses, DatabaseServers } fails { nf.contracts.NfError } {
     if !is_windows() { fail no("unsupported", "nf tries apps only on Windows for now") }
     let .Some(setup) = plan.setup else { fail no("no_worktree", plan.problem ?? "${plan.task} has no worktree on this machine") }
     let .Some(app) = plan.app else { fail no("no_app", plan.problem ?? "nf found no app to start in ${plan.project}; describe its parts under 'try' in the project's nf configuration") }
     admit(caller.home, plan, app, ask)?
     let phone = host_for_seat(caller, ask.seat)?
+    let decision = database_decision(caller.home, setup, app, ask)?
     if ask.restart {
         // What cannot start again goes on as it is.
         let _ = complete_env(caller.home, setup, reserve_environment(caller.home, setup.place, port_names(setup.parts))?)?
@@ -501,7 +573,7 @@ pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepe
     }
     try {
         std.sys.Fs.make_dir_all(trial_dir(caller.home, plan.task))?
-        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => launch_app(caller, plan, app, setup, phone)? })?
+        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => launch_app(caller, plan, app, setup, phone, decision)? })?
     } catch {
         nf.contracts.NfError { code, message } => fail no(code, message),
         e => fail io_failed(e),
@@ -591,7 +663,7 @@ pub shareable service Trials {
     fn seen(setup: EnvSetup) fails { nf.contracts.NfError }
 }
 
-pub layer Trials.Live(caller: Caller): Trials needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+pub layer Trials.Live(caller: Caller): Trials needs { WindowsProcesses, DatabaseServers } {
     fn view(plan: TrialPlan, seat: Seat) -> TrialView { trial_view(caller.home, plan, seat) }
     fn runs() -> Vec<TrialRun> { trial_runs(caller.home) }
     fn start(plan: TrialPlan, ask: StartAsk) fails { nf.contracts.NfError } { provide { Keepers.Processes(caller) } { start_trial(caller, plan, ask)? } }
@@ -639,4 +711,16 @@ pub layer Trials.Idle: Trials {
     fn environment(_setup: EnvSetup) -> EnvironmentView fails { nf.contracts.NfError } { fail no("no_worktree", "there is no worktree here") }
     fn change(_setup: EnvSetup, _shared: SharedPlace, _changes: Vec<EnvChange>) -> EnvSaved fails { nf.contracts.NfError } { fail no("no_worktree", "there is no worktree here") }
     fn reveal(_setup: EnvSetup, _file: str, _key: str, _shared: bool) -> str fails { nf.contracts.NfError } { fail no("no_worktree", "there is no worktree here") }
+}
+
+priv const TIDY_EVERY_NS: u64 = 10 * 60_000_000_000
+
+/// Takes away what apps and removed worktrees left behind, now and from time to time while the board runs:
+/// the worktrees are removed by others, who do not tell nf.
+pub fn keep_tidy(home: str, env: Vec<EnvEntry>, stopping: std.sync.Channel<bool>) needs { WindowsProcesses, DatabaseServers } {
+    tidy_shares(home, env)
+    loop {
+        let _ = tidy_databases(home)
+        if stopping.recv_timeout(TIDY_EVERY_NS) is .Err(.Closed) { return }
+    }
 }

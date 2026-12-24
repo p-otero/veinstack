@@ -56,6 +56,109 @@ pub struct Missing {
     pub about: str = ""
 }
 
+/// Where the migrations of a branch run.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Where {
+    /// A database of its own, with what the shared one has or with nothing.
+    @std.Json(rename: "copy") Copy
+    @std.Json(rename: "empty") Empty
+    @std.Json(rename: "shared") Shared
+    /// The shared one as it is.
+    @std.Json(rename: "none") Unmigrated
+}
+
+pub fn Where.is_own(w: Where) -> bool { w is .Copy || w is .Empty }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Work {
+    @std.Json(rename: "copy") Copy
+    @std.Json(rename: "create") Create
+    @std.Json(rename: "migrate") Migrate
+    @std.Json(rename: "seed") Seed
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Migration {
+    pub name: str
+    /// It was there before, and the branch changes it.
+    pub changed: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Way {
+    pub choice: Where
+    /// Why it cannot be picked.
+    pub problem: Option<str> = .None
+}
+
+/// Another worktree that uses the shared database.
+@derive(std.Json, Eq, Show)
+pub struct User {
+    pub name: str
+    pub task: Option<str> = .None
+    pub running: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Broken {
+    pub step: Work
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Chosen {
+    pub choice: Where
+    pub migratedAt: Option<i64> = .None
+    pub failure: Option<Broken> = .None
+}
+
+/// The database of the project, when the branch changes it.
+@derive(std.Json, Eq, Show)
+pub struct Database {
+    pub migrations: Vec<Migration>
+    /// Sent back with what the person picks.
+    pub seen: str
+    /// Nobody has said where these migrations run.
+    pub pending: bool
+    /// Whether the agent said so when it delivered.
+    pub marked: Option<bool> = .None
+    pub shared: Option<str> = .None
+    /// The server of the shared one, when it is outside this network.
+    pub far: Option<str> = .None
+    /// The worktree's own, that there is or would be.
+    pub own: Option<str> = .None
+    pub ownReady: bool = false
+    pub options: Vec<Way>
+    pub users: Vec<User>
+    pub chosen: Option<Chosen> = .None
+    pub migrate: Option<Order> = .None
+    pub seed: Option<Order> = .None
+}
+
+/// The answer of `GET <home>/migrations`: what a task does to the database.
+@derive(std.Json, Eq, Show)
+pub struct Brings {
+    pub migrations: Vec<Migration>
+    pub marked: Option<bool> = .None
+}
+
+/// What a reviewer has to know of the migrations of a task, or nothing.
+pub fn Brings.warning(own: Brings) -> str {
+    let count = own.migrations.len()
+    if count == 0u64 { return "" }
+    if own.marked == .Some(false) { return "Changes ${if count == 1u64 { "1 migration file" } else { "$count migration files" }}. The agent did not mention it." }
+    "Brings ${if count == 1u64 { "1 database migration" } else { "$count database migrations" }}. You choose where ${if count == 1u64 { "it runs" } else { "they run" }} when you try it."
+}
+
+/// What a start says of the database.
+@derive(std.Json, Eq, Show)
+pub struct Answer {
+    pub choice: Where
+    pub seen: str
+    pub fresh: bool
+    pub far: Option<str>
+}
+
 @derive(std.Json, Eq, Show)
 pub struct App {
     pub name: str
@@ -68,6 +171,8 @@ pub struct App {
     pub prepare: Vec<Order>
     pub parts: Vec<Part>
     pub missing: Vec<Missing>
+    /// Only while the branch has migrations.
+    pub database: Option<Database> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -112,6 +217,8 @@ pub struct Run {
     pub readyAt: Option<i64> = .None
     pub endedAt: Option<i64> = .None
     pub reason: Option<Reason> = .None
+    /// What is being done with the database, while it is.
+    pub databaseStep: Option<Work> = .None
     /// Its last lines, only when it failed.
     pub tail: Vec<Line> = []
     pub parts: Vec<RunPart>
@@ -172,6 +279,8 @@ pub enum Stage {
     Accept
     Changed
     Missing
+    /// The branch has migrations, and the person has to say where they run.
+    Choose
     Starting
     Running
     Outdated
@@ -194,6 +303,7 @@ pub fn stage_of(view: View, needs_restart: str) -> Stage {
     if !view.mayAccept && app.kind is .Desktop { return .Elsewhere }
     if !app.accepted { return if app.acceptedBefore is .Some(_) { .Changed } else { .Accept } }
     if !app.missing.is_empty() { return .Missing }
+    if app.database is .Some(own) && own.pending { return .Choose }
     match view.state { .Failed => .Failed, .Ended => .Ended, _ => .Idle }
 }
 
@@ -212,11 +322,20 @@ pub fn names_of(app: App) -> str { listed([own.name.clone() for own in app.parts
 /// Every command of an app, in the order they run.
 pub fn orders(app: App) -> Vec<Order> {
     let out: Vec<Order> = [own.clone() for own in app.prepare]
+    if app.database is .Some(database) { for one in [database.migrate.clone(), database.seed.clone()] { if one is .Some(own) { out.push(own.clone()) } } }
     for own in app.parts { out.push(Order { part: .Some(own.name.clone()), folder: own.folder.clone(), command: own.command.clone(), scripts: own.scripts.clone() }) }
     out
 }
 
-pub fn when(own: Order) -> str { if own.part is .Some(name) { "Start $name" } else { "Get ready" } }
+/// When a command of the app runs.
+pub fn when(app: Option<App>, own: Order) -> str {
+    if own.part is .Some(name) { return "Start $name" }
+    if app is .Some(known) && known.database is .Some(database) {
+        if database.migrate == .Some(own.clone()) { return "Migrate" }
+        if database.seed == .Some(own.clone()) { return "Test data" }
+    }
+    "Get ready"
+}
 
 pub fn folder(own: Order) -> str { if own.folder == "." || own.folder == "" { "The whole project" } else { own.folder.clone() } }
 
@@ -237,6 +356,8 @@ pub fn whole(own: Order) -> str {
 pub struct Difference {
     pub was: Option<Order> = .None
     pub now: Option<Order> = .None
+    /// Where it runs and what for.
+    pub place: str
 }
 
 /// What the branch changes of the commands that were accepted, and those that stay as they were.
@@ -256,16 +377,20 @@ pub fn compared(app: App) -> (Vec<Difference>, Vec<Order>) {
         let at = left.find_index({ old => old.part == own.part && old.folder == own.folder && old.command == own.command }) ?? left.find_index({ old => old.part == own.part && old.folder == own.folder }) ?? left.len()
         let was: Option<Order> = if at < left.len() { .Some(left[at].clone()) } else { .None }
         if at < left.len() { let _ = try left.remove(at) }
-        out.push(Difference { was: was.clone(), now: .Some(own.clone()) })
+        out.push(Difference { was: was.clone(), now: .Some(own.clone()), place: place(app, own) })
     }
-    for own in left { out.push(Difference { was: .Some(own.clone()) }) }
+    for own in left { out.push(Difference { was: .Some(own.clone()), place: place(app, own) }) }
     (move out, move same)
 }
 
-/// "bun run dev in apps/api, to get ready".
-pub fn place(own: Order) -> str {
+/// "in apps/api, to get ready".
+priv fn place(app: App, own: Order) -> str {
     let where = if own.folder == "." || own.folder == "" { "in the whole project" } else { "in ${own.folder}" }
-    if own.part is .Some(name) { "$where, to start $name" } else { "$where, to get ready" }
+    let wanted: Option<Order> = .Some(own.clone())
+    if own.part is .Some(name) { "$where, to start $name" }
+    else if app.database is .Some(database) && database.migrate == wanted { "$where, to migrate the database" }
+    else if app.database is .Some(database) && database.seed == wanted { "$where, to fill an empty database" }
+    else { "$where, to get ready" }
 }
 
 /// How long the last start took, once it was ready.
@@ -295,10 +420,14 @@ pub struct Step {
 }
 
 /// What the app goes through until it answers.
-pub fn steps(app: App, state: Now) -> Vec<Step> {
+pub fn steps(app: App, state: Now, work: Option<Work>) -> Vec<Step> {
     let preparing = state is .Preparing
     let out: Vec<Step> = [Step { text: "Give it a name and its ports", now: .Done }, Step { text: "Write its .env files", now: .Done }]
-    if !app.prepare.is_empty() { out.push(Step { text: "Get it ready", now: if preparing { .Busy } else { .Done } }) }
+    if !app.prepare.is_empty() { out.push(Step { text: "Get it ready", now: if preparing && work is .None { .Busy } else { .Done } }) }
+    if app.database is .Some(own) && own.chosen is .Some(chosen) && !(chosen.choice is .Unmigrated) {
+        let text: str = match work { .Some(.Copy) => "Copy the database", .Some(.Create) => "Create its database", .Some(.Migrate) => "Run the migrations", .Some(.Seed) => "Load the test data", .None => "Get the database ready" }
+        out.push(Step { text: "$text", now: if !preparing { .Done } else if work is .Some(_) || app.prepare.is_empty() { .Busy } else { .Later } })
+    }
     out.push(Step { text: "Start ${names_of(app)}", now: if preparing { .Later } else { .Done } })
     let wait = match app.parts.len() { 1u64 => "Wait for it to answer", 2u64 => "Wait for both to answer", _ => "Wait for all of them to answer" }
     out.push(Step { text: "$wait", now: if preparing { .Later } else { .Busy } })
@@ -316,7 +445,7 @@ pub const OWN: str = "NF"
 /// Whose line of the log it is.
 pub fn source(own: Line) -> str {
     let name = own.app ?? "$OWN"
-    if name == "prepare" { "Get ready" } else { "$name" }
+    match name { "prepare" => "Get ready", "database" => "Database", _ => "$name" }
 }
 
 /// An address as it is read: without the slash of a page that has no name.

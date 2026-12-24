@@ -1,0 +1,191 @@
+/// What the branch does to the database of the project.
+namespace nf.board
+
+/// A migration the branch adds, or one it changes though it was there before.
+@derive(Eq, Show)
+pub struct BranchMigration {
+    pub name: str,
+    /// Changes with what it says.
+    pub print: str,
+    pub changed: bool = false,
+}
+
+pub fn BranchMigration.mark(one: BranchMigration) -> str { "${one.name}|${one.print}" }
+
+/// All that is known of the database of the app without looking at a value.
+@derive(Eq)
+pub struct DatabasePlan {
+    /// `Prisma`; none for one that only the project's settings describe.
+    pub tool: Option<str> = .None,
+    pub variable: str = "DATABASE_URL",
+    /// Where its commands run.
+    pub folder: str = ".",
+    /// Where the tool starts from to find a database in a file.
+    pub file_folder: str = ".",
+    pub migrate: Option<PrepareStep> = .None,
+    /// Puts test data in an empty one.
+    pub seed: Option<PrepareStep> = .None,
+    pub brought: Vec<BranchMigration> = [],
+    /// Changes when any migration of the worktree does.
+    pub whole: str = "",
+    /// The file of the branch with an address written in it, which nf cannot change.
+    pub written_in: Option<str> = .None,
+    /// The part whose own command migrates.
+    pub migrating_part: Option<str> = .None,
+    /// Whether the agent said that its result changes the database; none when it has not delivered.
+    pub marked: Option<bool> = .None,
+}
+
+/// Whether the person has something to choose.
+pub fn DatabasePlan.asks(plan: DatabasePlan) -> bool { !plan.brought.is_empty() }
+
+pub fn DatabasePlan.marks(plan: DatabasePlan) -> Vec<str> { [one.mark() for one in plan.brought] }
+
+/// Tells what the person had in front of them.
+pub fn DatabasePlan.seen(plan: DatabasePlan) -> str { "${sha256_hex(nf.contracts.encode(plan.marks()))[0..24]}" }
+
+/// The commands of the database that the person reads and accepts with the others.
+priv fn database_steps(app: TrialApp) -> Vec<PrepareStep> {
+    let out: Vec<PrepareStep> = []
+    let .Some(plan) = app.database else { return out }
+    if !plan.asks() { return out }
+    if plan.migrate is .Some(step) { out.push(step.clone()) }
+    if plan.seed is .Some(step) { out.push(step.clone()) }
+    out
+}
+
+/// The database every worktree uses, as the variables of this one name it.
+@derive(Eq)
+priv struct SharedDatabase {
+    text: str,
+    address: DatabaseAddress,
+    /// The `.env` file that says it, inside the worktree.
+    file: str,
+    /// Its name, or the whole path of its file.
+    base: str,
+}
+
+/// Says it is written in no way nf can follow, for the person.
+priv struct NoShared { why: str }
+
+priv fn is_whole_path(path: str) -> bool { path.starts_with("/") || path.starts_with("\\") || path.len() > 2 && path.byte(1) == ':' }
+
+/// The file of the main checkout a relative path is about.
+priv fn main_file(setup: EnvSetup, plan: DatabasePlan, file: str, name: str) -> str needs { std.sys.Fs } {
+    if is_whole_path(name) { return normal_path(name) }
+    let found = ""
+    for folder in [plan.file_folder.clone(), plan.folder.clone(), folder_of(file)] {
+        let path = normal_path(child_path(if folder == "." { setup.place.main.clone() } else { child_path(setup.place.main, folder) }, name))
+        if exists(path) { return path }
+        if found.is_empty() { found = path }
+    }
+    found
+}
+
+priv fn shared_database(setup: EnvSetup, settled: SettledEnv, plan: DatabasePlan) -> SharedDatabase needs { std.sys.Fs } fails { NoShared } {
+    for folder in [plan.folder.clone(), "."] {
+        for back in 0u64..4 {
+            let name = READ_FILES[3 - back].clone()
+            let path = if folder == "." { name } else { "$folder/$name" }
+            let .Some(file) = file_at(settled.files, path) else { continue }
+            let pairs = [EnvPair { key: one.key.clone(), value: if one.source is .Nf { one.covered.clone() ?? one.value.clone() } else { one.value.clone() } } for one in file.values]
+            let .Some(value) = pair_value(pairs, plan.variable) else { continue }
+            if value.is_empty() { continue }
+            let text = expanded(value, pairs)
+            let .Some(address) = parse_address(text) else { fail NoShared { why: "nf does not understand the address in ${plan.variable} of $path" } }
+            return SharedDatabase { base: if address.engine is .Sqlite { main_file(setup, plan, path, address.name) } else { address.name.clone() }, address, text, file: path }
+        }
+    }
+    fail NoShared { why: "${plan.variable} is in none of the .env files nf reads" }
+}
+
+/// The project's settings give each worktree another value for the variable.
+priv fn asks_each(setup: EnvSetup, variable: str) -> bool {
+    for pair in setup.env { if pair.key == variable && has_template(pair.value) { return true } }
+    for part in setup.parts { for pair in part.env { if pair.key == variable && has_template(pair.value) { return true } } }
+    false
+}
+
+/// Why this worktree cannot have a database of its own, none when it can.
+priv fn own_problem(setup: EnvSetup, plan: DatabasePlan, shared: SharedDatabase) -> Option<str> needs { std.sys.Fs } {
+    let variable = plan.variable.clone()
+    if setup.is_main() { return .Some("this is the main checkout, and its database is the shared one") }
+    if plan.written_in is .Some(file) { return .Some("$file has the address of the database written in it; it has to read it from $variable") }
+    if asks_each(setup, variable) { return .Some("the project's settings already give each worktree another $variable") }
+    if setup.keep.contains(variable) { return .Some("the project's settings ask nf to leave $variable as it is") }
+    if shared.address.engine is .Mysql { return .Some("nf makes them for Postgres and SQLite, and this one is ${shared.address.engine.title()}") }
+    if plan.migrate is .None && plan.migrating_part is .None { return .Some(NO_MIGRATE) }
+    if shared.address.engine is .Sqlite { return .None }
+    let common = common_address(setup.place.main, shared.file, variable)
+    let .Some(CommonAddress { address, .. }) = common else { return .Some("the main checkout has no $variable in ${shared.file}, and nf needs it there to delete the database later") }
+    if !same_server(shared.address.host, shared.address.port, address) || address.name != shared.address.name { return .Some("this worktree already has a $variable of its own") }
+    .None
+}
+
+priv const NO_MIGRATE: str = "nf does not know the command that migrates; say it in the project's settings, in try.database.migrate"
+
+/// Tells the variables of a worktree which database is its own.
+@derive(Eq)
+priv struct DatabaseSwap {
+    engine: Engine,
+    host: str,
+    port: i64,
+    base: str,
+    name: str,
+}
+
+priv const NAME_KEYS: [str; 6] = ["PGDATABASE", "POSTGRES_DB", "POSTGRES_DATABASE", "DB_NAME", "DB_DATABASE", "DATABASE_NAME"]
+
+/// What the worktree uses instead of what the common files say, none while it is the same.
+priv fn database_swap(home: str, setup: EnvSetup, environment: str) -> Option<DatabaseSwap> needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let notes = read_notes(home)?
+    let .Some(chosen) = choice_of(notes, environment) else { return .None }
+    if chosen.choice.is_own() {
+        let .Some(made) = made_for(notes, environment) else { return .None }
+        return .Some(DatabaseSwap { engine: made.engine, host: made.host.clone(), port: made.port, base: made.base.clone(), name: made.name.clone() })
+    }
+    // A relative path names another file in every worktree, and the shared one is that of the main checkout.
+    if chosen.path is .Some(path) && !setup.is_main() { .Some(DatabaseSwap { engine: .Sqlite, host: "", port: 0, base: path.clone(), name: path.clone() }) } else { .None }
+}
+
+priv fn path_key(path: str) -> str {
+    let clean = path.replace("\\", "/")
+    if is_windows() { nf.domain.js_lower(clean) } else { clean }
+}
+
+/// Whether what a variable says is the file `base`, written whole or from some folder of the project.
+priv fn names_file(base: str, name: str) -> bool {
+    if is_whole_path(name) { return path_key(normal_path(name)) == path_key(base) }
+    let inner = name.replace("\\", "/")
+    while inner.starts_with("./") || inner.starts_with("../") { inner = "${inner[if inner.starts_with("./") { 2u64 } else { 3u64 }..]}" }
+    path_key(base).ends_with("/${path_key(inner)}")
+}
+
+/// The value with the database of the worktree, none for one that names something else.
+priv fn swapped(swap: DatabaseSwap, key: str, value: str, pairs: Vec<EnvPair>) -> Option<str> {
+    if !(swap.engine is .Sqlite) && value == swap.base {
+        for name in NAME_KEYS { if key == name { return .Some(swap.name.clone()) } }
+    }
+    let text = expanded(value, pairs)
+    let .Some(address) = parse_address(text) else { return .None }
+    if address.engine != swap.engine { return .None }
+    let same = if swap.engine is .Sqlite { names_file(swap.base, address.name) } else { address.name == swap.base && same_server(swap.host, swap.port, address) }
+    if same { .Some(address.with_name(text, swap.name.replace("\\", "/"))) } else { .None }
+}
+
+/// Every variable that names the shared database names that of the worktree: a migration often asks for
+/// a second address, and one left behind would migrate the shared one.
+priv fn add_database_layer(mut files: Vec<SettledFile>, swap: DatabaseSwap) {
+    for i in 0..files.len() {
+        let pairs = [EnvPair { key: one.key.clone(), value: one.value.clone() } for one in files[i].values]
+        for one in mut files[i].values {
+            if swapped(swap, one.key, one.value, pairs) is .Some(value) && value != one.value { cover(mut one, value, .None) }
+        }
+    }
+}
+
+priv fn swap_pairs(mut pairs: Vec<EnvPair>, swap: Option<DatabaseSwap>) {
+    let .Some(found) = swap else { return }
+    let before = pairs.clone()
+    for one in mut pairs { if swapped(found, one.key, one.value, before) is .Some(value) { one.value = value } }
+}
