@@ -1,0 +1,140 @@
+/// Processes as Windows tells them apart: a pid is reused, a pid with the moment it was born is not.
+namespace nf.board
+
+priv const MAY_LOOK: u32 = 0x0010_1000
+priv const MAY_END: u32 = 0x0010_1001
+priv const STILL_RUNS: u32 = 258
+priv const LIMITS: i32 = 9
+priv const MEMBERS: i32 = 3
+priv const MORE_DATA_ROOM: u64 = 1024
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, in the third eight bytes of the limits.
+priv const DIES_WITH_JOB: u64 = 0x2000
+priv const MAY_LIST: u32 = 4
+priv const RESTORE: i32 = 9
+
+pub shareable extern service WindowsProcesses {
+    priv fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    priv fn times(process: u64, @ptr mut born: [u64], @ptr mut ended: [u64], @ptr mut kernel: [u64], @ptr mut user: [u64]) -> i32 = "GetProcessTimes";
+    priv fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    priv fn end(process: u64, code: u32) -> i32 = "TerminateProcess";
+    priv fn close(handle: u64) -> i32 = "CloseHandle";
+    priv fn own() -> u64 = "GetCurrentProcess";
+    priv fn job(security: u64, @ptr name: [u16]) -> u64 = "CreateJobObjectW";
+    priv fn open_job(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenJobObjectW";
+    priv fn limit(job: u64, class: i32, @ptr info: [u64], bytes: u32) -> i32 = "SetInformationJobObject";
+    priv fn members(job: u64, class: i32, @ptr mut info: [u64], bytes: u32, written: u64) -> i32 = "QueryInformationJobObject";
+    priv fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    priv fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    priv fn window_owner(window: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    priv fn visible(window: u64) -> i32 = "IsWindowVisible";
+    priv fn minimized(window: u64) -> i32 = "IsIconic";
+    priv fn show(window: u64, how: i32) -> i32 = "ShowWindow";
+    priv fn front(window: u64) -> i32 = "SetForegroundWindow";
+}
+
+/// A process and when Windows created it, in milliseconds: its own ticks do not fit in a JSON number.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Born {
+    pub pid: i64,
+    pub at: i64,
+}
+
+priv fn born_at(handle: u64) -> i64 needs { WindowsProcesses } {
+    let born: [u64; 1] = [0]
+    let ended: [u64; 1] = [0]
+    let kernel: [u64; 1] = [0]
+    let user: [u64; 1] = [0]
+    if WindowsProcesses.times(handle, mut born, mut ended, mut kernel, mut user) == 0 { return 0 }
+    (born[0] / 10_000).to_i64()
+}
+
+/// The live process with that pid now, none when there is none.
+priv fn born_now(pid: i64) -> Option<Born> needs { WindowsProcesses } {
+    if !is_windows() || pid <= 0 { return .None }
+    let handle = WindowsProcesses.open(MAY_LOOK, 0, pid.to_u32())
+    if handle == 0 { return .None }
+    let at = born_at(handle)
+    let runs = WindowsProcesses.wait(handle, 0) == STILL_RUNS
+    let _ = WindowsProcesses.close(handle)
+    if at == 0 || !runs { .None } else { .Some(Born { pid, at }) }
+}
+
+priv fn still_lives(who: Born) -> bool needs { WindowsProcesses } { born_now(who.pid) == .Some(who) }
+
+/// Ends exactly that process, never another one that got its pid.
+priv fn end_process(who: Born) -> bool needs { WindowsProcesses } {
+    if !is_windows() || who.pid <= 0 { return false }
+    let handle = WindowsProcesses.open(MAY_END, 0, who.pid.to_u32())
+    if handle == 0 { return false }
+    let ended = born_at(handle) == who.at && WindowsProcesses.end(handle, 1) != 0
+    if ended { let _ = WindowsProcesses.wait(handle, 5_000) }
+    let _ = WindowsProcesses.close(handle)
+    ended
+}
+
+/// Puts this process in a job that Windows ends, with everything it started, when its only handle
+/// closes, which is when this process dies, however it dies. 0 when Windows refuses.
+priv fn enter_own_job(name: str) -> u64 needs { WindowsProcesses } {
+    if !is_windows() { return 0 }
+    let wide = wide_text(name)
+    let job = WindowsProcesses.job(0, wide.view_of())
+    if job == 0 { return 0 }
+    let limits: [u64; 18] = [0; 18]
+    limits[2] = DIES_WITH_JOB
+    if WindowsProcesses.limit(job, LIMITS, limits, 144) == 0 || WindowsProcesses.assign(job, WindowsProcesses.own()) == 0 {
+        let _ = WindowsProcesses.close(job)
+        return 0
+    }
+    job
+}
+
+/// The pids in the job, this process included.
+priv fn job_members(job: u64) -> Vec<i64> needs { WindowsProcesses } {
+    let out: Vec<i64> = []
+    if job == 0 { return out }
+    let info: [u64; 1025] = [0; 1025]
+    let _ = WindowsProcesses.members(job, MEMBERS, mut info, ((MORE_DATA_ROOM + 1) * 8).to_u32(), 0)
+    let count = info[0] >> 32
+    for i in 0u64..(if count > MORE_DATA_ROOM { MORE_DATA_ROOM } else { count }) { out.push(info[i + 1].to_i64()) }
+    out
+}
+
+/// The first visible window of any of those processes, 0 without one.
+priv fn window_of(pids: Vec<i64>) -> u64 needs { WindowsProcesses } {
+    if !is_windows() || pids.is_empty() { return 0 }
+    let at: u64 = 0
+    loop {
+        at = WindowsProcesses.next_window(0, at, 0, 0)
+        if at == 0 { return 0 }
+        if WindowsProcesses.visible(at) == 0 { continue }
+        let owner: [u32; 1] = [0]
+        let _ = WindowsProcesses.window_owner(at, mut owner)
+        for pid in pids {
+            if pid == owner[0].to_i64() { return at }
+        }
+    }
+}
+
+/// Whether the window came to the front. Windows may only flash it when another program has the focus.
+priv fn bring_forward(window: u64) -> bool needs { WindowsProcesses } {
+    if !is_windows() || window == 0 { return false }
+    if WindowsProcesses.minimized(window) != 0 { let _ = WindowsProcesses.show(window, RESTORE) }
+    WindowsProcesses.front(window) != 0
+}
+
+/// Text as the zero-ended UTF-16 that Windows takes.
+priv fn wide_text(text: str) -> Vec<u16> {
+    let out: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+/// The processes of another process's job, by its name.
+priv fn members_of(name: str) -> Vec<i64> needs { WindowsProcesses } {
+    if !is_windows() { return [] }
+    let wide = wide_text(name)
+    let job = WindowsProcesses.open_job(MAY_LIST, 0, wide.view_of())
+    let out = job_members(job)
+    if job != 0 { let _ = WindowsProcesses.close(job) }
+    out
+}

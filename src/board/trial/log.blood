@@ -1,0 +1,190 @@
+/// What an app prints, in two files at most so the disk has a limit, read by parts.
+namespace nf.board
+
+priv const SEGMENT_BYTES: u64 = 512 * 1024
+pub const MAX_LOG_PART: u64 = 64 * 1024
+priv const ESCAPE: u8 = 27
+priv const BELL: u8 = 7
+
+@derive(Copy, Eq)
+priv enum Escape { None, Began, Csi, Osc, OscEnding }
+
+/// Turns what a program prints for a terminal into plain lines of UTF-8.
+pub struct Cleaner {
+    escape: Escape = .None,
+    after_return: bool = false,
+    /// The start of a character whose end has not arrived.
+    held: Vec<u8> = [],
+}
+
+priv fn char_len(first: u8) -> u64 { if first < 128 { 1 } else if first >= 240 { 4 } else if first >= 224 { 3 } else if first >= 192 { 2 } else { 1 } }
+
+/// How much of it is whole characters.
+priv fn whole_chars(raw: [u8]) -> u64 {
+    let back: u64 = 1
+    while back <= 3 && back <= raw.len {
+        let c = raw[raw.len - back]
+        if c >= 192 { return if char_len(c) > back { raw.len - back } else { raw.len } }
+        if c < 128 { return raw.len }
+        back += 1
+    }
+    raw.len
+}
+
+/// None when the byte is part of a colour or of another order to the terminal.
+priv fn Cleaner.plain(mut cleaner: Cleaner, c: u8) -> bool {
+    match cleaner.escape {
+        .None => {
+            if c != ESCAPE { return true }
+            cleaner.escape = .Began
+        }
+        .Began => cleaner.escape = if c == '[' { .Csi } else if c == ']' { .Osc } else { .None },
+        .Csi => if c >= 64 && c <= 126 { cleaner.escape = .None },
+        .Osc => if c == BELL { cleaner.escape = .None } else if c == ESCAPE { cleaner.escape = .OscEnding },
+        .OscEnding => cleaner.escape = .None,
+    }
+    false
+}
+
+pub fn Cleaner.clean(mut cleaner: Cleaner, bytes: [u8]) -> str {
+    let out = std.mem.take(mut cleaner.held)
+    for c in bytes {
+        if !cleaner.plain(c) { continue }
+        let after_return = cleaner.after_return
+        cleaner.after_return = c == '\r'
+        if c == '\r' { out.push('\n') } else if c == '\n' {
+            if !after_return { out.push('\n') }
+        } else if c >= 32 && c != 127 || c == '\t' { out.push(c) }
+    }
+    let whole = whole_chars(out.view_of())
+    for i in whole..out.len() { cleaner.held.push(out[i]) }
+    out.truncate(whole)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(Copy, Eq, Show)
+priv struct Segment {
+    from: u64,
+    len: u64,
+}
+
+priv fn segment_file(dir: str, from: u64) -> str { child_path(dir, "log-$from.txt") }
+
+/// The files of the log, oldest first. A name says where in the whole output its text starts.
+priv fn segments(dir: str) -> Vec<Segment> needs { std.sys.Fs } {
+    let out: Vec<Segment> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return out }
+    for entry in entries {
+        if !entry.name.starts_with("log-") || !entry.name.ends_with(".txt") { continue }
+        let from: Option<u64> = try std.num.parse_u64(entry.name[4..entry.name.len() - 4])
+        let .Some(start) = from else { continue }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(child_path(dir, entry.name))
+        if stat is .Some(found) { out.push(Segment { from: start, len: found.len }) }
+    }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out
+}
+
+priv fn clear_log(dir: str) needs { std.sys.Fs } {
+    for one in segments(dir) { let _ = try std.sys.Fs.remove(segment_file(dir, one.from)) }
+}
+
+pub struct LogWriter {
+    dir: str,
+    from: u64 = 0,
+    len: u64 = 0,
+    before: Option<u64> = .None,
+    cleaner: Cleaner = Cleaner {},
+}
+
+/// The output matters less than the app: text that cannot be written is lost, and the app goes on.
+priv fn LogWriter.put(mut writer: LogWriter, text: str) needs { std.sys.Fs } {
+    if text.is_empty() { return }
+    if writer.len > 0 && writer.len + text.len() > SEGMENT_BYTES {
+        if writer.before is .Some(old) { let _ = try std.sys.Fs.remove(segment_file(writer.dir, old)) }
+        writer.before = .Some(writer.from)
+        writer.from += writer.len
+        writer.len = 0
+    }
+    let wrote: Result<(), std.sys.IoError> = try append_line(segment_file(writer.dir, writer.from), text)
+    if wrote is .Ok(_) { writer.len += text.len() }
+}
+
+pub fn LogWriter.take(mut writer: LogWriter, bytes: [u8]) needs { std.sys.Fs } {
+    let text = writer.cleaner.clean(bytes)
+    writer.put(text)
+}
+
+/// A part of the log. `next` is the cursor of the part after it.
+@derive(std.Json, Eq, Show)
+pub struct LogPart {
+    /// The run it belongs to: another one starts its log again from 0.
+    pub run: Option<str>,
+    pub from: u64,
+    pub next: u64,
+    pub text: str,
+    /// There is more text already written after this part.
+    pub more: bool,
+    /// Text between the cursor asked for and `from` was deleted to keep the limit.
+    pub dropped: bool,
+}
+
+priv fn read_part(dir: str, one: Segment, at: u64, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(segment_file(dir, one.from), .Read)
+    match move fd {
+        .Ok(file) => {
+            let left = one.from + one.len - at
+            let bytes: Option<Vec<u8>> = try std.sys.Fs.read_exact_at(file, at - one.from, if left > limit { limit } else { left })
+            std.sys.Fs.close_quiet(move file)
+            let .Some(found) = bytes else { return .None }
+            let raw: [u8] = found.view_of()
+            .Some(std.text.from_utf8_lossy(raw[0..whole_chars(raw)]))
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// At most `limit` bytes from the cursor, or from the oldest text left.
+priv fn read_log_part(dir: str, from: u64, limit: u64) -> LogPart needs { std.sys.Fs } {
+    let all = segments(dir)
+    let part = LogPart { run: .None, from, next: from, text: "", more: false, dropped: false }
+    if all.is_empty() { return LogPart { from: 0, next: 0, ..part } }
+    let end = all[all.len() - 1].from + all[all.len() - 1].len
+    if from > end { part.from = end }
+    if from < all[0].from {
+        part.from = all[0].from
+        part.dropped = true
+    }
+    part.next = part.from
+    for one in all {
+        if part.from < one.from || part.from >= one.from + one.len { continue }
+        if read_part(dir, one, part.from, limit) is .Some(text) {
+            part.next = part.from + text.len()
+            part.text = text.clone()
+        }
+        break
+    }
+    part.more = part.next < end
+    part
+}
+
+/// The last lines with something in them, oldest first.
+priv fn last_lines(dir: str, count: u64) -> Vec<str> needs { std.sys.Fs } {
+    let all = segments(dir)
+    if all.is_empty() { return [] }
+    let last = all[all.len() - 1]
+    let end = last.from + last.len
+    let text = read_log_part(dir, if last.len > 8192 { end - 8192 } else { last.from }, 8192).text
+    if last.len < 1024 && all.len() > 1 {
+        let before = all[all.len() - 2]
+        text = "${read_log_part(dir, if before.len > 8192 { last.from - 8192 } else { before.from }, 8192).text}$text"
+    }
+    let found: Vec<str> = []
+    for line in text.split("\n") {
+        if !nf.domain.js_trim(line).is_empty() { found.push(trim_end(line)) }
+    }
+    let out: Vec<str> = []
+    for i in (if found.len() > count { found.len() - count } else { 0 })..found.len() { out.push(found[i].clone()) }
+    out
+}

@@ -1,0 +1,48 @@
+namespace nf.board
+
+test "colours, returns and characters cut in two become plain lines" {
+    let cleaner = Cleaner {}
+    assert cleaner.clean("\x1b[32mok\x1b[0m\r\nnext\x1b]0;title\x07!\n") == "ok\nnext!\n"
+    assert cleaner.clean("10%\r20%\r") == "10%\n20%\n"
+    assert cleaner.clean("\n") == ""
+    let accent: [u8] = "ñ"
+    assert cleaner.clean(accent[0..1]) == ""
+    assert cleaner.clean(accent[1..2]) == "ñ"
+    assert cleaner.clean("\x1b") == ""
+    assert cleaner.clean("[1mx") == "x"
+}
+
+test "the log keeps a limit on disk and its cursor survives a deletion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("nf-log")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert read_log_part(dir, 0, MAX_LOG_PART).text == ""
+        let writer = LogWriter { dir: dir.clone() }
+        let line = "${"x".repeat(1022)}\n"
+        for i in 0u64..1500 { writer.take(line) }
+        let total: u64 = 1500 * 1023
+        let all = segments(dir)
+        assert all.len() == 2
+        assert all[0].len <= SEGMENT_BYTES && all[1].len <= SEGMENT_BYTES
+        let first = read_log_part(dir, 0, MAX_LOG_PART)
+        assert first.dropped && first.more
+        assert first.text.len() <= MAX_LOG_PART
+        let at = first.next
+        let parts: u64 = 1
+        loop {
+            let part = read_log_part(dir, at, MAX_LOG_PART)
+            assert part.from == at && !part.dropped
+            at = part.next
+            parts += 1
+            if !part.more { break }
+        }
+        assert at == total
+        assert parts <= 20
+        assert read_log_part(dir, total + 50, 10).next == total
+        writer.take("last ñ\n\n")
+        assert last_lines(dir, 1) == ["last ñ"]
+        clear_log(dir)
+        assert segments(dir) == []
+    }
+}

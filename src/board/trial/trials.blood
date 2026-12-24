@@ -1,0 +1,400 @@
+/// Starting, looking at, opening and stopping the app of a task. Any process of the person may do it:
+/// what is true is on disk and in the live processes, never in memory.
+namespace nf.board
+
+/// A start whose keeper has said nothing after this long failed.
+priv const LAUNCH_MS: i64 = 30_000
+priv const STOP_WAIT_MS: i64 = 10_000
+/// A keeper that has written its end may still be removing its Tailscale entry.
+priv const LEAVE_WAIT_MS: i64 = 20_000
+priv const SHARE_WAIT_MS: i64 = 45_000
+priv const LOOK_AGAIN_MS: i64 = 100
+priv const TAIL_LINES: u64 = 20
+
+/// Where the person is: at this machine, or at the phone of its owner.
+@derive(Copy, Eq, Show)
+pub enum Seat { Here, Phone }
+
+/// Starts the process that keeps the app of a task, apart from this one.
+pub service Keepers {
+    fn start(home: str, task: str) -> bool
+}
+
+pub layer Keepers.Processes(caller: Caller): Keepers needs { std.sys.Fs, std.sys.Process } {
+    fn start(home: str, task: str) -> bool {
+        let env: Vec<EnvEntry> = []
+        for entry in server_environment(caller.cwd, caller.env) {
+            if !same_name(entry.name, "NF_HOME") { env.push(entry.clone()) }
+        }
+        env.push(EnvEntry { name: "NF_HOME", value: home.clone() })
+        let args: Vec<str> = ["try", "--$KEEPER_FLAG=$task"]
+        if is_windows() && create_outside_job(caller.program, args, home, env) is .Some(_) { return true }
+        spawn_detached(caller.program, args, home, env, .Null) is .Some(_)
+    }
+}
+
+/// An app as the page offers it.
+@derive(std.Json, Eq, Show)
+pub struct TrialAppView {
+    pub name: str,
+    pub kind: nf.contracts.TryKind,
+    pub command: str,
+    /// What the command runs from `package.json`.
+    pub scripts: Vec<ScriptText>,
+    /// Sent back to accept exactly what was shown.
+    pub fingerprint: str,
+    pub accepted: bool,
+    /// The command accepted last for this name, when this one is not accepted.
+    pub acceptedBefore: Option<str>,
+    pub missingEnv: Vec<str>,
+}
+
+/// The last run of a task's app.
+@derive(std.Json, Eq, Show)
+pub struct TrialRun {
+    pub task: str,
+    pub run: str,
+    pub app: str,
+    pub kind: nf.contracts.TryKind,
+    pub state: TrialState,
+    pub command: str,
+    pub worktree: str,
+    pub port: Option<i64>,
+    pub url: Option<str>,
+    pub sharedUrl: Option<str>,
+    pub shareProblem: Option<str>,
+    pub startedAt: i64,
+    pub readyAt: Option<i64>,
+    pub endedAt: Option<i64>,
+    pub reason: Option<TrialReason>,
+    /// The last lines of the log, only for an app that failed.
+    pub tail: Vec<str>,
+    pub missingEnv: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrialView {
+    pub task: str,
+    pub state: TrialState,
+    pub worktree: Option<str>,
+    pub problem: Option<str>,
+    pub apps: Vec<TrialAppView>,
+    pub run: Option<TrialRun>,
+    /// Whether whoever asks may start an app already accepted, and accept a new command.
+    pub mayStart: bool,
+    pub mayAccept: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrialOpened {
+    pub kind: nf.contracts.TryKind,
+    /// The address to open, for a web app.
+    pub url: Option<str>,
+    /// The window came to the front; when false Windows only made it flash.
+    pub shown: bool,
+}
+
+pub struct StartAsk {
+    /// Needed when the project offers several.
+    pub app: Option<str> = .None,
+    /// The fingerprint of the command the person has just read and accepted.
+    pub accept: Option<str> = .None,
+    pub seat: Seat = .Here,
+}
+
+priv fn job_name(run: str) -> str { "Local\\nf-try-$run" }
+
+priv fn no(code: str, message: str) -> nf.contracts.NfError { nf.contracts.NfError { code: code.clone(), message: message.clone() } }
+
+priv fn is_running(state: TrialState) -> bool { state is .Starting || state is .Ready }
+
+/// What a run is now. A state left by a keeper that is gone says how it was, not how it is.
+priv struct Seen {
+    launch: Launch,
+    kept: Kept,
+}
+
+priv fn unkept(home: str, task: str, launch: Launch) -> Kept needs { std.sys.Clock, std.sys.Fs } {
+    let kept = Kept { run: launch.run.clone(), state: .Starting, keeper: Born { pid: 0, at: 0 } }
+    if exists(trial_file(home, task, .Stop)) {
+        kept.state = .Stopped
+    } else if now_ms() - launch.at > LAUNCH_MS {
+        kept.state = .Failed
+        kept.reason = .Some(TrialReason { code: "cannot_start", message: "nf could not start the process that watches the app; try again" })
+    }
+    kept
+}
+
+priv fn seen_now(home: str, task: str) -> Option<Seen> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let .Some(launch) = read_launch(home, task) else { return .None }
+    let .Some(kept) = read_kept(home, task, launch.run) else { return .Some(Seen { kept: unkept(home, task, launch), launch }) }
+    if !is_running(kept.state) || still_lives(kept.keeper) { return .Some(Seen { launch, kept }) }
+    // The keeper may have written its end between the two looks.
+    let last = read_kept(home, task, launch.run) ?? kept.clone()
+    if !is_running(last.state) { return .Some(Seen { launch, kept: last }) }
+    last.sharedUrl = .None
+    if exists(trial_file(home, task, .Stop)) {
+        last.state = .Stopped
+    } else {
+        last.state = .Failed
+        last.reason = .Some(if booted_at() > launch.at {
+            TrialReason { code: "restarted", message: "the computer restarted while the app was running" }
+        } else {
+            TrialReason { code: "keeper_lost", message: "the process that watched the app was closed, and the app with it" }
+        })
+    }
+    .Some(Seen { launch, kept: last })
+}
+
+priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs } {
+    let Seen { launch, kept } = seen
+    let port = launch.port ?? 0
+    TrialRun {
+        task: task.clone(),
+        run: launch.run.clone(),
+        app: launch.app.clone(),
+        kind: launch.kind,
+        state: kept.state,
+        command: launch.command.clone(),
+        worktree: launch.worktree.clone(),
+        port: launch.port,
+        url: if launch.kind is .Web { .Some("http://localhost:$port${launch.path}") } else { .None },
+        sharedUrl: kept.sharedUrl.clone(),
+        shareProblem: kept.shareProblem.clone(),
+        startedAt: launch.at,
+        readyAt: kept.readyAt,
+        endedAt: kept.endedAt,
+        reason: kept.reason.clone(),
+        tail: if kept.state is .Failed { last_lines(trial_dir(home, task), TAIL_LINES) } else { [] },
+        missingEnv: launch.missingEnv.clone(),
+    }
+}
+
+/// The last run of the task, none when nothing was ever started.
+pub fn trial_run(home: str, task: str) -> Option<TrialRun> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let .Some(seen) = seen_now(home, task) else { return .None }
+    .Some(run_of(home, task, seen))
+}
+
+/// The last run of every task that had one.
+pub fn trial_runs(home: str) -> Vec<TrialRun> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let out: Vec<TrialRun> = []
+    for task in tried_tasks(home) {
+        if trial_run(home, task) is .Some(run) { out.push(run.clone()) }
+    }
+    out
+}
+
+pub fn trial_view(home: str, plan: TrialPlan, seat: Seat) -> TrialView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let accepted = read_accepted(home, plan.project)
+    let apps: Vec<TrialAppView> = []
+    for app in plan.apps {
+        let print = fingerprint(app)
+        let known = is_accepted(accepted, print)
+        apps.push(TrialAppView {
+            name: app.name.clone(),
+            kind: app.kind,
+            command: app.command.clone(),
+            scripts: app.scripts.clone(),
+            fingerprint: print,
+            accepted: known,
+            acceptedBefore: if known { .None } else { accepted_before(accepted, app.name) },
+            missingEnv: app.missing_env.clone(),
+        })
+    }
+    let run = trial_run(home, plan.task)
+    TrialView {
+        task: plan.task.clone(),
+        state: if run is .Some(last) { last.state } else { .Idle },
+        worktree: plan.worktree.clone(),
+        problem: plan.problem.clone(),
+        apps,
+        run,
+        mayStart: seat is .Here || plan.from_phone,
+        mayAccept: seat is .Here,
+    }
+}
+
+pub fn trial_log(home: str, task: str, from: u64) -> LogPart needs { std.sys.Fs } {
+    let part = read_log_part(trial_dir(home, task), from, MAX_LOG_PART)
+    if read_launch(home, task) is .Some(launch) { part.run = .Some(launch.run.clone()) }
+    part
+}
+
+priv fn chosen_app(plan: TrialPlan, name: Option<str>) -> TrialApp fails { nf.contracts.NfError } {
+    if plan.apps.is_empty() {
+        fail no("no_apps", "${plan.project} offers no app to try: give a script of t3.json a previewUrl, or list one under 'try' in the project's nf configuration")
+    }
+    let names = std.text.join([app.name.clone() for app in plan.apps], ", ")
+    let .Some(wanted) = name else {
+        if plan.apps.len() > 1 { fail no("which_app", "${plan.project} offers several apps, say which one: $names") }
+        return plan.apps[0].clone()
+    }
+    for app in plan.apps {
+        if app.name == wanted { return app.clone() }
+    }
+    fail no("unknown_app", "${plan.project} offers no app '$wanted'; it offers $names")
+}
+
+/// The gate every start passes: nothing runs that the person has not read and accepted here.
+priv fn admit(home: str, plan: TrialPlan, app: TrialApp, ask: StartAsk) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    if ask.seat is .Phone {
+        if !plan.from_phone { fail no("not_from_phone", "starting apps from the phone is off; 'try.fromPhone: true' in nf's config.yaml turns it on") }
+        if app.kind is .Desktop { fail no("desktop_from_phone", "'${app.name}' is a desktop app: it opens on the computer and cannot be seen from the phone") }
+    }
+    let print = fingerprint(app)
+    let list = read_accepted(home, plan.project)
+    if is_accepted(list, print) { return }
+    if ask.seat is .Phone { fail no("accept_on_computer", "the command of '${app.name}' has not been accepted; read it and accept it on the computer first") }
+    if ask.accept == .Some(print) { return accept(home, plan.project, app)? }
+    let before = if accepted_before(list, app.name) is .Some(old) { " It was: $old" } else { "" }
+    fail no("command_not_accepted", "nf does not run this command until you accept it: ${app.command}$before")
+}
+
+/// Waits until the keeper has left, and ends it when it does not.
+priv fn await_leaving(keeper: Born, limit_ms: i64) needs { WindowsProcesses, std.sys.Clock } {
+    let until = now_ms() + limit_ms
+    while still_lives(keeper) {
+        if now_ms() >= until {
+            let _ = end_process(keeper)
+            return
+        }
+        pause_ms(LOOK_AGAIN_MS)
+    }
+}
+
+/// Ports the other tasks' apps hold or are about to.
+priv fn ports_in_use(home: str, task: str) -> Vec<i64> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let out: Vec<i64> = []
+    for run in trial_runs(home) {
+        if run.task != task && is_running(run.state) && run.port is .Some(port) { out.push(port) }
+    }
+    out
+}
+
+/// With the task's lock held: two starts at once make one run.
+priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, worktree: str) needs { Keepers, WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { nf.contracts.NfError } {
+    let home = caller.home.clone()
+    let last_port: Option<i64> = .None
+    if seen_now(home, plan.task) is .Some(seen) {
+        if is_running(seen.kept.state) {
+            if seen.launch.app == app.name { return }
+            fail no("already_running", "'${seen.launch.app}' is running for ${plan.task}; stop it to start '${app.name}'")
+        }
+        await_leaving(seen.kept.keeper, LEAVE_WAIT_MS)
+        if seen.launch.app == app.name { last_port = seen.launch.port }
+    }
+    if unshare_port(home, plan.task, caller.env) is .Some(problem) { fail no("still_shared", problem) }
+    let port: Option<i64> = .None
+    if app.kind is .Web {
+        port = pick_port(last_port, ports_in_use(home, plan.task))
+        if port is .None { fail no("no_port", "nf found no free port for the app") }
+    }
+    let at = now_ms()
+    let launch = Launch {
+        run: "${plan.task}-$at",
+        at,
+        project: plan.project.clone(),
+        app: app.name.clone(),
+        kind: app.kind,
+        command: if port is .Some(number) { with_port(app.command, app.written_port, number) } else { app.command.clone() },
+        worktree: worktree.clone(),
+        port,
+        path: app.path.clone(),
+        ready: app.ready.clone(),
+        missingEnv: app.missing_env.clone(),
+    }
+    for old in [TrialFile.Stop, TrialFile.Share, TrialFile.State] { remove_file(trial_file(home, plan.task, old))? }
+    clear_log(trial_dir(home, plan.task))
+    write_launch(home, plan.task, launch)?
+    if Keepers.start(home, plan.task) { return }
+    remove_file(trial_file(home, plan.task, .Launch))?
+    fail no("cannot_start", "nf could not start the process that watches the app")
+}
+
+/// Starts the app and answers without waiting for it to be ready. One already running is left as it is.
+pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepers, WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { nf.contracts.NfError } {
+    if !is_windows() { fail no("unsupported", "nf tries apps only on Windows for now") }
+    let .Some(worktree) = plan.worktree else { fail no("no_worktree", plan.problem ?? "${plan.task} has no worktree on this machine") }
+    let app = chosen_app(plan, ask.app)?
+    admit(caller.home, plan, app, ask)?
+    try {
+        std.sys.Fs.make_dir_all(trial_dir(caller.home, plan.task))?
+        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => launch_app(caller, plan, app, worktree)? })?
+    } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+/// Stops the app and everything it started, and answers once none of it is alive.
+pub fn stop_trial(caller: Caller, task: str) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nf.contracts.NfError } {
+    let home = caller.home.clone()
+    let .Some(seen) = seen_now(home, task) else { return }
+    let keeper = seen.kept.keeper
+    if is_running(seen.kept.state) {
+        write_file(trial_file(home, task, .Stop), "")?
+        let until = now_ms() + STOP_WAIT_MS
+        while now_ms() < until {
+            let .Some(now) = seen_now(home, task) else { break }
+            keeper = now.kept.keeper
+            if !is_running(now.kept.state) && (keeper.pid != 0 || now_ms() - seen.launch.at > LAUNCH_MS) { break }
+            pause_ms(LOOK_AGAIN_MS)
+        }
+        let last = seen_now(home, task)
+        if last is .Some(now) && is_running(now.kept.state) {
+            let _ = end_process(now.kept.keeper)
+        }
+    }
+    if read_shared(home, task) is .Some(_) {
+        await_leaving(keeper, LEAVE_WAIT_MS)
+        if unshare_port(home, task, caller.env) is .Some(problem) { fail no("still_shared", "the app is stopped, but $problem") }
+    }
+}
+
+priv fn share_with_phone(home: str, task: str, run: str) -> str needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nf.contracts.NfError } {
+    let asked = "${own_pid()}-${now_ms()}"
+    write_file(trial_file(home, task, .Share), asked)?
+    let until = now_ms() + SHARE_WAIT_MS
+    while now_ms() < until {
+        let .Some(seen) = seen_now(home, task) else { break }
+        if seen.launch.run != run || !(seen.kept.state is .Ready) { fail no("not_ready", "the app stopped before it could be opened") }
+        if seen.kept.sharedUrl is .Some(url) { return url.clone() }
+        if seen.kept.shareAsked == .Some(asked.clone()) { fail no("not_shared", seen.kept.shareProblem ?? "the app could not be opened to the phone") }
+        pause_ms(LOOK_AGAIN_MS)
+    }
+    fail no("not_shared", "Tailscale did not open the app to the phone in time; try again")
+}
+
+/// The app in front of the person: the address for a web one, its window for a desktop one.
+pub fn open_trial(caller: Caller, task: str, seat: Seat) -> TrialOpened needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nf.contracts.NfError } {
+    let .Some(run) = trial_run(caller.home, task) else { fail no("not_ready", "nothing is running for $task") }
+    if run.kind is .Desktop && seat is .Phone { fail no("desktop_from_phone", "'${run.app}' is a desktop app: it opens on the computer and cannot be seen from the phone") }
+    if !(run.state is .Ready) { fail no("not_ready", "'${run.app}' is not ready: it is ${run.state.text()}") }
+    if run.kind is .Desktop {
+        let window = window_of(members_of(job_name(run.run)))
+        if window == 0 { fail no("no_window", "'${run.app}' has no window open now") }
+        return TrialOpened { kind: run.kind, url: .None, shown: bring_forward(window) }
+    }
+    let url: Option<str> = if seat is .Phone { .Some(share_with_phone(caller.home, task, run.run)?) } else { run.url.clone() }
+    TrialOpened { kind: run.kind, url, shown: false }
+}
+
+/// Trying apps, as the page asks for it. Several requests call it at once.
+pub shareable service Trials {
+    fn view(plan: TrialPlan, seat: Seat) -> TrialView
+    fn runs() -> Vec<TrialRun>
+    fn start(plan: TrialPlan, ask: StartAsk) fails { nf.contracts.NfError }
+    fn stop(task: str) fails { nf.contracts.NfError }
+    fn open(task: str, seat: Seat) -> TrialOpened fails { nf.contracts.NfError }
+    fn log(task: str, from: u64) -> LogPart
+}
+
+pub layer Trials.Live(caller: Caller): Trials needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    fn view(plan: TrialPlan, seat: Seat) -> TrialView { trial_view(caller.home, plan, seat) }
+    fn runs() -> Vec<TrialRun> { trial_runs(caller.home) }
+    fn start(plan: TrialPlan, ask: StartAsk) fails { nf.contracts.NfError } { provide { Keepers.Processes(caller) } { start_trial(caller, plan, ask)? } }
+    fn stop(task: str) fails { nf.contracts.NfError } { stop_trial(caller, task)? }
+    fn open(task: str, seat: Seat) -> TrialOpened fails { nf.contracts.NfError } { open_trial(caller, task, seat)? }
+    fn log(task: str, from: u64) -> LogPart { trial_log(caller.home, task, from) }
+}

@@ -1,0 +1,169 @@
+/// `<home>/try/<TASK>`: one folder for the app of each task.
+namespace nf.board
+
+/// `run`, written by whoever starts the app before its keeper exists.
+@derive(std.Json, Eq, Show)
+priv struct Launch {
+    /// Tells this run apart from the ones before it.
+    run: str,
+    at: i64,
+    project: str,
+    app: str,
+    kind: nf.contracts.TryKind,
+    command: str,
+    worktree: str,
+    port: Option<i64>,
+    path: str,
+    ready: Option<str>,
+    missingEnv: Vec<str>,
+}
+
+priv fn Launch.shape() -> nf.contracts.Shape {
+    .Fields([
+        nf.contracts.required("run", .Text),
+        nf.contracts.required("at", .Int),
+        nf.contracts.required("project", .Text),
+        nf.contracts.required("app", .Text),
+        nf.contracts.required("kind", nf.contracts.literals<nf.contracts.TryKind>()),
+        nf.contracts.required("command", .Text),
+        nf.contracts.required("worktree", .Text),
+        nf.contracts.required("port", or_null(.Int)),
+        nf.contracts.required("path", .Text),
+        nf.contracts.required("ready", or_null(.Text)),
+        nf.contracts.required("missingEnv", .List([.Text])),
+    ])
+}
+
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum TrialState {
+    @std.Json(rename: "idle") Idle,
+    @std.Json(rename: "starting") Starting,
+    @std.Json(rename: "ready") Ready,
+    @std.Json(rename: "ended") Ended,
+    @std.Json(rename: "failed") Failed,
+    @std.Json(rename: "stopped") Stopped,
+}
+
+impl nf.contracts.Literal for TrialState {
+    fn all() -> Vec<Self> { [.Idle, .Starting, .Ready, .Ended, .Failed, .Stopped] }
+    fn text(x: Self) -> str {
+        match x {
+            .Idle => "idle",
+            .Starting => "starting",
+            .Ready => "ready",
+            .Ended => "ended",
+            .Failed => "failed",
+            .Stopped => "stopped",
+        }
+    }
+}
+
+/// Why an app failed: `code` for the page, `message` for whoever reads it as it is.
+@derive(std.Json, Eq, Show)
+pub struct TrialReason {
+    pub code: str,
+    pub message: str,
+}
+
+/// `state.json`, written only by the keeper of the run it names.
+@derive(std.Json, Eq, Show)
+priv struct Kept {
+    run: str,
+    state: TrialState,
+    keeper: Born,
+    readyAt: Option<i64> = .None,
+    endedAt: Option<i64> = .None,
+    reason: Option<TrialReason> = .None,
+    /// The address on the tailnet while the app is published there.
+    sharedUrl: Option<str> = .None,
+    /// Why it could not be published.
+    shareProblem: Option<str> = .None,
+    /// The request those two answer, as the `share` file names it.
+    shareAsked: Option<str> = .None,
+}
+
+priv fn Kept.shape() -> nf.contracts.Shape {
+    .Fields([
+        nf.contracts.required("run", .Text),
+        nf.contracts.required("state", nf.contracts.literals<TrialState>()),
+        nf.contracts.required("keeper", .Fields([nf.contracts.required("pid", .Int), nf.contracts.required("at", .Int)])),
+        nf.contracts.required("readyAt", or_null(.Int)),
+        nf.contracts.required("endedAt", or_null(.Int)),
+        nf.contracts.required("reason", or_null(.Fields([nf.contracts.required("code", .Text), nf.contracts.required("message", .Text)]))),
+        nf.contracts.required("sharedUrl", or_null(.Text)),
+        nf.contracts.required("shareProblem", or_null(.Text)),
+        nf.contracts.required("shareAsked", or_null(.Text)),
+    ])
+}
+
+/// The Tailscale entry of an app, noted before it is added and forgotten once it is removed.
+@derive(std.Json, Eq, Show)
+priv struct SharedPort {
+    host: str,
+    port: i64,
+}
+
+@derive(Copy)
+priv enum TrialFile { Launch, State, Stop, Share, Shared, Lock }
+
+priv fn trial_dir(home: str, task: str) -> str { child_path(trial_root(home), task) }
+
+priv fn trial_file(home: str, task: str, file: TrialFile) -> str {
+    child_path(trial_dir(home, task), match file {
+        .Launch => "launch.json",
+        .State => "state.json",
+        .Stop => "stop",
+        .Share => "share",
+        .Shared => "shared.json",
+        .Lock => "lock",
+    })
+}
+
+/// Replaces the file whole. A reader holding it open on Windows makes the change fail for a moment.
+priv fn replace_file(path: str, text: str) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let left: u64 = 40
+    loop {
+        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, text)
+        let .Err(e) = wrote else { return }
+        if left == 0 { fail io_failed(e) }
+        left -= 1
+        pause_ms(25)
+    }
+}
+
+priv fn read_launch(home: str, task: str) -> Option<Launch> needs { std.sys.Fs } {
+    let .Some(text) = read_file(trial_file(home, task, .Launch)) else { return .None }
+    decode_text<Launch>(Launch.shape(), text)
+}
+
+priv fn write_launch(home: str, task: str, launch: Launch) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    replace_file(trial_file(home, task, .Launch), nf.contracts.encode(launch))?
+}
+
+/// The state of the run, none while its keeper has not said anything.
+priv fn read_kept(home: str, task: str, run: str) -> Option<Kept> needs { std.sys.Fs } {
+    let .Some(text) = read_file(trial_file(home, task, .State)) else { return .None }
+    let .Some(kept) = decode_text<Kept>(Kept.shape(), text) else { return .None }
+    if kept.run == run { .Some(kept) } else { .None }
+}
+
+priv fn write_kept(home: str, task: str, kept: Kept) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    replace_file(trial_file(home, task, .State), nf.contracts.encode(kept))?
+}
+
+priv fn read_shared(home: str, task: str) -> Option<SharedPort> needs { std.sys.Fs } {
+    let .Some(text) = read_file(trial_file(home, task, .Shared)) else { return .None }
+    decode_text<SharedPort>(.Fields([nf.contracts.required("host", .Text), nf.contracts.required("port", .Int)]), text)
+}
+
+/// The tasks with a folder here, by name.
+priv fn tried_tasks(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(trial_root(home))
+    let .Some(entries) = listed else { return out }
+    for entry in entries {
+        if entry.kind is .Dir && is_task_key(entry.name) { out.push(entry.name.clone()) }
+    }
+    out.sort()
+    out
+}

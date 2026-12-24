@@ -1,0 +1,308 @@
+/// The process that starts the app of a task, watches it and takes it down with everything it started.
+namespace nf.board
+
+pub const KEEPER_FLAG: str = "keeper"
+priv const PUMP_NS: u64 = 100_000_000
+priv const LOOK_MS: i64 = 200
+priv const ASK_EVERY_MS: i64 = 300
+priv const ASK_LIMIT_MS: i64 = 30_000
+priv const READY_MS: i64 = 10 * 60_000
+/// The command ended well and something it started is still alive, with nothing to look at yet.
+priv const LEFTOVER_MS: i64 = 30_000
+priv const GONE_MS: i64 = 5_000
+priv const DRAIN_OUTPUT_MS: i64 = 1_000
+priv const TAKE_DOWN_MS: i64 = 5_000
+
+/// What the keeper sees of the app in one look.
+@derive(Copy, Eq, Show)
+priv struct Sight {
+    ready: bool,
+    /// The command's exit code, 256 for an end without one; none while it runs.
+    exit: Option<i64>,
+    /// Processes of the app still alive.
+    alive: u64,
+    since_start_ms: i64,
+    since_exit_ms: i64,
+    /// How long a ready app has shown no window or answered nobody.
+    gone_ms: i64,
+    limit_ms: i64,
+}
+
+@derive(Eq, Show)
+priv enum TrialEnd {
+    Stopped,
+    Ended,
+    Failed { reason: TrialReason },
+}
+
+priv fn failed(code: str, message: str) -> TrialEnd { .Failed { reason: TrialReason { code: code.clone(), message: message.clone() } } }
+
+priv fn duration_text(ms: i64) -> str { if ms >= 120_000 { "${ms / 60_000} minutes" } else { "${ms / 1000} seconds" } }
+
+/// How the app ended, none while it goes on.
+priv fn verdict(launch: Launch, sight: Sight) -> Option<TrialEnd> {
+    if sight.exit is .Some(code) {
+        if code == 256 { return .Some(failed("exit_code", "the command was ended by another program")) }
+        if code != 0 { return .Some(failed("exit_code", "the command ended with code $code")) }
+        if sight.ready && (sight.alive == 0 || sight.gone_ms > GONE_MS) { return .Some(.Ended) }
+        if !sight.ready && (sight.alive == 0 || sight.since_exit_ms > LEFTOVER_MS) {
+            return .Some(failed("ended_early", if launch.kind is .Web { "the command ended without an error before the app answered" } else { "the command ended without an error before the app opened a window" }))
+        }
+        return .None
+    }
+    if sight.ready || sight.since_start_ms <= sight.limit_ms { return .None }
+    let waited = duration_text(sight.limit_ms)
+    if !(launch.kind is .Web) { return .Some(failed("not_ready", "the app opened no window in $waited")) }
+    let port = "${launch.port ?? 0}"
+    if launch.ready is .Some(path) {
+        return .Some(failed("not_ready", "http://localhost:$port$path gave no 2xx or 3xx answer in $waited; the app has to listen on the port of the PORT variable, or its command has to say {port}"))
+    }
+    .Some(failed("not_ready", "nothing answered on port $port in $waited; the app has to listen on the port of the PORT variable, or its command has to say {port}"))
+}
+
+/// What the thread that talks to the network tells the one that watches the processes.
+priv enum News {
+    Answered { side: Side },
+    Shared { asked: str, url: Option<str>, problem: Option<str> },
+}
+
+priv struct Outlook {
+    home: str,
+    task: str,
+    env: Vec<EnvEntry>,
+    launch: Launch,
+}
+
+priv fn shared_news(outlook: Outlook, asked: str, side: Side) -> News needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let port = outlook.launch.port ?? 0
+    if side is .V6 {
+        return .Shared { asked: asked.clone(), url: .None, problem: .Some("the app listens only on ::1 and Tailscale reaches 127.0.0.1; make it listen on 127.0.0.1 or localhost") }
+    }
+    try {
+        let host = share_port(outlook.home, outlook.task, outlook.env, port)?
+        .Shared { asked: asked.clone(), url: .Some("http://$host:$port${outlook.launch.path}"), problem: .None }
+    } catch {
+        nf.contracts.NfError { message, .. } => .Shared { asked: asked.clone(), url: .None, problem: .Some(message.clone()) },
+        e => .Shared { asked: asked.clone(), url: .None, problem: .Some(e.message.clone()) },
+    }
+}
+
+/// Asks the app until it answers and then attends to whoever asks to see it from a phone.
+priv fn Outlook.run(outlook: Outlook, news: std.sync.Channel<News>, leaving: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let .Some(port) = outlook.launch.port else { return }
+    let side: Option<Side> = .None
+    while !leaving.is_closed() {
+        side = answering_side(port, outlook.launch.path, outlook.launch.ready, ASK_LIMIT_MS, leaving)
+        if side is .Some(_) { break }
+        let _ = leaving.recv_timeout(ASK_EVERY_MS.to_u64() * 1_000_000)
+    }
+    let .Some(found) = side else { return }
+    let _ = news.try_send(.Answered { side: found })
+    let answered = ""
+    while !leaving.is_closed() {
+        let asked = read_file(trial_file(outlook.home, outlook.task, .Share)) ?? ""
+        if !asked.is_empty() && asked != answered {
+            let _ = news.try_send(shared_news(outlook, asked, found))
+            answered = asked
+        }
+        let _ = leaving.recv_timeout(PUMP_NS)
+    }
+}
+
+/// The state on disk and whether it still has to be written.
+priv struct Record {
+    home: str,
+    task: str,
+    kept: Kept,
+    pending: bool = true,
+}
+
+priv fn Record.save(mut record: Record) needs { std.sys.Clock, std.sys.Fs } {
+    if !record.pending { return }
+    let wrote: Result<(), nf.contracts.NfError> = try write_kept(record.home, record.task, record.kept)
+    record.pending = wrote is .Err(_)
+}
+
+priv fn Record.finish(mut record: Record, end: TrialEnd) needs { std.sys.Clock, std.sys.Fs } {
+    record.kept.endedAt = .Some(now_ms())
+    match end {
+        .Stopped => record.kept.state = .Stopped,
+        .Ended => record.kept.state = .Ended,
+        .Failed { reason } => {
+            record.kept.state = .Failed
+            record.kept.reason = .Some(reason.clone())
+        }
+    }
+    record.pending = true
+    record.save()
+}
+
+priv fn Record.hear(mut record: Record, news: std.sync.Channel<News>) needs { std.sys.Clock } {
+    loop {
+        match news.try_recv() {
+            .Ok(.Answered { side: _ }) => {
+                record.kept.state = .Ready
+                record.kept.readyAt = .Some(now_ms())
+            }
+            .Ok(.Shared { asked, url, problem }) => {
+                record.kept.shareAsked = .Some(asked.clone())
+                record.kept.sharedUrl = url.clone()
+                record.kept.shareProblem = problem.clone()
+            }
+            .Err(_) => return,
+        }
+        record.pending = true
+    }
+}
+
+priv fn exit_number(exit: std.sys.Exit) -> i64 { match exit { .Code { code } => code.to_i64(), _ => 256 } }
+
+/// Everything of the app that is alive: the job's processes but this one.
+priv fn app_processes(job: u64, own: i64) -> Vec<i64> needs { WindowsProcesses } {
+    let out: Vec<i64> = []
+    for pid in job_members(job) {
+        if pid != own { out.push(pid) }
+    }
+    out
+}
+
+/// Ends whatever the app left alive and waits until nothing is.
+priv fn take_down(job: u64, own: i64) -> bool needs { WindowsProcesses, std.sys.Clock } {
+    let until = std.sys.Clock.now() + TAKE_DOWN_MS.to_u64() * 1_000_000
+    loop {
+        let left = app_processes(job, own)
+        if left.is_empty() { return true }
+        if std.sys.Clock.now() >= until { return false }
+        for pid in left {
+            if born_now(pid) is .Some(who) { let _ = end_process(who) }
+        }
+        pause_ms(50)
+    }
+}
+
+/// Writes to the log what the app has printed. Answers false once it can print no more.
+priv fn pump(mut child: std.sys.IoChild, mut log: LogWriter, wait_ns: u64) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut bytes, wait_ns)
+    match read {
+        .Ok(0) => false,
+        .Ok(_) => {
+            log.take(bytes.view_of())
+            true
+        }
+        .Err(e) => e.kind is .TimedOut,
+    }
+}
+
+priv struct Watch {
+    exit: Option<i64> = .None,
+    exited_at: i64 = 0,
+    gone_since: Option<i64> = .None,
+}
+
+priv fn Watch.look(mut watch: Watch, mut child: std.sys.IoChild, mut record: Record, launch: Launch, job: u64, started: i64, limit_ms: i64) -> Option<TrialEnd> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    if exists(trial_file(record.home, record.task, .Stop)) { return .Some(.Stopped) }
+    let now = now_ms()
+    if watch.exit is .None {
+        let ended: Option<Option<std.sys.Exit>> = try child.try_wait()
+        if ended is .Some(.Some(exit)) {
+            watch.exit = .Some(exit_number(exit))
+            watch.exited_at = now
+        }
+    }
+    let alive = app_processes(job, record.kept.keeper.pid)
+    let ready = record.kept.state is .Ready
+    let desktop = launch.kind is .Desktop
+    let shows = desktop && window_of(alive) != 0
+    if shows && !ready {
+        record.kept.state = .Ready
+        record.kept.readyAt = .Some(now)
+        record.pending = true
+        ready = true
+    }
+    if watch.exit is .Some(_) && ready {
+        let there = if desktop { shows } else { !port_is_free(launch.port ?? 0, 100) }
+        if there { watch.gone_since = .None } else if watch.gone_since is .None { watch.gone_since = .Some(now) }
+    }
+    verdict(launch, Sight {
+        ready,
+        exit: watch.exit,
+        alive: alive.len(),
+        since_start_ms: now - started,
+        since_exit_ms: now - watch.exited_at,
+        gone_ms: if watch.gone_since is .Some(since) { now - since } else { 0 },
+        limit_ms,
+    })
+}
+
+/// Runs the command to its end and answers how it was. Nothing of it is alive afterwards.
+priv fn attend(move child: std.sys.IoChild, mut record: Record, launch: Launch, job: u64, limit_ms: i64, news: std.sync.Channel<News>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let log = LogWriter { dir: trial_dir(record.home, record.task) }
+    let watch = Watch {}
+    let started = now_ms()
+    let looked: i64 = 0
+    let end: TrialEnd = .Ended
+    loop {
+        if !pump(mut child, mut log, PUMP_NS) { pause_ms(50) }
+        let now = now_ms()
+        if now - looked < LOOK_MS { continue }
+        looked = now
+        record.hear(news)
+        let seen = watch.look(mut child, mut record, launch, job, started, limit_ms)
+        record.save()
+        if seen is .Some(found) {
+            end = found.clone()
+            break
+        }
+    }
+    let until = now_ms() + DRAIN_OUTPUT_MS
+    while !(end is .Stopped) && now_ms() < until && app_processes(job, record.kept.keeper.pid).is_empty() && pump(mut child, mut log, 50_000_000) {}
+    child.abort()
+    let _ = take_down(job, record.kept.keeper.pid)
+    end
+}
+
+/// `cmd` runs the line as a terminal would, with everything it starts in a job of its own.
+priv fn start_command_line(launch: Launch, task: str, env: Vec<EnvEntry>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let passed = app_environment(env, task, launch.port)
+    if env_value(passed, "NF_HOME") is .Some(empty) { std.sys.Fs.make_dir_all(empty)? }
+    let command = std.sys.Command.win_shell(env_value(env, "ComSpec") ?? "cmd.exe", launch.command)
+    command.cwd = launch.worktree.clone()
+    command.env = .Some(env_lines(passed))
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+}
+
+/// The whole life of a keeper: it answers when the app is over and nothing of it is left.
+pub fn keep_app(home: str, task: str, env: Vec<EnvEntry>) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let .Some(launch) = read_launch(home, task) else { return }
+    if read_kept(home, task, launch.run) is .Some(_) { return }
+    let .Some(own) = born_now(own_pid()) else { return }
+    let record = Record { home: home.clone(), task: task.clone(), kept: Kept { run: launch.run.clone(), state: .Starting, keeper: own } }
+    let job = enter_own_job(job_name(launch.run))
+    if job == 0 {
+        record.finish(failed("cannot_start", "Windows did not let nf group the app's processes, so nf could not promise to stop them all"))
+        return
+    }
+    record.save()
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(launch, task, env)
+    match move started {
+        .Err(e) => record.finish(failed("cannot_start", "the command could not be started: $e")),
+        .Ok(child) => {
+            let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+            let leaving: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            let outlook = Outlook { home: home.clone(), task: task.clone(), env: env.clone(), launch: launch.clone() }
+            let limit = override_ms(env_value(env, "NF_TRY_READY_MS"), 1) ?? READY_MS
+            scope {
+                let looking = fork { outlook.run(news, leaving) }
+                let end = attend(move child, mut record, launch, job, limit, news)
+                record.kept.sharedUrl = .None
+                record.finish(end)
+                leaving.close()
+                let _ = std.tasks.Task.join(move looking)
+            }
+            let _ = unshare_port(home, task, env)
+            std.sync.Channel.release(move leaving)
+            std.sync.Channel.release(move news)
+        }
+    }
+}

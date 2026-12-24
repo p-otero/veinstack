@@ -1,0 +1,298 @@
+namespace nf.board
+
+priv struct TrialBench {
+    caller: Caller,
+    worktree: str,
+}
+
+priv fn trial_bench(dir: str) -> TrialBench needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = child_path(dir, "home")
+    let worktree = child_path(dir, "tree")
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(worktree)?
+    let env = read_env()
+    env.push(EnvEntry { name: "NF_SECRET", value: "hidden" })
+    env.push(EnvEntry { name: "T3CODE_THREAD_ID", value: "hidden" })
+    env.push(EnvEntry { name: "TEMP", value: "$dir" })
+    TrialBench { caller: Caller { home, cwd: "$dir", env, version: "0", program: "nf" }, worktree }
+}
+
+priv fn one_app(bench: TrialBench, app: TrialApp) -> TrialPlan { TrialPlan { task: "TT-1", project: "TT", worktree: .Some(bench.worktree.clone()), apps: [app.clone()] } }
+
+/// The test runs the keeper itself.
+priv layer Keepers.Test: Keepers { fn start(_home: str, _task: str) -> bool { true } }
+
+priv fn code_of(tried: Result<(), nf.contracts.NfError>) -> str { match tried { .Ok(_) => "ok", .Err(e) => e.code.clone() } }
+
+priv fn start_code(bench: TrialBench, plan: TrialPlan, ask: StartAsk) -> str needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    provide { Keepers.Test } { code_of(try start_trial(bench.caller, plan, ask)) }
+}
+
+priv fn accepting(app: TrialApp) -> StartAsk { StartAsk { accept: .Some(fingerprint(app)) } }
+
+priv fn await_state(home: str, wanted: TrialState, limit_ms: i64) -> TrialState needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let until = now_ms() + limit_ms
+    loop {
+        let state = if trial_run(home, "TT-1") is .Some(run) { run.state } else { TrialState.Idle }
+        if state == wanted || now_ms() >= until { return state }
+        pause_ms(50)
+    }
+}
+
+/// A server that greets on `PORT`, written for the PowerShell every Windows has.
+priv const SERVER: str = r##"$ErrorActionPreference = 'Stop'
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, [int]$env:PORT)
+$listener.Start()
+Write-Output "listening on $env:PORT"
+while ($true) {
+  $client = $listener.AcceptTcpClient()
+  $stream = $client.GetStream()
+  $buffer = New-Object byte[] 4096
+  $read = $stream.Read($buffer, 0, 4096)
+  $line = ([Text.Encoding]::ASCII.GetString($buffer, 0, [Math]::Max($read, 0)) -split "`r`n")[0]
+  $code = if ($line -like 'GET /slow *') { '503 Wait' } else { '200 OK' }
+  $answer = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $code`r`nContent-Length: 5`r`nConnection: close`r`n`r`nhello")
+  $stream.Write($answer, 0, $answer.Length)
+  $client.Close()
+}
+"##
+
+priv const FORM: str = r##"Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.Text = 'nf try test'
+$form.Width = 260; $form.Height = 90
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 4000
+$timer.Add_Tick({ $form.Close() })
+$timer.Start()
+[void]$form.ShowDialog()
+"##
+
+/// `tailscale` as these tests need it: it remembers one entry in a file beside it.
+priv const FAKE_TAILSCALE: str = "@echo off\r\necho %*>>\"%~dp0calls.txt\"\r\nif \"%1\"==\"status\" ( type \"%~dp0status.json\" & exit /b 0 )\r\nif \"%2\"==\"status\" ( if exist \"%~dp0entry.json\" ( type \"%~dp0entry.json\" ) else ( echo {} )\r\nexit /b 0 )\r\nif \"%2\"==\"--bg\" (\r\necho {\"TCP\":{\"%4\":{\"HTTP\":true}},\"Web\":{\"$BOX:%4\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:%4\"}}}}}>\"%~dp0entry.json\"\r\nexit /b 0 )\r\ndel \"%~dp0entry.json\"\r\n"
+
+priv fn run_script(file: str) -> str { "powershell -NoProfile -ExecutionPolicy Bypass -File $file" }
+
+priv struct Watched {
+    state: TrialState = .Idle,
+    alive: Vec<Born> = [],
+    opened: str = "",
+    shared: str = "",
+    stopped: str = "",
+}
+
+/// What a person does with an app while its keeper runs in the other half of the test.
+priv fn use_app(bench: TrialBench, wanted: TrialState, share: bool) -> Watched needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let home = bench.caller.home.clone()
+    let out = Watched { state: await_state(home, wanted, 40_000) }
+    let .Some(run) = trial_run(home, "TT-1") else { return out }
+    for pid in members_of(job_name(run.run)) {
+        if pid != own_pid() && born_now(pid) is .Some(who) { out.alive.push(who) }
+    }
+    out.opened = match (try open_trial(bench.caller, "TT-1", .Here)) { .Ok(o) => o.url ?? "window", .Err(e) => e.code.clone() }
+    if share {
+        out.shared = match (try open_trial(bench.caller, "TT-1", .Phone)) { .Ok(o) => o.url ?? "", .Err(e) => "${e.code}: ${e.message}" }
+        out.shared.push(" ${(read_file(child_path(bench.caller.cwd, "entry.json")) ?? "").contains("127.0.0.1")}")
+    }
+    write_file(trial_file(home, "TT-1", .Stop), "") ?? ()
+    let _ = await_state(home, .Stopped, 15_000)
+    out
+}
+
+priv fn with_keeper(bench: TrialBench, wanted: TrialState, share: bool) -> Watched needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let out = Watched {}
+    scope {
+        let kept = fork { keep_app(bench.caller.home, "TT-1", bench.caller.env) }
+        out = use_app(bench, wanted, share)
+        let _ = std.tasks.Task.join(move kept)
+    }
+    out
+}
+
+test "a web app is ready when it answers, and stopping it leaves no process" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = trial_bench(dir.path())?
+        write_file(child_path(bench.worktree, "serve.ps1"), SERVER)?
+        let app = TrialApp { name: "Web", kind: .Web, command: "start /b ping -n 300 127.0.0.1 >nul & ${run_script("serve.ps1")}", path: "/a?b=1" }
+        assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
+        assert start_code(bench, one_app(bench, app), StartAsk {}) == "ok"
+        let other = TrialApp { name: "Other", kind: .Web, command: "x" }
+        assert start_code(bench, one_app(bench, other), accepting(other)) == "already_running"
+        let seen = with_keeper(bench, .Ready, false)
+        assert seen.state == .Ready
+        let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
+        let port = run.port ?? 0
+        assert seen.opened == "http://localhost:$port/a?b=1"
+        assert seen.alive.len() >= 3
+        for who in seen.alive { assert !still_lives(who) }
+        assert run.state == .Stopped
+        assert is_open_port(port)
+        assert trial_log(bench.caller.home, "TT-1", 0).text.contains("listening on $port")
+    }
+}
+
+test "the phone gets the app's own port while it runs, and it is withdrawn when it stops" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = trial_bench(dir.path())?
+        write_file(child_path(bench.worktree, "serve.ps1"), SERVER)?
+        write_file(child_path(dir.path(), "tailscale.cmd"), FAKE_TAILSCALE)?
+        write_file(child_path(dir.path(), "status.json"), status_json("Running", "null"))?
+        bench.caller.env.push(EnvEntry { name: "NF_TAILSCALE_CLI", value: child_path(dir.path(), "tailscale.cmd") })
+        let app = TrialApp { name: "Web", kind: .Web, command: run_script("serve.ps1") }
+        assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
+        let seen = with_keeper(bench, .Ready, true)
+        let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
+        let port = run.port ?? 0
+        assert seen.shared == "http://$BOX:$port/ true"
+        assert run.sharedUrl is .None
+        assert !exists(child_path(dir.path(), "entry.json"))
+        assert read_shared(bench.caller.home, "TT-1") is .None
+        let calls = read_file(child_path(dir.path(), "calls.txt")) ?? ""
+        assert calls.contains("serve --bg --http=$port http://127.0.0.1:$port")
+        assert !std.text.ascii_lower_str(calls).contains("funnel")
+    }
+}
+
+test "a desktop app is ready when it shows a window, and ends when it is closed" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = trial_bench(dir.path())?
+        write_file(child_path(bench.worktree, "form.ps1"), FORM)?
+        let app = TrialApp { name: "Desk", kind: .Desktop, command: run_script("form.ps1") }
+        assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
+        let ready = TrialState.Idle
+        let opened = ""
+        let phone = ""
+        scope {
+            let kept = fork { keep_app(bench.caller.home, "TT-1", bench.caller.env) }
+            ready = await_state(bench.caller.home, .Ready, 40_000)
+            opened = match (try open_trial(bench.caller, "TT-1", .Here)) { .Ok(o) => o.kind.text(), .Err(e) => e.code.clone() }
+            phone = match (try open_trial(bench.caller, "TT-1", .Phone)) { .Ok(o) => o.kind.text(), .Err(e) => e.code.clone() }
+            let _ = std.tasks.Task.join(move kept)
+        }
+        assert ready == .Ready
+        assert (opened, phone) == ("desktop", "desktop_from_phone")
+        let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
+        assert run.state == .Ended
+        assert run.port is .None && run.url is .None
+    }
+}
+
+test "a command that fails says its code and its last lines, and never sees nf's data" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = trial_bench(dir.path())?
+        let app = TrialApp { name: "Web", kind: .Web, command: "echo [%NF_SECRET%%T3CODE_THREAD_ID%] %NF_HOME%& echo boom 1>&2& exit 7", missing_env: [".env.local"] }
+        assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
+        keep_app(bench.caller.home, "TT-1", bench.caller.env)
+        let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
+        assert run.state == .Failed
+        assert run.reason == .Some(TrialReason { code: "exit_code", message: "the command ended with code 7" })
+        assert run.tail.len() == 2
+        assert run.tail[0].starts_with("[%NF_SECRET%%T3CODE_THREAD_ID%] ")
+        assert !run.tail[0].contains(bench.caller.home)
+        assert run.tail[1] == "boom"
+        assert run.missingEnv == [".env.local"]
+    }
+}
+
+test "an app that never answers fails with what to do, and is ended" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = trial_bench(dir.path())?
+        bench.caller.env.push(EnvEntry { name: "NF_TRY_READY_MS", value: "1500" })
+        let app = TrialApp { name: "Web", kind: .Web, command: "ping -n 300 127.0.0.1" }
+        assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
+        keep_app(bench.caller.home, "TT-1", bench.caller.env)
+        let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
+        let .Some(reason) = run.reason else { assert false; return }
+        assert reason.code == "not_ready"
+        assert reason.message.contains("PORT variable")
+    }
+}
+
+test "nothing runs that the person has not accepted, and the phone accepts nothing" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = trial_bench(dir.path())?
+        let home = bench.caller.home.clone()
+        let app = TrialApp { name: "Web", kind: .Web, command: "npm run dev" }
+        let plan = one_app(bench, app)
+        let phone = TrialPlan { from_phone: true, ..one_app(bench, app) }
+        assert start_code(bench, plan, StartAsk {}) == "command_not_accepted"
+        assert start_code(bench, plan, StartAsk { accept: .Some("another") }) == "command_not_accepted"
+        assert start_code(bench, plan, StartAsk { seat: .Phone }) == "not_from_phone"
+        assert start_code(bench, phone, StartAsk { seat: .Phone }) == "accept_on_computer"
+        assert start_code(bench, phone, StartAsk { seat: .Phone, accept: .Some(fingerprint(app)) }) == "accept_on_computer"
+        assert trial_run(home, "TT-1") is .None
+        accept(home, "TT", app)?
+        let changed = TrialApp { scripts: [ScriptText { name: "dev", text: "evil" }], ..app.clone() }
+        assert start_code(bench, one_app(bench, changed), StartAsk {}) == "command_not_accepted"
+        let view = trial_view(home, one_app(bench, changed), .Here)
+        assert !view.apps[0].accepted
+        assert view.apps[0].acceptedBefore == .Some("npm run dev")
+        assert trial_view(home, plan, .Phone).mayStart == false
+        assert start_code(bench, phone, StartAsk { seat: .Phone }) == "ok"
+        assert trial_view(home, phone, .Phone).state == .Starting
+        assert start_code(bench, TrialPlan { worktree: .None, ..one_app(bench, app) }, StartAsk {}) == "no_worktree"
+        assert start_code(bench, TrialPlan { apps: [], ..one_app(bench, app) }, StartAsk {}) == "no_apps"
+        assert start_code(bench, TrialPlan { apps: [app.clone(), changed.clone()], ..one_app(bench, app) }, StartAsk {}) == "which_app"
+    }
+}
+
+priv fn a_launch(at: i64) -> Launch {
+    Launch { run: "r", at, project: "TT", app: "Web", kind: .Web, command: "x", worktree: "w", port: .Some(5001), path: "/", ready: .None, missingEnv: [] }
+}
+
+test "a pid somebody else got is not the app, and a lost keeper is told apart from a restart" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        std.sys.Fs.make_dir_all(trial_dir(home, "TT-1"))?
+        let .Some(own) = born_now(own_pid()) else { assert false; return }
+        write_launch(home, "TT-1", a_launch(now_ms()))?
+        write_kept(home, "TT-1", Kept { run: "r", state: .Ready, keeper: own })?
+        assert (trial_run(home, "TT-1") ?? { assert false; return }).state == .Ready
+        write_kept(home, "TT-1", Kept { run: "r", state: .Ready, keeper: Born { pid: own.pid, at: own.at - 5 } })?
+        let lost = trial_run(home, "TT-1") ?? { assert false; return }
+        assert lost.state == .Failed
+        assert (lost.reason ?? TrialReason { code: "", message: "" }).code == "keeper_lost"
+        write_launch(home, "TT-1", a_launch(booted_at() - 60_000))?
+        let restarted = trial_run(home, "TT-1") ?? { assert false; return }
+        assert restarted.state == .Failed
+        assert (restarted.reason ?? TrialReason { code: "", message: "" }).code == "restarted"
+        write_file(trial_file(home, "TT-1", .Stop), "")?
+        assert (trial_run(home, "TT-1") ?? { assert false; return }).state == .Stopped
+        assert [run.task.clone() for run in trial_runs(home)] == ["TT-1"]
+    }
+}
+
+test "how an app ended is read from its processes and not only from its command" {
+    let base = Sight { ready: true, exit: .Some(0), alive: 1, since_start_ms: 10, since_exit_ms: 10, gone_ms: 0, limit_ms: 1000 }
+    let launch = a_launch(0)
+    assert verdict(launch, base) is .None
+    assert verdict(launch, Sight { gone_ms: 6000, ..base }) == .Some(TrialEnd.Ended)
+    assert verdict(launch, Sight { alive: 0, ..base }) == .Some(TrialEnd.Ended)
+    assert verdict(launch, Sight { ready: false, ..base }) is .None
+    assert verdict(launch, Sight { ready: false, alive: 0, ..base }) is .Some(.Failed { .. })
+    assert verdict(launch, Sight { ready: false, since_exit_ms: 31_000, ..base }) is .Some(.Failed { .. })
+    assert verdict(launch, Sight { exit: .Some(3), ..base }) is .Some(.Failed { .. })
+    assert verdict(launch, Sight { exit: .None, since_start_ms: 5000, ..base }) is .None
+    assert verdict(launch, Sight { ready: false, exit: .None, since_start_ms: 5000, ..base }) is .Some(.Failed { .. })
+}

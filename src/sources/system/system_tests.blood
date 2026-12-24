@@ -11,7 +11,7 @@ test "the machine config sets the interval and rejects what it does not know" {
     assert parse_machine_config("sync:\n  intervalMinutes: 0\n", "c")?.sync_interval_ms == .None
     assert parse_machine_config("serve:\n  autoStart: false\n", "c")?.serve_auto_start == .Some(false)
     let heading = "invalid_machine_config: invalid machine config config.yaml:\n  "
-    assert machine_error("telemetry: {}\n") == "${heading}telemetry: unknown key (one of sync|serve)"
+    assert machine_error("telemetry: {}\n") == "${heading}telemetry: unknown key (one of sync|serve|try)"
     assert machine_error("sync:\n  minutes: 4\n") == "${heading}sync.minutes: unknown key (one of intervalMinutes)"
     assert machine_error("sync:\n  intervalMinutes: -5\n") == "${heading}sync.intervalMinutes: must not be negative"
     assert machine_error("sync:\n  intervalMinutes: soon\n") == "${heading}sync.intervalMinutes: Expected number"
@@ -113,5 +113,35 @@ test "nf is asked about itself through its own command" {
         assert check_version(options)?.starts_with("git version ")
         let refused = match (try check_status(options)) { .Ok(_) => "", .Err(e) => e.message.clone() }
         assert refused.starts_with("nf status --json printed no JSON") || refused.starts_with("nf status failed")
+    }
+}
+
+test "the phone may start apps only when the machine config says so" {
+    assert !parse_machine_config("", "c")?.try_from_phone
+    assert parse_machine_config("try:\n  fromPhone: true\n", "c")?.try_from_phone
+    assert machine_error("try:\n  phone: true\n") == "invalid_machine_config: invalid machine config config.yaml:\n  try.phone: unknown key (one of fromPhone)"
+}
+
+test "the project config lists the apps to try and names each mistake" {
+    let text = "try:\n  - name: Web\n    ready: /health\n    envFiles: [.env.local]\n  - name: Desk\n    kind: desktop\n    command: build && app.exe\n"
+    let apps = parse_project_config(text, "p")?.apps
+    assert [app.name.clone() for app in apps] == ["Web", "Desk"]
+    assert apps[0].envFiles == .Some([".env.local"])
+    assert apps[1].kind == .Some(nf.contracts.TryKind.Desktop)
+    let wrong = "try:\n  - name: A\n    url: http://x\n    port: 3\n    envFiles: [../.env]\n  - name: A\n    kind: desktop\n    command: ''\n    ready: /x\n"
+    let found = match (try parse_project_config(wrong, "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert found == "invalid project config p:\n  try.0.port: unknown key (one of name|kind|command|url|ready|envFiles)\n  try.0.url: write the path to open, starting with '/'\n  try.0.envFiles: '../.env' must be a file inside the worktree\n  try.1.name: 'A' is already used\n  try.1.command: must not be empty\n  try.1.ready: only a web app has one"
+}
+
+test "the scripts of t3.json with a preview are read, nf's board apart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-t3")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert preview_scripts(dir.path()) == []
+        let text = "{\"scripts\":[{\"name\":\"Board\",\"command\":\"nf serve\",\"previewUrl\":\"http://localhost:4646/\"},{\"name\":\"Tests\",\"command\":\"bun test\"},{\"name\":\"Web\",\"command\":\"bun dev\",\"previewUrl\":\"http://localhost:3000/a\"}]}"
+        std.sys.write_text(child(dir.path(), "t3.json"), text)?
+        assert preview_scripts(dir.path()) == [PreviewScript { name: "Web", command: "bun dev", preview_url: "http://localhost:3000/a" }]
+        std.sys.write_text(child(dir.path(), "t3.json"), "{\"scripts\":")?
+        assert preview_scripts(dir.path()) == []
     }
 }

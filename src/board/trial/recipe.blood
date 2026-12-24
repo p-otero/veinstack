@@ -1,0 +1,142 @@
+/// What the project offers to try and whether the person has accepted the command it runs.
+namespace nf.board
+
+/// A line of `package.json` the command runs without naming it.
+@derive(std.Json, Eq, Show)
+pub struct ScriptText {
+    pub name: str,
+    pub text: str,
+}
+
+/// An app of the task's branch, as its project describes it.
+@derive(Eq, Show)
+pub struct TrialApp {
+    pub name: str,
+    pub kind: nf.contracts.TryKind,
+    pub command: str,
+    /// The port written in the project's address, which the command may repeat.
+    pub written_port: Option<i64> = .None,
+    /// Path and query to open.
+    pub path: str = "/",
+    /// Path that has to answer well before the app counts as ready.
+    pub ready: Option<str> = .None,
+    pub scripts: Vec<ScriptText> = [],
+    /// Names of the `.env` files the worktree lacks.
+    pub missing_env: Vec<str> = [],
+}
+
+/// Everything about trying a task that the engine does not know by itself.
+@derive(Eq, Show)
+pub struct TrialPlan {
+    pub task: str,
+    pub project: str,
+    /// None when this machine has no worktree of the task; `problem` says why.
+    pub worktree: Option<str>,
+    pub problem: Option<str> = .None,
+    pub apps: Vec<TrialApp> = [],
+    pub from_phone: bool = false,
+}
+
+priv const MAX_ACCEPTED: u64 = 200
+
+/// What the person accepts: everything that decides which program runs and how nf looks at it.
+pub fn fingerprint(app: TrialApp) -> str {
+    let parts: Vec<str> = [app.name.clone(), app.kind.text(), app.command.clone(), "${app.written_port ?? 0}", app.path.clone(), "${app.ready ?? ""}"]
+    for script in app.scripts {
+        parts.push(script.name.clone())
+        parts.push(script.text.clone())
+    }
+    sha256_hex(nf.contracts.encode(parts))
+}
+
+/// An accepted command, kept to show it beside a new one.
+@derive(std.Json, Eq, Show)
+priv struct AcceptedApp {
+    app: str,
+    fingerprint: str,
+    command: str,
+    scripts: Vec<ScriptText>,
+    at: i64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AcceptedList {
+    accepted: Vec<AcceptedApp>,
+}
+
+priv fn script_shape() -> nf.contracts.Shape { .Fields([nf.contracts.required("name", .Text), nf.contracts.required("text", .Text)]) }
+
+priv fn accepted_shape() -> nf.contracts.Shape {
+    .Fields([nf.contracts.required("accepted", .List([.Fields([
+        nf.contracts.required("app", .Text),
+        nf.contracts.required("fingerprint", .Text),
+        nf.contracts.required("command", .Text),
+        nf.contracts.required("scripts", .List([script_shape()])),
+        nf.contracts.required("at", .Int),
+    ])]))])
+}
+
+priv fn trial_root(home: str) -> str { child_path(home, "try") }
+
+/// Outside the repository, so no branch can write in it by being checked out.
+priv fn accepted_file(home: str, project: str) -> str { child_path(child_path(trial_root(home), "accepted"), "$project.json") }
+
+/// A list that cannot be read accepts nothing.
+priv fn read_accepted(home: str, project: str) -> Vec<AcceptedApp> needs { std.sys.Fs } {
+    let .Some(text) = read_file(accepted_file(home, project)) else { return [] }
+    let .Some(AcceptedList { accepted }) = decode_text<AcceptedList>(accepted_shape(), text) else { return [] }
+    accepted.clone()
+}
+
+priv fn is_accepted(list: Vec<AcceptedApp>, print: str) -> bool {
+    for one in list {
+        if one.fingerprint == print { return true }
+    }
+    false
+}
+
+/// The command accepted last for an app of that name.
+priv fn accepted_before(list: Vec<AcceptedApp>, app: str) -> Option<str> {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].app == app { return .Some(list[i].command.clone()) }
+    }
+    .None
+}
+
+priv fn accept(home: str, project: str, app: TrialApp) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let list = read_accepted(home, project)
+    let print = fingerprint(app)
+    if is_accepted(list, print) { return }
+    list.push(AcceptedApp { app: app.name.clone(), fingerprint: print, command: app.command.clone(), scripts: app.scripts.clone(), at: now_ms() })
+    let from = if list.len() > MAX_ACCEPTED { list.len() - MAX_ACCEPTED } else { 0 }
+    let kept: Vec<AcceptedApp> = []
+    for i in from..list.len() { kept.push(list[i].clone()) }
+    let file = accepted_file(home, project)
+    try {
+        std.sys.Fs.make_dir_all(child_path(trial_root(home), "accepted"))?
+        std.sys.Fs.write_atomic(file, nf.contracts.encode(AcceptedList { accepted: kept }))?
+    } catch { e => fail io_failed(e) }
+}
+
+priv fn is_digit_at(raw: [u8], at: u64) -> bool { at < raw.len && std.text.is_ascii_digit(raw[at]) }
+
+/// The command with nf's port where the project wrote its own: `{port}`, or the address's number.
+priv fn with_port(command: str, written: Option<i64>, port: i64) -> str {
+    let text = command.replace("{port}", "$port")
+    let .Some(own) = written else { return text }
+    let number = "$own"
+    let raw: [u8] = text
+    let out = ""
+    let from: u64 = 0
+    let look: u64 = 0
+    while std.text.find_sub_in(text, look, text.len(), number) is .Some(at) {
+        look = at + number.len()
+        if is_digit_at(raw, look) || at > 0 && is_digit_at(raw, at - 1) { continue }
+        out.push("${text[from..at]}$port")
+        from = look
+    }
+    out.push("${text[from..]}")
+    out
+}

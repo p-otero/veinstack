@@ -1,0 +1,31 @@
+/// The app's own port on the tailnet, for a phone, while the app runs. Never Funnel.
+namespace nf.board
+
+priv const REMOVE_NS: u64 = 15_000_000_000
+
+/// Publishes the port and answers its host. The port is noted first: an entry nobody remembers would
+/// show whatever listens there next.
+priv fn share_port(home: str, task: str, env: Vec<EnvEntry>, port: i64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable, nf.contracts.NfError } {
+    let cli = TailscaleCli { env: env.clone() }
+    let host = tailnet_identity(cli)?.host
+    let entry = serve_entry(cli, host, port)?
+    if entry is .Funnel { fail unavailable("port $port is published to the internet with Tailscale Funnel ('tailscale serve status' shows it); nf does not open the app there. Stop the app and start it again to get another port") }
+    if entry is .Foreign { fail unavailable("Tailscale already serves something else on port $port ('tailscale serve status' shows it). Stop the app and start it again to get another port") }
+    replace_file(trial_file(home, task, .Shared), nf.contracts.encode(SharedPort { host: host.clone(), port }))?
+    if !(entry is .Ours) { publish(cli, port)? }
+    host
+}
+
+/// Removes the entry the task's app left, if any. What fails is tried again the next time.
+priv fn unshare_port(home: str, task: str, env: Vec<EnvEntry>) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(shared) = read_shared(home, task) else { return .None }
+    let cli = TailscaleCli { env: env.clone(), until: .Some(std.sys.Clock.now() + REMOVE_NS) }
+    let removed: Result<ServeEntry, Unavailable> = try withdraw(cli, shared.host, shared.port)
+    match removed {
+        .Ok(_) => {
+            let _ = try remove_file(trial_file(home, task, .Shared))
+            .None
+        }
+        .Err(e) => .Some("the Tailscale entry of port ${shared.port} could not be removed: ${e.message}"),
+    }
+}
