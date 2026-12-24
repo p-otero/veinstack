@@ -1,0 +1,152 @@
+namespace nf
+
+priv const TRY_LOOK_MS: i64 = 200
+priv const TRY_WAIT_MS: i64 = 15 * 60_000
+
+/// The task whose app this process keeps: `nf try` starts it so, apart from every terminal.
+priv fn kept_task(argv: Vec<str>) -> Option<str> {
+    if argv.len() != 2 || argv[0] != "try" { return .None }
+    let flag = "--${nf.board.KEEPER_FLAG}="
+    if argv[1].starts_with(flag) { .Some("${argv[1][flag.len()..]}") } else { .None }
+}
+
+priv fn keep_app_of(task: str) -> u8 needs { System } {
+    let home = nf.sources.nf_home()
+    nf.board.keep_crashes(home)
+    nf.board.keep_app(home, task, nf.board.read_env())
+    0
+}
+
+/// The plan of the task the command names.
+priv fn asked_plan(cli: Cli, a: Args) -> nf.board.TrialPlan needs { Work } fails { UsageError, nf.contracts.NfError } {
+    nf.boarddata.trial_plan(cli.home, nf.domain.js_upper(a.pos(0, "task")?))?
+}
+
+/// The command as the person has to read it before accepting it.
+priv fn command_text(app: nf.board.TrialAppView, worktree: str) -> str {
+    let out = "  app      ${app.name} (${app.kind.text()})\n  folder   $worktree\n  command  ${app.command}\n"
+    for script in app.scripts { out.push("  script   ${script.name}: ${script.text}\n") }
+    if app.acceptedBefore is .Some(before) { out.push("  before   $before\n") }
+    out
+}
+
+/// Whether a person at a terminal says yes. Anything else is a no.
+priv fn person_accepts(question: str) -> bool needs { std.sys.Stdio } {
+    write_err(question)
+    let typed = std.bytes.Bytes.new()
+    let _: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut typed)
+    let said = nf.domain.js_lower(nf.domain.js_trim(std.bytes.Bytes.into_str_lossy(move typed)))
+    said == "y" || said == "yes" || said == "s" || said == "si" || said == "sí"
+}
+
+/// The app the person is asked about: the named one, or the only one.
+priv fn app_to_accept(view: nf.board.TrialView, name: Option<str>) -> Option<nf.board.TrialAppView> {
+    for app in view.apps {
+        if name is .None || name == .Some(app.name.clone()) { return .Some(app.clone()) }
+    }
+    .None
+}
+
+/// Starts it, asking first when the command is new. Only a terminal can answer.
+priv fn start_asking(cli: Cli, caller: nf.board.Caller, plan: nf.board.TrialPlan, name: Option<str>) needs { System } fails { nf.contracts.NfError } {
+    provide { nf.board.Keepers.Processes(caller) } {
+        let tried: Result<(), nf.contracts.NfError> = try nf.board.start_trial(caller, plan, nf.board.StartAsk { app: name.clone() })
+        let .Err(e) = tried else { return }
+        let person = !cli.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+        if e.code != "command_not_accepted" { fail e.clone() }
+        if !person { fail nf.contracts.NfError { code: e.code.clone(), message: "${e.message}\nnf: accept it on the board, or run nf try in a terminal to be asked" } }
+        let .Some(app) = app_to_accept(nf.board.trial_view(caller.home, plan, .Here), name) else { fail e.clone() }
+        let question = "nf has not run this command before, or the branch has changed it:\n${command_text(app, plan.worktree ?? "")}It runs with your permissions. Run it? [y/N] "
+        if !person_accepts(question) { fail nf.contracts.NfError { code: "not_accepted", message: "not accepted; nothing was started" } }
+        nf.board.start_trial(caller, plan, nf.board.StartAsk { app: name.clone(), accept: .Some(app.fingerprint.clone()) })?
+    }
+}
+
+priv fn missing_env_text(names: Vec<str>) -> str { if names.is_empty() { "" } else { "\n  this worktree lacks ${std.text.join(names, ", ")}, which the main checkout has or the project asks for" } }
+
+priv fn run_text(run: nf.board.TrialRun) -> str {
+    let out = "${run.task} ${run.app}: ${run.state.text()}"
+    if run.state is .Ready || run.state is .Starting {
+        if run.url is .Some(url) { out.push(" at $url") }
+    }
+    if run.sharedUrl is .Some(url) { out.push(", on your phone at $url") }
+    if run.reason is .Some(reason) { out.push("\n  ${reason.message}") }
+    for line in run.tail { out.push("\n  | $line") }
+    if run.state is .Failed { out.push(missing_env_text(run.missingEnv)) }
+    out
+}
+
+/// Waits until the app is ready or has ended.
+priv fn await_run(home: str, task: str) -> nf.board.TrialRun needs { System } fails { nf.contracts.NfError } {
+    let until = nf.board.now_ms() + TRY_WAIT_MS
+    loop {
+        let .Some(run) = nf.board.trial_run(home, task) else { fail nf.contracts.NfError { code: "not_started", message: "the app was not started" } }
+        if !(run.state is .Starting) || nf.board.now_ms() >= until { return run.clone() }
+        std.sys.Clock.sleep(std.time.millis(TRY_LOOK_MS))
+    }
+}
+
+priv fn try_app(cli: Cli, a: Args) needs { Work } fails { UsageError, ExitStatus, nf.contracts.NfError } {
+    let plan = asked_plan(cli, a)?
+    let caller = board_caller(cli, .None)
+    start_asking(cli, caller, plan, a.text("app"))?
+    if !cli.json && nf.board.trial_run(caller.home, plan.task) is .Some(run) && run.state is .Starting {
+        write_err("${run.task} ${run.app}: starting; nf try logs ${run.task} shows what it prints\n")
+    }
+    let run = await_run(caller.home, plan.task)?
+    if run.state is .Ready && !a.flag("no-open") {
+        let opened = nf.board.open_trial(caller, plan.task, .Here)?
+        if opened.url is .Some(url) { let _ = nf.desktop.open_link(url, .None) }
+    }
+    emit(cli, run, run_text(run))
+    if !(run.state is .Ready) { fail ExitStatus { code: 1 } }
+}
+
+priv fn view_text(view: nf.board.TrialView) -> str {
+    let out = if view.run is .Some(run) { run_text(run) } else { "${view.task}: never tried" }
+    if view.problem is .Some(problem) { out.push("\n  $problem") }
+    for app in view.apps {
+        out.push("\n  ${app.name} (${app.kind.text()}): ${app.command}${if app.accepted { "" } else { "  [not accepted yet]" }}")
+        out.push(missing_env_text(app.missingEnv))
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct TryRuns {
+    runs: Vec<nf.board.TrialRun>,
+}
+
+priv fn try_status(cli: Cli, a: Args) needs { Work } fails { UsageError, nf.contracts.NfError } {
+    let caller = board_caller(cli, .None)
+    nf.board.tidy_shares(caller.home, caller.env)
+    if a.positionals.is_empty() {
+        let runs = nf.board.trial_runs(caller.home)
+        let human = if runs.is_empty() { "no app was tried yet" } else { std.text.join([run_text(run) for run in runs], "\n") }
+        return emit(cli, TryRuns { runs }, human)
+    }
+    let view = nf.board.trial_view(caller.home, asked_plan(cli, a)?, .Here)
+    emit(cli, view, view_text(view))
+}
+
+priv fn try_stop(cli: Cli, a: Args) needs { Work } fails { UsageError, nf.contracts.NfError } {
+    let task = asked_plan(cli, a)?.task
+    let caller = board_caller(cli, .None)
+    nf.board.stop_trial(caller, task)?
+    let run = nf.board.trial_run(caller.home, task)
+    emit(cli, run, if run is .Some(last) { run_text(last) } else { "$task: never tried" })
+}
+
+priv fn try_logs(cli: Cli, a: Args) needs { Work } fails { UsageError, nf.contracts.NfError } {
+    let from = a.int("from")? ?? 0
+    if from < 0 { fail UsageError { message: "--from takes the 'next' of the part before" } }
+    let task = asked_plan(cli, a)?.task
+    let home = board_caller(cli, .None).home
+    let part = nf.board.trial_log(home, task, from.to_u64())
+    if cli.json { return emit(cli, part, "") }
+    loop {
+        write_out(part.text)
+        if !part.more || part.text.is_empty() { return }
+        part = nf.board.trial_log(home, task, part.next)
+    }
+}
