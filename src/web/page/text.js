@@ -277,18 +277,16 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
       own.box.remove()
       areas.delete(id)
     }
-    const next = new Map()
+    /** The last one in each host: the one after it may leave for another host meanwhile. */
+    const last = new Map()
     const live = node => {
       while (node && node.turn !== turn && areaOf.get(node)?.turn !== turn) node = node.nextSibling
       return node
     }
     for (const [host, node] of placed) {
-      const at = live(next.has(host) ? next.get(host) : host.firstChild)
-      if (at === node) next.set(host, node.nextSibling)
-      else {
-        host.insertBefore(node, at)
-        next.set(host, at)
-      }
+      const at = live(last.has(host) ? last.get(host).nextSibling : host.firstChild)
+      if (at !== node) host.insertBefore(node, at)
+      last.set(host, node)
     }
     if (over.firstChild && !over.isConnected) document.getElementById('access-overlay')?.before(over)
   }

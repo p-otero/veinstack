@@ -9,6 +9,7 @@ para la web. Están listos para sacarlos algún día a una biblioteca; hoy son u
 |---|---|
 | `look` | Tema (colores, esquinas, densidad), medidas de las letras, iconos, colores de un cambio y de una terminal |
 | `parts` | Botón, botón de icono, interruptor, píldora, búsqueda, texto en líneas, desplazamiento, avisos al pasar el ratón ; en `bars`, barra al pie de una pantalla, botón ancho, flecha de anterior o siguiente y marca redonda de visto; en `lists`, filas en una caja con sus columnas; en `entry`, caja de una línea con su nombre y opciones de las que se elige una |
+| `qr` | El código QR de un texto: `encode` da sus cuadros y `draw` lo pinta, siempre oscuro sobre claro y con su margen |
 | `log` | `log_viewer`: almacén, índice, visor y barra |
 
 `parts/hears.blood` dice qué pide el paquete a quien lo usa: convertir en mensajes suyos los del paquete (`Hears`) y
@@ -35,6 +36,13 @@ nf.kit.log_viewer.draw(mut v, "app", log, theme, w, h, Frame { base: theme.page,
 
 Diferencias con el de Eskais UI: no tiene las acciones para agentes ni el aviso de cada línea nueva, solo el de los
 errores. En `.Full` no hay negrita, cursiva, subrayado ni fondo.
+
+## El código QR
+
+`nf.kit.qr.draw(mut v, "code", nombre, texto, sitio, esquinas)` ocupa `side_in(texto, sitio)` de lado: los cuadros miden
+puntos enteros. Codifica por bytes con corrección M hasta la versión 10, que son 213 bytes; con un texto más largo no
+dibuja nada. Las pruebas lo comparan con códigos de otro programa, y `node src/kit/qr/dev/qr.mjs` los lee con el lector
+de ffmpeg.
 
 ## Reglas
 

@@ -1,0 +1,171 @@
+/// The board of a narrow window: one status at a time, the filters in a sheet, and the way back from a task.
+namespace nf.page.tests
+
+fn Desk.phone(height: f32) -> Desk {
+    let d = Desk { w: ui.Scene.open<nf.page.Msg>(4096u64, 390.0, height), s: nf.page.State.open(.Some("TDW")), sh: ui.FakeShell {} }
+    d.s.touch = true
+    d.w.prefer(.Instant)
+    d.send(.Load(board()))
+    move d
+}
+
+priv fn status_id(column: str) -> ui.Id { view().child("toolbar").child("statuses").child(column).child("hit") }
+
+priv fn phone_card(id: str) -> ui.Id { view().child("cards").child(id).child("hit") }
+
+priv fn phone_action(id: str, what: str) -> ui.Id { view().child("cards").child(id).child("face").child("actions").child(what).child("hit") }
+
+priv fn filters_id() -> ui.Id { view().child("toolbar").child("find").child("filter").child("open").child("hit") }
+
+/// The buttons in view that a finger could miss, by name.
+fn Desk.small(d: Desk) -> str {
+    let (nodes, gone, bytes): (Vec<ui.engine.A11yNode>, Vec<u64>, Vec<u8>) = ([], [], [])
+    let _ = d.w.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    let out: Vec<str> = []
+    let buttons: u64 = 0u64
+    for own in nodes {
+        if own.role != ui.engine.Role.Button.raw() && own.role != ui.engine.Role.Switch.raw() { continue }
+        buttons += 1u64
+        if own.h >= 43.9 && own.w >= 43.0 { continue }
+        let from = own.label_at.to_u64()
+        out.push("${std.text.from_utf8_lossy(bytes[from..from + own.label_len.to_u64()])} ${own.w}x${own.h}")
+    }
+    if buttons == 0u64 { "no buttons" } else { std.text.join(out, ", ") }
+}
+
+test "a phone shows one status at a time, with the count of each" {
+    let d = Desk.phone(844.0)
+    assert d.name(status_id("review")) == "Review, 1" && d.name(status_id("todo")) == "To do, 2"
+    assert d.w.rect_of(phone_card("TDW-005")) is .Some(_) && d.w.rect_of(phone_card("TDW-006")) is .None
+    assert d.click(status_id("working"))
+    assert d.w.rect_of(phone_card("TDW-005")) is .None && d.w.rect_of(phone_card("TDW-006")) is .Some(_)
+    d.key(.Right, ui.Mods {})
+    assert d.w.focused() == status_id("review") && d.s.phone.column == "review"
+    d.click(status_id("blocked"))
+    assert d.words().contains("Nothing here.")
+}
+
+test "a finger can press everything of the board and of its sheets" {
+    let d = Desk.phone(844.0)
+    assert d.small() == ""
+    for id in ["todo", "working", "done"] { d.click(status_id(id)); assert d.small() == "" }
+    d.send(.Query("berth"))
+    assert d.small() == ""
+    d.send(.ClearFilters)
+    d.click(filters_id())
+    assert d.s.overlay is .Phone && d.small() == ""
+    d.key(.Enter, ui.Mods {})
+    assert d.small() == ""
+}
+
+test "a card opens its task over the whole screen, and going back finds the same place" {
+    let d = Desk.phone(500.0)
+    d.send(.Load(many(80u64)))
+    d.click(status_id("done"))
+    d.act(.Wheel { x: 200.0, y: 300.0, dy: 700.0 })
+    let from = d.s.pieces.offset(nf.page.TASKS).y
+    assert from > 600.0
+    let seen = ""
+    for at in 0u64..80u64 { if d.in_sight(phone_card("TDW-${1000u64 + at}")) { seen = "TDW-${1000u64 + at}" } }
+    assert d.click(phone_card(seen))
+    assert d.s.detail.task == seen && d.w.rect_of(status_id("done")) is .None
+    d.key(.Escape, ui.Mods {})
+    assert d.s.detail.task == "" && d.s.phone.column == "done"
+    assert d.s.pieces.offset(nf.page.TASKS).y == from
+    assert d.w.focused() == phone_card(seen)
+}
+
+test "a review is approved and rejected from its card" {
+    let d = Desk.phone(844.0)
+    assert d.name(phone_action("TDW-005", "approve")) == "Approve TDW-005"
+    d.click(phone_action("TDW-005", "reject"))
+    assert d.s.overlay is .Reject
+    d.key(.Escape, ui.Mods {})
+    assert d.w.focused() == phone_action("TDW-005", "reject")
+    d.click(status_id("todo"))
+    assert d.w.rect_of(phone_action("TDW-010", "approve")) is .None
+}
+
+test "the filters of a phone are in a sheet that stays while they are picked" {
+    let d = Desk.phone(844.0)
+    d.click(filters_id())
+    let body = nf.page.dialog.body_id()
+    let trigger = body.child("Profile").child("trigger").child("hit")
+    let list = body.child("Profile").child("list")
+    assert d.s.overlay is .Phone && d.w.focused() == trigger
+    d.key(.Enter, ui.Mods {})
+    assert d.w.focused() == nf.page.item_id(list, 0u64)
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    assert d.s.filters.profile is .Some("bounded") && d.s.overlay is .Phone && d.w.focused() == trigger
+    d.key(.Enter, ui.Mods {})
+    assert d.w.focused() == nf.page.item_id(list, 1u64)
+    d.key(.Escape, ui.Mods {})
+    assert d.s.overlay is .Phone && d.w.focused() == trigger
+    d.send(.Stage("${nf.page.model.NO_STAGE}"))
+    assert d.click(nf.page.dialog.button_id("Show 1 task"))
+    assert d.s.overlay is .None && d.w.focused() == filters_id()
+    assert d.name(filters_id()) == "Filters, 2 on"
+    assert d.name(status_id("todo")) == "To do, 1"
+    d.click(filters_id())
+    d.click(nf.page.dialog.button_id("Clear filters"))
+    assert !d.s.filters.active() && d.s.overlay is .Phone
+}
+
+test "a phone draws a screenful of a long column, and the keys and the wheel reach all of it" {
+    let most: u64 = 0u64
+    for count in [200u64, 2000u64] {
+        let d = Desk.phone(844.0)
+        d.send(.Load(many(count)))
+        d.click(status_id("done"))
+        if most == 0u64 { most = d.w.node_count() }
+        assert d.w.node_count() == most && most < 700u64
+        d.send(.Focus(phone_card("TDW-1000")))
+        d.key(.End, ui.Mods {})
+        assert d.w.focused() == phone_card("TDW-${1000u64 + count - 1u64}") && d.in_sight(d.w.focused())
+        d.key(.Home, ui.Mods {})
+        for at in [2u64, 4u64, 6u64, 8u64, 9u64, 10u64] {
+            d.key(.Down, ui.Mods {})
+            assert d.w.focused() == phone_card("TDW-${1000u64 + at}") && d.in_sight(d.w.focused())
+        }
+        for at in [12u64, 14u64] {
+            d.key(.Tab, ui.Mods {})
+            assert d.w.focused() == phone_card("TDW-${1000u64 + at}") && d.in_sight(d.w.focused())
+        }
+        let before: f32 = -1.0
+        while d.s.pieces.offset(nf.page.TASKS).y != before {
+            before = d.s.pieces.offset(nf.page.TASKS).y
+            d.act(.Wheel { x: 200.0, y: 500.0, dy: 40000.0 })
+        }
+        assert d.in_sight(phone_card("TDW-${1000u64 + count - 1u64}"))
+    }
+}
+
+test "a phone's board measured once is drawn as one measured in every frame" {
+    let kept = Desk.phone(844.0)
+    let fresh = Desk.phone(844.0)
+    let steps: Vec<nf.page.Msg> = [
+        .Load(many(60u64)), .Phone(.Column("done")), .Query("Berth"), .ClearFilters, .Approve("TDW-1005"), .Phone(.Column("review")), .Tasks(.Table), .Tasks(.Backlog)
+        .Pack(.Compact), .Tasks(.Board), .Clock(1_790_000_000_000), .Go(.Inbox), .Load(many(30u64)), .Go(.Tasks), .Pack(.Comfortable)
+    ]
+    for msg in steps {
+        kept.send(msg.clone())
+        fresh.send(msg.clone())
+        fresh.s.width = 0.0
+        fresh.s.sized = .None
+        fresh.w.invalidate()
+        let _ = fresh.w.step_with(fresh.s, mut fresh.sh, ui.OutlineText {}, nf.page.draw)
+        assert kept.laid() == fresh.laid()
+    }
+    assert kept.s.sized is .Some(_)
+}
+
+test "a phone goes from the board to the table and the backlog under the same heading" {
+    let d = Desk.phone(844.0)
+    d.send(.Tasks(.Table))
+    assert d.w.rect_of(status_id("todo")) is .None && d.w.rect_of(filters_id()) is .Some(_)
+    let .Some(r) = d.w.rect_of(table_row("TDW-010")) else { assert false; return }
+    assert r.y > 150.0 && d.small() == ""
+    d.send(.Tasks(.Backlog))
+    assert d.words().contains("Nothing in the backlog.")
+}
