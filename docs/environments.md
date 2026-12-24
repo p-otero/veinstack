@@ -301,8 +301,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
   las enseña.
 - **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
 - **How it starts**: la preparación y las partes, con de dónde salen. Al guardar solo se escribe lo que cambia respecto
-  de lo detectado, así que lo demás sigue a la rama. Con los datos en `~/.nf` avisa de que el NF de TypeScript no
-  entiende `try`.
+  de lo detectado, así que lo demás sigue a la rama.
 
 Desde el móvil solo se ven nombres, y nada se cambia. La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
 arranca, y vuelve a leer los worktrees una vez de cada doce.
