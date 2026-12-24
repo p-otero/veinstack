@@ -8,7 +8,7 @@ import { delimiter, dirname, join, resolve } from "node:path"
 import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "./fake-tailscale.ts"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { launch, sleep, until } from "./browser.mjs"
-import { assert, option, same } from "./person.mjs"
+import { assert, helpers, option, press, same, seen } from "./person.mjs"
 
 const exe = resolve(process.argv[2]), port = Number(option("--port") ?? 4893)
 const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nf-env-"))), tailscale = fakeTailscale()
@@ -218,6 +218,36 @@ try {
   await good(post("/api/environments/port?project=SH", { port: 4894, worktree: null }), "a port back")
   await settled("SH-002")
   console.log("ok   a fixed port belongs to one worktree at a time")
+
+  chrome = await launch("chrome")
+  if (chrome) {
+    const page = await chrome.open(`http://localhost:${port}/?project=SH&view=environments`, { width: 1440, height: 900, before: helpers })
+    const shows = (words, ms = 20_000) => until(`"${words}" on the page`, () => seen(page, words), ms)
+    const holder = async () => (await good(get("/api/environments?project=SH"), "the worktrees")).fixedPorts[0].holder
+    await shows("Work on SH-001")
+    await shows(`http://sh-001.localhost:${webOne}`)
+    await press(page, "Give it", 1)
+    await shows("No worktree has it now")
+    await press(page, "Give it to SH-001")
+    await until("the port of SH-001", async () => (await holder()) === project.worktrees[1].id, 60_000)
+    same((await settled("SH-001")).url, "http://localhost:4894/", "the page gives the port")
+    await shows("Has it")
+    await press(page, "Has it")
+    await shows("Take port 4894 from SH-001?")
+    await press(page, "Take it")
+    await until("the port back", async () => (await holder()) === null, 60_000)
+    same((await settled("SH-001")).url, runOne.url, "and takes it back")
+    await press(page, "How it starts")
+    await shows("npm install")
+    await shows("Changed by you")
+    await press(page, "Shared .env")
+    await shows("SHOP_SECRET")
+    assert(!(await seen(page, "another-secret")), "no value in sight")
+    same(page.errors, [], "the page has no errors")
+    await chrome.close()
+    chrome = null
+    console.log("ok   the page of the project gives the port and says how it starts")
+  }
 
   mkdirSync(join(home, "serve"), { recursive: true })
   writeFileSync(join(home, "serve/server.json"), JSON.stringify({ port, pid: 0, version: "0.0.0" }))
