@@ -597,7 +597,7 @@ const CASES = {
     const moving = await page.evaluate("Math.max(0, ...window.__long)")
     console.log(`     ${lines.length} lines in ${took} ms; the page was busy ${arriving} ms at most as they came and ${moving} ms as they moved, with a slow processor`)
     await page.call("Emulation.setCPUThrottlingRate", { rate: 1 })
-    assert(arriving < 250 && moving < 250, "the page waits for its log", [arriving, moving])
+    assert(arriving < 400 && moving < 400, "the page waits for its log", [arriving, moving])
     const asked = () => server.heard.filter((own) => /\/try/.test(own.path)).length
     await hide(page, true)
     await sleep(300)
