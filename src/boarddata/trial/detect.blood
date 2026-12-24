@@ -240,10 +240,7 @@ priv fn apply_part(worktree: str, packages: Vec<Package>, mut parts: Vec<nf.boar
         done.port_variable = variable.clone()
         done.port_arguments = ""
     }
-    if wanted.port is .Some(port) {
-        done.fixed_port = .Some(port)
-        done.usual_port = .Some(port)
-    }
+    if wanted.port is .Some(port) { done.fixed_port = .Some(port) }
     for pair in pairs(wanted.env ?? Map.new()) { done.env = [old.clone() for old in done.env if old.key != pair.key]; done.env.push(pair.clone()) }
     if done.kind is .Desktop {
         done.port_arguments = ""
@@ -272,19 +269,26 @@ priv fn has_part(parts: Vec<nf.board.Part>, name: str) -> bool {
 
 /// What runs first: the packages of the root and of each part with its own, then what the project says.
 /// nf looks for nothing else, and never for a migration: the database is the same for every worktree.
-priv fn prepare_steps(worktree: str, packages: Vec<Package>, manager: Manager, parts: Vec<nf.board.Part>, settings: nf.contracts.TrySettings) -> Vec<nf.board.PrepareStep> needs { std.sys.Fs } {
+priv fn prepare_steps(worktree: str, packages: Vec<Package>, manager: Manager, parts: Vec<nf.board.Part>, settings: nf.contracts.TrySettings) -> Vec<nf.board.PrepareStep> needs { nf.sources.Git, std.sys.Fs } {
     let out: Vec<nf.board.PrepareStep> = []
     if settings.install != .Some(false) {
         let has_root = !packages.is_empty() && packages[0].folder == "."
+        let there: Vec<str> = []
+        for package in packages {
+            for one in [Manager.Npm, .Pnpm, .Yarn, .Bun] {
+                for file in lock_files(one) { if has_file(worktree, package.folder, file) { there.push(in_folder(package.folder, file)) } }
+            }
+        }
+        let locks: Vec<str> = if there.is_empty() { [] } else { git_names(worktree, ["ls-files"], there) }
         for package in packages {
             let used = package.folder == "."
             for part in parts { if part.folder == package.folder { used = true } }
             if !used { continue }
             let own = if package.folder == "." { manager } else { manager_of(worktree, package.folder, package.manager) }
             let has_lock = false
-            for file in lock_files(own) { if has_file(worktree, package.folder, file) { has_lock = true } }
+            for file in lock_files(own) { if locks.contains(in_folder(package.folder, file)) { has_lock = true } }
             if package.folder != "." && has_root && !has_lock { continue }
-            if install_step(worktree, package, own) is .Some(step) { out.push(step.clone()) }
+            if install_step(worktree, package, own, locks) is .Some(step) { out.push(step.clone()) }
         }
     }
     for wanted in settings.prepare ?? [] {
@@ -299,8 +303,15 @@ priv fn prepare_steps(worktree: str, packages: Vec<Package>, manager: Manager, p
     out
 }
 
-/// The app of a worktree, or why there is none.
-priv fn find_app(worktree: str, main: str, project: str, settings: nf.contracts.TrySettings) -> Found needs { std.sys.Fs } {
+/// The programs of a branch, before anything is asked of git.
+priv struct Programs {
+    packages: Vec<Package>,
+    manager: Manager,
+    parts: Vec<nf.board.Part>,
+    problem: Option<str>,
+}
+
+priv fn find_programs(worktree: str, main: str, settings: nf.contracts.TrySettings) -> Programs needs { std.sys.Fs } {
     let packages = find_packages(worktree)
     let manager = manager_of(worktree, ".", if !packages.is_empty() && packages[0].folder == "." { packages[0].manager.clone() } else { Option<str>.None })
     let parts = found_parts(worktree, main, packages, manager)
@@ -308,9 +319,15 @@ priv fn find_app(worktree: str, main: str, project: str, settings: nf.contracts.
     for wanted in settings.parts ?? [] {
         if apply_part(worktree, packages, mut parts, wanted) is .Some(said) && problem is .None { problem = .Some(said.clone()) }
     }
+    parts = start_order(parts, settings.order ?? [])
+    Programs { packages, manager, parts, problem }
+}
+
+/// The app of a worktree, or why there is none.
+priv fn find_app(worktree: str, main: str, project: str, settings: nf.contracts.TrySettings) -> Found needs { nf.sources.Git, std.sys.Fs } {
+    let Programs { packages, manager, parts, problem } = find_programs(worktree, main, settings)
     let keep = settings.keep.clone() ?? []
     if parts.is_empty() { return Found { app: .None, keep, problem } }
-    parts = start_order(parts, settings.order ?? [])
     let env = pairs(settings.env ?? Map.new())
     let prepare = prepare_steps(worktree, packages, manager, parts, settings)
     Found { app: .Some(nf.board.TrialApp { name: settings.name.clone() ?? project.clone(), parts, prepare, env }), keep, problem }
