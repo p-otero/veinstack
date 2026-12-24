@@ -1,7 +1,7 @@
 # Entornos por tarea: direcciones, `.env` y «Try it»
 
-**Diseño aprobado por Pablo el 24-12-2026; motor, órdenes y HTTP construidos.** Las 27 pantallas están aprobadas (P)
-y sin hacer: viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Lo
+**Diseño aprobado por Pablo el 24-12-2026; motor, órdenes, HTTP y la pestaña `Try it` de la tarea construidos.** Las 27
+pantallas aprobadas (P) viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Lo
 pedido por Pablo va marcado con (P).
 
 ## Qué cumple
@@ -281,7 +281,7 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 ## Comprobar
 
 `node --no-warnings src/web/check/environments.mjs <nf.exe>` lo recorre entero con una tienda inventada (Vite y Node),
-Chrome y un Tailscale falso. Instala Vite desde npm en una carpeta temporal.
+Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y parar. Instala Vite desde npm en una carpeta temporal.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 
