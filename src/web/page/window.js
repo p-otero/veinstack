@@ -109,14 +109,13 @@ const paintAround = scheme => {
 }
 
 export async function openWindow(bytes, width, height, reduced) {
-  const [ui] = await Promise.all([openSurface(bytes, width, height, reduced), ...[...document.fonts].map(face => face.load())])
+  const [ui, pictures] = await Promise.all([openSurface(bytes, width, height, reduced), pictureShelf(), ...[...document.fonts].map(face => face.load())])
   const { exports: blood, handle } = ui
   const surface = document.getElementById('surface'), spoken = document.getElementById('spoken')
   const pending = []
   const dark = matchMedia('(prefers-color-scheme: dark)'), still = matchMedia('(prefers-reduced-motion: reduce)'), finger = matchMedia('(pointer: coarse)')
   const room = size => ({ ptr: blood.blood_alloc(size, 16) >>> 0, size })
   const server = boardServer()
-  const pictures = pictureShelf()
   let page = room(PAGE_BYTES), alarm = 0
 
   const relay = item => {

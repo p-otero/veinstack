@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="src/assets/logo/logo-256.png" alt="VeinStack" width="112" />
+</p>
+
 <h1 align="center">VeinStack</h1>
 
 <p align="center">

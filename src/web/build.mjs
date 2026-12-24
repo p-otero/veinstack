@@ -39,6 +39,9 @@ const BASELINE = `ink.textBaseline = 'alphabetic'
     }
     ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2 + LIFTS.get(key)) * scale) / scale)`
 
+/** The icons that the page and its manifest name, and the sizes the window draws at. */
+const ICONS = ["16", "32", "40", "48", "56", "64", "80", "96", "192", "512", "full-180", "full-512"].map((size) => `logo-${size}.png`)
+
 /** Every change to a file of Blood: why, the text it replaces and the new one. */
 const PATCHES = {
   "host.js": [
@@ -131,6 +134,12 @@ for (const [file, patches] of Object.entries(PATCHES)) {
   const patched = patches.reduce((source, [, from, to]) => replaceOnce(file, source, from, to), readFileSync(join(host, file), "utf8"))
   modules.set(file === "window.js" ? "surface.js" : file, patched)
 }
+/** The sizes the page draws at, inside its script so that the first frame has them. */
+const logos = join(root, "src/assets/logo")
+const DRAWN = [32, 40, 48, 64, 96]
+const drawn = DRAWN.map((side) => [side, readFileSync(join(logos, `logo-${side}.png`), "base64")])
+modules.set("logo.js", `export const LOGOS = ${JSON.stringify(drawn)}\n`)
+
 for (const file of readdirSync(out)) if (file.endsWith(".js")) rmSync(join(out, file))
 const own = readdirSync(join(here, "page"))
 for (const file of own) if (file.endsWith(".js") && file !== EARLY) modules.set(file, readFileSync(join(here, "page", file), "utf8"))
@@ -138,7 +147,7 @@ writeFileSync(join(out, "host.js"), bundled(modules, "host.js"))
 
 copyFileSync(join(packageWith("linux/shaders.wgsl.inc"), "linux/shaders.wgsl.inc"), join(out, "ui.wgsl"))
 for (const file of own) if (!modules.has(file)) copyFileSync(join(here, "page", file), join(out, file))
-for (const file of readdirSync(join(here, "icons"))) copyFileSync(join(here, "icons", file), join(out, "icons", file))
+for (const file of ICONS) copyFileSync(join(logos, file), join(out, "icons", file))
 for (const file of readdirSync(join(root, "src/assets/fonts"))) copyFileSync(join(root, "src/assets/fonts", file), join(out, "fonts", file))
 copyFileSync(join(root, "src/page/fixtures/board.json"), join(out, "board.json"))
 console.log(out)
