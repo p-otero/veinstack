@@ -1,4 +1,4 @@
-// node --no-warnings blood/web/check/environments.mjs NF_EXE : the environment of each worktree against the real program, with an invented
+// node --no-warnings src/web/check/environments.mjs NF_EXE : the environment of each worktree against the real program, with an invented
 // shop (a page in Vite and an API in Node), a fake Tailscale and gh, and a home and ports of its own. It installs Vite from npm.
 import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
