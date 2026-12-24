@@ -1,0 +1,461 @@
+/// The «Try it» tab: how the app of the branch is and what can be done with it, or its environment. What it shows is a
+/// list of blocks, whose heights are known before anything is drawn. `trial_parts` draws the app and `trial_env` the values.
+namespace nf.page.trial_page
+
+priv const REGULAR: u8 = nf.page.metrics.REGULAR
+priv const MEDIUM: u8 = nf.page.metrics.MEDIUM
+priv const SEMIBOLD: u8 = nf.page.metrics.SEMIBOLD
+priv const TEXT: nf.page.theme.Type = nf.page.theme.TEXT
+priv const SMALL: nf.page.theme.Type = nf.page.theme.SMALL
+priv const MARK: f32 = 16.0
+/// Narrower than this the buttons go under the state, and the parts and commands take several lines.
+pub const WIDE: f32 = 680.0
+/// The least a log takes when the page has to move to show it.
+priv const LEAST_LOG: f32 = 300.0
+/// The most lines of the log beside everything else, on a narrow page.
+priv const STARTING_LINES: u64 = 6u64
+priv const FAILED_LINES: u64 = 12u64
+
+/// What every block needs to know.
+pub struct Look {
+    pub w: f32
+    /// One thing at a time, as on a phone.
+    pub compact: bool
+    /// The person is at the computer that runs the app: only there are commands accepted and values seen.
+    pub here: bool
+    pub stage: nf.page.trial_words.Stage
+    pub side: nf.page.trial.Side
+    /// What the log takes.
+    pub log: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Block { Head, Actions, Wrong, Sides, Address, More, Parts, Facts, Steps, Said, Log, Pictures, Changed, Orders, Link, Checks, Back, Values }
+
+pub fn Look.wide(k: Look) -> bool { k.w >= WIDE }
+
+priv fn beside(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>) -> Vec<Block> {
+    let app = if s.trial.view is .Some(view) { view.app is .Some(_) } else { false }
+    match k.stage {
+        .Idle => [.Parts, .Facts],
+        .Starting => [.Parts, .Steps, .Log],
+        .Running | .Outdated | .Restart => [.Parts, .Log],
+        .Failed | .Ended => if s.trial.how { [.Parts, .Orders, .Log] } else { [.Parts, .Log] },
+        .Accept => [.Orders],
+        .Changed => [.Changed, .Orders],
+        .Missing => [.Parts, .Facts],
+        .Elsewhere => if has_pictures(task) { [.Pictures] } else { [] },
+        .Nothing => if app { [.Parts] } else { [] },
+    }
+}
+
+/// What the tab shows from top to bottom.
+priv fn blocks(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>) -> Vec<Block> {
+    if s.trial.view is .None { return [.Head] }
+    let out: Vec<Block> = []
+    if k.compact {
+        match k.side {
+            .Logs => return [.Back, .Log],
+            .Environment => return if s.trial.wrong == "" { [.Back, .Values] } else { [.Back, .Wrong, .Values] },
+            .App => {},
+        }
+        out.push(.Head)
+        if s.trial.wrong != "" { out.push(.Wrong) }
+        match k.stage {
+            .Starting => for own in [Block.Steps, .Said, .Actions] { out.push(own) },
+            .Running | .Outdated | .Restart => for own in [Block.Actions, .Address, .More] { out.push(own) },
+            .Failed | .Ended => { out.push(.Actions); if s.trial.how { out.push(.Orders) }; out.push(.Said) }
+            .Changed => for own in [Block.Changed, .Orders, .Actions] { out.push(own) },
+            .Accept => for own in [Block.Orders, .Actions] { out.push(own) },
+            .Elsewhere => if has_pictures(task) { out.push(.Pictures) },
+            .Idle | .Missing => for own in [Block.Actions, .Facts] { out.push(own) },
+            .Nothing => out.push(.Actions),
+        }
+        if !(k.stage is .Nothing) && !(k.stage is .Elsewhere) { out.push(.Link) }
+        if task is .Some(_) { out.push(.Checks) }
+        return [own for own in out if tall(s, k, task, own) > 0.0]
+    }
+    out.push(.Head)
+    if !k.wide() { out.push(.Actions) }
+    if s.trial.wrong != "" { out.push(.Wrong) }
+    let place = s.trial.view is .Some(view) && view.worktree is .Some(_)
+    if place { out.push(.Sides) }
+    if k.side is .Environment { out.push(.Values) } else { for own in beside(s, k, task) { out.push(own) } }
+    // An app with a window of its own shows, before it starts, what the agent saw of it.
+    if k.stage is .Idle && !(k.side is .Environment) && is_desktop(s) && has_pictures(task) { out.push(.Pictures) }
+    [own for own in out if tall(s, k, task, own) > 0.0]
+}
+
+pub fn is_desktop(s: nf.page.State) -> bool { if s.trial.view is .Some(view) && view.app is .Some(app) { app.kind is .Desktop } else { false } }
+
+priv fn picture_group(task: Option<nf.contracts.TaskView>) -> Option<nf.view.AttachmentGroup> {
+    let .Some(own) = task else { return .None }
+    for group in nf.view.attachment_groups(own) { for one in group.attachments { if nf.page.detail_files.is_picture(one) { return .Some(group.clone()) } } }
+    .None
+}
+
+priv fn has_pictures(task: Option<nf.contracts.TaskView>) -> bool { picture_group(task) is .Some(_) }
+
+/// Where a picture of the agent is, for the keyboard to come back to it.
+pub fn picture_id(attempt: str, attachment: str) -> ui.Id { nf.page.detail_files.thumb_id(content_id().child("Pictures").child("sheet"), attempt, attachment) }
+
+/// The node that holds the blocks.
+pub fn content_id() -> ui.Id { nf.page.detail.panes_id().child(nf.page.trial.AREA).child("down").child("blocks") }
+
+/// Where a button of [[actions]] is; `under` when they go under the state.
+pub fn action_id(key: str, under: bool) -> ui.Id {
+    let row = if under { content_id().child("Actions") } else { content_id().child("Head").child("buttons") }
+    row.child(key).child("hit")
+}
+
+/// Something to do with the app. The one that matters most is `main` whatever it is, so that the keyboard stays on it.
+priv struct Act {
+    key: str
+    text: str
+    icon: str = ""
+    primary: bool = false
+    msg: nf.page.trial.Msg
+    doing: Option<nf.page.trial.Doing> = .None
+}
+
+priv fn actions(s: nf.page.State, k: Look) -> Vec<Act> {
+    let .Some(view) = s.trial.view else { return if s.trial.error == "" { [] } else { [again()] } }
+    let stop = Act { key: "other", text: "Stop", icon: nf.page.icon.STOP.clone(), msg: .Stop, doing: .Some(.Stop) }
+    match k.stage {
+        .Nothing => [again()],
+        .Elsewhere => [],
+        .Idle => if view.mayStart { [Act { key: "main", text: "Start the app", icon: nf.page.icon.PLAY.clone(), primary: true, msg: .Start, doing: .Some(.Start) }] } else { [] },
+        .Accept | .Changed => if k.here { [Act { key: "main", text: "Accept and start", icon: nf.page.icon.PLAY.clone(), primary: true, msg: .Start, doing: .Some(.Start) }] } else { [again()] },
+        .Missing => if k.here && !(k.side is .Environment) { [Act { key: "main", text: "Give it a value", primary: true, msg: .Side(.Environment) }] } else { [] },
+        .Starting => [Act { key: "main", text: "Cancel", msg: .Stop, doing: .Some(.Stop) }],
+        .Running => {
+            let open = Act { key: "main", text: "Open the app", icon: nf.page.icon.EXTERNAL_LINK.clone(), primary: true, msg: .Open, doing: .Some(.Open) }
+            if k.compact { [move open] } else { [move stop, move open] }
+        }
+        .Outdated | .Restart => {
+            let text: str = if k.stage is .Restart { "Restart for this phone" } else { "Restart" }
+            let own = Act { key: "main", text: move text, icon: nf.page.icon.REFRESH.clone(), primary: true, msg: .Restart, doing: .Some(.Restart) }
+            if k.compact { [move own] } else { [move stop, move own] }
+        }
+        .Failed | .Ended => {
+            let other = if k.compact { Act { key: "other", text: "All logs", icon: nf.page.icon.SCROLL_TEXT.clone(), msg: .Side(.Logs) } } else { Act { key: "other", text: if s.trial.how { "Hide the commands" } else { "How it starts" }, msg: .How } }
+            if view.mayStart { [move other, Act { key: "main", text: "Try again", icon: nf.page.icon.REFRESH.clone(), primary: true, msg: .Start, doing: .Some(.Start) }] } else { [move other] }
+        }
+    }
+}
+
+priv fn again() -> Act { Act { key: "main", text: "Check again", icon: nf.page.icon.REFRESH.clone(), msg: .Again } }
+
+priv fn act_width(own: Act, sp: nf.page.theme.Space) -> f32 { nf.kit.bars.button_width(own.text, own.icon, sp) }
+
+priv fn acts_width(list: Vec<Act>, sp: nf.page.theme.Space) -> f32 {
+    let w: f32 = 0.0
+    for own in list { w += act_width(own, sp) + sp.items }
+    (w - sp.items).max(0.0)
+}
+
+priv fn act_button(mut v: ui.View<nf.page.Msg>, s: nf.page.State, own: Act, w: f32, t: nf.page.theme.Theme) {
+    let h = t.space.pressed(t.space.control)
+    let waits = own.doing is .Some(_) && own.doing == s.trial.doing
+    if !waits { nf.kit.bars.button(mut v, own.key, own.text, own.text, own.icon, w, h, if own.primary { .Primary } else { .Plain }, t, t.page, nf.page.Msg.Trial(own.msg.clone())); return }
+    let round = t.shape.control_at(h)
+    let skin = if own.primary { nf.page.controls.Skin.primary(t, round) } else { nf.page.controls.Skin.outline(t, t.page, round) }
+    let still = nf.page.controls.Skin { hover: skin.fill, ..skin }
+    let ink = if own.primary { t.primary_ink } else { t.ink }
+    let box = nf.page.controls.press(mut v, own.key, "${own.text}, on its way", w, h, still, nf.page.Msg.Trial(own.msg.clone()), 0u8)
+    nf.page.controls.gap_w(mut v, "lead", (w - MARK) / 2.0)
+    nf.page.marks.spinner(mut v, "wait", MARK, ink, skin.fill, t)
+    box.close(mut v)
+}
+
+/// The mark, the words and what is said under them.
+priv fn words(s: nf.page.State, k: Look, now_ms: i64) -> (nf.page.trial_words.Mark, str, str) {
+    let .Some(view) = s.trial.view else {
+        if s.trial.error != "" { return (.Failed, "The app could not be read", s.trial.error.clone()) }
+        return (.Busy, "Looking at the branch", "")
+    }
+    let on_pc = if k.here { "" } else { " on your PC" }
+    let since = if view.run is .Some(run) { nf.page.trial_words.since(run, now_ms, s.zone) } else { "" }
+    match k.stage {
+        .Nothing => (.Later, if view.worktree is .None { "There is no worktree to try" } else { "There is no app to start" }, nf.page.env_words.sentence(view.problem ?? "")),
+        .Idle => (.Later, "Try this branch", idle_note(s, k, view)),
+        .Elsewhere => (.Later, "This app opens on your PC", if has_run(view) { "It is running there. It has a window of its own, which cannot open on a phone." } else { "It has a window of its own, which cannot open on a phone." }),
+        .Accept => (.Later, "Accept what this app runs", if k.here { "Nothing runs before that. NF asks once, and again if a branch changes something." } else { "Accept it on your PC, and then you can start the app from here." }),
+        .Changed => (.Later, "This branch changes a command", if k.here { "NF does not run it until you accept it again." } else { "Accept it on your PC, and then you can start the app from here." }),
+        .Missing => missing_words(view, k),
+        .Starting => (.Busy, "Starting$on_pc", "You can leave: it goes on without you."),
+        .Running => (.Done, "Running$on_pc", since),
+        .Outdated => (.Later, "Running with older values", outdated_note(view)),
+        .Restart => (.Later, "Running for your PC", "$since It uses addresses that only your PC knows."),
+        .Failed => (.Failed, "It did not start", nf.page.trial.why(view)),
+        .Ended => (.Failed, "It ended by itself", nf.page.trial.why(view)),
+    }
+}
+
+priv fn has_run(view: nf.page.trial_words.View) -> bool { if view.run is .Some(run) { run.state.runs() } else { false } }
+
+priv fn idle_note(s: nf.page.State, k: Look, view: nf.page.trial_words.View) -> str {
+    if !view.mayStart { return "Starting apps from the phone is off in NF's settings." }
+    if is_desktop(s) { return "This app has a window of its own, which opens on this PC." }
+    if k.here { "It starts a copy beside the app you use every day, which stays as it is." } else { "It starts a copy on your PC and opens it here. The app you use every day stays as it is." }
+}
+
+priv fn outdated_note(view: nf.page.trial_words.View) -> str {
+    let names: Vec<str> = if view.run is .Some(run) { run.changedKeys.clone() } else { [] }
+    if names.is_empty() { return "Some values changed after it started. Restart it to use the new ones." }
+    if names.len() == 1u64 { return "${names[0]} changed after it started. Restart it to use the new one." }
+    if names.len() > 4u64 { return "${names.len()} values changed after it started. Restart it to use the new ones." }
+    "${nf.page.trial_words.listed(names)} changed after it started. Restart it to use the new ones."
+}
+
+priv fn missing_words(view: nf.page.trial_words.View, k: Look) -> (nf.page.trial_words.Mark, str, str) {
+    let list: Vec<nf.page.trial_words.Missing> = if view.app is .Some(app) { app.missing.clone() } else { [] }
+    if list.is_empty() { return (.Later, "", "") }
+    let one = list.len() == 1u64
+    let title = if one { "${list[0].key} has no value" } else { "${list.len()} keys have no value" }
+    let asked = if one { "The example of ${list[0].file} in this branch asks for it. The app starts once it has one." } else { "The branch asks for them. The app starts once they all have one." }
+    (.Later, title, if k.here { asked } else { "The branch asks for it. Values are seen and changed only on your PC." })
+}
+
+/// Whether the mark of the state asks for the person.
+priv fn asks(stage: nf.page.trial_words.Stage) -> bool { stage is .Accept || stage is .Changed || stage is .Missing || stage is .Outdated || stage is .Restart }
+
+priv fn head_room(s: nf.page.State, k: Look, sp: nf.page.theme.Space) -> f32 {
+    if !k.wide() || k.compact { return k.w }
+    let taken = acts_width(actions(s, k), sp)
+    if taken == 0.0 { k.w } else { k.w - taken - sp.section }
+}
+
+priv fn head_height(s: nf.page.State, k: Look, sp: nf.page.theme.Space) -> f32 {
+    let (_, _, note) = words(s, k, s.now_ms)
+    let words = sp.title.line + (if note == "" { 0.0 } else { 2.0 + nf.page.prose.height(note, TEXT, REGULAR, head_room(s, k, sp)) })
+    if k.wide() && !k.compact { words.max(sp.pressed(sp.control)) } else { words }
+}
+
+priv fn head(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let room = head_room(s, k, sp)
+    v.row("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v => state(mut v, s, k, room, t) }
+    if !k.wide() || k.compact { return }
+    v.spacer("rest", .Fill, .Fixed(1.0))
+    let list = actions(s, k)
+    v.row("buttons", ui.Box { w: .Fixed(acts_width(list, sp)), h: .Fixed(sp.pressed(sp.control)), gap: sp.items }) { mut v =>
+        for own in list { act_button(mut v, s, own, act_width(own, sp), t) }
+    }
+}
+
+priv fn state(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, room: f32, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let (mark, title, note) = words(s, k, s.now_ms)
+    v.col("state", ui.Box { w: .Fixed(room), h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(room), h: .Fixed(sp.title.line), align: .Center, gap: sp.items }) { mut v =>
+            if asks(k.stage) { nf.page.controls.glyph(mut v, "icon", nf.page.icon.CIRCLE_DASHED, MARK, t.tint(.Warning).solid) }
+            else if mark is .Later { nf.page.controls.glyph(mut v, "icon", if k.stage is .Elsewhere { nf.page.icon.MONITOR } else { nf.page.icon.PLAY }, MARK, t.quiet) }
+            else { nf.page.trial_parts.mark_of(mut v, "icon", mark, t, t.page) }
+            nf.page.controls.clipped(mut v, "title", title, sp.title.size, SEMIBOLD, t.ink, sp.title.line, room - MARK - sp.items)
+        }
+        if note != "" { nf.page.prose.draw(mut v, "note", note, TEXT, REGULAR, t.quiet, room) }
+    }
+}
+
+/// The buttons under the state: over a narrow page they share it.
+priv fn action_row(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf.page.theme.Theme) {
+    let list = actions(s, k)
+    let share = (k.w - (list.len().to_f32() - 1.0) * t.space.items) / list.len().to_f32()
+    for own in list { act_button(mut v, s, own, if k.compact { share } else { act_width(own, t.space) }, t) }
+}
+
+/// The address that the app opens at from here.
+priv fn address(s: nf.page.State, k: Look) -> str {
+    if s.trial.view is .Some(view) && view.run is .Some(run) { if k.here { run.url.clone() ?? "" } else { run.sharedUrl.clone() ?? "" } } else { "" }
+}
+
+priv fn address_note(s: nf.page.State, k: Look) -> str {
+    if k.here { return "" }
+    if k.stage is .Restart { return "If the app is open on your PC, open it again there from NF." }
+    if s.trial.view is .Some(view) && view.run is .Some(run) && run.shareProblem is .Some(why) && run.sharedUrl is .None { return nf.page.env_words.sentence(why) }
+    if address(s, k) == "" { "Opening it lets anyone in your Tailscale network use it while it runs." } else { "Anyone in your Tailscale network can open it while it runs." }
+}
+
+priv fn address_height(s: nf.page.State, k: Look, sp: nf.page.theme.Space) -> f32 {
+    let line = if address(s, k) == "" { 0.0 } else { SMALL.line }
+    let note = nf.page.prose.height(address_note(s, k), SMALL, REGULAR, k.w)
+    line + note + (if line > 0.0 && note > 0.0 { sp.inline } else { 0.0 })
+}
+
+priv fn address_lines(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf.page.theme.Theme) {
+    let (url, note) = (address(s, k), address_note(s, k))
+    if url != "" { nf.page.controls.clipped(mut v, "address", url, SMALL.size, nf.page.metrics.MONO, t.quiet, SMALL.line, k.w) }
+    if url != "" && note != "" { nf.page.controls.gap_h(mut v, "gap", t.space.inline) }
+    if note != "" { nf.page.prose.draw(mut v, "who", note, SMALL, REGULAR, t.quiet, k.w) }
+}
+
+priv fn halves(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf.page.theme.Theme) {
+    let half = (k.w - t.space.items) / 2.0
+    act_button(mut v, s, Act { key: "logs", text: "Logs", icon: nf.page.icon.SCROLL_TEXT.clone(), msg: .Side(.Logs) }, half, t)
+    act_button(mut v, s, Act { key: "stop", text: "Stop", icon: nf.page.icon.STOP.clone(), msg: .Stop, doing: .Some(.Stop) }, half, t)
+}
+
+priv fn side_options(k: Look) -> Vec<nf.page.controls.Segment> {
+    [nf.page.controls.Segment { label: "App", picked: !(k.side is .Environment), msg: .Trial(.Side(.App)) }, nf.page.controls.Segment { label: "Environment", picked: k.side is .Environment, msg: .Trial(.Side(.Environment)) }]
+}
+
+priv fn sides(mut v: ui.View<nf.page.Msg>, k: Look, t: nf.page.theme.Theme) {
+    let sp = t.space
+    nf.page.controls.segmented(mut v, "sides", t, t.page, sp.pressed(sp.control), sp.control_pad, sp.control_inset(), .None, side_options(k))
+}
+
+priv fn wrong(s: nf.page.State) -> nf.page.marks.Callout {
+    nf.page.marks.Callout { tone: .Destructive, mark: nf.page.icon.TRIANGLE_ALERT.clone(), title: "", text: s.trial.wrong.clone(), small: true }
+}
+
+priv const LINK: f32 = 56.0
+
+/// How the environment is, in a few words.
+priv fn link_note(s: nf.page.State) -> (str, bool) {
+    if s.trial.view is .Some(view) && view.app is .Some(app) && !app.missing.is_empty() {
+        return (if app.missing.len() == 1u64 { "${app.missing[0].key} has no value" } else { "${app.missing.len()} keys have no value" }, true)
+    }
+    let .Some(env) = s.trial.env else { return (if s.trial.env_error == "" { "" } else { "It could not be read" }, false) }
+    let count = nf.page.env_words.key_count(nf.page.env_words.files_of(env))
+    if count == 0u64 { return ("No keys", false) }
+    if count == 1u64 { ("1 key, with a value", false) } else { ("$count keys, all with a value", false) }
+}
+
+priv fn link(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let (note, open) = link_note(s)
+    let skin = nf.page.controls.Skin.outline(t, t.page, t.shape.surface_at(LINK).min(14.0))
+    let room = k.w - 2.0 * sp.group - MARK - sp.items
+    let own = nf.page.controls.press(mut v, "link", "Environment. $note", k.w, LINK, skin, nf.page.Msg.Trial(.Side(.Environment)), 0u8)
+    nf.page.controls.gap_w(mut v, "lead", sp.group)
+    v.col("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+        nf.page.controls.line(mut v, "title", "Environment", TEXT.size, MEDIUM, t.ink, TEXT.line)
+        if note != "" { nf.page.controls.clipped(mut v, "note", note, SMALL.size, REGULAR, if open { t.tint(.Warning).solid } else { t.quiet }, SMALL.line, room) }
+    }
+    nf.page.controls.gap_w(mut v, "gap", sp.items)
+    nf.page.controls.glyph(mut v, "open", nf.page.icon.CHEVRON_RIGHT, MARK, t.quiet)
+    own.close(mut v)
+}
+
+/// The pictures of the agent, which are all there is to see of an app that is not running here.
+priv fn pictures(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>, t: nf.page.theme.Theme) -> (nf.page.detail_sheet.Sheet, f32) {
+    let out = nf.page.detail_sheet.Sheet {}
+    let .Some(own) = task else { return (move out, 0.0) }
+    let .Some(group) = picture_group(task) else { return (move out, 0.0) }
+    let at = nf.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: k.w }
+    out.heading("title", 0.0, 0.0, "What the agent saw", TEXT, MEDIUM, t.quiet)
+    let h = TEXT.line + t.space.items
+    let more = nf.page.detail_files.strip(mut out, s, own, group, at.down(h), t, t.page)
+    (move out, h + more)
+}
+
+priv fn checks_of(k: Look, task: Option<nf.contracts.TaskView>, t: nf.page.theme.Theme) -> (nf.page.detail_sheet.Sheet, f32) {
+    let out = nf.page.detail_sheet.Sheet {}
+    let .Some(own) = task else { return (move out, 0.0) }
+    let h = nf.page.trial_parts.checks(mut out, own, nf.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: k.w }, t)
+    (move out, h)
+}
+
+priv fn said_lines(s: nf.page.State, k: Look) -> Vec<(str, str)> {
+    if k.stage is .Starting { return nf.page.trial.last_lines(s, STARTING_LINES) }
+    let all = s.trial.tail.clone()
+    if all.len() <= FAILED_LINES { return all }
+    [all[i].clone() for i in all.len() - FAILED_LINES..all.len()]
+}
+
+/// How high a block is; nothing for one that has nothing to show.
+priv fn tall(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>, own: Block) -> f32 {
+    let t = s.theme()
+    let sp = t.space
+    match own {
+        .Head => head_height(s, k, sp),
+        .Actions => if actions(s, k).is_empty() { 0.0 } else { sp.pressed(sp.control) },
+        .More | .Back => sp.pressed(sp.control),
+        .Wrong => nf.page.marks.callout_height(wrong(s), k.w, sp),
+        .Sides => sp.pressed(sp.control),
+        .Address => address_height(s, k, sp),
+        .Parts => nf.page.trial_parts.parts_height(s, k, sp),
+        .Facts => nf.page.trial_parts.facts_height(s, k, sp),
+        .Steps => nf.page.trial_parts.steps_height(s),
+        .Said => nf.page.trial_parts.said_height(said_lines(s, k), k.w, sp),
+        .Log => k.log,
+        .Pictures => pictures(s, k, task, t).1,
+        .Changed => nf.page.trial_parts.changed_height(s, k, sp),
+        .Orders => nf.page.trial_parts.orders_height(s, k, sp),
+        .Link => LINK,
+        .Checks => checks_of(k, task, t).1,
+        .Values => nf.page.trial_env.height(s, k, sp),
+    }
+}
+
+priv fn draw_block(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>, own: Block, t: nf.page.theme.Theme) {
+    let sp = t.space
+    match own {
+        .Head => head(mut v, s, k, t),
+        .Actions => action_row(mut v, s, k, t),
+        .More => halves(mut v, s, k, t),
+        .Back => nf.kit.bars.button(mut v, "back", "Back to Try it", "Try it", nf.page.icon.ARROW_LEFT, nf.kit.bars.button_width("Try it", nf.page.icon.ARROW_LEFT, sp), sp.pressed(sp.control), .Plain, t, t.page, nf.page.Msg.Trial(.Side(.App))),
+        .Wrong => nf.page.marks.callout(mut v, "wrong", wrong(s), k.w, t, t.page, sp),
+        .Sides => sides(mut v, k, t),
+        .Link => link(mut v, s, k, t),
+        .Pictures => { let (sheet, h) = pictures(s, k, task, t); pieces(mut v, s, sheet, k.w, h, t) }
+        .Checks => { let (sheet, h) = checks_of(k, task, t); pieces(mut v, s, sheet, k.w, h, t) }
+        .Log => nf.page.trial_parts.log(mut v, s, k, t),
+        _ => v.col("down", ui.Box { w: .Fixed(k.w), h: .Hug }) { mut v => column(mut v, s, k, own, t) },
+    }
+}
+
+priv fn pieces(mut v: ui.View<nf.page.Msg>, s: nf.page.State, sheet: nf.page.detail_sheet.Sheet, w: f32, h: f32, t: nf.page.theme.Theme) {
+    v.stack("sheet", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => nf.page.detail_sheet.draw(mut v, s, sheet, t, t.page, 0.0, .None) }
+}
+
+/// The blocks whose pieces go one under another.
+priv fn column(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, own: Block, t: nf.page.theme.Theme) {
+    match own {
+        .Address => address_lines(mut v, s, k, t),
+        .Parts => nf.page.trial_parts.parts(mut v, s, k, t),
+        .Facts => nf.page.trial_parts.facts(mut v, s, k, t),
+        .Steps => nf.page.trial_parts.steps(mut v, s, k, t),
+        .Said => nf.page.trial_parts.said(mut v, said_lines(s, k), k.w, t),
+        .Changed => nf.page.trial_parts.changed(mut v, s, k, t),
+        .Orders => nf.page.trial_parts.orders(mut v, s, k, t),
+        .Values => nf.page.trial_env.draw(mut v, s, k, t),
+        _ => {},
+    }
+}
+
+priv fn key_of(own: Block) -> str {
+    match own {
+        .Head => "Head", .Actions => "Actions", .Wrong => "Wrong", .Sides => "Sides", .Address => "Address", .More => "More", .Parts => "Parts", .Facts => "Facts", .Steps => "Steps"
+        .Said => "Said", .Log => "Log", .Pictures => "Pictures", .Changed => "Changed", .Orders => "Orders", .Link => "Link", .Checks => "Checks", .Back => "Back", .Values => "Values",
+    }
+}
+
+/// Draws the tab in the box `at` of the window. `task` has what there is to check, which on a wide page goes beside this.
+pub fn draw(mut v: ui.View<nf.page.Msg>, s: nf.page.State, task: Option<nf.contracts.TaskView>, t: nf.page.theme.Theme, at: ui.Rect, compact: bool) {
+    let sp = t.space
+    let pad = if compact { sp.group } else { sp.section }
+    let stage = nf.page.trial.stage(s)
+    let here = if s.trial.view is .Some(own) { own.mayAccept } else { false }
+    let k = Look { w: at.w - 2.0 * pad, compact, here, stage, side: s.trial.shown(stage, compact), log: LEAST_LOG }
+    let list = blocks(s, k, task)
+    let gap = if compact { sp.section } else { sp.group }
+    let inner = 2.0 * pad + (list.len().to_f32() - 1.0) * gap
+    for own in list { inner += tall(s, k, task, own) }
+    if inner < at.h && list.contains(Block.Log) { k.log += at.h - inner; inner = at.h }
+    let place = nf.page.place.on_page(v, s, nf.page.trial.AREA, nf.page.trial.AREA, at, inner)
+    nf.page.place.page(mut v, nf.page.trial.AREA, place, nf.page.place.Ends { before: nf.page.detail.tab_id(.Try) }) { mut v => all(mut v, s, k, task, list, pad, gap, t.scrolling(place)) }
+}
+
+priv fn all(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>, list: Vec<Block>, pad: f32, gap: f32, t: nf.page.theme.Theme) {
+    let around = v.style(ui.Style { pad: ui.Insets.all(pad) })
+    v.col("blocks", ui.Box { w: .Fixed(k.w + 2.0 * pad), h: .Hug, gap, style: around }) { mut v =>
+        for own in list {
+            let h = tall(s, k, task, own)
+            let row = v.open_row(key_of(own), ui.Box { w: .Fixed(k.w), h: .Fixed(h), gap: if own is .Head { 0.0 } else { t.space.items } })
+            draw_block(mut v, s, k, task, own, t)
+            v.end(move row)
+        }
+    }
+}
