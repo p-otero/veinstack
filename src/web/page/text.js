@@ -135,6 +135,9 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
 
   const scrollTo = (own, group) => {
     if (!own) return
+    // What the app adds reaches here later than where it moves: a box too short would stop before, as if a person had gone back.
+    if (group.offX + group.w > group.sizeW) put(own.content.style, 'width', `${(group.sizeW = group.offX + group.w)}px`)
+    if (group.offY + group.h > group.sizeH) put(own.content.style, 'height', `${(group.sizeH = group.offY + group.h)}px`)
     own.x = group.offX
     own.y = group.offY
     if (Math.abs(own.left - group.offX) >= 1) own.box.scrollLeft = own.left = group.offX
@@ -277,18 +280,16 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
       own.box.remove()
       areas.delete(id)
     }
-    const next = new Map()
+    /** The last one in each host: the one after it may leave for another host meanwhile. */
+    const last = new Map()
     const live = node => {
       while (node && node.turn !== turn && areaOf.get(node)?.turn !== turn) node = node.nextSibling
       return node
     }
     for (const [host, node] of placed) {
-      const at = live(next.has(host) ? next.get(host) : host.firstChild)
-      if (at === node) next.set(host, node.nextSibling)
-      else {
-        host.insertBefore(node, at)
-        next.set(host, at)
-      }
+      const at = live(last.has(host) ? last.get(host).nextSibling : host.firstChild)
+      if (at !== node) host.insertBefore(node, at)
+      last.set(host, node)
     }
     if (over.firstChild && !over.isConnected) document.getElementById('access-overlay')?.before(over)
   }

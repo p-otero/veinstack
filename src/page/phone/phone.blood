@@ -1,5 +1,5 @@
-/// The way in from the person's phone: what the page knows of it, what it asks the server for, and the
-/// code that the phone's camera reads. A screen draws from [[stage]] and sends [[Msg]].
+/// The way in from the person's phone: what the page knows of it and what it asks the server for. A screen draws from
+/// [[stage]] and sends [[Msg]]. Here too is what the board of a narrow window remembers, and which sheet is over the page.
 namespace nf.page.phone
 
 pub const API: str = "/api/phone"
@@ -29,8 +29,28 @@ pub enum Stage {
 @derive(Copy, Eq, Show)
 priv enum Doing { Nothing, Reading, TurningOn, TurningOff }
 
+/// What this part of the page opens over the rest.
+@derive(Copy, Eq, Show)
+pub enum Sheet { Filters, Access, Keep }
+
 pub struct State {
+    /// The column that the board of a narrow window shows.
+    pub column: str = "review"
+    pub sheet: Sheet = .Filters
+    /// The filter whose options are unfolded in the sheet.
+    pub field: Option<nf.page.phone_filters.Field> = .None
+    /// Whoever draws the page wants to know how it is once the board is in.
+    pub curious: bool = false
+    pub visitor: nf.page.phone_first.Visitor = nf.page.phone_first.Visitor {}
+    /// The sheet of the home screen came by itself in an earlier visit.
+    pub met: bool = false
+    /// Why the board could not be read is that nobody answered.
+    pub silent: bool = false
+    /// The person asked the PC again and its answer is still to come.
+    pub trying: bool = false
     doing: Doing = .Nothing
+    /// What the person pressed while the page was still reading how it is.
+    next: Doing = .Nothing
     report: Option<nf.contracts.PhoneReport> = .None
     elsewhere: bool = false
     failure: Option<str> = .None
@@ -42,26 +62,109 @@ pub enum Msg {
     Look
     TurnOn
     TurnOff
-    CopyAddress
     /// The server's answer to an `Ask.Call` whose key began with `phone:`.
     Answered(i64, str)
+    Column(str)
+    Visitor(nf.page.phone_first.Visitor)
+    /// Whether nobody was there for the last read of the board.
+    Silent(bool)
+    /// Reads the board at once, at the person's request.
+    Again
+    /// Opens a sheet from the control that gets the keyboard back.
+    Show(Sheet, ui.Id)
+    Unfold(Option<nf.page.phone_filters.Field>)
+    Choose(nf.page.phone_filters.Field, Option<str>)
 }
 
-pub fn on(mut s: nf.page.State, move msg: Msg) {
+/// Which of the board's columns is in view.
+pub fn State.column_in(p: State, columns: Vec<nf.page.model.Column>) -> u64 {
+    for i in 0..columns.len() { if columns[i].id == p.column { return i } }
+    0u64
+}
+
+pub fn on(mut s: nf.page.State, move msg: Msg, mut cmds: ui.Cmds<nf.page.Msg>) {
     match move msg {
-        .Look => ask(mut s, .Reading, "GET", API),
-        .TurnOn => ask(mut s, .TurningOn, "POST", "$API/on"),
-        .TurnOff => ask(mut s, .TurningOff, "POST", "$API/off"),
-        .CopyAddress => if s.phone.address() is .Some(url) { s.asks.push(.Copy(move url)) },
-        .Answered(status, body) => hear(mut s.phone, status, body),
+        .Look => ask(mut s, .Reading, "GET", API, mut cmds),
+        .TurnOn => turn(mut s, .TurningOn, mut cmds),
+        .TurnOff => turn(mut s, .TurningOff, mut cmds),
+        .Answered(status, body) => {
+            let pressed = s.phone.doing is .TurningOn || s.phone.doing is .TurningOff
+            hear(mut s.phone, status, body)
+            let next = s.phone.next
+            s.phone.next = .Nothing
+            if s.phone.elsewhere || next is .Nothing { settle(mut s, pressed, mut cmds) } else { turn(mut s, next, mut cmds) }
+        }
+        .Column(id) => s.phone.column = move id,
+        .Visitor(own) => s.phone.visitor = own,
+        .Silent(silent) => { s.phone.silent = silent; s.phone.trying = false }
+        .Again => { s.phone.trying = true; s.effects.push(.Reload) }
+        .Show(sheet, opener) => show(mut s, sheet, opener, mut cmds),
+        .Unfold(field) => {
+            let back = s.phone.field
+            s.phone.field = field
+            if field is .Some(own) { cmds.focus(nf.page.phone_filters.picked_id(s, own)) } else if back is .Some(own) { cmds.focus(nf.page.phone_filters.field_id(own)) }
+        }
+        .Choose(field, value) => {
+            if field is .Profile { s.filters.profile = move value } else { s.filters.model = move value }
+            s.phone.field = .None
+            s.rewind()
+            cmds.focus(nf.page.phone_filters.field_id(field))
+        }
     }
 }
 
-priv fn ask(mut s: nf.page.State, doing: Doing, method: str, path: str) {
+priv fn show(mut s: nf.page.State, sheet: Sheet, opener: ui.Id, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if s.overlay is .None { s.opener = opener }
+    s.overlay = .Phone
+    s.phone.sheet = sheet
+    s.phone.field = .None
+    s.pieces.scroll(nf.page.dialog.NAME, nf.page.scroller.Offset {})
+    if sheet is .Access { ask(mut s, .Reading, "GET", API, mut cmds) }
+    s.pieces.first = match sheet { .Filters => nf.page.phone_filters.first(s), .Access => nf.page.access.first(s), .Keep => nf.page.phone_first.first() }
+    cmds.focus(s.pieces.first)
+}
+
+/// The board is in: the topbar can say whether a phone can come in, and a phone that has just come in, how to stay.
+pub fn loaded(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if !s.phone.curious { return }
+    s.phone.curious = false
+    ask(mut s, .Reading, "GET", API, mut cmds)
+    if s.phone.met || !nf.page.phone_first.keeps(s) || s.overlay != .None || s.detail.task != "" { return }
+    show(mut s, .Keep, ui.Id.none(), mut cmds)
+    s.asks.push(.Keep { key: "${nf.page.phone_first.KEY}", value: "met" })
+}
+
+/// The dialog has changed under the person: the keyboard goes to what comes next, and a press gets its answer aloud.
+priv fn settle(mut s: nf.page.State, pressed: bool, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if !(s.overlay is .Phone && s.phone.sheet is .Access) { return }
+    if pressed { s.asks.push(.Say(nf.page.access.title(s))) }
+    let first = nf.page.access.first(s)
+    if first == s.pieces.first { return }
+    s.pieces.first = first
+    cmds.focus(first)
+}
+
+/// Draws the sheet that is open.
+pub fn draw(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme) {
+    let own = if v.width() < nf.page.WIDE { nf.page.theme.Theme { space: t.space.narrow(), ..t } } else { t }
+    match s.phone.sheet { .Filters => nf.page.phone_filters.draw(mut v, s, own), .Access => nf.page.access.draw(mut v, s, own), .Keep => nf.page.phone_first.draw(mut v, s, own) }
+}
+
+priv fn turn(mut s: nf.page.State, way: Doing, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if s.phone.doing is .Reading {
+        s.phone.next = way
+        settle(mut s, false, mut cmds)
+        return
+    }
+    ask(mut s, way, "POST", if way is .TurningOn { "$API/on" } else { "$API/off" }, mut cmds)
+}
+
+priv fn ask(mut s: nf.page.State, doing: Doing, method: str, path: str, mut cmds: ui.Cmds<nf.page.Msg>) {
     if !s.live || !(s.phone.doing is .Nothing) { return }
     s.phone.doing = doing
     s.phone.failure = .None
     s.asks.push(.Call { key: "phone:access", method: "$method", path: "$path", body: "" })
+    settle(mut s, false, mut cmds)
 }
 
 @derive(std.Json)
@@ -77,15 +180,19 @@ priv fn hear(mut p: State, status: i64, body: str) {
     if status == 200 && report is .Some(own) { p.report = .Some(own.clone()) } else { p.failure = .Some(refusal.error ?? "the server answered $status") }
 }
 
-pub fn State.address(p: State) -> Option<str> { if p.report is .Some(own) { own.url.clone() } else { .None } }
+/// Whether an answer is on its way.
+pub fn asks(s: nf.page.State) -> bool { !(s.phone.doing is .Nothing) }
+
+/// Whether nothing was in the way the last time the server said.
+pub fn State.was_clear(p: State) -> bool { p.report is .Some(own) && own.trouble is .None }
 
 /// What a screen shows now.
 pub fn stage(s: nf.page.State) -> Stage {
     let p = s.phone
     if !s.live { return .Still }
     if p.elsewhere { return .Elsewhere }
-    if p.doing is .TurningOn { return .TurningOn }
-    if p.doing is .TurningOff { return .TurningOff }
+    if p.doing is .TurningOn || p.next is .TurningOn { return .TurningOn }
+    if p.doing is .TurningOff || p.next is .TurningOff { return .TurningOff }
     if p.failure is .Some(why) { return .Unread(why.clone()) }
     let .Some(own) = p.report else { return .Reading }
     let url = "${own.url ?? ""}"
@@ -95,46 +202,5 @@ pub fn stage(s: nf.page.State) -> Stage {
         .On => .On(url),
         .Retrying => .Retrying(url, trouble),
         .Stopped => .Stopped(url, trouble),
-    }
-}
-
-/// How many pixels a square of the code takes in `room`: whole ones, as a camera wants them even.
-priv fn square(side: u64, room: f32) -> f32 { (room / (side + 2u64 * nf.view.QR_MARGIN).to_f32()).floor() }
-
-/// How wide [[code]] is when it has `room`; 0 when the text does not fit in it.
-pub fn code_side(text: str, room: f32) -> f32 {
-    let .Some(own) = nf.view.qr_code(text) else { return 0.0 }
-    square(own.side, room) * (own.side + 2u64 * nf.view.QR_MARGIN).to_f32()
-}
-
-/// The dark squares that touch in one row: its row, its first column and how many they are.
-priv fn runs(code: nf.view.QrCode) -> Vec<(u64, u64, u64)> {
-    let out: Vec<(u64, u64, u64)> = []
-    for row in 0u64..code.side {
-        let from = 0u64
-        for column in 0u64..code.side + 1u64 {
-            if column < code.side && code.at(row, column) { continue }
-            if column > from { out.push((row, from, column - from)) }
-            from = column + 1u64
-        }
-    }
-    move out
-}
-
-/// The QR code of `text` with its white edge, black on white in both schemes: many cameras do not read
-/// the opposite.
-pub fn code(mut v: ui.View<nf.page.Msg>, key: str, text: str, room: f32) {
-    let .Some(own) = nf.view.qr_code(text) else { return }
-    let size = square(own.side, room)
-    if size < 1.0 { return }
-    let side = code_side(text, room)
-    let white = v.style(ui.Style { bg: .Some(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }) })
-    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side), style: white }) { mut v =>
-        let edge = nf.view.QR_MARGIN
-        for (row, from, count) in runs(own) {
-            let at = ui.Rect.new((from + edge).to_f32() * size, (row + edge).to_f32() * size, count.to_f32() * size, size)
-            let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
-        }
-        nf.page.controls.hidden(mut v, "name", "QR code of $text")
     }
 }

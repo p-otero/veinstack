@@ -1,0 +1,340 @@
+/// The environments of an invented project: what the page asks, what it does with each answer and what it shows.
+namespace nf.page.tests
+
+priv fn project_tree(id: str, task: str, branch: str, state: str, port: u64, holder: str) -> str {
+    let named = if task == "" { ",\"key\":\"$id\"" } else { ",\"key\":\"$task\",\"task\":\"$task\",\"title\":\"Work of $task\"" }
+    let run = if state == "idle" { "" } else { ",\"run\":{\"task\":\"${if task == "" { id } else { task }}\",\"run\":\"r1\",\"state\":\"$state\",\"startedAt\":1}" }
+    let (url, fixed) = if holder == id { ("http://localhost:3000/", "3000") } else { ("http://$id.localhost:$port/", "") }
+    "{\"id\":\"$id\",\"name\":\"$id\",\"branch\":\"$branch\",\"main\":${id == "t0"},\"state\":\"$state\",\"url\":\"$url\",\"ownUrl\":\"http://$id.localhost:$port/\",\"fixed\":[$fixed]$named$run}"
+}
+
+/// Four worktrees, whose port 3000 belongs to `holder`.
+priv fn project_trees(holder: str) -> str {
+    let list = std.text.join([
+        project_tree("t0", "", "main", "idle", 4300u64, holder), project_tree("t5", "TDW-005", "feat/map", "ready", 4310u64, holder)
+        project_tree("t6", "TDW-006", "feat/late", "ready", 4320u64, holder), project_tree("t1", "", "fix/tide", "failed", 4360u64, holder)
+    ], ",")
+    let owner = if holder == "" { "null" } else { "\"$holder\"" }
+    "{\"fixedPorts\":[{\"port\":3000,\"part\":\"web\",\"holder\":$owner,\"holderProject\":null}],\"worktrees\":[$list]}"
+}
+
+priv fn project_part(name: str, kind: str, more: str) -> str {
+    "{\"name\":\"$name\",\"kind\":\"$kind\",\"folder\":\"apps/$name\",\"command\":\"bun run dev\",\"portVariable\":\"PORT\",\"source\":\"apps/$name/package.json\",\"corrected\":false$more}"
+}
+
+priv const PROJECT_INSTALL: str = "{\"command\":\"bun install\",\"folder\":\".\",\"source\":\"bun.lock\"}"
+priv const PROJECT_MIGRATE: str = "{\"command\":\"bun run db:migrate\",\"folder\":\"apps/api\"}"
+
+priv fn project_setup(settings: str, prepare: str) -> str {
+    let api = project_part("api", "api", ",\"portArguments\":\"\"")
+    let web = project_part("web", "web", ",\"portArguments\":\"--port {port} --strictPort\",\"fixedPort\":3000")
+    "{\"settings\":$settings,\"prepare\":[$prepare],\"parts\":[$api,$web]}"
+}
+
+priv fn project_known() -> str { project_setup("{\"prepare\":[$PROJECT_MIGRATE],\"parts\":[{\"name\":\"web\",\"port\":3000}]}", "$PROJECT_INSTALL,$PROJECT_MIGRATE") }
+
+priv fn project_read(json: str) -> nf.page.project_data.Setup {
+    let .Ok(own) = try std.json.decode<nf.page.project_data.Setup>(json) else { assert false; return nf.page.project_data.Setup { settings: nf.contracts.TrySettings {}, prepare: [], parts: [] } }
+    move own
+}
+
+priv fn project_settings(own: nf.contracts.TrySettings) -> str { std.json.encode(own) }
+
+priv fn Desk.tells(mut d: Desk, what: str, status: i64, body: str) { d.send(.Answered("project:$what:TDW", status, "$body")) }
+
+/// The page of the environments with all its answers.
+priv fn Desk.environments(width: f32, tab: nf.page.project.Tab) -> Desk {
+    let d = Desk.open(width, 900.0)
+    d.send(.Go(.Environments))
+    d.send(.Environments(.Show(tab)))
+    d.tells("trees", 200, project_trees("t6"))
+    d.tells("setup", 200, project_known())
+    d.tells("shared", 200, "{\"id\":\"t0\",\"files\":[]}")
+    let _ = d.s.take_asks()
+    move d
+}
+
+/// What was asked of the server since the last time, as `POST /path body`.
+priv fn Desk.wanted(mut d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for ask in d.s.take_asks() { if ask is .Call { key, method, path, body } { out.push(if body == "" { "$method $path" } else { "$method $path $body" }) } }
+    move out
+}
+
+priv fn Desk.hit(mut d: Desk, name: str) { assert d.click(d.called(name)) }
+
+test "it reads the project when it opens, says that it is reading, and tries again after a failure" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Go(.Environments))
+    assert d.wanted() == ["GET /api/environments?project=TDW", "GET /api/environments/app?project=TDW", "GET /api/environments/shared?project=TDW", "GET /api/health"]
+    assert d.says("Reading the worktrees…")
+    d.tells("trees", 500, "{\"error\":\"the store is locked\"}")
+    assert d.says("Could not load the worktrees")
+    assert d.says("The store is locked.")
+    d.hit("Retry: Could not load the worktrees")
+    assert d.wanted().contains("GET /api/environments?project=TDW")
+    d.tells("trees", 200, project_trees("t6"))
+    assert d.says("Give port 3000 to TDW-005")
+    assert d.says("Take port 3000 from TDW-006")
+    d.tells("trees", 500, "{\"error\":\"the store is locked\"}")
+    assert d.says("Give port 3000 to TDW-005")
+}
+
+test "without a project it asks to pick one, and calls nobody" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Project(.None))
+    let _ = d.s.take_asks()
+    d.send(.Go(.Environments))
+    assert d.says("Pick a project")
+    assert d.wanted().is_empty()
+    d.send(.Project(.Some("TDW")))
+    assert d.wanted().contains("GET /api/environments?project=TDW")
+}
+
+test "an answer about another project is dropped" {
+    let d = Desk.environments(1440.0, .Worktrees)
+    d.send(.Project(.Some("LMN")))
+    d.tells("trees", 200, project_trees("t6"))
+    assert d.s.environments.trees.data is .None
+    assert d.says("Reading the worktrees…")
+}
+
+/// The question for giving port 3000, which is of `holder`, to another worktree.
+priv fn project_asked(holder: str, to: Option<str>) -> nf.page.project_port.Words {
+    let .Ok(all) = try std.json.decode<nf.page.project_data.Environments>(project_trees(holder)) else { assert false; return nf.page.project_port.Words { title: "", about: "", hints: [], button: "" } }
+    nf.page.project_port.words(all, 3000, to)
+}
+
+test "giving a port says who loses it and which apps restart" {
+    let given = project_asked("t6", .Some("t5"))
+    assert given.title == "Give port 3000 to TDW-005?"
+    assert given.about == "TDW-006 has it and is running. One worktree at a time can have it."
+    assert [text.clone() for (_, text) in given.hints] == ["TDW-006 restarts on a port of its own, at http://t6.localhost:4320.", "TDW-005 restarts, and its web opens at http://localhost:3000."]
+    let still = project_asked("t1", .Some("t0"))
+    assert still.about == "fix/tide has it. One worktree at a time can have it."
+    assert [text.clone() for (_, text) in still.hints] == ["fix/tide uses a port of its own, at http://t1.localhost:4360 when it starts.", "The web of main opens at http://localhost:3000 when it starts."]
+    assert (project_asked("", .Some("t0"))).about == "No worktree has it now. One at a time can have it."
+    let freed = project_asked("t6", .None)
+    assert freed.title == "Take port 3000 from TDW-006?"
+    assert freed.hints.len() == 1u64
+}
+
+test "a port changes hands with one question, and a refusal stays in it" {
+    let d = Desk.environments(1440.0, .Worktrees)
+    d.hit("Give port 3000 to TDW-005")
+    assert d.says("Give port 3000 to TDW-005?")
+    assert d.name(d.w.focused()) == "Cancel"
+    d.hit("Give it to TDW-005")
+    assert d.wanted() == ["POST /api/environments/port?project=TDW {\"port\":3000,\"worktree\":\"t5\"}"]
+    d.hit("Give it to TDW-005")
+    assert d.wanted().is_empty()
+    d.tells("port", 409, "{\"error\":\"somebody took it\"}")
+    assert d.says("Somebody took it.")
+    d.hit("Give it to TDW-005")
+    let _ = d.wanted()
+    d.tells("port", 200, "{\"restarted\":[],\"notRestarted\":[{\"key\":\"TDW-006\",\"message\":\"its folder is gone\"}],\"environments\":${project_trees("t5")}}")
+    assert d.s.overlay is .None
+    assert d.says("Take port 3000 from TDW-005")
+    assert d.says("TDW-006 did not restart")
+    assert d.says("Its folder is gone.")
+    d.hit("Dismiss")
+    assert !d.says("Its folder is gone.")
+}
+
+test "Escape leaves the question where it was opened" {
+    let d = Desk.environments(1440.0, .Worktrees)
+    let opener = d.called("Take port 3000 from TDW-006")
+    d.hit("Take port 3000 from TDW-006")
+    d.key(.Escape, ui.Mods {})
+    assert d.s.overlay is .None
+    assert d.w.focused() == opener
+    assert d.wanted().is_empty()
+}
+
+priv const PROJECT_COMMANDS: str = "{\"state\":\"idle\",\"app\":{\"fingerprint\":\"f1\",\"prepare\":[{\"folder\":\".\",\"command\":\"bun install\",\"scripts\":[]}],\"parts\":[{\"folder\":\"apps/web\",\"command\":\"bun run dev\",\"scripts\":[{\"name\":\"dev\",\"text\":\"vite\"}]}]}}"
+
+test "commands that nobody accepted are read before they run" {
+    let d = Desk.environments(1440.0, .Worktrees)
+    d.hit("Start fix/tide")
+    assert d.wanted() == ["POST /api/worktrees/t1/try/start {}"]
+    assert d.says("Waiting for fix/tide")
+    d.tells("start/t1", 409, "{\"error\":\"nobody has accepted these commands\",\"code\":\"command_not_accepted\"}")
+    assert d.wanted() == ["GET /api/worktrees/t1/try"]
+    d.tells("look/t1", 200, PROJECT_COMMANDS)
+    assert d.says("Start fix/tide?")
+    assert d.says("apps/web · dev: vite")
+    d.hit("Accept and start")
+    assert d.wanted() == ["POST /api/worktrees/t1/try/start {\"accept\":\"f1\"}"]
+    d.tells("start/t1", 200, "{\"state\":\"starting\",\"run\":{\"task\":\"t1\",\"run\":\"r2\",\"state\":\"starting\",\"startedAt\":1}}")
+    assert d.s.overlay is .None
+    assert d.says("Stop fix/tide")
+    d.tells("runs", 200, "{\"runs\":[{\"task\":\"t1\",\"run\":\"r2\",\"state\":\"ready\",\"startedAt\":1,\"readyAt\":2}]}")
+    assert d.says("Open the app of fix/tide")
+}
+
+test "an app that does not start says why over the list, and a task leads to it" {
+    let d = Desk.environments(1440.0, .Worktrees)
+    d.hit("Stop TDW-005")
+    assert d.wanted() == ["POST /api/tasks/TDW-005/try/stop {}"]
+    d.tells("stop/t5", 500, "{\"error\":\"it does not answer\"}")
+    assert d.says("TDW-005 did not stop")
+    assert d.says("It does not answer.")
+}
+
+test "the apps are looked at while the screen is in view, and no more" {
+    let d = Desk.environments(1440.0, .Worktrees)
+    d.wait(1u64)
+    d.wait(5100u64)
+    assert d.wanted() == ["GET /api/try"]
+    d.send(.Go(.Inbox))
+    let _ = d.s.take_asks()
+    d.wait(5100u64)
+    d.wait(5100u64)
+    assert d.wanted().is_empty()
+}
+
+test "how a port goes in" {
+    let own = project_read(project_known())
+    assert [part.port_words() for part in own.parts] == ["The variable PORT", "The option --port"]
+    let part = own.parts[1].clone()
+    part.portArguments = "--listen=0.0.0.0:{port}"
+    assert part.port_words() == "The option --listen"
+    part.command = "vite {port}"
+    assert part.port_words() == "The command"
+    part.kind = .Desktop
+    assert part.port_words() == "It has none"
+    assert [own.source_words(one) for one in own.parts] == ["package.json", "Changed by you"]
+}
+
+/// The settings after a change to the part called `name`.
+priv fn project_drafted(name: str, how: |mut nf.page.project_data.PartDraft| -> ()) -> str {
+    let own = project_read(project_known())
+    let draft = nf.page.project_data.PartDraft {}
+    for part in own.parts { if part.name == name { draft = nf.page.project_data.PartDraft.of(own, part) } }
+    how(mut draft)
+    assert draft.wrong(own) is .None
+    project_settings(draft.settings(own))
+}
+
+priv const PROJECT_BEFORE: str = "\"prepare\":[$PROJECT_MIGRATE]"
+
+test "a correction writes only what differs from what NF finds" {
+    let web = "{\"name\":\"web\",\"port\":3000}"
+    assert project_drafted("api") { mut own => own.command = "bun start" } == "{$PROJECT_BEFORE,\"parts\":[$web,{\"name\":\"api\",\"command\":\"bun start\"}]}"
+    assert project_drafted("web") { mut own => own.port = "" } == "{$PROJECT_BEFORE,\"parts\":[{\"name\":\"web\"}]}"
+    assert project_drafted("api") { mut own => { own.way = .Variable; own.variable = "API_PORT" } } == "{$PROJECT_BEFORE,\"parts\":[$web,{\"name\":\"api\",\"portEnv\":\"API_PORT\"}]}"
+    assert project_drafted("web") { mut own => own.name = "site" } == "{$PROJECT_BEFORE,\"parts\":[{\"name\":\"site\",\"folder\":\"apps/web\",\"port\":3000}]}"
+    assert project_drafted("") { mut own => { own.name = "docs"; own.command = "npm run docs" } } == "{$PROJECT_BEFORE,\"parts\":[$web,{\"name\":\"docs\",\"kind\":\"web\",\"folder\":\".\",\"command\":\"npm run docs\"}]}"
+}
+
+test "a part goes back to what NF finds, is not started, or starts again" {
+    let own = project_read(project_known())
+    assert project_settings(nf.page.project_data.without_part(own, "web")) == "{$PROJECT_BEFORE}"
+    assert project_settings(nf.page.project_data.skip_part(own, "api")) == "{$PROJECT_BEFORE,\"parts\":[{\"name\":\"web\",\"port\":3000},{\"name\":\"api\",\"folder\":\"apps/api\",\"skip\":true}]}"
+    own.settings = nf.page.project_data.skip_part(own, "api")
+    assert nf.page.project_data.skipped(own.settings) == ["api"]
+    assert project_settings(nf.page.project_data.unskip(own, "api")) == "{$PROJECT_BEFORE,\"parts\":[{\"name\":\"web\",\"port\":3000}]}"
+}
+
+test "the steps keep the ones of NF until one moves or goes" {
+    let own = project_read(project_setup("{}", PROJECT_INSTALL))
+    let more = nf.page.project_data.Step { command: "make seed", folder: "." }
+    let steps = nf.page.project_data.changed_steps(own, .None, .Some(more))
+    own.settings = nf.page.project_data.with_steps(own, steps)
+    assert project_settings(own.settings) == "{\"prepare\":[{\"command\":\"make seed\"}]}"
+    own.prepare = steps
+    own.move_step(1u64, false)
+    assert project_settings(own.settings) == "{\"prepare\":[{\"command\":\"make seed\"},{\"command\":\"bun install\"}]}"
+    let known = project_read(project_setup("{}", PROJECT_INSTALL))
+    assert project_settings(nf.page.project_data.with_steps(known, nf.page.project_data.changed_steps(known, .Some(0u64), .None))) == "{\"install\":false}"
+}
+
+test "a part is corrected in its form, which says what is missing and where" {
+    let d = Desk.environments(1440.0, .Start)
+    let opener = d.called("Edit web")
+    d.hit("Edit web")
+    assert d.says("NF found it in apps/web/package.json.")
+    assert d.name(d.w.focused()) == "Such as web"
+    d.send(.Environments(.Write(.Port, "70000")))
+    d.hit("Save")
+    assert d.wanted().is_empty()
+    assert d.says("A port is a number from 1 to 65535.")
+    assert d.name(d.w.focused()) == "No fixed port"
+    d.send(.Environments(.Write(.Port, "3100")))
+    assert !d.says("A port is a number from 1 to 65535.")
+    d.key(.Enter, ui.Mods {})
+    assert d.wanted() == ["POST /api/environments/app/save?project=TDW {\"settings\":{$PROJECT_BEFORE,\"parts\":[{\"name\":\"web\",\"port\":3100}]}}"]
+    d.tells("save", 400, "{\"error\":\"the file has a problem\"}")
+    assert d.says("The file has a problem.")
+    d.hit("Save")
+    let _ = d.wanted()
+    d.tells("save", 200, project_known())
+    assert d.s.overlay is .None
+    assert d.w.focused() == opener
+    assert d.wanted() == ["GET /api/environments?project=TDW"]
+}
+
+test "the list of how a port goes in closes with a press on the form" {
+    let d = Desk.environments(1440.0, .Start)
+    d.hit("Edit web")
+    d.hit("Its port goes in: The option --port")
+    assert d.says("A variable you name")
+    d.hit("Command")
+    assert !d.says("A variable you name")
+    assert !(d.s.overlay is .None)
+    d.hit("Its port goes in: The option --port")
+    d.hit("A variable you name")
+    assert d.says("Variable")
+}
+
+test "parts change places from the keyboard, and what is moved meanwhile goes after" {
+    let d = Desk.environments(1440.0, .Start)
+    d.send(.Focus(d.called("Move web up")))
+    d.key(.Enter, ui.Mods {})
+    assert [own.name.clone() for own in (d.s.environments.setup.data.clone() ?? project_read(project_known())).parts] == ["web", "api"]
+    assert d.name(d.w.focused()) == "Move web down"
+    assert d.wanted().len() == 1u64
+    d.key(.Enter, ui.Mods {})
+    assert d.name(d.w.focused()) == "Move web up"
+    assert d.wanted().is_empty()
+    d.tells("save", 200, project_known())
+    assert d.wanted() == ["POST /api/environments/app/save?project=TDW {\"settings\":{$PROJECT_BEFORE,\"parts\":[{\"name\":\"web\",\"port\":3000}],\"order\":[\"api\",\"web\"]}}"]
+}
+
+test "without an app it says where NF looks and lets a part be written" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("setup", 200, "{\"settings\":{},\"prepare\":[],\"parts\":[]}")
+    assert d.says("NF found no app to start here")
+    d.hit("Look again")
+    assert d.wanted().contains("GET /api/environments/app?project=TDW")
+    d.hit("Add a part")
+    for (field, text) in [(nf.page.project_data.Field.Name, "site"), (.Command, "npm start"), (.Folder, "web")] { d.send(.Environments(.Write(field, "$text"))) }
+    d.send(.Environments(.Kind(.Api)))
+    d.hit("Add it")
+    assert d.wanted() == ["POST /api/environments/app/save?project=TDW {\"settings\":{\"parts\":[{\"name\":\"site\",\"kind\":\"api\",\"folder\":\"web\",\"command\":\"npm start\"}]}}"]
+}
+
+test "the warning about the TypeScript NF is only for the data that both use" {
+    let d = Desk.environments(1440.0, .Start)
+    let title = "The TypeScript NF does not know “try”"
+    d.tells("health", 200, "{\"nfHome\":\"C:/Users/ada/data\"}")
+    assert !d.says(title)
+    d.tells("health", 200, "{\"nfHome\":\"C:/Users/ada/.nf\"}")
+    assert d.says(title)
+}
+
+test "a phone sees names, and neither values nor anything to change" {
+    let d = Desk.environments(390.0, .Worktrees)
+    d.s.environments.phone = false
+    d.tells("shared", 403, "{\"error\":\"the variables are seen on the computer\",\"code\":\"env_on_computer\"}")
+    assert d.wanted() == ["GET /api/worktrees/t0/env"]
+    for name in ["Give port 3000 to TDW-005", "Take port 3000 from TDW-006", "Stop TDW-005", "Start main"] { assert !d.says(name) }
+    d.tells("names", 200, "{\"id\":\"t0\",\"name\":\"main\",\"main\":true,\"files\":[{\"path\":\"apps/api/.env\",\"state\":\"main\",\"found\":false,\"without\":[],\"keys\":[{\"key\":\"DATABASE_URL\",\"value\":\"••••••••\",\"source\":\"common\",\"shared\":true,\"changed\":false}]}],\"missing\":[]}")
+    d.send(.Environments(.Show(.Shared)))
+    assert d.says("DATABASE_URL")
+    assert !d.says("Add a key")
+    assert !d.says("Edit DATABASE_URL")
+    d.send(.Environments(.Show(.Start)))
+    assert !d.says("Edit web")
+    assert !d.says("Add a part")
+}

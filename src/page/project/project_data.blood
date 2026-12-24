@@ -1,0 +1,384 @@
+/// What the server tells of the environments of a project, and how a correction of its app is written.
+namespace nf.page.project_data
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum AppState {
+    @std.Json(rename: "idle") Idle
+    @std.Json(rename: "preparing") Preparing
+    @std.Json(rename: "starting") Starting
+    @std.Json(rename: "ready") Ready
+    @std.Json(rename: "ended") Ended
+    @std.Json(rename: "failed") Failed
+    @std.Json(rename: "stopped") Stopped
+}
+
+pub fn AppState.runs(a: AppState) -> bool { a is .Preparing || a is .Starting || a is .Ready }
+
+@derive(std.Json, Eq, Show)
+pub struct Run {
+    /// What the app is asked by: a task, or the id of a worktree without one.
+    pub task: str
+    pub run: str
+    pub state: AppState
+    pub startedAt: i64
+    pub readyAt: Option<i64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Runs { pub runs: Vec<Run> }
+
+@derive(std.Json, Eq, Show)
+pub struct FixedPort {
+    pub port: i64
+    pub part: str
+    /// The id of the worktree that has it.
+    pub holder: Option<str> = .None
+    /// Its project, when it is another one.
+    pub holderProject: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Tree {
+    pub id: str
+    pub key: str
+    pub name: str
+    pub branch: Option<str> = .None
+    pub task: Option<str> = .None
+    pub title: Option<str> = .None
+    pub main: bool
+    pub state: AppState
+    pub run: Option<Run> = .None
+    pub url: Option<str> = .None
+    pub ownUrl: Option<str> = .None
+    pub fixed: Vec<i64>
+}
+
+/// The answer of `GET /api/environments?project=…`.
+@derive(std.Json, Eq, Show)
+pub struct Environments {
+    pub fixedPorts: Vec<FixedPort>
+    pub worktrees: Vec<Tree>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NotRestarted {
+    pub key: str
+    pub message: str
+}
+
+/// The answer of `POST /api/environments/port`.
+@derive(std.Json, Eq, Show)
+pub struct PortReport {
+    pub notRestarted: Vec<NotRestarted>
+    pub environments: Environments
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Step {
+    pub command: str
+    pub folder: str
+    /// The file NF found it by; none for one that the person wrote.
+    pub source: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Part {
+    pub name: str
+    pub kind: nf.contracts.PartKind
+    pub folder: str
+    pub command: str
+    pub portArguments: str
+    pub portVariable: str
+    pub fixedPort: Option<i64> = .None
+    pub source: Option<str> = .None
+    pub corrected: bool
+}
+
+/// The answer of `GET /api/environments/app?project=…`. `settings` goes back whole with its corrections.
+@derive(std.Json, Eq, Show)
+pub struct Setup {
+    pub settings: nf.contracts.TrySettings
+    pub prepare: Vec<Step>
+    pub parts: Vec<Part>
+    pub problem: Option<str> = .None
+}
+
+/// What a worktree is called: by its task, or by its branch.
+pub fn Tree.label(t: Tree) -> str { t.task.clone() ?? t.branch.clone() ?? t.name.clone() }
+
+/// An address as it is read, without the bar at its end.
+pub fn address(url: str) -> str { if url.ends_with("/") { url[0u64..url.len - 1u64].clone() } else { "$url" } }
+
+/// Where its app is asked for.
+pub fn Tree.api(t: Tree) -> str { if t.task is .Some(key) { "/api/tasks/$key" } else { "/api/worktrees/${t.id}" } }
+
+pub fn Environments.tree(e: Environments, id: str) -> Option<Tree> {
+    for own in e.worktrees { if own.id == id { return .Some(own.clone()) } }
+    .None
+}
+
+/// Takes the apps that run now, from the cheap answer; says whether one is unknown here or has another state.
+pub fn Environments.learn(mut e: Environments, runs: Vec<Run>) -> bool {
+    let changed = false
+    for tree in mut e.worktrees {
+        for run in runs {
+            if run.task != tree.key { continue }
+            if tree.state != run.state { changed = true }
+            tree.state = run.state
+            tree.run = .Some(run.clone())
+        }
+    }
+    changed
+}
+
+/// Whether some app is on its way to run.
+pub fn Environments.starts(e: Environments) -> bool {
+    for own in e.worktrees { if own.state is .Preparing || own.state is .Starting { return true } }
+    false
+}
+
+pub const WHOLE: str = "The whole project"
+
+pub fn folder_words(folder: str) -> str { if folder == "." { "$WHOLE" } else { "$folder" } }
+
+/// The first option among the arguments that take the port: `--port`.
+priv fn port_option(arguments: str) -> str {
+    for word in arguments.split(" ") { if word.contains("{port}") && word.contains("=") { return word[0u64..word.find("=") ?? word.len].clone() } }
+    let before = ""
+    for word in arguments.split(" ") {
+        if word.contains("{port}") { return before }
+        before = word.clone()
+    }
+    ""
+}
+
+/// How a part gets its port, as its row says it.
+pub fn Part.port_words(p: Part) -> str {
+    if p.kind is .Desktop { return "It has none" }
+    if p.command.contains("{port}") { return "The command" }
+    let option = port_option(p.portArguments)
+    if option != "" { "The option $option" } else { "The variable ${p.portVariable}" }
+}
+
+fn settings_part(s: nf.contracts.TrySettings, name: str) -> Option<nf.contracts.TryPart> {
+    let .Some(list) = s.parts else { return .None }
+    for own in list { if own.name == name { return .Some(own.clone()) } }
+    .None
+}
+
+/// Whether the person corrected how it starts. Its variables are corrected with the shared `.env`.
+pub fn Setup.is_changed(s: Setup, name: str) -> bool {
+    let .Some(own) = settings_part(s.settings, name) else { return false }
+    own != nf.contracts.TryPart { name: own.name.clone(), env: own.env.clone() }
+}
+
+/// Who said a part, in the row that already says its folder.
+pub fn Setup.source_words(s: Setup, part: Part) -> str {
+    let .Some(file) = part.source else { return "Added by you" }
+    if s.is_changed(part.name) { "Changed by you" } else if file.starts_with("${part.folder}/") { file[part.folder.len + 1u64..file.len].clone() } else { "$file" }
+}
+
+/// How the port of a part goes in: as NF finds, or in a variable that the person names.
+@derive(Copy, Eq, Show)
+pub enum Way { Found, Variable }
+
+/// A part as it is being written. `was` is its name so far, or empty for a new one.
+@derive(Eq, Show)
+pub struct PartDraft {
+    pub was: str = ""
+    pub name: str = ""
+    pub folder: str = ""
+    pub command: str = ""
+    pub kind: nf.contracts.PartKind = .Web
+    pub way: Way = .Found
+    pub variable: str = ""
+    pub port: str = ""
+}
+
+pub fn PartDraft.of(s: Setup, part: Part) -> PartDraft {
+    let own = settings_part(s.settings, part.name)
+    let variable: Option<str> = if own is .Some(told) { told.portEnv.clone() } else { .None }
+    PartDraft {
+        was: part.name.clone(), name: part.name.clone(), folder: if part.folder == "." { "" } else { part.folder.clone() }
+        command: part.command.clone(), kind: part.kind, way: if variable is .Some(_) { .Variable } else { .Found }
+        variable: variable ?? "", port: if part.fixedPort is .Some(port) { "$port" } else { "" }
+    }
+}
+
+fn is_variable(name: str) -> bool {
+    for i in 0..name.len {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !letter && (i == 0u64 || c < '0' || c > '9') { return false }
+    }
+    name.len > 0u64
+}
+
+fn port_of(text: str) -> Option<i64> {
+    let .Some(port) = (try std.num.parse_i64(text)).ok() else { return .None }
+    if port >= 1 && port <= 65535 { .Some(port) } else { .None }
+}
+
+/// The fields of a part.
+@derive(Copy, Eq, Show)
+pub enum Field { Name, Folder, Command, Variable, Port }
+
+/// What is wrong with a part and in which field, or nothing.
+pub fn PartDraft.wrong(d: PartDraft, s: Setup) -> Option<(Field, str)> {
+    if d.name == "" { return .Some((.Name, "Write a name for the part.")) }
+    if d.name != d.was { for own in s.parts { if own.name == d.name { return .Some((.Name, "There is already a part called ${d.name}.")) } } }
+    if d.command == "" { return .Some((.Command, "Write the command that starts it.")) }
+    if d.kind is .Desktop { return .None }
+    if d.way is .Variable && !is_variable(d.variable) { return .Some((.Variable, "A variable has only letters, digits and _, and does not begin with a digit.")) }
+    if d.port != "" && port_of(d.port) is .None { return .Some((.Port, "A port is a number from 1 to 65535.")) }
+    .None
+}
+
+priv fn folder_of(text: str) -> str { if text == "" { "." } else { "$text" } }
+
+priv fn Setup.part(s: Setup, name: str) -> Option<Part> {
+    for own in s.parts { if own.name == name { return .Some(own.clone()) } }
+    .None
+}
+
+/// Puts `next` in the place of the part called `was`, or after the others.
+priv fn put(mut s: nf.contracts.TrySettings, was: str, next: Vec<nf.contracts.TryPart>) {
+    let out: Vec<nf.contracts.TryPart> = []
+    let there = false
+    for own in s.parts.clone() ?? [] {
+        if own.name != was || was == "" { out.push(own.clone()); continue }
+        there = true
+        for one in next { out.push(one.clone()) }
+    }
+    if !there { for one in next { out.push(one.clone()) } }
+    s.parts = if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn rename(mut s: nf.contracts.TrySettings, from: str, to: str) {
+    if s.order is .Some(order) { s.order = .Some([if own == from { to.clone() } else { own.clone() } for own in order]) }
+}
+
+/// The settings with a part as it was written: only what differs from what NF finds, so the rest follows the branch.
+pub fn PartDraft.settings(d: PartDraft, s: Setup) -> nf.contracts.TrySettings {
+    let out = s.settings.clone()
+    let port = if d.port == "" || d.kind is .Desktop { Option<i64>.None } else { port_of(d.port) }
+    let variable = if d.way is .Variable && !(d.kind is .Desktop) { Option<str>.Some(d.variable.clone()) } else { Option<str>.None }
+    let folder = folder_of(d.folder)
+    let there = s.part(d.was)
+    let .Some(old) = there else {
+        put(mut out, "", [nf.contracts.TryPart { name: d.name.clone(), kind: .Some(d.kind), folder: .Some(folder), command: .Some(d.command.clone()), port, portEnv: variable }])
+        return move out
+    }
+    let next = settings_part(out, d.was) ?? nf.contracts.TryPart { name: d.was.clone() }
+    let (moved, renamed) = (folder != old.folder, d.name != d.was)
+    next.name = d.name.clone()
+    next.port = port
+    next.portEnv = variable
+    if d.kind != old.kind { next.kind = .Some(d.kind) }
+    // The folder only counts beside a command, and is what a part with another name is known by.
+    if moved || renamed { next.folder = .Some(folder.clone()) }
+    if moved || d.command != old.command { next.command = .Some(d.command.clone()) }
+    let list: Vec<nf.contracts.TryPart> = []
+    if moved && renamed && old.source is .Some(_) { list.push(nf.contracts.TryPart { name: d.was.clone(), folder: .Some(old.folder.clone()), skip: .Some(true) }) }
+    list.push(move next)
+    put(mut out, d.was, list)
+    if renamed { rename(mut out, d.was, d.name) }
+    move out
+}
+
+/// The settings without what the person changed of a part, or without the part when they added it. Its variables stay.
+pub fn without_part(s: Setup, name: str) -> nf.contracts.TrySettings {
+    let out = s.settings.clone()
+    let .Some(own) = settings_part(out, name) else { return move out }
+    let found = if s.part(name) is .Some(part) { part.source is .Some(_) } else { false }
+    let list: Vec<nf.contracts.TryPart> = if found && own.env is .Some(_) { [nf.contracts.TryPart { name: own.name.clone(), env: own.env.clone() }] } else { [] }
+    put(mut out, name, list)
+    move out
+}
+
+/// The settings with a part that NF finds and does not start.
+pub fn skip_part(s: Setup, name: str) -> nf.contracts.TrySettings {
+    let out = s.settings.clone()
+    let own = settings_part(out, name) ?? nf.contracts.TryPart { name: "$name" }
+    own.skip = .Some(true)
+    if s.part(name) is .Some(part) { own.folder = .Some(part.folder.clone()) }
+    put(mut out, name, [move own])
+    move out
+}
+
+pub fn skipped(s: nf.contracts.TrySettings) -> Vec<str> { [own.name.clone() for own in s.parts.clone() ?? [] if own.skip == .Some(true)] }
+
+/// The settings with a part that starts again.
+pub fn unskip(s: Setup, name: str) -> nf.contracts.TrySettings {
+    let out = s.settings.clone()
+    let .Some(own) = settings_part(out, name) else { return move out }
+    let left = nf.contracts.TryPart { name: own.name.clone(), env: own.env.clone() }
+    put(mut out, name, if own.env is .Some(_) { [move left] } else { [] })
+    move out
+}
+
+/// Changes the places of `at` and the one after or before it.
+fn swapped<T: std.Clone>(list: Vec<T>, at: u64, down: bool) -> Vec<T> {
+    let to = if down { at + 1u64 } else { at - 1u64 }
+    let out: Vec<T> = []
+    for i in 0..list.len() { out.push(list[if i == at { to } else if i == to { at } else { i }].clone()) }
+    move out
+}
+
+/// Moves a part one place; the setup is already as the server will answer.
+pub fn Setup.move_part(mut s: Setup, at: u64, down: bool) {
+    s.parts = swapped(s.parts, at, down)
+    s.settings.order = .Some([own.name.clone() for own in s.parts])
+}
+
+priv fn step_of(own: Step) -> nf.contracts.TryStep { nf.contracts.TryStep { command: own.command.clone(), folder: if own.folder == "." { .None } else { .Some(own.folder.clone()) } } }
+
+priv fn Setup.names(s: Setup, step: Step) -> bool {
+    for own in s.settings.prepare.clone() ?? [] { if own.command == step.command && folder_of(own.folder.clone() ?? "") == step.folder { return true } }
+    false
+}
+
+priv fn found_count(steps: Vec<Step>) -> u64 { [own.command.len() for own in steps if own.source is .Some(_)].len() }
+
+/// The settings that make `steps` run in that order. The first ones, while they are where NF puts them, stay NF's.
+/// NF adds all the steps it finds or none: without one of them the rest are written too.
+pub fn with_steps(s: Setup, steps: Vec<Step>) -> nf.contracts.TrySettings {
+    let out = s.settings.clone()
+    let broken = found_count(steps) < found_count(s.prepare)
+    if broken { out.install = .Some(false) }
+    let list: Vec<nf.contracts.TryStep> = []
+    for i in 0..steps.len() {
+        let own = steps[i]
+        let stays = !broken && list.is_empty() && own.source is .Some(_) && i < s.prepare.len() && s.prepare[i] == own && !s.names(own)
+        if !stays { list.push(step_of(own)) }
+    }
+    out.prepare = if list.is_empty() { .None } else { .Some(move list) }
+    move out
+}
+
+/// The steps with `next` in the place `at`, or at the end; without it, the one there goes.
+pub fn changed_steps(s: Setup, at: Option<u64>, next: Option<Step>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..s.prepare.len() {
+        if at != .Some(i) { out.push(s.prepare[i].clone()) } else if next is .Some(own) { out.push(own.clone()) }
+    }
+    if at is .None && next is .Some(own) { out.push(own.clone()) }
+    move out
+}
+
+/// Moves a step one place; the setup is already as the server will answer.
+pub fn Setup.move_step(mut s: Setup, at: u64, down: bool) {
+    let steps = swapped(s.prepare, at, down)
+    s.settings = with_steps(s, steps)
+    s.prepare = steps
+}
+
+/// A step as it is being written, in the place it has among the others or none for a new one.
+@derive(Eq, Show)
+pub struct StepDraft {
+    pub at: Option<u64> = .None
+    pub command: str = ""
+    pub folder: str = ""
+}
+
+pub fn StepDraft.step(d: StepDraft) -> Step { Step { command: d.command.clone(), folder: folder_of(d.folder) } }

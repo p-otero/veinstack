@@ -81,6 +81,7 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
     return id ? decide(id, action, body) : [404, { error: `'${path}' is not an nf serve route` }]
   }
   const read = (path, query) => {
+    if (path === "/api/phone") return [200, { state: "off", url: null, port, trouble: null }]
     if (path === "/api/health") return [200, { app: "nf", version: "0.0.0", nfHome: home }]
     if (path === "/api/questions") {
       const words = (query.get("search") ?? "").toLowerCase()

@@ -1,8 +1,8 @@
 # Entornos por tarea: direcciones, `.env` y «Try it»
 
-**Diseño aprobado por Pablo el 24-12-2026; motor, órdenes y HTTP construidos.** Las 27 pantallas están aprobadas (P)
-y sin hacer: viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Lo
-pedido por Pablo va marcado con (P).
+**Diseño aprobado por Pablo el 24-12-2026; motor, órdenes, HTTP y pantallas construidos.** Las 27 pantallas aprobadas (P)
+viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Las del proyecto están en
+`src/page/project` y la pestaña `Try it` de la tarea en `src/page/trial`. Lo pedido por Pablo va marcado con (P).
 
 ## Qué cumple
 
@@ -233,6 +233,21 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | `nf env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `nf run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
 
+## La pantalla del proyecto
+
+«Environments», en la barra lateral, tiene tres pestañas y cada una su dirección (`view=environments&tab=…`):
+
+- **Worktrees**: el checkout principal y los demás, con su tarea, su estado y su dirección. Dar o quitar un puerto fijo
+  pregunta antes, y dice quién lo pierde y qué apps se reinician. Al arrancar una app cuyas órdenes nadie ha aceptado,
+  las enseña.
+- **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
+- **How it starts**: la preparación y las partes, con de dónde salen. Al guardar solo se escribe lo que cambia respecto
+  de lo detectado, así que lo demás sigue a la rama. Con los datos en `~/.nf` avisa de que el NF de TypeScript no
+  entiende `try`.
+
+Desde el móvil solo se ven nombres, y nada se cambia. La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
+arranca, y vuelve a leer los worktrees una vez de cada doce.
+
 ## HTTP para las pantallas
 
 Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<id>/…` en vez de `/api/tasks/<TAREA>/…`.
@@ -281,7 +296,7 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 ## Comprobar
 
 `node --no-warnings src/web/check/environments.mjs <nf.exe>` lo recorre entero con una tienda inventada (Vite y Node),
-Chrome y un Tailscale falso. Instala Vite desde npm en una carpeta temporal.
+Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y parar. Instala Vite desde npm en una carpeta temporal.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 

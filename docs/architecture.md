@@ -35,9 +35,15 @@ Un solo `nf.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pablo 
 
 ## El móvil
 
-1. En la ventana, «Acceso desde el móvil» enciende el servidor y la entrada privada de Tailscale, y enseña un QR.
-2. El teléfono abre esa dirección y la guarda en la pantalla de inicio: icono propio y pantalla completa (PWA).
+1. En la ventana o en la web del PC, el teléfono de la barra superior enciende el servidor y la entrada privada de
+   Tailscale, y enseña un QR y la dirección. Si algo lo impide, dice qué es y qué hacer. El móvil no lo ve: apagarlo
+   desde allí dejaría a la persona fuera.
+2. El teléfono abre esa dirección. La primera vez explica cómo guardarla en la pantalla de inicio: icono propio y, en
+   iPhone, pantalla completa (PWA). En Android sin HTTPS puede abrirse como una pestaña.
 3. Solo entra la cuenta de Tailscale dueña del PC. Nunca `tailscale funnel`.
+4. Con menos de 768 px, el tablero enseña un estado cada vez y sus filtros van en una hoja.
+5. Si el PC deja de responder, el tablero se queda con su hora. Abierto con el PC apagado, sale el error del navegador:
+   evitarlo pide HTTPS.
 
 Los avisos al teléfono los da T3 Code. Los propios pedirían HTTPS, y el certificado publica el nombre del PC: aplazado.
 
@@ -69,7 +75,11 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
   entrada de la historia desde la que se abrió, si la recuerda (`src/web/page/address.js`).
 - «Esperan a la persona» son las tareas del proyecto que piden aprobación, tienen una decisión pendiente o una pregunta
   de la bandeja que las bloquea (`detail_queue`).
-- `Try it` irá entre Review y Changes: basta con añadirla a `nf.page.detail.TABS`. No hay botón hasta que las pantallas usen el motor.
+- `Try it`, entre Review y Changes, está en `src/page/trial`: `trial` habla con el servidor, `trial_page` decide qué bloques
+  enseña cada estado, `trial_parts` dibuja la app y `trial_env` su entorno, con la lista de claves de `src/page/env`.
+  - Solo pregunta con la pestaña a la vista: `GET /api/try` cada segundo mientras algo se mueve y cada tres si no. Lee la
+    app entera cuando esa lista cambia, y el registro por su cursor. La página conserva las últimas 10.000 líneas.
+  - En estrecho, la dirección lleva `check=environment` o `check=logs`.
 
 ### Lo que el diseño pide y NF no sabe
 
