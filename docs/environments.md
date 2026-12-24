@@ -1,8 +1,8 @@
 # Entornos por tarea: direcciones, `.env` y «Try it»
 
-**Diseño aprobado por Pablo el 24-12-2026; motor, órdenes y HTTP construidos.** Las 27 pantallas están aprobadas (P)
-y sin hacer: viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Lo
-pedido por Pablo va marcado con (P).
+**Diseño aprobado por Pablo el 24-12-2026; motor, órdenes y HTTP construidos.** Las 27 pantallas están aprobadas (P):
+viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Las del proyecto
+están hechas, en `src/page/project`. Lo pedido por Pablo va marcado con (P).
 
 ## Qué cumple
 
@@ -232,6 +232,21 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | `nf try status`, `nf try stop`, `nf try logs [--from <cursor>]` | Estado, parar y registros |
 | `nf env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `nf run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
+
+## La pantalla del proyecto
+
+«Environments», en la barra lateral, tiene tres pestañas y cada una su dirección (`view=environments&tab=…`):
+
+- **Worktrees**: el checkout principal y los demás, con su tarea, su estado y su dirección. Dar o quitar un puerto fijo
+  pregunta antes, y dice quién lo pierde y qué apps se reinician. Al arrancar una app cuyas órdenes nadie ha aceptado,
+  las enseña.
+- **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
+- **How it starts**: la preparación y las partes, con de dónde salen. Al guardar solo se escribe lo que cambia respecto
+  de lo detectado, así que lo demás sigue a la rama. Con los datos en `~/.nf` avisa de que el NF de TypeScript no
+  entiende `try`.
+
+Desde el móvil solo se ven nombres, y nada se cambia. La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
+arranca, y vuelve a leer los worktrees una vez de cada doce.
 
 ## HTTP para las pantallas
 
