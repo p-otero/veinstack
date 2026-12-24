@@ -1,7 +1,28 @@
 /// `<home>/try/<TASK>`: one folder for the app of each task.
 namespace nf.board
 
-/// `run`, written by whoever starts the app before its keeper exists.
+/// A part of the app with the port and the command of this run.
+@derive(std.Json, Eq, Show)
+priv struct LaunchPart {
+    name: str,
+    kind: nf.contracts.PartKind,
+    folder: str,
+    command: str,
+    /// None for a desktop part.
+    port: Option<i64>,
+    path: str,
+    ready: Option<str>,
+    vite: bool,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LaunchStep {
+    command: str,
+    folder: str,
+    lockFile: Option<str>,
+}
+
+/// `launch.json`, written by whoever starts the app before its keeper exists.
 @derive(std.Json, Eq, Show)
 priv struct Launch {
     /// Tells this run apart from the ones before it.
@@ -9,14 +30,21 @@ priv struct Launch {
     at: i64,
     project: str,
     app: str,
-    kind: nf.contracts.TryKind,
-    command: str,
     worktree: str,
-    port: Option<i64>,
-    path: str,
-    ready: Option<str>,
-    missingEnv: Vec<str>,
-    named: Option<NamedApps>,
+    /// The environment the worktree has.
+    environment: str,
+    /// The name of the app in the addresses of this machine.
+    host: str,
+    /// The name of this machine on the tailnet, when the app was started for a phone.
+    phoneHost: Option<str>,
+    /// The app has nf's addresses in its variables, so they are only right for one of the two names.
+    usesAddresses: bool,
+    /// The owner may use it from the phone.
+    mayShare: bool,
+    /// The values of the worktree it was started with.
+    marks: Vec<KeyMark>,
+    prepare: Vec<LaunchStep>,
+    parts: Vec<LaunchPart>,
 }
 
 priv fn Launch.shape() -> nf.contracts.Shape {
@@ -25,20 +53,67 @@ priv fn Launch.shape() -> nf.contracts.Shape {
         nf.contracts.required("at", .Int),
         nf.contracts.required("project", .Text),
         nf.contracts.required("app", .Text),
-        nf.contracts.required("kind", nf.contracts.literals<nf.contracts.TryKind>()),
-        nf.contracts.required("command", .Text),
         nf.contracts.required("worktree", .Text),
-        nf.contracts.required("port", or_null(.Int)),
-        nf.contracts.required("path", .Text),
-        nf.contracts.required("ready", or_null(.Text)),
-        nf.contracts.required("missingEnv", .List([.Text])),
-        nf.contracts.required("named", or_null(NamedApps.shape())),
+        nf.contracts.required("environment", .Text),
+        nf.contracts.required("host", .Text),
+        nf.contracts.required("phoneHost", or_null(.Text)),
+        nf.contracts.required("usesAddresses", .Flag),
+        nf.contracts.required("mayShare", .Flag),
+        nf.contracts.required("marks", .List([.Fields([nf.contracts.required("file", .Text), nf.contracts.required("key", .Text), nf.contracts.required("print", .Text)])])),
+        nf.contracts.required("prepare", .List([.Fields([
+            nf.contracts.required("command", .Text),
+            nf.contracts.required("folder", .Text),
+            nf.contracts.required("lockFile", or_null(.Text)),
+        ])])),
+        nf.contracts.required("parts", .List([.Fields([
+            nf.contracts.required("name", .Text),
+            nf.contracts.required("kind", nf.contracts.literals<nf.contracts.PartKind>()),
+            nf.contracts.required("folder", .Text),
+            nf.contracts.required("command", .Text),
+            nf.contracts.required("port", or_null(.Int)),
+            nf.contracts.required("path", .Text),
+            nf.contracts.required("ready", or_null(.Text)),
+            nf.contracts.required("vite", .Flag),
+        ])])),
     ])
 }
+
+/// The part whose address or window is the one of the app.
+priv fn main_launch_part(launch: Launch) -> Option<LaunchPart> {
+    for kind in [nf.contracts.PartKind.Web, .Desktop, .Api] {
+        for part in launch.parts {
+            if part.kind == kind { return .Some(part.clone()) }
+        }
+    }
+    .None
+}
+
+/// The variables of a run, apart from `launch.json`: the keeper reads this file once and deletes it.
+@derive(std.Json, Eq)
+priv struct LaunchValues {
+    /// For what prepares the app.
+    prepare: Vec<EnvPair>,
+    /// One list for each part, in the order of `launch.json`.
+    parts: Vec<Vec<EnvPair>>,
+    /// What the log must not repeat.
+    secrets: Vec<str>,
+}
+
+priv fn values_shape() -> nf.contracts.Shape {
+    .Fields([
+        nf.contracts.required("prepare", pairs_shape()),
+        nf.contracts.required("parts", .List([pairs_shape()])),
+        nf.contracts.required("secrets", .List([.Text])),
+    ])
+}
+
+priv fn pairs_shape() -> nf.contracts.Shape { .List([.Fields([nf.contracts.required("key", .Text), nf.contracts.required("value", .Text)])]) }
 
 @derive(std.Json, Eq, Hash, Copy, Show)
 pub enum TrialState {
     @std.Json(rename: "idle") Idle,
+    /// Its packages are being installed, or whatever the project asks for first.
+    @std.Json(rename: "preparing") Preparing,
     @std.Json(rename: "starting") Starting,
     @std.Json(rename: "ready") Ready,
     @std.Json(rename: "ended") Ended,
@@ -47,10 +122,11 @@ pub enum TrialState {
 }
 
 impl nf.contracts.Literal for TrialState {
-    fn all() -> Vec<Self> { [.Idle, .Starting, .Ready, .Ended, .Failed, .Stopped] }
+    fn all() -> Vec<Self> { [.Idle, .Preparing, .Starting, .Ready, .Ended, .Failed, .Stopped] }
     fn text(x: Self) -> str {
         match x {
             .Idle => "idle",
+            .Preparing => "preparing",
             .Starting => "starting",
             .Ready => "ready",
             .Ended => "ended",
@@ -65,6 +141,14 @@ impl nf.contracts.Literal for TrialState {
 pub struct TrialReason {
     pub code: str,
     pub message: str,
+    /// The part it happened to, when it was one of them.
+    pub part: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct KeptPart {
+    name: str,
+    state: TrialState,
 }
 
 /// `state.json`, written only by the keeper of the run it names.
@@ -73,13 +157,12 @@ priv struct Kept {
     run: str,
     state: TrialState,
     keeper: Born,
-    /// The port of an app that nf did not give one to.
-    port: Option<i64> = .None,
+    parts: Vec<KeptPart> = [],
     readyAt: Option<i64> = .None,
     endedAt: Option<i64> = .None,
     reason: Option<TrialReason> = .None,
-    /// The address on the tailnet while the app is published there.
-    sharedUrl: Option<str> = .None,
+    /// This machine's name on the tailnet while the app is published there.
+    sharedHost: Option<str> = .None,
     /// Why it could not be published.
     shareProblem: Option<str> = .None,
     /// The request those two answer, as the `share` file names it.
@@ -91,35 +174,40 @@ priv fn Kept.shape() -> nf.contracts.Shape {
         nf.contracts.required("run", .Text),
         nf.contracts.required("state", nf.contracts.literals<TrialState>()),
         nf.contracts.required("keeper", .Fields([nf.contracts.required("pid", .Int), nf.contracts.required("at", .Int)])),
-        nf.contracts.required("port", or_null(.Int)),
+        nf.contracts.required("parts", .List([.Fields([nf.contracts.required("name", .Text), nf.contracts.required("state", nf.contracts.literals<TrialState>())])])),
         nf.contracts.required("readyAt", or_null(.Int)),
         nf.contracts.required("endedAt", or_null(.Int)),
-        nf.contracts.required("reason", or_null(.Fields([nf.contracts.required("code", .Text), nf.contracts.required("message", .Text)]))),
-        nf.contracts.required("sharedUrl", or_null(.Text)),
+        nf.contracts.required("reason", or_null(.Fields([nf.contracts.required("code", .Text), nf.contracts.required("message", .Text), nf.contracts.required("part", or_null(.Text))]))),
+        nf.contracts.required("sharedHost", or_null(.Text)),
         nf.contracts.required("shareProblem", or_null(.Text)),
         nf.contracts.required("shareAsked", or_null(.Text)),
     ])
 }
 
-/// The Tailscale entry of an app, noted before it is added and forgotten once it is removed.
+/// The Tailscale entries of an app, noted before they are added and forgotten once they are removed.
 @derive(std.Json, Eq, Show)
-priv struct SharedPort {
+priv struct SharedPorts {
     host: str,
-    port: i64,
+    ports: Vec<i64>,
 }
 
 @derive(Copy)
-priv enum TrialFile { Launch, State, Stop, Share, Shared, Lock }
+priv enum TrialFile { Launch, Values, State, Stop, Share, Shared, Installed, Lock }
+
+/// An app is known by its task, or by its worktree when that one has none.
+pub fn is_trial_key(key: str) -> bool { is_task_key(key) || is_environment_id(key) }
 
 priv fn trial_dir(home: str, task: str) -> str { child_path(trial_root(home), task) }
 
 priv fn trial_file(home: str, task: str, file: TrialFile) -> str {
     child_path(trial_dir(home, task), match file {
         .Launch => "launch.json",
+        .Values => "values.json",
         .State => "state.json",
         .Stop => "stop",
         .Share => "share",
         .Shared => "shared.json",
+        .Installed => "installed.json",
         .Lock => "lock",
     })
 }
@@ -156,9 +244,18 @@ priv fn write_kept(home: str, task: str, kept: Kept) needs { std.sys.Clock, std.
     replace_file(trial_file(home, task, .State), nf.contracts.encode(kept))?
 }
 
-priv fn read_shared(home: str, task: str) -> Option<SharedPort> needs { std.sys.Fs } {
+priv fn read_shared(home: str, task: str) -> Option<SharedPorts> needs { std.sys.Fs } {
     let .Some(text) = read_file(trial_file(home, task, .Shared)) else { return .None }
-    decode_text<SharedPort>(.Fields([nf.contracts.required("host", .Text), nf.contracts.required("port", .Int)]), text)
+    decode_text<SharedPorts>(.Fields([nf.contracts.required("host", .Text), nf.contracts.required("ports", .List([.Int]))]), text)
+}
+
+/// The variables of the run, which are on disk only until its keeper has them.
+priv fn take_values(home: str, task: str) -> Option<LaunchValues> needs { std.sys.Fs } {
+    let file = trial_file(home, task, .Values)
+    let text = read_file(file)
+    let _ = try remove_file(file)
+    let .Some(found) = text else { return .None }
+    decode_text<LaunchValues>(values_shape(), found)
 }
 
 /// The tasks with a folder here, by name.
@@ -167,7 +264,7 @@ priv fn tried_tasks(home: str) -> Vec<str> needs { std.sys.Fs } {
     let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(trial_root(home))
     let .Some(entries) = listed else { return out }
     for entry in entries {
-        if entry.kind is .Dir && is_task_key(entry.name) { out.push(entry.name.clone()) }
+        if entry.kind is .Dir && is_trial_key(entry.name) { out.push(entry.name.clone()) }
     }
     out.sort()
     out

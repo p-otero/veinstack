@@ -1,0 +1,113 @@
+/// The worktrees of a project, and what its settings say of its app.
+namespace nf.boarddata
+
+priv fn project_named(prefix: str) -> nf.contracts.Project needs { sql.Db, nf.sqlite.Info } fails { nf.contracts.NfError } {
+    for project in nf.store.list_projects()? { if project.prefix == prefix { return project.clone() } }
+    fail nf.contracts.NfError { code: "not_found", message: "project '$prefix' is not registered" }
+}
+
+/// The checkouts of a project that are on this machine, its own first, each with the task that last
+/// worked in it.
+pub fn place_plans(home: str, prefix: str) -> Vec<nf.board.PlacePlan> needs { nf.sources.Git, sql.Db, nf.sqlite.Info, std.sys.Fs } fails { nf.contracts.NfError } {
+    let project = project_named(prefix)?
+    let settings = app_settings(home, .Some(prefix.clone()))?
+    let tasks: Map<str, nf.store.WorktreeTask> = Map.new()
+    for one in nf.store.list_worktree_tasks(project.id)? { tasks.insert(nf.board.environment_id(one.worktree), nf.store.WorktreeTask { worktree: "", key: one.key.clone(), title: one.title.clone() }) }
+    let main = project.root_path.clone()
+    let out: Vec<nf.board.PlacePlan> = []
+    for entry in nf.sources.list_worktrees(main)? {
+        if !nf.sources.path_exists(entry.path) { continue }
+        let path = if entry.main { main.clone() } else { entry.path.clone() }
+        let Found { app, .. } = find_app(path, main, prefix, settings)
+        let task = tasks.lookup(nf.board.environment_id(path))
+        out.push(nf.board.PlacePlan {
+            place: nf.board.Place { worktree: path, main: main.clone(), project: prefix.clone(), task: if task is .Some(known) { .Some(known.key.clone()) } else { .None }, branch: entry.branch.clone() },
+            parts: if app is .Some(found) { found.parts.clone() } else { [] },
+            title: if task is .Some(known) { .Some(known.title.clone()) } else { .None },
+        })
+    }
+    out
+}
+
+/// The main checkout of a project, whose `.env` files are the common ones.
+pub fn main_workplace(home: str, prefix: str) -> Workplace needs { nf.sources.Git, sql.Db, nf.sqlite.Info, std.sys.Fs } fails { nf.contracts.NfError } {
+    let main = project_named(prefix)?.root_path.clone()
+    if !nf.sources.path_exists(main) { fail nf.contracts.NfError { code: "no_worktree", message: "the main checkout of $prefix is not at $main" } }
+    read_workplace(home, .Some(prefix.clone()), main, main, .None)?
+}
+
+pub fn project_app(home: str, prefix: str) -> nf.board.AppSetup needs { nf.sources.Git, sql.Db, nf.sqlite.Info, std.sys.Fs } fails { nf.contracts.NfError } {
+    let place = main_workplace(home, prefix)?
+    nf.board.app_setup(prefix, app_settings(home, .Some(prefix.clone()))?, place.app, place.problem)
+}
+
+/// The variables of a folder in the project's settings, which are those of its part or, at the root,
+/// those of the whole app.
+priv struct Asking {
+    settings: nf.contracts.TrySettings,
+    folder: str,
+    /// The part whose folder it is.
+    part: Option<str>,
+}
+
+priv fn asking(settings: nf.contracts.TrySettings, setup: nf.board.EnvSetup, folder: str) -> Asking {
+    let part: Option<str> = .None
+    for one in setup.parts { if part is .None && one.folder == folder { part = .Some(one.name.clone()) } }
+    Asking { settings: settings.clone(), folder: folder.clone(), part }
+}
+
+priv fn with_key(env: Option<Map<str, str>>, key: str, value: Option<str>) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    for (name, text) in (env.clone() ?? Map.new()).entries() { if name != key { out.insert(name.clone(), text.clone()) } }
+    if value is .Some(text) { out.insert(key.clone(), text.clone()) }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The settings with the key at that template, or without it.
+priv fn Asking.with(asking: Asking, key: str, value: Option<str>) -> nf.contracts.TrySettings {
+    let out = asking.settings.clone()
+    if asking.folder == "." && (value is .None || asking.part is .None) { out.env = with_key(out.env, key, value) }
+    let .Some(name) = asking.part.clone() else { return out }
+    let parts = out.parts.clone() ?? []
+    let there = false
+    for part in mut parts {
+        if part.name != name { continue }
+        there = true
+        part.env = with_key(part.env, key, value)
+    }
+    if !there && value is .Some(_) { parts.push(nf.contracts.TryPart { name, env: with_key(.None, key, value) }) }
+    if !parts.is_empty() { out.parts = .Some(parts) }
+    out
+}
+
+/// Takes to the project's settings the changes for every worktree of what nf fills in, and answers those
+/// that are for the files. A plain value for a key nf was filling in stops nf from doing it.
+pub fn settle_templates(home: str, setup: nf.board.EnvSetup, changes: Vec<nf.board.EnvChange>) -> Vec<nf.board.EnvChange> needs { sql.Db, nf.sqlite.Info, std.sys.Fs } fails { nf.contracts.NfError } {
+    let prefix = prefix_at(setup.place.main)?
+    let before = app_settings(home, prefix)?
+    let settings = before.clone()
+    let left: Vec<nf.board.EnvChange> = []
+    for change in changes {
+        if !(change.scope is .All) || change.action is .Reset {
+            left.push(change.clone())
+            continue
+        }
+        let folder = nf.board.folder_of(change.file)
+        let place = asking(settings, setup, folder)
+        let value = change.value.clone() ?? ""
+        if change.action is .Set && nf.board.has_template(value) {
+            if !nf.board.is_env_key(change.key) { fail nf.contracts.NfError { code: "invalid_key", message: "a variable is named with letters, digits and _" } }
+            if folder != "." && place.part is .None { fail nf.contracts.NfError { code: "no_part", message: "nf fills in the variables of the parts of the app, and none is in $folder" } }
+            nf.board.check_template(setup.parts, folder, value, change.key)?
+            settings = place.with(change.key, .Some(value))
+        } else {
+            settings = place.with(change.key, .None)
+            left.push(change.clone())
+        }
+    }
+    if settings != before {
+        let .Some(known) = prefix else { fail nf.contracts.NfError { code: "no_project", message: "the project is not registered in nf, so it has no settings to write this in" } }
+        nf.sources.save_try_settings(home, known, settings)?
+    }
+    left
+}

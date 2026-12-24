@@ -27,6 +27,8 @@ pub struct Environment {
     pub task: Option<str>,
     pub branch: Option<str>,
     pub ports: Vec<PartPort>,
+    /// Ports that only one worktree at a time can have and the person has given to this one.
+    pub fixed: Vec<i64>,
     pub at: i64,
 }
 
@@ -55,6 +57,7 @@ priv fn index_shape() -> nf.contracts.Shape {
         nf.contracts.required("task", or_null(.Text)),
         nf.contracts.required("branch", or_null(.Text)),
         nf.contracts.required("ports", .List([.Fields([nf.contracts.required("part", .Text), nf.contracts.required("port", .Int)])])),
+        nf.contracts.required("fixed", .List([.Int])),
         nf.contracts.required("at", .Int),
     ])]))])
 }
@@ -69,6 +72,12 @@ pub fn environment_id(worktree: str) -> str needs { std.sys.Fs } {
     let path = (real ?? normal_path(worktree)).replace("\\", "/")
     if path.starts_with("//?/") { path = "${path[4..]}" }
     "${sha256_hex(if is_windows() { nf.domain.js_lower(path) } else { path })[0..16]}"
+}
+
+pub fn is_environment_id(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if !(std.text.is_ascii_digit(c) || c >= 'a' && c <= 'f') { return false } }
+    raw.len == 16
 }
 
 /// Every environment there is. An index that cannot be read is not taken for an empty one: starting
@@ -160,7 +169,7 @@ priv fn write_index(home: str, list: Vec<Environment>) needs { std.sys.Clock, st
 }
 
 priv fn suits(found: Environment, place: Place, parts: Vec<str>) -> bool {
-    if place.task is .Some(_) && found.task != place.task { return false }
+    if place.task is .Some(_) && found.task is .None { return false }
     for part in parts {
         if found.port_of(part) is .None { return false }
     }
@@ -179,9 +188,10 @@ priv fn reserve_locked(home: str, place: Place, parts: Vec<str>) -> Environment 
     for one in others { let _ = taken.insert(one.name.clone()) }
     let is_new = own is .None
     let environment = own ?? Environment {
-        id, name: "", worktree: place.worktree.clone(), main: place.main.clone(), project: place.project.clone(), task: .None, branch: place.branch.clone(), ports: [], at: now_ms(),
+        id, name: "", worktree: place.worktree.clone(), main: place.main.clone(), project: place.project.clone(), task: .None, branch: place.branch.clone(), ports: [], fixed: [], at: now_ms(),
     }
-    if is_new || place.task is .Some(_) && environment.task != place.task {
+    // Another task in the same worktree does not change its address.
+    if is_new || place.task is .Some(_) && environment.task is .None {
         environment.task = place.task.clone()
         environment.name = free_name(wanted_name(place), place.project, taken)
     }
@@ -198,6 +208,32 @@ pub fn reserve_environment(home: str, place: Place, parts: Vec<str>) -> Environm
         nf.contracts.NfError { code, message } => fail no(code, message),
         e => fail io_failed(e),
     }
+}
+
+/// Gives a port that is only one to a worktree, or to nobody. Whoever had it goes back to its own.
+pub fn give_fixed_port(home: str, port: i64, holder: Option<str>) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    try { std.sys.Fs.with_lock(environments_lock(home)?, .Exclusive, { => hold_locked(home, port, holder)? })? } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+priv fn hold_locked(home: str, port: i64, holder: Option<str>) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let list = read_environments(home)?
+    if holder is .Some(id) && find_environment(list, id) is .None { fail no("no_environment", "nf no longer has this worktree; try again") }
+    for one in mut list {
+        one.fixed = [held for held in one.fixed if held != port]
+        if holder == .Some(one.id.clone()) { one.fixed.push(port) }
+    }
+    write_index(home, list)?
+}
+
+/// The worktree that has that port now.
+pub fn fixed_port_holder(list: Vec<Environment>, port: i64) -> Option<Environment> {
+    for one in list {
+        if one.fixed.contains(port) { return .Some(one.clone()) }
+    }
+    .None
 }
 
 /// Gives other ports to the parts whose own is held by some other program.

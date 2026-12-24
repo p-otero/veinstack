@@ -1,0 +1,207 @@
+/// The variables of a worktree and the worktrees of a project, as the page asks for them.
+namespace nf.board
+
+priv const ENVIRONMENTS_API: str = "/api/environments"
+
+/// What the page orders about the variables of a worktree.
+@derive(Copy, Eq, Show)
+priv enum EnvCall { Change, Reveal, Seen }
+
+/// What it orders about a whole project.
+@derive(Copy, Eq, Show)
+priv enum ProjectCall { App, Port }
+
+priv fn env_call(name: str) -> Option<EnvCall> { match name { "change" => .Some(.Change), "reveal" => .Some(.Reveal), "seen" => .Some(.Seen), _ => .None } }
+
+priv fn project_call(path: str) -> Option<ProjectCall> { if path == "$ENVIRONMENTS_API/app/save" { .Some(.App) } else if path == "$ENVIRONMENTS_API/port" { .Some(.Port) } else { .None } }
+
+/// The task of `/api/tasks/<KEY>/…`, or the worktree of `/api/worktrees/<ID>/…`.
+priv fn trial_key(parts: Vec<str>) -> Option<str> {
+    if parts.len() < 5 || !parts[0].is_empty() || parts[1] != "api" { return .None }
+    if parts[2] == "tasks" && is_task_key(parts[3]) || parts[2] == "worktrees" && is_environment_id(parts[3]) { .Some(parts[3].clone()) } else { .None }
+}
+
+@derive(std.Json)
+priv struct ChangedReport {
+    /// Worktrees whose files could not follow a change for all.
+    behind: Vec<str>,
+    environment: EnvironmentView,
+}
+
+@derive(std.Json)
+priv struct RevealBody {
+    file: str,
+    key: str,
+    /// The common value as its file has it, instead of the one of this worktree.
+    shared: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct RevealReport {
+    value: str,
+}
+
+@derive(std.Json)
+priv struct AppBody {
+    settings: nf.contracts.TrySettings,
+}
+
+@derive(std.Json)
+priv struct PortBody {
+    port: i64,
+    /// The id of the worktree that gets it, none to take it from whoever has it.
+    worktree: Option<str>,
+}
+
+/// An app that did not start again after its ports changed.
+@derive(std.Json, Eq, Show)
+priv struct NotRestarted {
+    key: str,
+    code: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct PortReport {
+    restarted: Vec<str>,
+    notRestarted: Vec<NotRestarted>,
+    environments: ProjectEnvironments,
+}
+
+/// What a read of the board's data that failed says. Nothing of it repeats a value.
+priv fn source_failure(ask: Ask, e: SourceError) -> Reply {
+    match e {
+        .Refused { error } => try_failure(ask, error),
+        .Broken { message } => reply_error(ask, 500, message),
+    }
+}
+
+priv fn setup_of(key: str) -> EnvSetup needs { BoardSource } fails { SourceError, nf.contracts.NfError } {
+    let plan = BoardSource.trial_plan(key)?
+    let .Some(setup) = plan.setup else { fail no("no_worktree", plan.problem ?? "$key has no worktree on this machine") }
+    setup.clone()
+}
+
+/// A phone sees which variables there are, and nothing else of them.
+priv fn at_computer(seat: Seat) fails { nf.contracts.NfError } {
+    if seat is .Phone { fail no("env_on_computer", "the values of the variables, and how an app starts, are seen and changed only on the computer") }
+}
+
+priv fn env_view_reply(ask: Ask, key: str, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    let view = Trials.environment(setup_of(key)?)?
+    reply_json(ask, 200, if seat is .Phone { view.for_phone() } else { view })
+}
+
+/// What nf fills in is kept in the project's settings and not in a file, so those changes go first.
+priv fn env_change_reply(ask: Ask, key: str) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    let .Some(body) = decode_text<EnvChanges>(EnvChanges.shape(), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with changes, each with file, key, scope and action") }
+    let left = BoardSource.settle_templates(setup_of(key)?, body.changes)?
+    let setup = setup_of(key)?
+    let saved = Trials.change(setup, BoardSource.shared_place(setup)?, left)?
+    reply_json(ask, 200, ChangedReport { behind: saved.behind.clone(), environment: Trials.environment(setup)? })
+}
+
+priv fn env_reveal_reply(ask: Ask, key: str) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    let shape = nf.contracts.Shape.Fields([nf.contracts.required("file", .Text), nf.contracts.required("key", .Text), nf.contracts.optional("shared", or_null(.Flag))])
+    let .Some(body) = decode_text<RevealBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with file and key") }
+    reply_json(ask, 200, RevealReport { value: Trials.reveal(setup_of(key)?, body.file, body.key, body.shared ?? false)? })
+}
+
+priv fn env_order_reply(ask: Ask, key: str, call: EnvCall, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    at_computer(seat)?
+    match call {
+        .Change => env_change_reply(ask, key)?,
+        .Reveal => env_reveal_reply(ask, key)?,
+        .Seen => {
+            let setup = setup_of(key)?
+            Trials.seen(setup)?
+            reply_json(ask, 200, Trials.environment(setup)?)
+        }
+    }
+}
+
+priv fn env_write_reply(ask: Ask, key: str, call: EnvCall, seat: Seat) -> Reply needs { BoardSource, Trials } {
+    try { env_order_reply(ask, key, call, seat)? } catch {
+        nf.contracts.NfError { code, message } => try_failure(ask, no(code, message)),
+        e => source_failure(ask, e),
+    }
+}
+
+priv fn asked_project(target: Target) -> str needs { BoardSource } fails { SourceError, nf.contracts.NfError } {
+    let asked = target.param("project") ?? ""
+    let .Some(project) = project_of(BoardSource.projects()?, asked) else { fail no("not_found", "project '$asked' is not registered") }
+    project.prefix.clone()
+}
+
+/// A run that goes on after its ports change, for the same seat it was started from.
+priv struct Resumed {
+    key: str,
+    seat: Seat,
+    plan: TrialPlan,
+}
+
+/// Gives a port that is only one. What runs with it, and what is going to have it, starts again.
+priv fn port_reply(ask: Ask, project: str) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    let shape = nf.contracts.Shape.Fields([nf.contracts.required("port", .Int), nf.contracts.required("worktree", or_null(.Text))])
+    let .Some(body) = decode_text<PortBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with port and worktree") }
+    let next = ""
+    for one in Trials.project(project, BoardSource.place_plans(project)?)?.worktrees { if body.worktree == .Some(one.id.clone()) { next = one.key.clone() } }
+    if body.worktree is .Some(_) && next.is_empty() { fail no("no_environment", "that worktree is not one of $project; look at the list again") }
+    let running: Vec<Resumed> = []
+    for run in Trials.runs() {
+        if !is_running(run.state) { continue }
+        let has = run.task == next
+        for part in run.parts { if part.port == .Some(body.port) { has = true } }
+        if has { running.push(Resumed { key: run.task.clone(), seat: if run.forPhone { .Phone } else { .Here }, plan: BoardSource.trial_plan(run.task)? }) }
+    }
+    for one in running { Trials.stop(one.key)? }
+    Trials.give_port(body.port, body.worktree)?
+    let report = PortReport { restarted: [], notRestarted: [], environments: ProjectEnvironments { project: project.clone(), fixedPorts: [], worktrees: [] } }
+    for one in running {
+        let started: Result<(), nf.contracts.NfError> = try Trials.start(one.plan, StartAsk { seat: one.seat })
+        match started {
+            .Ok(_) => report.restarted.push(one.key.clone()),
+            .Err(e) => report.notRestarted.push(NotRestarted { key: one.key.clone(), code: e.code.clone(), message: e.message.clone() }),
+        }
+    }
+    report.environments = Trials.project(project, BoardSource.place_plans(project)?)?
+    reply_json(ask, 200, report)
+}
+
+priv fn project_write(ask: Ask, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    at_computer(seat)?
+    let project = asked_project(target)?
+    if call is .Port { return port_reply(ask, project)? }
+    let shape = nf.contracts.Shape.Fields([nf.contracts.required("settings", nf.contracts.TrySettings.shape())])
+    let .Some(body) = decode_text<AppBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with settings, as the project's nf configuration has them under try") }
+    BoardSource.save_app(project, body.settings)?
+    reply_json(ask, 200, BoardSource.app_setup(project)?)
+}
+
+priv fn project_write_reply(ask: Ask, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, Trials } {
+    try { project_write(ask, target, call, seat)? } catch {
+        nf.contracts.NfError { code, message } => try_failure(ask, no(code, message)),
+        e => source_failure(ask, e),
+    }
+}
+
+priv fn project_read(ask: Ask, target: Target, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    let project = asked_project(target)?
+    if target.path == ENVIRONMENTS_API { return reply_json(ask, 200, Trials.project(project, BoardSource.place_plans(project)?)?) }
+    if target.path == "$ENVIRONMENTS_API/app" { return reply_json(ask, 200, BoardSource.app_setup(project)?) }
+    at_computer(seat)?
+    reply_json(ask, 200, Trials.shared(BoardSource.main_setup(project)?)?)
+}
+
+/// The reads of a project's environments and of a worktree's variables; none for any other path.
+priv fn env_read_reply(ask: Ask, site: Site, target: Target) -> Option<Reply> needs { BoardSource, PrivateAccess, Trials } {
+    let of_project = target.path == ENVIRONMENTS_API || target.path == "$ENVIRONMENTS_API/app" || target.path == "$ENVIRONMENTS_API/shared"
+    let parts: Vec<str> = [part.clone() for part in target.path.split("/")]
+    let key = if parts.len() == 5 && parts[4] == "env" { trial_key(parts) } else { Option<str>.None }
+    if !of_project && key is .None { return .None }
+    let seat = seat_of(ask, site)
+    .Some(try { if key is .Some(own) { env_view_reply(ask, own, seat)? } else { project_read(ask, target, seat)? } } catch {
+        nf.contracts.NfError { code, message } => try_failure(ask, no(code, message)),
+        e => source_failure(ask, e),
+    })
+}

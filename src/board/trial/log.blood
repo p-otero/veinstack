@@ -123,15 +123,6 @@ priv fn read_lines(kept: str) -> Vec<LogLine> {
     out
 }
 
-/// `nfp up` starts each line with the name of the app that printed it, in brackets.
-priv fn attributed(names: Vec<str>, stderr: bool, text: str) -> LogLine {
-    for name in names {
-        let mark = "[$name] "
-        if text.starts_with(mark) { return LogLine { app: .Some(name.clone()), stderr, text: "${text[mark.len()..]}" } }
-    }
-    LogLine { app: .None, stderr, text: text.clone() }
-}
-
 @derive(Copy, Eq, Show)
 priv struct Segment {
     from: u64,
@@ -169,11 +160,17 @@ priv struct Stream {
 
 pub struct LogWriter {
     dir: str,
-    /// The names that may start a line, for the apps nf-ports runs together.
-    names: Vec<str> = [],
+    /// Values no line may repeat.
+    secrets: Vec<str> = [],
     from: u64 = 0,
     len: u64 = 0,
     before: Option<u64> = .None,
+}
+
+/// What a program prints, until it is written.
+pub struct Voice {
+    /// The part of the app it is; none when the app has only one.
+    part: Option<str> = .None,
     out: Stream = Stream {},
     err: Stream = Stream {},
 }
@@ -191,8 +188,16 @@ priv fn LogWriter.put(mut writer: LogWriter, text: str) needs { std.sys.Fs } {
     if wrote is .Ok(_) { writer.len += text.len() }
 }
 
+priv fn without_secrets(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    for secret in secrets {
+        if out.contains(secret) { out = out.replace(secret, COVERED) }
+    }
+    out
+}
+
 /// The lines `text` ends, ready to be kept; what is left waits for its end.
-priv fn Stream.lines(mut stream: Stream, names: Vec<str>, stderr: bool, text: str) -> str {
+priv fn Stream.lines(mut stream: Stream, part: Option<str>, secrets: Vec<str>, stderr: bool, text: str) -> str {
     let all = "${stream.pending}$text"
     let out = ""
     let at: u64 = 0
@@ -200,28 +205,28 @@ priv fn Stream.lines(mut stream: Stream, names: Vec<str>, stderr: bool, text: st
     for i in 0u64..raw.len {
         let ends = raw[i] == '\n'
         if !ends && (i - at < MAX_LINE_BYTES || !std.text.is_char_boundary(all, i)) { continue }
-        out.push(kept_line(attributed(names, stderr, "${all[at..i]}")))
+        out.push(kept_line(LogLine { app: part.clone(), stderr, text: without_secrets("${all[at..i]}", secrets) }))
         at = if ends { i + 1 } else { i }
     }
     stream.pending = "${all[at..]}"
     out
 }
 
-pub fn LogWriter.take(mut writer: LogWriter, bytes: [u8], stderr: bool, now: i64) needs { std.sys.Fs } {
+pub fn LogWriter.take(mut writer: LogWriter, mut voice: Voice, bytes: [u8], stderr: bool, now: i64) needs { std.sys.Fs } {
     let text = if stderr {
-        writer.err.heard_at = now
-        writer.err.lines(writer.names, true, writer.err.cleaner.clean(bytes))
+        voice.err.heard_at = now
+        voice.err.lines(voice.part, writer.secrets, true, voice.err.cleaner.clean(bytes))
     } else {
-        writer.out.heard_at = now
-        writer.out.lines(writer.names, false, writer.out.cleaner.clean(bytes))
+        voice.out.heard_at = now
+        voice.out.lines(voice.part, writer.secrets, false, voice.out.cleaner.clean(bytes))
     }
     writer.put(text)
 }
 
-/// Writes the lines nobody has ended for a while; all of them with `.None`, when the app is over.
-pub fn LogWriter.settle(mut writer: LogWriter, now: Option<i64>) needs { std.sys.Fs } {
-    if !writer.out.pending.is_empty() && (now ?? writer.out.heard_at + SETTLE_MS) - writer.out.heard_at >= SETTLE_MS { writer.put(writer.out.lines(writer.names, false, "\n")) }
-    if !writer.err.pending.is_empty() && (now ?? writer.err.heard_at + SETTLE_MS) - writer.err.heard_at >= SETTLE_MS { writer.put(writer.err.lines(writer.names, true, "\n")) }
+/// Writes the lines nobody has ended for a while; all of them with `.None`, when the program is over.
+pub fn LogWriter.settle(mut writer: LogWriter, mut voice: Voice, now: Option<i64>) needs { std.sys.Fs } {
+    if !voice.out.pending.is_empty() && (now ?? voice.out.heard_at + SETTLE_MS) - voice.out.heard_at >= SETTLE_MS { writer.put(voice.out.lines(voice.part, writer.secrets, false, "\n")) }
+    if !voice.err.pending.is_empty() && (now ?? voice.err.heard_at + SETTLE_MS) - voice.err.heard_at >= SETTLE_MS { writer.put(voice.err.lines(voice.part, writer.secrets, true, "\n")) }
 }
 
 /// A part of the log. `next` is the cursor of the part after it.

@@ -13,33 +13,31 @@ test "colours stay, other orders to the terminal go, and characters cut in two a
     assert without_colours("\x1b[1;32mñ\x1b[0m!") == "ñ!"
 }
 
-test "each line says which app printed it and through which stream" {
+test "each line says which part printed it and through which stream, and repeats no secret" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.with_prefix("nf-log")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = temp.path()
-        let writer = LogWriter { dir: dir.clone(), names: ["shop", "api.shop"] }
-        writer.take("https://shop.localhost\n[shop] \x1b[32mready\x1b[0m\n[api.shop] li", false, 10)
-        writer.take("[api.shop] boom\n", true, 20)
-        writer.take("stening\n[other] x\nName? ", false, 30)
-        writer.settle(.Some(40))
-        assert read_log_part(dir, 0, MAX_LOG_PART).lines.len() == 5
-        writer.settle(.Some(30 + SETTLE_MS))
+        let writer = LogWriter { dir: dir.clone(), secrets: ["s3cret-key"] }
+        let web = Voice { part: .Some("web") }
+        let api = Voice { part: .Some("api") }
+        writer.take(mut web, "\x1b[32mready\x1b[0m\n", false, 10)
+        writer.take(mut api, "using s3cret", false, 10)
+        writer.take(mut api, "boom\n", true, 20)
+        writer.take(mut web, "Name? ", false, 30)
+        writer.take(mut api, "-key!\n", false, 30)
+        writer.settle(mut web, .Some(40))
+        assert read_log_part(dir, 0, MAX_LOG_PART).lines.len() == 3
+        writer.settle(mut web, .Some(30 + SETTLE_MS))
         let part = read_log_part(dir, 0, MAX_LOG_PART)
-        assert ["${line.app ?? "-"} ${line.stderr} ${line.text}" for line in part.lines] == [
-            "- false https://shop.localhost",
-            "shop false \x1b[32mready\x1b[0m",
-            "api.shop true boom",
-            "api.shop false listening",
-            "- false [other] x",
-            "- false Name? ",
-        ]
+        assert ["${line.app ?? "-"} ${line.stderr} ${line.text}" for line in part.lines] == ["web false \x1b[32mready\x1b[0m", "api true boom", "api false using $COVERED!", "web false Name? "]
         assert !part.more
         let second = read_log_part(dir, 5, MAX_LOG_PART)
-        assert second.lines.len() == 5 && second.next == part.next
+        assert second.lines.len() == 3 && second.next == part.next
         assert read_log_part(dir, second.from, MAX_LOG_PART) == second
-        writer.take("no end", true, 50)
-        writer.settle(.None)
+        let alone = Voice {}
+        writer.take(mut alone, "no end", true, 50)
+        writer.settle(mut alone, .None)
         assert last_lines(dir, 1) == [LogLine { app: .None, stderr: true, text: "no end" }]
     }
 }
@@ -51,8 +49,9 @@ test "the log keeps a limit on disk and its cursor survives a deletion" {
         let dir = temp.path()
         assert read_log_part(dir, 0, MAX_LOG_PART).lines == []
         let writer = LogWriter { dir: dir.clone() }
+        let voice = Voice {}
         let line = "${"x".repeat(1022)}\n"
-        for i in 0u64..1500 { writer.take(line, false, 0) }
+        for i in 0u64..1500 { writer.take(mut voice, line, false, 0) }
         let total: u64 = 1500 * 1025
         let all = segments(dir)
         assert all.len() == 2
@@ -73,8 +72,8 @@ test "the log keeps a limit on disk and its cursor survives a deletion" {
         assert at == total
         assert parts <= 20
         assert read_log_part(dir, total + 50, 10).next == total
-        writer.take("ñ".repeat(10_000), false, 0)
-        writer.take("\nlast ñ\n\n", false, 0)
+        writer.take(mut voice, "ñ".repeat(10_000), false, 0)
+        writer.take(mut voice, "\nlast ñ\n\n", false, 0)
         let long = read_log_part(dir, total, MAX_LOG_PART)
         assert [one.text.len() for one in long.lines] == [8192u64, 8192, 3616, 7, 0]
         assert last_lines(dir, 1) == [LogLine { app: .None, stderr: false, text: "last ñ" }]

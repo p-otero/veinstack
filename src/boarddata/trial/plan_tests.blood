@@ -1,16 +1,28 @@
 namespace nf.boarddata
 
-priv const SCRIPTS: str = r##"{"scripts":[{"name":"Web","command":"npm run dev","previewUrl":"http://localhost:5173/start?x=1"},{"name":"Tests","command":"npm test"}]}"##
-priv const PACKAGE: str = r##"{"scripts":{"dev":"npm run build && vite --port 5173","predev":"node gen.js","build":"tsc","deploy":"rm -rf /"}}"##
+priv const PACKAGE: str = r##"{"scripts":{"dev":"npm run build && vite --port 5173","predev":"node gen.js","build":"tsc","deploy":"rm -rf /"},"devDependencies":{"vite":"8"}}"##
+
+priv fn write_all(root: str, files: Vec<[str; 2]>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for pair in files {
+        let path = "$root/${pair[0]}"
+        let cut = std.text.rfind(path, "/") ?? 0
+        std.sys.Fs.make_dir_all(path[0..cut].clone())?
+        std.sys.write_text(path, pair[1])?
+    }
+}
+
+priv fn app_at(root: str, settings: nf.contracts.TrySettings) -> nf.board.TrialApp needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let found = find_app(root, root, "SHOP", settings)
+    let .Some(app) = found.app else { fail nf.contracts.NfError { code: "no_app", message: found.problem ?? "none" } }
+    app.clone()
+}
 
 test "the scripts a command reaches are found, and no other" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("nf-plan")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()
-        std.sys.write_text(at_path(root, "package.json"), PACKAGE)?
-        std.sys.Fs.make_dir_all(at_path(root, "web"))?
-        std.sys.write_text(at_path(root, "web/package.json"), r##"{"scripts":{"start:dev":"vite","start:api":"node api.js"}}"##)?
+        write_all(root, [["package.json", PACKAGE], ["web/package.json", r##"{"scripts":{"start:dev":"vite","start:api":"node api.js"}}"##]])?
         assert [script.name.clone() for script in reached_scripts(root, "npm run dev")] == ["dev", "predev", "build"]
         assert reached_scripts(root, "dev.exe build") == []
         assert [script.name.clone() for script in reached_scripts(root, "cd web && bun run start:dev")] == ["web: start:dev"]
@@ -18,22 +30,95 @@ test "the scripts a command reaches are found, and no other" {
     }
 }
 
-test "a missing .env is named and never read" {
+test "the parts of a workspace are found, each with its tool, its port and what it installs" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        let dir = std.r#test.TempDir.with_prefix("nf-detect")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let main = at_path(dir.path(), "main")
-        let tree = at_path(dir.path(), "tree")
-        for folder in ["apps/api", "node_modules/x"] { std.sys.Fs.make_dir_all(at_path(main, folder))? }
-        std.sys.Fs.make_dir_all(tree)?
-        for file in [".env", ".env.example", "apps/api/.env.local", "node_modules/x/.env"] { std.sys.write_text(at_path(main, file), "KEY=secret")? }
-        std.sys.write_text(at_path(tree, ".env"), "")?
-        assert missing_env_files(main, tree, ["config/.env.dev"]) == ["config/.env.dev", "apps/api/.env.local"]
-        assert missing_env_files(main, main, []) == []
+        let root = dir.path().clone()
+        write_all(root, [
+            ["package.json", r##"{"name":"shop","workspaces":["apps/*","packages/*"],"scripts":{"dev":"turbo dev","migrate":"tool migrate"}}"##],
+            ["bun.lock", ""],
+            ["apps/web/package.json", r##"{"name":"@shop/web","scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"##],
+            ["apps/api/package.json", r##"{"name":"@shop/api","scripts":{"dev":"node --watch src/index.js"}}"##],
+            ["apps/api/src/index.js", "const port = process.env.API_PORT || 3001; server.listen(port)"],
+            ["packages/ui/package.json", r##"{"name":"@shop/ui","scripts":{"dev":"tsc --watch"}}"##],
+        ])?
+        let app = app_at(root, nf.contracts.TrySettings {})?
+        assert app.name == "SHOP"
+        assert [part.name.clone() for part in app.parts] == ["api", "web"]
+        let api = app.parts[0].clone()
+        assert (api.kind.text(), api.folder.clone(), api.command.clone(), api.port_variable.clone()) == ("api", "apps/api", "bun run dev", "API_PORT")
+        assert api.usual_port == .Some(3001) && api.port_arguments == ""
+        assert api.found_in == .Some("apps/api/package.json") && !api.corrected
+        let web = app.parts[1].clone()
+        assert web.kind is .Web && web.is_vite && web.port_arguments.contains("--port") && web.port_arguments.contains("--strictPort")
+        assert [step.command.clone() for step in app.prepare] == ["bun install --frozen-lockfile"]
+        assert app.prepare[0].lock_file == .Some("bun.lock")
     }
 }
 
-test "the apps of a task come from its worktree and from the project's configuration" {
+test "a t3.json names the page of a single app, and a desktop app gets no port" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let page = at_path(dir.path(), "page")
+        write_all(page, [
+            ["package.json", PACKAGE],
+            ["package-lock.json", "{}"],
+            ["t3.json", r##"{"scripts":[{"name":"Web","command":"npm run dev","previewUrl":"http://localhost:5173/start?x=1"},{"name":"Tests","command":"npm test"}]}"##],
+        ])?
+        let web = app_at(page, nf.contracts.TrySettings {})?.parts[0].clone()
+        assert (web.name.clone(), web.path.clone(), web.found_in ?? "") == ("Web", "/start?x=1", "t3.json")
+        assert web.usual_port == .Some(5173) && web.scripts.len() == 3
+        let desk = at_path(dir.path(), "desk")
+        write_all(desk, [["package.json", r##"{"scripts":{"dev":"vite","tauri":"tauri"},"devDependencies":{"vite":"8","@tauri-apps/cli":"2"}}"##], ["src-tauri/tauri.conf.json", "{}"], ["pnpm-lock.yaml", ""]])?
+        let window = app_at(desk, nf.contracts.TrySettings {})?.parts[0].clone()
+        assert window.kind is .Desktop && window.command == "pnpm run tauri dev" && window.port_arguments == ""
+        let none = at_path(dir.path(), "none")
+        write_all(none, [["README.md", "nothing"]])?
+        assert find_app(none, none, "SHOP", nf.contracts.TrySettings {}).app is .None
+    }
+}
+
+test "the project's settings correct what was found, and nfp.json is only read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        write_all(root, [
+            ["package.json", r##"{"workspaces":["apps/*"]}"##],
+            ["package-lock.json", "{}"],
+            ["apps/web/package.json", r##"{"name":"web","scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"##],
+            ["apps/api/package.json", r##"{"name":"api","scripts":{"dev":"tsx src/main.ts"}}"##],
+            ["apps/api/src/main.ts", "app.listen(process.env.PORT ?? 3001)"],
+            ["apps/old/package.json", r##"{"name":"old","scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"##],
+            ["nfp.json", r##"{"apps":{"apps/old":{"skip":true},"apps/api":{"portEnv":"HTTP_PORT","env":{"ORIGIN":"{url:web}"}}}}"##],
+        ])?
+        let settings = nf.contracts.TrySettings {
+            name: .Some("Shop"),
+            prepare: .Some([nf.contracts.TryStep { command: "npm run gen", folder: .Some("apps/api") }, nf.contracts.TryStep { command: "npm ci" }]),
+            parts: .Some([
+                nf.contracts.TryPart { name: "web", port: .Some(3000), url: .Some("/home") },
+                nf.contracts.TryPart { name: "desk", kind: .Some(.Desktop), command: .Some("desk.exe") },
+                nf.contracts.TryPart { name: "gone", ready: .Some("/") },
+            ]),
+            order: .Some(["web"]),
+        }
+        let found = find_app(root, root, "SHOP", settings)
+        assert (found.problem ?? "").starts_with("'gone' is under 'try'")
+        let app = app_at(root, settings)?
+        assert app.name == "Shop" && [part.name.clone() for part in app.parts] == ["web", "api", "desk"]
+        assert app.parts[0].fixed_port == .Some(3000) && app.parts[0].corrected && app.parts[0].path == "/home"
+        assert app.parts[1].port_variable == "HTTP_PORT" && app.parts[1].env[0].value == "{url:web}" && !app.parts[1].corrected
+        assert app.parts[2].kind is .Desktop && app.parts[2].found_in is .None
+        assert [step.command.clone() for step in app.prepare] == ["npm run gen", "npm ci"]
+        assert app.prepare[0].folder == "apps/api"
+        let bare = nf.contracts.TrySettings { install: .Some(false) }
+        assert app_at(root, bare)?.prepare.is_empty()
+    }
+}
+
+test "a task, a worktree and a project each find their app" {
     provide { std.sys.Host, std.tasks.PoolTasks, nf.sqlite.Sys, nf.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("nf-plan")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -42,13 +127,11 @@ test "the apps of a task come from its worktree and from the project's configura
         let _ = feature_branch(root)?
         let tree = at_path(home, "tree")
         let _ = git(root, ["worktree", "add", "-q", "-b", "feat/task", tree.clone()])?
-        std.sys.write_text(at_path(root, ".env"), "KEY=secret")?
-        std.sys.write_text(at_path(tree, "t3.json"), SCRIPTS)?
-        std.sys.write_text(at_path(tree, "package.json"), PACKAGE)?
-        std.sys.Fs.make_dir_all(at_path(home, "projects"))?
-        std.sys.write_text(at_path(home, "projects/T.yaml"), "try:\n  - name: Web\n    ready: /health\n  - name: Desk\n    kind: desktop\n    command: app.exe\n  - name: Gone\n")?
+        write_all(root, [["package.json", PACKAGE], [".env", "KEY=secret\n"]])?
+        write_all(tree, [["package.json", PACKAGE]])?
+        write_all(home, [["projects/T.yaml", "# ours\ntry:\n  env:\n    SITE: '{url:web}'\n"]])?
         provide { nf.sqlite.Open(":memory:", nf.store.connection()), nf.store.Records.Live("m") } {
-            provide { nf.store.Migrated(nf.store.Options { home: "unused" }) } {
+            provide { nf.store.Migrated(nf.store.Options { home: "unused" }), nf.sources.Git.Direct(nf.sources.read_only_env()) } {
                 let project = new_project(root)?
                 let task = new_task(project, "A task", false)?
                 assert said(try trial_plan(home, "T-099")).starts_with("not_found")
@@ -56,18 +139,56 @@ test "the apps of a task come from its worktree and from the project's configura
                 let attempt = started(project, task)?
                 let _ = nf.store.update_attempt(project, attempt.key, nf.store.AttemptPatch { worktree: .Some(.Some(tree.clone())), branch: .Some(.Some("feat/task")) })?
                 let plan = trial_plan(home, task)?
-                assert plan.worktree == .Some(tree.clone()) && !plan.from_phone
-                assert [app.name.clone() for app in plan.apps] == ["Web", "Desk"]
-                let web = plan.apps[0].clone()
-                assert (web.path.clone(), web.written_port ?? 0, web.ready ?? "") == ("/start?x=1", 5173i64, "/health")
-                assert web.scripts.len() == 3 && web.missing_env == [".env"]
-                assert plan.apps[1].kind is .Desktop && plan.apps[1].command == "app.exe"
-                assert (plan.problem ?? "").starts_with("'Gone' is listed")
-                std.sys.write_text(at_path(home, "config.yaml"), "try:\n  fromPhone: true\n")?
-                assert trial_plan(home, task)?.from_phone
+                assert plan.worktree == .Some(tree.clone()) && plan.from_phone && plan.problem is .None
+                let .Some(setup) = plan.setup else { assert false; return }
+                assert setup.place.task == .Some(task.clone()) && setup.place.branch == .Some("feat/task")
+                assert setup.env[0].key == "SITE"
+
+                let places = place_plans(home, "T")?
+                assert places.len() == 2 && places[0].place.task is .None
+                assert places[1].place.task == .Some(task.clone()) && places[1].title == .Some("A task") && places[1].parts.len() == 1
+
+                let environment = nf.board.reserve_environment(home, setup.place, ["web"])?
+                assert trial_plan(home, environment.id)?.task == task
+                assert workplace_at(home, tree)?.setup.place.task == .Some(task.clone())
+                assert project_app(home, "T")?.parts[0].name == "web"
+
+                write_all(home, [["config.yaml", "try:\n  fromPhone: false\n"]])?
+                assert !trial_plan(home, task)?.from_phone
                 let _ = nf.store.update_attempt(project, attempt.key, nf.store.AttemptPatch { worktree: .Some(.Some(at_path(home, "lost"))) })?
                 let lost = trial_plan(home, task)?
                 assert lost.worktree is .None && (lost.problem ?? "").contains("not on this machine")
+            }
+        }
+    }
+}
+
+test "a template for every worktree goes to the project's settings, and a plain value takes it from them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nf.sqlite.Sys, nf.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("nf-templates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let root = at_path(home, "repo")
+        let _ = feature_branch(root)?
+        write_all(root, [["package.json", PACKAGE], [".env", "KEY=secret\n"]])?
+        write_all(home, [["projects/T.yaml", "# ours\ndefaultBranch: main\n"]])?
+        provide { nf.sqlite.Open(":memory:", nf.store.connection()), nf.store.Records.Live("m") } {
+            provide { nf.store.Migrated(nf.store.Options { home: "unused" }), nf.sources.Git.Direct(nf.sources.read_only_env()) } {
+                let _ = new_project(root)?
+                let setup = main_workplace(home, "T")?.setup.clone()
+                let site = nf.board.EnvChange { file: ".env", key: "SITE", value: .Some("{url:web}"), action: .Set, scope: .All }
+                assert said(try settle_templates(home, setup, [site.clone()])) == "accepted"
+                assert std.sys.Fs.read_text(at_path(home, "projects/T.yaml"))?.starts_with("# ours\ndefaultBranch: main\ntry:")
+                let again = main_workplace(home, "T")?
+                let .Some(app) = again.app else { assert false; return }
+                assert app.parts[0].env[0].value == "{url:web}"
+
+                let wrong = nf.board.EnvChange { file: ".env", key: "SITE", value: .Some("{url:nobody}"), action: .Set, scope: .All }
+                assert (try settle_templates(home, setup, [wrong])).ok() is .None
+                let plain = nf.board.EnvChange { file: ".env", key: "SITE", value: .Some("https://x"), action: .Set, scope: .All }
+                assert settle_templates(home, setup, [plain])?.len() == 1
+                let .Some(bare) = main_workplace(home, "T")?.app else { assert false; return }
+                assert bare.parts[0].env.is_empty()
             }
         }
     }

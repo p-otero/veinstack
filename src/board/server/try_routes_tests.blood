@@ -20,22 +20,38 @@ priv fn from_phone(ask: Ask) -> Ask {
 /// Says back what it was asked and by whom.
 priv layer Trials.Echo: Trials {
     fn view(plan: TrialPlan, seat: Seat) -> TrialView {
-        TrialView { task: plan.task.clone(), state: .Idle, worktree: .None, problem: .None, apps: [], run: .None, mayStart: true, mayAccept: seat is .Here }
+        TrialView { task: plan.task.clone(), state: .Idle, worktree: .None, name: .None, problem: .None, app: .None, run: .None, mayStart: true, mayAccept: seat is .Here }
     }
     fn runs() -> Vec<TrialRun> { [] }
     fn start(plan: TrialPlan, ask: StartAsk) fails { nf.contracts.NfError } {
         if ask.seat is .Phone { fail no("accept_on_computer", "read it on the computer") }
-        if ask.accept != .Some("print") { fail no("command_not_accepted", "${plan.task} ${ask.app ?? "any"}") }
+        if ask.accept != .Some("print") { fail no("command_not_accepted", "${plan.task} ${ask.restart}") }
     }
     fn stop(_task: str) fails { nf.contracts.NfError } { () }
     fn open(_task: str, seat: Seat) -> TrialOpened fails { nf.contracts.NfError } {
         TrialOpened { kind: .Web, url: .Some(if seat is .Phone { "phone" } else { "here" }), shown: false }
     }
     fn log(task: str, from: u64) -> LogPart { LogPart { run: .Some(task.clone()), from, next: from + 1, lines: [LogLine { app: .None, stderr: true, text: "x" }], more: false, dropped: false } }
+    fn project(project: str, places: Vec<PlacePlan>) -> ProjectEnvironments fails { nf.contracts.NfError } { ProjectEnvironments { project: "$project ${places.len()}", fixedPorts: [], worktrees: [] } }
+    fn give_port(port: i64, holder: Option<str>) fails { nf.contracts.NfError } { if port != 3000 { fail no("no_environment", "$port ${holder ?? "nobody"}") } }
+    fn shared(main: EnvSetup) -> SharedEnvView fails { nf.contracts.NfError } { SharedEnvView { project: main.place.project.clone(), id: "0123456789abcdef", worktree: "m", files: [] } }
+    fn seen(_setup: EnvSetup) fails { nf.contracts.NfError } { () }
+    fn environment(setup: EnvSetup) -> EnvironmentView fails { nf.contracts.NfError } {
+        EnvironmentView { id: "0123456789abcdef", name: "bx-001", project: setup.place.project.clone(), task: setup.place.task.clone(), branch: .None, worktree: "w", main: false, addresses: [], files: [], missing: [], changedAt: 1 }
+    }
+    fn change(_setup: EnvSetup, _shared: SharedPlace, changes: Vec<EnvChange>) -> EnvSaved fails { nf.contracts.NfError } {
+        if changes[0].key == "PORT" { fail no("set_by_nf", "PORT is nf's") }
+        EnvSaved { behind: ["${changes[0].key} ${changes[0].scope.text()}"] }
+    }
+    fn reveal(_setup: EnvSetup, file: str, key: str, shared: bool) -> str fails { nf.contracts.NfError } { "$file $key${if shared { " shared" } else { "" }}" }
 }
 
 priv fn tried(ask: Ask) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let board = MemoryBoard { plans: [TrialPlan { task: "BX-001", project: "BX", worktree: .None }] }
+    let board = MemoryBoard { projects: [ProjectRef { id: "p1", prefix: "BX" }], plans: [
+        TrialPlan { task: "BX-001", project: "BX", worktree: .None },
+        TrialPlan { task: "BX-002", project: "BX", worktree: .Some("w"), setup: .Some(EnvSetup { place: Place { worktree: "w", main: "m", project: "BX", task: .Some("BX-002") }, files: [] }) },
+        TrialPlan { task: "0123456789abcdef", project: "BX", worktree: .Some("w"), setup: .Some(EnvSetup { place: Place { worktree: "w", main: "m", project: "BX", task: .Some("BX-002") }, files: [] }) },
+    ] }
     provide { BoardSource.Memory(board), Errands.Direct, PhoneAccess.Never, PrivateAccess.OwnersPhone, Trials.Echo } {
         let reply = respond(ask, site("/h"))
         "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
@@ -44,10 +60,10 @@ priv fn tried(ask: Ask) -> str needs { std.sys.Fs, std.sys.Clock } {
 
 test "the page starts, opens, stops and reads the app of a task" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let idle = "200 {\"task\":\"BX-001\",\"state\":\"idle\",\"worktree\":null,\"problem\":null,\"apps\":[],\"run\":null,\"mayStart\":true,\"mayAccept\":true}"
+        let idle = "200 {\"task\":\"BX-001\",\"state\":\"idle\",\"worktree\":null,\"name\":null,\"problem\":null,\"app\":null,\"run\":null,\"mayStart\":true,\"mayAccept\":true}"
         assert tried(get("/api/tasks/BX-001/try")) == idle
         assert tried(post("/api/tasks/BX-001/try/start", "{\"accept\":\"print\"}")) == idle
-        assert tried(post("/api/tasks/BX-001/try/start", "{\"app\":\"Web\",\"accept\":null}")) == "409 {\"error\":\"BX-001 Web\",\"code\":\"command_not_accepted\"}"
+        assert tried(post("/api/tasks/BX-001/try/start", "{\"restart\":true,\"accept\":null}")) == "409 {\"error\":\"BX-001 true\",\"code\":\"command_not_accepted\"}"
         assert tried(post("/api/tasks/BX-001/try/start", "[]")).starts_with("400 ")
         assert tried(post("/api/tasks/BX-001/try/stop", "{}")) == idle
         assert tried(post("/api/tasks/BX-001/try/open", "{}")) == "200 {\"kind\":\"web\",\"url\":\"here\",\"shown\":false}"
@@ -72,5 +88,48 @@ test "a request from the phone is told apart, and a page of another origin order
         let guest = from_phone(get("/api/try"))
         guest.headers[1] = header("tailscale-user-login", "guest@example.test")
         assert tried(guest).starts_with("403 ")
+    }
+}
+
+priv const CHANGE: str = "{\"changes\":[{\"file\":\".env\",\"key\":\"LIMIT\",\"scope\":\"all\",\"action\":\"set\",\"value\":\"7\"}]}"
+
+test "the variables of a worktree are seen and changed at the computer and never from the phone" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let view = "{\"id\":\"0123456789abcdef\",\"name\":\"bx-001\",\"project\":\"BX\",\"task\":\"BX-002\",\"branch\":null,\"worktree\":\"w\",\"main\":false,\"addresses\":[],\"files\":[],\"missing\":[],\"changedAt\":1}"
+        assert tried(get("/api/tasks/BX-002/env")) == "200 $view"
+        assert tried(get("/api/tasks/BX-001/env")).contains("\"code\":\"no_worktree\"")
+        assert tried(post("/api/tasks/BX-002/env/change", CHANGE)) == "200 {\"behind\":[\"LIMIT all\"],\"environment\":$view}"
+        assert tried(post("/api/tasks/BX-002/env/change", CHANGE.replace("LIMIT", "PORT"))).starts_with("409 ")
+        assert tried(post("/api/tasks/BX-002/env/change", CHANGE.replace("all", "some"))).starts_with("400 ")
+        assert tried(post("/api/tasks/BX-002/env/reveal", "{\"file\":\".env\",\"key\":\"K\"}")) == "200 {\"value\":\".env K\"}"
+        assert tried(without(post("/api/tasks/BX-002/env/reveal", "{\"file\":\".env\",\"key\":\"K\"}"), "x-nf-board-token")).starts_with("403 ")
+        assert tried(get("/api/tasks/BX-002/env/reveal")).starts_with("405 ")
+        assert tried(get("/api/worktrees/0123456789abcdef/env")) == "200 $view"
+        assert tried(post("/api/tasks/BX-002/env/reveal", "{\"file\":\".env\",\"key\":\"K\",\"shared\":true}")) == "200 {\"value\":\".env K shared\"}"
+        assert tried(post("/api/tasks/BX-002/env/seen", "{}")) == "200 $view"
+        assert tried(from_phone(get("/api/tasks/BX-002/env"))) == "200 $view"
+        for ask in [post("/api/tasks/BX-002/env/change", CHANGE), post("/api/tasks/BX-002/env/reveal", "{\"file\":\".env\",\"key\":\"K\"}")] {
+            assert tried(from_phone(ask)).contains("\"code\":\"env_on_computer\"")
+        }
+    }
+}
+
+test "the worktrees of a project, its common variables and how it starts are ordered at the computer" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let empty = "{\"project\":\"BX 2\",\"fixedPorts\":[],\"worktrees\":[]}"
+        let setup = "200 {\"project\":\"BX\",\"settings\":{},\"prepare\":[],\"parts\":[],\"problem\":null}"
+        assert tried(get("/api/environments?project=bx")) == "200 $empty"
+        assert tried(get("/api/environments")).starts_with("404 ")
+        assert tried(get("/api/environments/shared?project=BX")).contains("\"id\":\"0123456789abcdef\"")
+        assert tried(get("/api/environments/app?project=BX")) == setup
+        assert tried(post("/api/environments/app/save?project=BX", "{\"settings\":{\"order\":[\"api\"]}}")) == setup
+        assert tried(post("/api/environments/app/save?project=BX", "{\"settings\":{\"order\":1}}")).starts_with("400 ")
+        assert tried(post("/api/environments/port?project=BX", "{\"port\":3000,\"worktree\":null}")) == "200 {\"restarted\":[],\"notRestarted\":[],\"environments\":$empty}"
+        assert tried(post("/api/environments/port?project=BX", "{\"port\":3000,\"worktree\":\"x\"}")).contains("\"code\":\"no_environment\"")
+        assert tried(get("/api/environments/port?project=BX")).starts_with("405 ")
+        assert tried(from_phone(get("/api/environments?project=BX"))) == "200 $empty"
+        for ask in [get("/api/environments/shared?project=BX"), post("/api/environments/app/save?project=BX", "{\"settings\":{}}"), post("/api/environments/port?project=BX", "{\"port\":3000,\"worktree\":null}")] {
+            assert tried(from_phone(ask)).contains("\"code\":\"env_on_computer\"")
+        }
     }
 }

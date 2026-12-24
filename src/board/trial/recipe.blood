@@ -1,63 +1,96 @@
-/// What the project offers to try and whether the person has accepted the command it runs.
+/// What the project offers to try and whether the person has accepted the commands it runs.
 namespace nf.board
 
-/// An app of the task's branch, as its project describes it.
+/// Something to do before the app starts, as installing its packages.
 @derive(Eq, Show)
+pub struct PrepareStep {
+    pub command: str,
+    pub folder: str = ".",
+    pub scripts: Vec<ScriptText> = [],
+    /// Set when the step only has to run again after this file changes, or with no packages there.
+    pub lock_file: Option<str> = .None,
+}
+
+/// The app of a project: one for each task, with its parts.
+@derive(Eq)
 pub struct TrialApp {
     pub name: str,
-    pub kind: nf.contracts.TryKind,
-    pub command: str,
-    /// The port written in the project's address, which the command may repeat.
-    pub written_port: Option<i64> = .None,
-    /// Path and query to open.
-    pub path: str = "/",
-    /// Path that has to answer well before the app counts as ready.
-    pub ready: Option<str> = .None,
-    pub scripts: Vec<ScriptText> = [],
-    /// Names of the `.env` files the worktree lacks.
-    pub missing_env: Vec<str> = [],
-    /// Set when nf-ports runs it, and then nf picks no port.
-    pub named: Option<NamedApps> = .None,
+    /// In the order they start.
+    pub parts: Vec<Part>,
+    pub prepare: Vec<PrepareStep> = [],
+    /// Variables of the whole app, as templates.
+    pub env: Vec<EnvPair> = [],
+}
+
+/// The part whose address or window is the one of the app.
+pub fn TrialApp.main_part(app: TrialApp) -> Option<Part> {
+    for kind in [nf.contracts.PartKind.Web, .Desktop, .Api] {
+        for part in app.parts {
+            if part.kind == kind { return .Some(part.clone()) }
+        }
+    }
+    .None
 }
 
 /// Everything about trying a task that the engine does not know by itself.
-@derive(Eq, Show)
 pub struct TrialPlan {
+    /// The task, or the id of a worktree without one.
     pub task: str,
     pub project: str,
     /// None when this machine has no worktree of the task; `problem` says why.
     pub worktree: Option<str>,
     pub problem: Option<str> = .None,
-    pub apps: Vec<TrialApp> = [],
+    pub app: Option<TrialApp> = .None,
+    pub setup: Option<EnvSetup> = .None,
     pub from_phone: bool = false,
 }
 
-/// What the person accepted last for an app, to show it beside the new command.
+/// A command as the person reads it, with what it runs from `package.json`.
 @derive(std.Json, Eq, Show)
 pub struct AcceptedCommand {
+    /// The part it starts; none for one of the preparation.
+    pub part: Option<str>,
+    pub folder: str,
     pub command: str,
     pub scripts: Vec<ScriptText>,
 }
 
 priv const MAX_ACCEPTED: u64 = 200
 
-/// What the person accepts: everything that decides which program runs and how nf looks at it.
-pub fn fingerprint(app: TrialApp) -> str {
-    let parts: Vec<str> = [app.name.clone(), app.kind.text(), app.command.clone(), "${app.written_port ?? 0}", app.path.clone(), "${app.ready ?? ""}"]
-    for script in app.scripts {
-        parts.push(script.name.clone())
-        parts.push(script.text.clone())
-    }
-    sha256_hex(nf.contracts.encode(parts))
+/// The command of a part with what nf adds to it.
+pub fn Part.whole_command(part: Part) -> str { if part.port_arguments.is_empty() { part.command.clone() } else { "${part.command} ${part.port_arguments}" } }
+
+/// All the commands of the app, in the order they start.
+pub fn app_commands(app: TrialApp) -> Vec<AcceptedCommand> {
+    let out: Vec<AcceptedCommand> = [AcceptedCommand { part: .None, folder: step.folder.clone(), command: step.command.clone(), scripts: step.scripts.clone() } for step in app.prepare]
+    for part in app.parts { out.push(AcceptedCommand { part: .Some(part.name.clone()), folder: part.folder.clone(), command: part.whole_command(), scripts: part.scripts.clone() }) }
+    out
 }
 
-/// An accepted command, kept to show it beside a new one.
+/// What the person accepts: everything that decides which programs run and how nf looks at them.
+pub fn fingerprint(app: TrialApp) -> str {
+    let words: Vec<str> = [app.name.clone()]
+    for one in app_commands(app) {
+        for word in [one.part.clone() ?? "", one.folder.clone(), one.command.clone(), "${one.scripts.len()}"] { words.push(word.clone()) }
+        for script in one.scripts {
+            words.push(script.name.clone())
+            words.push(script.text.clone())
+        }
+    }
+    for part in app.parts {
+        for word in [part.kind.text(), part.port_variable.clone(), "${part.fixed_port ?? 0}", part.path.clone(), part.ready.clone() ?? "", "${part.env.len()}"] { words.push(word.clone()) }
+        for pair in part.env { words.push("${pair.key}=${pair.value}") }
+    }
+    for pair in app.env { words.push("${pair.key}=${pair.value}") }
+    sha256_hex(nf.contracts.encode(words))
+}
+
+/// Commands accepted together, kept to show them beside new ones.
 @derive(std.Json, Eq, Show)
 priv struct AcceptedApp {
     app: str,
     fingerprint: str,
-    command: str,
-    scripts: Vec<ScriptText>,
+    commands: Vec<AcceptedCommand>,
     at: i64,
 }
 
@@ -72,8 +105,12 @@ priv fn accepted_shape() -> nf.contracts.Shape {
     .Fields([nf.contracts.required("accepted", .List([.Fields([
         nf.contracts.required("app", .Text),
         nf.contracts.required("fingerprint", .Text),
-        nf.contracts.required("command", .Text),
-        nf.contracts.required("scripts", .List([script_shape()])),
+        nf.contracts.required("commands", .List([.Fields([
+            nf.contracts.required("part", or_null(.Text)),
+            nf.contracts.required("folder", .Text),
+            nf.contracts.required("command", .Text),
+            nf.contracts.required("scripts", .List([script_shape()])),
+        ])])),
         nf.contracts.required("at", .Int),
     ])]))])
 }
@@ -97,21 +134,14 @@ priv fn is_accepted(list: Vec<AcceptedApp>, print: str) -> bool {
     false
 }
 
-/// The command accepted last for an app of that name.
-priv fn accepted_before(list: Vec<AcceptedApp>, app: str) -> Option<AcceptedCommand> {
-    let i = list.len()
-    while i > 0 {
-        i -= 1
-        if list[i].app == app { return .Some(AcceptedCommand { command: list[i].command.clone(), scripts: list[i].scripts.clone() }) }
-    }
-    .None
-}
+/// The commands of the project accepted last.
+priv fn accepted_before(list: Vec<AcceptedApp>) -> Option<Vec<AcceptedCommand>> { if list.is_empty() { .None } else { .Some(list[list.len() - 1].commands.clone()) } }
 
 priv fn accept(home: str, project: str, app: TrialApp) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
     let list = read_accepted(home, project)
     let print = fingerprint(app)
     if is_accepted(list, print) { return }
-    list.push(AcceptedApp { app: app.name.clone(), fingerprint: print, command: app.command.clone(), scripts: app.scripts.clone(), at: now_ms() })
+    list.push(AcceptedApp { app: app.name.clone(), fingerprint: print, commands: app_commands(app), at: now_ms() })
     let from = if list.len() > MAX_ACCEPTED { list.len() - MAX_ACCEPTED } else { 0 }
     let kept: Vec<AcceptedApp> = []
     for i in from..list.len() { kept.push(list[i].clone()) }
@@ -124,11 +154,9 @@ priv fn accept(home: str, project: str, app: TrialApp) needs { std.sys.Clock, st
 
 priv fn is_digit_at(raw: [u8], at: u64) -> bool { at < raw.len && std.text.is_ascii_digit(raw[at]) }
 
-/// The command with nf's port where the project wrote its own: `{port}`, or the address's number.
-priv fn with_port(command: str, written: Option<i64>, port: i64) -> str {
-    let text = command.replace("{port}", "$port")
-    let .Some(own) = written else { return text }
-    let number = "$own"
+/// The command with `{port}` where the project wrote that port as a number.
+pub fn with_port_word(text: str, written: i64) -> str {
+    let number = "$written"
     let raw: [u8] = text
     let out = ""
     let from: u64 = 0
@@ -136,7 +164,7 @@ priv fn with_port(command: str, written: Option<i64>, port: i64) -> str {
     while std.text.find_sub_in(text, look, text.len(), number) is .Some(at) {
         look = at + number.len()
         if is_digit_at(raw, look) || at > 0 && is_digit_at(raw, at - 1) { continue }
-        out.push("${text[from..at]}$port")
+        out.push("${text[from..at]}{port}")
         from = look
     }
     out.push("${text[from..]}")
@@ -159,9 +187,16 @@ priv fn reads_as_it_is(text: str) -> bool {
 }
 
 priv fn is_readable(app: TrialApp) -> bool {
-    if !reads_as_it_is(app.name) || !reads_as_it_is(app.command) { return false }
-    for script in app.scripts {
-        if !reads_as_it_is(script.name) || !reads_as_it_is(script.text) { return false }
+    if !reads_as_it_is(app.name) { return false }
+    for one in app_commands(app) {
+        if !reads_as_it_is(one.part ?? "") || !reads_as_it_is(one.folder) || !reads_as_it_is(one.command) { return false }
+        for script in one.scripts {
+            if !reads_as_it_is(script.name) || !reads_as_it_is(script.text) { return false }
+        }
     }
+    for part in app.parts {
+        for pair in part.env { if !reads_as_it_is(pair.value) { return false } }
+    }
+    for pair in app.env { if !reads_as_it_is(pair.value) { return false } }
     true
 }

@@ -13,6 +13,27 @@ pub struct EnvKeyView {
     pub source: EnvSource,
     /// This worktree has a value of its own. With the source `nf`, nf's covers it.
     pub changed: bool,
+    /// The common files have it too, so this worktree can go back to theirs.
+    pub shared: bool,
+    /// What nf fills in, for one of its own that says no secret: `{url:api}`.
+    pub template: Option<str>,
+    /// What became of it, in a file that was here written by hand.
+    pub found: Option<EnvFound>,
+    /// The port it had there, when nf put another.
+    pub was: Option<str>,
+}
+
+/// What nf did with a key when it found a file written by hand.
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum EnvFound {
+    /// It keeps the value it had, now one of this worktree only.
+    @std.Json(rename: "kept") Kept,
+    /// It was already like the common one.
+    @std.Json(rename: "same") Same,
+    /// nf had to put its own.
+    @std.Json(rename: "replaced") Replaced,
+    /// It was not there.
+    @std.Json(rename: "added") Added,
 }
 
 @derive(std.Json, Eq, Show)
@@ -20,6 +41,10 @@ pub struct EnvFileView {
     pub path: str,
     pub state: EnvFileState,
     pub keys: Vec<EnvKeyView>,
+    /// It was here written by hand and nobody has said yet that they have seen what nf did.
+    pub found: bool,
+    /// Common keys this worktree goes without.
+    pub without: Vec<str>,
 }
 
 /// The address of a part in this worktree.
@@ -36,6 +61,7 @@ pub struct PartAddress {
 
 @derive(std.Json, Eq, Show)
 pub struct EnvironmentView {
+    pub id: str,
     pub name: str,
     pub project: str,
     pub task: Option<str>,
@@ -61,6 +87,34 @@ pub fn part_addresses(environment: Environment, parts: Vec<Part>, phone: Option<
     out
 }
 
+priv fn is_number(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if !std.text.is_ascii_digit(c) { return false } }
+    raw.len > 0
+}
+
+priv fn key_view(file: SettledFile, one: Valued) -> EnvKeyView {
+    let found: Option<EnvFound> = .None
+    if file.found is .Some(keys) {
+        found = .Some(if !keys.contains(one.key) { .Added } else if one.source is .Nf { .Replaced } else if one.changed { .Kept } else { .Same })
+    }
+    let was: Option<str> = .None
+    if found is .Some(.Replaced) && one.covered is .Some(old) && is_number(old) && names_a_port(one.key) { was = .Some(old.clone()) }
+    EnvKeyView { key: one.key.clone(), value: if one.value.is_empty() { "" } else { COVERED }, source: one.source, changed: one.changed, shared: one.shared, template: one.template.clone(), found, was }
+}
+
+/// As a phone sees it: which keys there are and which have a value.
+pub fn EnvironmentView.for_phone(move view: EnvironmentView) -> EnvironmentView {
+    for file in mut view.files {
+        for one in mut file.keys {
+            one.template = .None
+            one.was = .None
+        }
+    }
+    for one in mut view.missing { one.example = "" }
+    view
+}
+
 pub fn environment_view(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv) -> EnvironmentView needs { std.sys.Fs } {
     let files: Vec<EnvFileView> = []
     for file in settled.files {
@@ -68,10 +122,13 @@ pub fn environment_view(home: str, setup: EnvSetup, environment: Environment, se
         files.push(EnvFileView {
             path: file.path.clone(),
             state: file.state,
-            keys: [EnvKeyView { key: one.key.clone(), value: if one.value.is_empty() { "" } else { COVERED }, source: one.source, changed: one.changed } for one in file.values],
+            keys: [key_view(file, one) for one in file.values],
+            found: file.found is .Some(_),
+            without: file.without.clone(),
         })
     }
     EnvironmentView {
+        id: environment.id.clone(),
         name: environment.name.clone(),
         project: environment.project.clone(),
         task: environment.task.clone(),
@@ -83,6 +140,12 @@ pub fn environment_view(home: str, setup: EnvSetup, environment: Environment, se
         missing: settled.missing.clone(),
         changedAt: environment_changed_at(home, environment.id),
     }
+}
+
+/// Gives a worktree its name, its ports and its `.env` files, or brings them up to date.
+pub fn open_environment(home: str, setup: EnvSetup) -> EnvironmentView needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { nf.contracts.NfError } {
+    let environment = reserve_environment(home, setup.place, port_names(setup.parts))?
+    environment_view(home, setup, environment, settle_environment(home, setup, environment)?)
 }
 
 /// The files a program in development reads, the ones that win last.
@@ -168,7 +231,12 @@ pub fn secret_values(settled: SettledEnv) -> Vec<str> {
     for file in settled.files {
         for one in file.values {
             if password_of(one.value) is .Some(password) && password.len() >= 6 && !out.contains(password) { out.push(password) }
-            if names_a_secret(one.key) && one.value.len() >= 8 && !out.contains(one.value) { out.push(one.value.clone()) }
+            if !names_a_secret(one.key) || one.source is .Nf { continue }
+            // The log goes line by line, and a private key has several.
+            for line in one.value.split("\n") {
+                let text = nf.domain.js_trim(line)
+                if text.len() >= 8 && !out.contains(text) { out.push(text) }
+            }
         }
     }
     out
@@ -263,6 +331,7 @@ priv fn check_change(setup: EnvSetup, shared: SharedPlace, change: EnvChange) fa
     if !plan.ignored { fail no("not_ignored", "git does not ignore ${change.file}, so nf does not write it; add it to .gitignore first") }
     if change.scope is .All && !shared.writable.contains(change.file) { fail no("not_ignored", "in the main checkout git does not ignore ${change.file}, so nf does not write it") }
     if change.action is .Set {
+        if has_template(change.value ?? "") { fail no("template_only_shared", "what nf fills in, like {url:api}, is written once for the whole project") }
         let .Some(value) = change.value else { fail no("no_value", "say the value of ${change.key}") }
         if is_asked(setup, folder_of(change.file), change.key) { fail no("set_by_nf", "the project's nf configuration gives ${change.key} its value; change it there") }
         let _ = written_value(change.key, value, .None)?

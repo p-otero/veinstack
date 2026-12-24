@@ -1,0 +1,87 @@
+/// The common `.env` files of a project, which are those of its main checkout, and who goes without them.
+namespace nf.board
+
+@derive(std.Json, Eq, Show)
+pub struct SharedKeyView {
+    pub key: str,
+    /// Covered, or empty when it has none.
+    pub value: str,
+    /// Whether the common files have it, or nf fills it in.
+    pub set: bool,
+    /// What nf fills in, different in each worktree: `{url:api}`.
+    pub template: Option<str>,
+    /// The worktrees with a value of their own, by their task or their name.
+    pub own: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SharedFileView {
+    pub path: str,
+    pub state: EnvFileState,
+    pub keys: Vec<SharedKeyView>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SharedEnvView {
+    pub project: str,
+    /// The environment of the main checkout: a change or a value is asked of it.
+    pub id: str,
+    pub worktree: str,
+    pub files: Vec<SharedFileView>,
+}
+
+/// What a worktree has, or goes without, in a way of its own.
+priv struct OwnKeys {
+    who: str,
+    files: Vec<FileRecord>,
+}
+
+priv fn OwnKeys.has(own: OwnKeys, path: str, key: str) -> bool {
+    for file in own.files {
+        if file.path == path { return file.unset.contains(key) || pair_value(file.set, key) is .Some(_) }
+    }
+    false
+}
+
+priv fn who_has(list: Vec<OwnKeys>, path: str, key: str) -> Vec<str> { [own.who.clone() for own in list if own.has(path, key)] }
+
+priv fn add_absent(mut file: SharedFileView, key: str, list: Vec<OwnKeys>) {
+    for one in file.keys { if one.key == key { return } }
+    let path = file.path.clone()
+    file.keys.push(SharedKeyView { key: key.clone(), value: "", set: false, template: .None, own: who_has(list, path, key) })
+}
+
+/// `main` is the setup of the main checkout.
+pub fn shared_view(home: str, main: EnvSetup) -> SharedEnvView needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { nf.contracts.NfError } {
+    let environment = reserve_environment(home, main.place, port_names(main.parts))?
+    let settled = look_at_env(home, main, environment, .None)?
+    let list: Vec<OwnKeys> = []
+    for other in read_environments(home)? {
+        if other.id == environment.id || environment_id(other.main) != environment.id || !exists(other.worktree) { continue }
+        list.push(OwnKeys { who: other.task.clone() ?? other.name, files: read_env_record(home, other.id)?.files })
+    }
+    let files: Vec<SharedFileView> = []
+    for file in settled.files {
+        let view = SharedFileView { path: file.path.clone(), state: file.state, keys: [SharedKeyView {
+            key: one.key.clone(),
+            value: if one.value.is_empty() { "" } else { COVERED },
+            set: true,
+            template: one.template.clone(),
+            own: who_has(list, file.path, one.key),
+        } for one in file.values] }
+        for own in list {
+            for record in own.files {
+                if record.path == file.path { for pair in record.set { add_absent(mut view, pair.key, list) } }
+            }
+        }
+        for one in settled.missing { if one.file == file.path { add_absent(mut view, one.key, list) } }
+        if !view.keys.is_empty() { files.push(view) }
+    }
+    SharedEnvView { project: main.place.project.clone(), id: environment.id.clone(), worktree: main.place.main.clone(), files }
+}
+
+/// A common value as its file has it, for the person who asks for it at this machine.
+pub fn reveal_shared(setup: EnvSetup, path: str, key: str) -> str needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    if plan_of(setup, path) is .None { fail no("unknown_file", "nf does not manage that file in this worktree") }
+    pair_value(pairs_of(read_file(child_path(setup.place.main, path)) ?? ""), key) ?? fail no("unknown_key", "$path has no $key in the main checkout")
+}

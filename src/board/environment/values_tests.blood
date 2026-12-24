@@ -57,7 +57,7 @@ test "each worktree has the common values with its own addresses" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let shop = open_shop(dir.path())?
         let one = shop.setup("shop-1")?
-        put(one.place.worktree, "api/.env.example", "STRIPE_KEY=\nMAIL_KEY=from-example\nPORT=3001\nDATABASE_URL=\n")?
+        put(one.place.worktree, "api/.env.example", "STRIPE_KEY=\n# Who sends\n# the mail\nMAIL_KEY=from-example\nPORT=3001\nDATABASE_URL=\n")?
         let settled = shop.settle(one)?
         let own = reserve_environment(shop.home, one.place, ["web", "api"])?
         let (web, api) = (own.port_of("web") ?? 0, own.port_of("api") ?? 0)
@@ -65,7 +65,7 @@ test "each worktree has the common values with its own addresses" {
         assert value_in(one.place.worktree, "web/.env.local", "VITE_API_URL") == "http://shop-1.localhost:$api/v1"
         assert value_in(one.place.worktree, ".env", "DATABASE_URL") == "postgres://localhost/shop_shop_1"
         assert [one.key.clone() for one in settled.missing] == ["MAIL_KEY"]
-        assert settled.missing[0].file == "api/.env"
+        assert settled.missing[0].file == "api/.env" && settled.missing[0].about == "Who sends the mail"
         assert read_file(child_path(shop.main, "api/.env")) == .Some(COMMON_API)
         let two = shop.setup("shop-2")?
         let _ = shop.settle(two)?
@@ -73,7 +73,9 @@ test "each worktree has the common values with its own addresses" {
         let given = process_values(one, own, settled, "api", .None, false)?
         assert pair_value(given, "STRIPE_KEY") is .None
         let view = nf.contracts.encode(environment_view(shop.home, one, own, settled))
-        assert !view.contains("common-stripe") && !view.contains("postgres://")
+        assert !view.contains("common-stripe") && !view.contains("shop_shop_1")
+        for shown in ["\"template\":\"postgres://localhost/shop_{task}\"", "\"template\":\"{port:api}\"", "\"template\":\"{url:api}/v1\"", "\"template\":\"{url:web}\""] { assert view.contains(shown) }
+        assert !nf.contracts.encode(environment_view(shop.home, one, own, settled).for_phone()).contains("{url:")
         assert secret_values(settled) == ["common-stripe"]
     }
 }
@@ -85,7 +87,16 @@ test "a file written by hand is not lost, and neither is what somebody changes i
         let shop = open_shop(dir.path())?
         let one = shop.setup("shop-1")?
         put(one.place.worktree, "api/.env", "# mine\nSTRIPE_KEY=by-hand\nEXTRA=\"two words\"\nPORT=3001\n")?
-        let _ = shop.settle(one)?
+        let first = shop.settle(one)?
+        let own = reserve_environment(shop.home, one.place, ["web", "api"])?
+        let seen = [file.clone() for file in environment_view(shop.home, one, own, first).files if file.path == "api/.env"][0].clone()
+        assert seen.found
+        for (key, what, was) in [("STRIPE_KEY", EnvFound.Kept, ""), ("EXTRA", EnvFound.Kept, ""), ("PORT", EnvFound.Replaced, "3001"), ("LIMIT", EnvFound.Added, "")] {
+            let told = [one.clone() for one in seen.keys if one.key == key][0].clone()
+            assert told.found == .Some(what) && (told.was ?? "") == was
+        }
+        forget_found(shop.home, own.id)?
+        assert ![file.clone() for file in environment_view(shop.home, one, own, look_at_env(shop.home, one, own, .None)?).files if file.path == "api/.env"][0].found
         let file = child_path(one.place.worktree, "api/.env")
         let text = read_file(file) ?? ""
         assert text.starts_with("# mine\nSTRIPE_KEY=by-hand\nEXTRA=\"two words\"\nPORT=")
@@ -125,6 +136,12 @@ test "a value changes in one worktree or in all of them" {
         assert value_in(one.place.worktree, "api/.env", "LIMIT") == "-"
         let _ = change_one(shop, one, [two.clone(), three.clone()], EnvChange { file: "api/.env", key: "MAIL_KEY", scope: .All, action: .Set, value: .Some("m") })?
         assert value_in(three.place.worktree, "api/.env", "MAIL_KEY") == "m"
+        let main = one.clone()
+        main.place = Place { worktree: shop.main.clone(), task: .None, branch: .None, ..one.place.clone() }
+        let shared = shared_view(shop.home, main)?
+        let limit = [key.clone() for key in [file.clone() for file in shared.files if file.path == "api/.env"][0].keys if key.key == "LIMIT"][0].clone()
+        assert limit.own == ["SHOP-1", "SHOP-3"] && limit.set && limit.value == COVERED
+        assert reveal_shared(main, "api/.env", "LIMIT")? == "9 a"
         let refused: Result<EnvSaved, nf.contracts.NfError> = try change_one(shop, one, [], EnvChange { file: ".env", key: "DATABASE_URL", scope: .Worktree, action: .Set, value: .Some("private-text") })
         let why = refused.err() ?? { assert false; return }
         assert why.code == "set_by_nf" && !why.message.contains("private-text")

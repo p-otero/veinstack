@@ -116,21 +116,51 @@ test "nf is asked about itself through its own command" {
     }
 }
 
-test "the phone may start apps only when the machine config says so" {
-    assert !parse_machine_config("", "c")?.try_from_phone
-    assert parse_machine_config("try:\n  fromPhone: true\n", "c")?.try_from_phone
+test "the phone may start apps unless the machine config says no" {
+    assert parse_machine_config("", "c")?.try_from_phone
+    assert !parse_machine_config("try:\n  fromPhone: false\n", "c")?.try_from_phone
     assert machine_error("try:\n  phone: true\n") == "invalid_machine_config: invalid machine config config.yaml:\n  try.phone: unknown key (one of fromPhone)"
 }
 
-test "the project config lists the apps to try and names each mistake" {
-    let text = "try:\n  - name: Web\n    ready: /health\n    envFiles: [.env.local]\n  - name: Desk\n    kind: desktop\n    command: build && app.exe\n"
-    let apps = parse_project_config(text, "p")?.apps
-    assert [app.name.clone() for app in apps] == ["Web", "Desk"]
-    assert apps[0].envFiles == .Some([".env.local"])
-    assert apps[1].kind == .Some(nf.contracts.TryKind.Desktop)
-    let wrong = "try:\n  - name: A\n    url: http://x\n    port: 3\n    envFiles: [../.env]\n  - name: A\n    kind: desktop\n    command: ''\n    ready: /x\n"
+test "the project config describes its app and names each mistake" {
+    let text = "try:\n  prepare:\n    - command: bun run codegen\n      folder: apps/web\n  env:\n    DATABASE_URL: postgres://localhost/shop_{task}\n  keep: [LOGIN_URL]\n  parts:\n    - name: web\n      ready: /health\n      port: 3000\n    - name: jobs\n      kind: api\n      folder: apps/jobs\n      command: bun run jobs\n      portEnv: JOBS_PORT\n"
+    let app = parse_project_config(text, "p")?.app
+    let parts = app.parts ?? []
+    assert [part.name.clone() for part in parts] == ["web", "jobs"]
+    assert parts[0].port == .Some(3000) && parts[1].kind == .Some(.Api) && parts[1].portEnv == .Some("JOBS_PORT")
+    assert app.prepare == .Some([nf.contracts.TryStep { command: "bun run codegen", folder: .Some("apps/web") }]) && app.keep == .Some(["LOGIN_URL"])
+    let env = app.env ?? Map.new()
+    assert env.lookup("DATABASE_URL") == .Some("postgres://localhost/shop_{task}")
+    let wrong = "try:\n  apps: []\n  env: {A B: x}\n  parts:\n  - name: A\n    url: http://x\n    port: 0\n    folder: ../b\n    envFiles: []\n  - name: A\n    kind: desktop\n    command: ''\n    ready: /x\n"
     let found = match (try parse_project_config(wrong, "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
-    assert found == "invalid project config p:\n  try.0.port: unknown key (one of name|kind|command|url|ready|envFiles)\n  try.0.url: write the path to open, starting with '/'\n  try.0.envFiles: '../.env' must be a file inside the worktree\n  try.1.name: 'A' is already used\n  try.1.command: must not be empty\n  try.1.ready: only a web app has one"
+    assert found == "invalid project config p:\n  try.apps: unknown key (one of name|install|prepare|parts|order|env|keep)\n  try.env.A B: a variable is named with letters, digits and _\n  try.parts.0.envFiles: unknown key (one of name|kind|folder|command|url|ready|port|portEnv|env|skip)\n  try.parts.0.folder: must be a folder inside the project\n  try.parts.0.port: must be between 1 and 65535\n  try.parts.0.url: write the path to open, starting with '/'\n  try.parts.1.name: 'A' is already used\n  try.parts.1.command: must not be empty\n  try.parts.1: a desktop part has no url, ready or port"
+}
+
+test "a change of how the app starts leaves the rest of the project config as it was" {
+    let env: Map<str, str> = Map.new()
+    env.insert("API", "{url:api}")
+    let settings = nf.contracts.TrySettings {
+        prepare: .Some([nf.contracts.TryStep { command: "bun run gen # all" }]),
+        parts: .Some([nf.contracts.TryPart { name: "web", port: .Some(3000), env: .Some(env) }, nf.contracts.TryPart { name: "docs", skip: .Some(true) }]),
+        order: .Some([]),
+    }
+    let block = "try:\n  prepare:\n    -\n      command: \"bun run gen # all\"\n  parts:\n    -\n      name: web\n      port: 3000\n      env:\n        API: \"{url:api}\"\n    -\n      name: docs\n      skip: true\n  order: []"
+    let before = "# ours\ntry: # old\n  keep: [A]\n  # of keep\n\n# the branch\ndefaultBranch: dev\n"
+    let after = with_try(before, settings)?
+    assert after == "# ours\n$block\n\n# the branch\ndefaultBranch: dev\n"
+    assert parse_project_config(after, "p")?.app == settings
+    assert with_try(after, nf.contracts.TrySettings {})? == "# ours\n\n# the branch\ndefaultBranch: dev\n"
+    assert with_try("", settings)? == "$block\n"
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-config")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        save_try_settings(dir.path(), "SHOP", settings)?
+        assert load_project_config(dir.path(), "SHOP")?.app == settings
+        let wrong = nf.contracts.TrySettings { parts: .Some([nf.contracts.TryPart { name: "web", port: .Some(0) }]) }
+        let refused: Result<(), nf.contracts.NfError> = try save_try_settings(dir.path(), "SHOP", wrong)
+        assert (refused.err() ?? { assert false; return }).code == "invalid_project_config"
+        assert load_project_config(dir.path(), "SHOP")?.app == settings
+    }
 }
 
 test "the scripts of t3.json with a preview are read, nf's board apart" {

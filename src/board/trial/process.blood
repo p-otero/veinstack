@@ -11,6 +11,9 @@ priv const MORE_DATA_ROOM: u64 = 1024
 priv const DIES_WITH_JOB: u64 = 0x2000
 priv const MAY_LIST: u32 = 4
 priv const RESTORE: i32 = 9
+/// TCP_TABLE_OWNER_PID_LISTENER: who listens on what.
+priv const LISTENERS: i32 = 3
+priv const TABLE_WORDS: u64 = 16_384
 
 pub shareable extern service WindowsProcesses {
     priv fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
@@ -30,6 +33,7 @@ pub shareable extern service WindowsProcesses {
     priv fn minimized(window: u64) -> i32 = "IsIconic";
     priv fn show(window: u64, how: i32) -> i32 = "ShowWindow";
     priv fn front(window: u64) -> i32 = "SetForegroundWindow";
+    priv fn tcp_table(@ptr mut table: [u32], @ptr mut bytes: [u32], ordered: i32, family: u32, class: i32, reserved: u32) -> u32 = "GetExtendedTcpTable";
 }
 
 /// A process and when Windows created it, in milliseconds: its own ticks do not fit in a JSON number.
@@ -136,5 +140,30 @@ priv fn members_of(name: str) -> Vec<i64> needs { WindowsProcesses } {
     let job = WindowsProcesses.open_job(MAY_LIST, 0, wide.view_of())
     let out = job_members(job)
     if job != 0 { let _ = WindowsProcesses.close(job) }
+    out
+}
+
+/// A port as Windows writes it, with its two bytes the other way around.
+priv fn table_port(word: u32) -> i64 { ((word & 0xff) << 8 | word >> 8 & 0xff).to_i64() }
+
+/// The ports those processes listen on. Each row of the table has `width` numbers.
+priv fn ports_of_table(pids: Vec<i64>, family: u32, width: u64, port_at: u64, pid_at: u64, mut out: Vec<i64>) needs { WindowsProcesses } {
+    let table: [u32; 16_384] = [0; 16_384]
+    let bytes: [u32; 1] = [(TABLE_WORDS * 4).to_u32()]
+    if WindowsProcesses.tcp_table(mut table, mut bytes, 0, family, LISTENERS, 0) != 0 { return }
+    for i in 0u64..table[0].to_u64() {
+        let row = 1 + i * width
+        if row + width > TABLE_WORDS { return }
+        let port = table_port(table[row + port_at])
+        if pids.contains(table[row + pid_at].to_i64()) && !out.contains(port) { out.push(port) }
+    }
+}
+
+/// The TCP ports any of those processes listens on.
+priv fn listening_ports(pids: Vec<i64>) -> Vec<i64> needs { WindowsProcesses } {
+    let out: Vec<i64> = []
+    if !is_windows() || pids.is_empty() { return out }
+    ports_of_table(pids, 2, 6, 2, 5, mut out)
+    ports_of_table(pids, 23, 14, 5, 13, mut out)
     out
 }

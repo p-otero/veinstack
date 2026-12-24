@@ -1,0 +1,81 @@
+/// Changes of a project's nf configuration that leave the rest of the file, comments included, as it was.
+namespace nf.sources
+
+priv fn block_yaml(value: std.json.Value, column: u64, mut out: str) {
+    let lead = " ".repeat(column)
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() {
+            out.push("\n$lead${yaml_word(keys[i], false)}:")
+            nested_yaml(values[i], column, mut out)
+        },
+        .List { items } => for i in 0..items.len() {
+            out.push("\n$lead-")
+            nested_yaml(items[i], column, mut out)
+        },
+        _ => out.push(" ${yaml_leaf(value)}"),
+    }
+}
+
+priv fn nested_yaml(value: std.json.Value, column: u64, mut out: str) {
+    match value {
+        .Object { keys, .. } => if keys.len() == 0 { out.push(" {}") } else { block_yaml(value, column + 2, mut out) },
+        .List { items } => if items.len() == 0 { out.push(" []") } else { block_yaml(value, column + 2, mut out) },
+        _ => out.push(" ${yaml_leaf(value)}"),
+    }
+}
+
+priv fn yaml_leaf(value: std.json.Value) -> str { if value.as_str() is .Some(text) { yaml_word(text, false) } else { nf.contracts.encode(value) } }
+
+/// The end of a value with the comments below it that are deeper than its key. One at the margin is of
+/// what follows.
+priv fn inner_end(text: str, end: u64, column: u64) -> u64 {
+    let tail = tail_of(text, end)
+    let out = if tail.beside is .Some(comment) { comment.to } else { end }
+    for line in tail.below {
+        if line.column <= column { break }
+        out = line.to
+    }
+    out
+}
+
+/// The text with `try` saying exactly that, in its place or at the end.
+priv fn with_try(text: str, settings: nf.contracts.TrySettings) -> str fails { Unfollowed } {
+    let value = nf.contracts.parse_json(nf.contracts.encode(settings)) ?? std.json.object().finish()
+    let written = ""
+    nested_yaml(value, 0, mut written)
+    written = written.replace("\n", line_break(text))
+    let empty = settings == nf.contracts.TrySettings {}
+    let root = document_span(text)?
+    if root.flow { fail Unfollowed { at: root.from } }
+    if entry_of(root, "try") is .Some(entry) {
+        let end = inner_end(text, span_end(entry.value, entry.after), root.column)
+        if !empty { return splice(text, entry.after, end, written) }
+        let from = line_start(text, entry.after)
+        let to = line_end(text, end)
+        return splice(text, from, if to < text.len() { to + 1 } else { to }, "")
+    }
+    if empty { return text.clone() }
+    let gap = if text.is_empty() || text.ends_with("\n") { "" } else { line_break(text) }
+    "$text${gap}try:$written${line_break(text)}"
+}
+
+priv fn line_number(text: str, at: u64) -> i64 {
+    let raw: [u8] = text
+    let line: i64 = 1
+    for i in 0u64..std.num.min(at, raw.len) { if raw[i] == '\n' { line += 1 } }
+    line
+}
+
+/// Writes what the project's configuration says of its app. Nothing is written that nf could not read back.
+pub fn save_try_settings(home: str, prefix: str, settings: nf.contracts.TrySettings) needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let file = project_config_file(home, prefix)
+    let text = if path_exists(file) { try { read_file(file)? } catch { e => fail invalid_project(file, ["cannot be read: ${read_failure(e, file)}"]) } } else { "" }
+    let after = try { with_try(text, settings)? } catch {
+        e => fail nf.contracts.NfError { code: "project_config_not_edited", message: "nf cannot change $file without rewriting it (line ${line_number(text, e.at)}); change it by hand" },
+    }
+    if parse_project_config(after, file)?.app != settings { fail nf.contracts.NfError { code: "project_config_not_edited", message: "nf cannot write that in $file; change it by hand" } }
+    try {
+        std.sys.Fs.make_dir_all(child(home, "projects"))?
+        std.sys.Fs.write_atomic(file, after)?
+    } catch { e => fail nf.contracts.NfError { code: "io", message: "$file cannot be written: $e" } }
+}

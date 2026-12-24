@@ -20,8 +20,8 @@ pub struct ResolvedProjectConfig {
     pub themes: Vec<nf.contracts.AttachmentTheme>,
     /// Who accepts a `ui` task's change; none without `ui.review`, which always needs the user.
     pub ui_review: Option<nf.domain.UiReviewPolicy>,
-    /// The apps under `try`, as written.
-    pub apps: Vec<nf.contracts.TryApp> = [],
+    /// What `try` says of the app, as written.
+    pub app: nf.contracts.TrySettings = nf.contracts.TrySettings {},
 }
 
 pub fn default_project_config() -> ResolvedProjectConfig {
@@ -97,8 +97,8 @@ priv fn is_path_of_app(path: str) -> bool {
     path.starts_with("/") && !path.starts_with("//")
 }
 
-/// A file of the worktree, by its relative path.
-priv fn is_file_inside(path: str) -> bool {
+/// A folder of the worktree, by its relative path.
+priv fn is_folder_inside(path: str) -> bool {
     if path.is_empty() || path.contains(":") || path.starts_with("/") || path.starts_with("\\") { return false }
     for part in path.replace("\\", "/").split("/") {
         if part == ".." { return false }
@@ -106,27 +106,60 @@ priv fn is_file_inside(path: str) -> bool {
     true
 }
 
-priv fn try_issues(apps: Vec<nf.contracts.TryApp>, document: std.json.Value) -> Vec<str> {
+priv fn is_variable(name: str) -> bool {
+    let raw: [u8] = name
+    for i in 0u64..raw.len {
+        let c = raw[i]
+        if !((c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    raw.len > 0
+}
+
+priv fn variable_issues(env: Option<Map<str, str>>, path: str) -> Vec<str> {
     let issues: Vec<str> = []
+    let .Some(found) = env else { return issues }
+    for (name, _) in found.entries() {
+        if !is_variable(name) { issues.push("$path.$name: a variable is named with letters, digits and _") }
+    }
+    issues
+}
+
+priv fn try_part_issues(part: nf.contracts.TryPart, at: str) -> Vec<str> {
+    let issues: Vec<str> = []
+    if nf.domain.opt_text(.Some(part.name.clone())) is .None { issues.push("$at.name: must not be empty") }
+    if part.command.is_some() && nf.domain.opt_text(part.command) is .None { issues.push("$at.command: must not be empty") }
+    if part.folder is .Some(folder) && !is_folder_inside(folder) { issues.push("$at.folder: must be a folder inside the project") }
+    if part.portEnv is .Some(name) && !is_variable(name) { issues.push("$at.portEnv: must be the name of a variable") }
+    if part.port is .Some(port) && (port < 1 || port > 65535) { issues.push("$at.port: must be between 1 and 65535") }
+    let desktop = part.kind == .Some(.Desktop)
+    if desktop && (part.url.is_some() || part.ready.is_some() || part.port.is_some()) { issues.push("$at: a desktop part has no url, ready or port") }
+    if part.url is .Some(url) && !is_path_of_app(url) { issues.push("$at.url: write the path to open, starting with '/'") }
+    if part.ready is .Some(ready) && !is_path_of_app(ready) { issues.push("$at.ready: write a path, starting with '/'") }
+    add_lines(mut issues, variable_issues(part.env, "$at.env"))
+    issues
+}
+
+priv fn try_issues(app: nf.contracts.TrySettings, document: std.json.Value) -> Vec<str> {
+    let written = nf.domain.object_field(document, "try")
+    let issues = unknown_keys(written, nf.contracts.try_settings_keys(), "try.")
+    if app.name.is_some() && nf.domain.opt_text(app.name) is .None { issues.push("try.name: must not be empty") }
+    let steps = app.prepare ?? []
+    for i in 0..steps.len() {
+        if written is .Some(settings) && settings.get_view("prepare") is .Some(list) && list.at_view(i) is .Some(entry) {
+            add_lines(mut issues, unknown_keys(.Some(entry.to_owned()), nf.contracts.try_step_keys(), "try.prepare.$i."))
+        }
+        if nf.domain.opt_text(.Some(steps[i].command.clone())) is .None { issues.push("try.prepare.$i.command: must not be empty") }
+        if steps[i].folder is .Some(folder) && !is_folder_inside(folder) { issues.push("try.prepare.$i.folder: must be a folder inside the project") }
+    }
+    add_lines(mut issues, variable_issues(app.env, "try.env"))
+    let parts = app.parts ?? []
     let seen: Set<str> = Set.new()
-    for i in 0..apps.len() {
-        let app = apps[i]
-        if document.get_view("try") is .Some(list) && list.at_view(i) is .Some(entry) {
-            add_lines(mut issues, unknown_keys(.Some(entry.to_owned()), nf.contracts.try_app_keys(), "try.$i."))
+    for i in 0..parts.len() {
+        if written is .Some(settings) && settings.get_view("parts") is .Some(list) && list.at_view(i) is .Some(entry) {
+            add_lines(mut issues, unknown_keys(.Some(entry.to_owned()), nf.contracts.try_part_keys(), "try.parts.$i."))
         }
-        if nf.domain.opt_text(.Some(app.name.clone())) is .None { issues.push("try.$i.name: must not be empty") }
-        if !seen.insert(app.name.clone()) { issues.push("try.$i.name: '${app.name}' is already used") }
-        if app.command.is_some() && nf.domain.opt_text(app.command) is .None { issues.push("try.$i.command: must not be empty") }
-        let desktop = app.kind == .Some(.Desktop)
-        if app.url is .Some(url) {
-            if desktop { issues.push("try.$i.url: only a web app has one") } else if !is_path_of_app(url) { issues.push("try.$i.url: write the path to open, starting with '/'") }
-        }
-        if app.ready is .Some(ready) {
-            if desktop { issues.push("try.$i.ready: only a web app has one") } else if !is_path_of_app(ready) { issues.push("try.$i.ready: write a path, starting with '/'") }
-        }
-        for file in app.envFiles ?? [] {
-            if !is_file_inside(file) { issues.push("try.$i.envFiles: '$file' must be a file inside the worktree") }
-        }
+        if !seen.insert(parts[i].name.clone()) { issues.push("try.parts.$i.name: '${parts[i].name}' is already used") }
+        add_lines(mut issues, try_part_issues(parts[i], "try.parts.$i"))
     }
     issues
 }
@@ -148,7 +181,7 @@ priv fn project_issues(document: std.json.Value, config: nf.contracts.ProjectCon
         for (id, stage) in stages.entries() { add_lines(mut issues, stage_issues(id, stage)) }
         add_lines(mut issues, selector_issues(stages))
     }
-    if config.apps is .Some(apps) { add_lines(mut issues, try_issues(apps, document)) }
+    if config.app is .Some(app) { add_lines(mut issues, try_issues(app, document)) }
     issues
 }
 
@@ -171,7 +204,7 @@ priv fn resolved_project(config: nf.contracts.ProjectConfig) -> ResolvedProjectC
         if ui.themes is .Some(themes) { out.themes = themes.clone() }
         if ui.review.is_some() { out.ui_review = .Some(nf.domain.ui_review_policy(ui.review)) }
     }
-    if config.apps is .Some(apps) { out.apps = apps.clone() }
+    if config.app is .Some(app) { out.app = app.clone() }
     out
 }
 

@@ -1,4 +1,5 @@
-/// The process that starts the app of a task, watches it and takes it down with everything it started.
+/// The process that starts the app of a task, watches its parts and takes them down with everything
+/// they started.
 namespace nf.board
 
 pub const KEEPER_FLAG: str = "keeper"
@@ -7,13 +8,20 @@ priv const LOOK_MS: i64 = 200
 priv const ASK_EVERY_MS: i64 = 300
 priv const ASK_LIMIT_MS: i64 = 30_000
 priv const READY_MS: i64 = 10 * 60_000
+/// How long a part may listen somewhere else before nf says so and ends it.
+priv const WRONG_PORT_MS: i64 = 30_000
 /// The command ended well and something it started is still alive, with nothing to look at yet.
 priv const LEFTOVER_MS: i64 = 30_000
 priv const GONE_MS: i64 = 5_000
 priv const DRAIN_OUTPUT_MS: i64 = 1_000
 priv const TAKE_DOWN_MS: i64 = 5_000
+priv const TAILNET_LOOK_NS: u64 = 3_000_000_000
+/// How Vite learns the names it may answer to, besides `localhost`.
+priv const VITE_HOSTS: str = "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"
+/// What the log calls the commands that run before the app.
+priv const PREPARE_NAME: str = "prepare"
 
-/// What the keeper sees of the app in one look.
+/// What the keeper sees of a part in one look.
 @derive(Copy, Eq, Show)
 priv struct Sight {
     ready: bool,
@@ -23,7 +31,7 @@ priv struct Sight {
     alive: u64,
     since_start_ms: i64,
     since_exit_ms: i64,
-    /// How long a ready app has shown no window or answered nobody.
+    /// How long a ready part has shown no window or answered nobody.
     gone_ms: i64,
     limit_ms: i64,
 }
@@ -37,36 +45,43 @@ priv enum TrialEnd {
 
 priv fn failed(code: str, message: str) -> TrialEnd { .Failed { reason: TrialReason { code: code.clone(), message: message.clone() } } }
 
+priv fn part_failed(part: LaunchPart, code: str, message: str) -> TrialEnd { .Failed { reason: TrialReason { code: code.clone(), message: message.clone(), part: .Some(part.name.clone()) } } }
+
 priv fn duration_text(ms: i64) -> str { if ms >= 120_000 { "${ms / 60_000} minutes" } else { "${ms / 1000} seconds" } }
 
-/// How the app ended, none while it goes on.
-priv fn verdict(launch: Launch, sight: Sight) -> Option<TrialEnd> {
+/// What a part has to do to have its port, for whoever reads that it does not.
+priv const PORT_ADVICE: str = "it has to listen on the port of the PORT variable, or the project's nf configuration has to say how it takes it: {port} in its command, or portEnv with the variable it reads"
+
+/// How the app ended by what one part did, none while it goes on. Closing the window of a desktop part
+/// is the end of the app; a page or a server that ends leaves the others useless.
+priv fn verdict(part: LaunchPart, alone: bool, sight: Sight) -> Option<TrialEnd> {
+    let desktop = part.kind is .Desktop
     if sight.exit is .Some(code) {
-        if code == 256 { return .Some(failed("exit_code", "the command was ended by another program")) }
-        if code != 0 { return .Some(failed("exit_code", "the command ended with code $code")) }
-        if sight.ready && (sight.alive == 0 || sight.gone_ms > GONE_MS) { return .Some(.Ended) }
+        if code == 256 { return .Some(part_failed(part, "exit_code", "the command of '${part.name}' was ended by another program")) }
+        if code != 0 { return .Some(part_failed(part, "exit_code", "the command of '${part.name}' ended with code $code")) }
+        if sight.ready && (sight.alive == 0 || sight.gone_ms > GONE_MS) {
+            return .Some(if alone || desktop { TrialEnd.Ended } else { part_failed(part, "part_ended", "'${part.name}' ended; its log says why") })
+        }
         if !sight.ready && (sight.alive == 0 || sight.since_exit_ms > LEFTOVER_MS) {
-            return .Some(failed("ended_early", if launch.kind is .Web { "the command ended without an error before the app answered" } else { "the command ended without an error before the app opened a window" }))
+            return .Some(part_failed(part, "ended_early", "the command of '${part.name}' ended without an error before it ${if desktop { "opened a window" } else { "answered" }}"))
         }
         return .None
     }
     if sight.ready || sight.since_start_ms <= sight.limit_ms { return .None }
     let waited = duration_text(sight.limit_ms)
-    if !(launch.kind is .Web) { return .Some(failed("not_ready", "the app opened no window in $waited")) }
-    if launch.named is .Some(named) { return .Some(failed("not_ready", "'${named.parts[0].name}' did not answer in $waited; its log says why")) }
-    let port = "${launch.port ?? 0}"
-    if launch.ready is .Some(path) {
-        return .Some(failed("not_ready", "http://localhost:$port$path gave no 2xx or 3xx answer in $waited; the app has to listen on the port of the PORT variable, or its command has to say {port}"))
-    }
-    .Some(failed("not_ready", "nothing answered on port $port in $waited; the app has to listen on the port of the PORT variable, or its command has to say {port}"))
+    if desktop { return .Some(part_failed(part, "not_ready", "'${part.name}' opened no window in $waited")) }
+    let port = "${part.port ?? 0}"
+    .Some(part_failed(part, "not_ready", if part.ready is .Some(path) {
+        "'${part.name}' gave no 2xx or 3xx answer at http://127.0.0.1:$port$path in $waited; $PORT_ADVICE"
+    } else {
+        "'${part.name}' did not answer on port $port in $waited; $PORT_ADVICE"
+    }))
 }
 
 /// What the thread that talks to the network tells the one that watches the processes.
 priv enum News {
-    Answered { side: Side, port: i64 },
-    /// One of the apps that nf-ports runs ended while the others go on.
-    Lost { name: str },
-    Shared { asked: str, url: Option<str>, problem: Option<str> },
+    Answered { part: str },
+    Shared { asked: str, host: Option<str>, problem: Option<str> },
 }
 
 priv struct Outlook {
@@ -74,84 +89,68 @@ priv struct Outlook {
     task: str,
     env: Vec<EnvEntry>,
     launch: Launch,
-    job: u64,
-    /// Where portless writes its routes.
-    routes: str,
 }
 
-priv fn shared_news(outlook: Outlook, asked: str, side: Side, port: i64, leaving: std.sync.Channel<bool>) -> News needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
-    if side is .V6 {
-        return .Shared { asked: asked.clone(), url: .None, problem: .Some("the app listens only on ::1 and Tailscale reaches 127.0.0.1; make it listen on 127.0.0.1 or localhost") }
+/// A part with an address, and where it answers.
+priv struct Addressed {
+    part: LaunchPart,
+    port: i64,
+    side: Option<Side>,
+}
+
+priv fn Outlook.shared_news(outlook: Outlook, asked: str, parts: Vec<Addressed>, leaving: std.sync.Channel<bool>) -> News needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    for one in parts {
+        if one.side is .Some(.V6) {
+            return .Shared { asked: asked.clone(), host: .None, problem: .Some("'${one.part.name}' listens only on ::1 and Tailscale reaches 127.0.0.1; make it listen on 127.0.0.1") }
+        }
     }
+    let problem = ""
     try {
-        let host = share_port(outlook.home, outlook.task, outlook.env, port)?
-        if refuses_host(port, "$host:$port", outlook.launch.path, leaving) {
-            let _ = unshare_port(outlook.home, outlook.task, outlook.env)
-            return .Shared { asked: asked.clone(), url: .None, problem: .Some("the app refuses the address of the phone, $host; it has to allow that name (with Vite, in server.allowedHosts)") }
+        let host = share_ports(outlook.home, outlook.task, outlook.env, [one.port for one in parts])?
+        for one in parts {
+            if problem.is_empty() && one.part.kind is .Web && refuses_host(one.port, "$host:${one.port}", one.part.path, leaving) {
+                problem = "'${one.part.name}' refuses the address of the phone, $host; the project has to allow that name (with Vite, in server.allowedHosts)"
+            }
         }
-        .Shared { asked: asked.clone(), url: .Some("http://$host:$port${outlook.launch.path}"), problem: .None }
+        if problem.is_empty() { return .Shared { asked: asked.clone(), host: .Some(host), problem: .None } }
     } catch {
-        nf.contracts.NfError { message, .. } => .Shared { asked: asked.clone(), url: .None, problem: .Some(message.clone()) },
-        e => .Shared { asked: asked.clone(), url: .None, problem: .Some(e.message.clone()) },
+        nf.contracts.NfError { message, .. } => problem = message.clone(),
+        e => problem = e.message.clone(),
     }
+    let _ = unshare_ports(outlook.home, outlook.task, outlook.env)
+    .Shared { asked: asked.clone(), host: .None, problem: .Some(problem) }
 }
 
-/// The process and the port of the app to open: the one nf gave it, or the one portless did.
-priv fn Outlook.target(outlook: Outlook) -> Option<RouteTarget> needs { WindowsProcesses, std.sys.Fs } {
-    if outlook.launch.port is .Some(port) { return .Some(RouteTarget { port, pid: 0 }) }
-    let .Some(named) = outlook.launch.named else { return .None }
-    named_route(outlook.routes, named.parts[0].url, job_members(outlook.job))
-}
-
-/// Gives the backs of the page a moment to listen, so that it does not open half broken.
-priv fn Outlook.await_others(outlook: Outlook, leaving: std.sync.Channel<bool>) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    let .Some(named) = outlook.launch.named else { return }
-    let until = now_ms() + OTHERS_MS
-    for part in named.parts {
-        if part.role != "back" { continue }
-        while now_ms() < until && !leaving.is_closed() {
-            if named_route(outlook.routes, part.url, job_members(outlook.job)) is .Some(there) && !port_is_free(there.port, 200) { break }
-            let _ = leaving.recv_timeout(ASK_EVERY_MS.to_u64() * 1_000_000)
+/// Asks each part until it answers and then attends to whoever asks to see the app from a phone.
+priv fn Outlook.run(outlook: Outlook, news: std.sync.Channel<News>, leaving: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let parts: Vec<Addressed> = []
+    for part in outlook.launch.parts {
+        if part.port is .Some(port) { parts.push(Addressed { part: part.clone(), port, side: .None }) }
+    }
+    if parts.is_empty() { return }
+    let left = parts.len()
+    while left > 0 && !leaving.is_closed() {
+        for one in mut parts {
+            if one.side is .Some(_) { continue }
+            one.side = answering_side(one.port, one.part.path, one.part.ready, ASK_LIMIT_MS, leaving)
+            if one.side is .Some(_) {
+                left -= 1
+                let _ = news.try_send(.Answered { part: one.part.name.clone() })
+            }
         }
+        if left > 0 { let _ = leaving.recv_timeout(ASK_EVERY_MS.to_u64() * 1_000_000) }
     }
-}
-
-/// Asks the app until it answers and then attends to whoever asks to see it from a phone.
-priv fn Outlook.run(outlook: Outlook, news: std.sync.Channel<News>, leaving: std.sync.Channel<bool>) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
-    if !(outlook.launch.kind is .Web) { return }
-    let side: Option<Side> = .None
-    let known: Option<RouteTarget> = .None
-    while !leaving.is_closed() {
-        if known is .None { known = outlook.target() }
-        if known is .Some(there) {
-            side = answering_side(there.port, outlook.launch.path, outlook.launch.ready, ASK_LIMIT_MS, leaving)
-            if side is .Some(_) { break }
-            if outlook.has_lost(there, news) { return }
-        }
-        let _ = leaving.recv_timeout(ASK_EVERY_MS.to_u64() * 1_000_000)
-    }
-    let .Some(found) = side else { return }
-    let .Some(there) = known else { return }
-    outlook.await_others(leaving)
-    let _ = news.try_send(.Answered { side: found, port: there.port })
+    // An app started for a phone is published as soon as it is ready.
+    if outlook.launch.phoneHost is .Some(_) && !leaving.is_closed() { let _ = news.try_send(outlook.shared_news("", parts, leaving)) }
     let answered = ""
     while !leaving.is_closed() {
-        if outlook.has_lost(there, news) { return }
         let asked = read_file(trial_file(outlook.home, outlook.task, .Share)) ?? ""
         if !asked.is_empty() && asked != answered {
-            let _ = news.try_send(shared_news(outlook, asked, found, there.port, leaving))
+            let _ = news.try_send(outlook.shared_news(asked, parts, leaving))
             answered = asked
         }
         let _ = leaving.recv_timeout(PUMP_NS)
     }
-}
-
-/// Whether the `portless run` of the app to open has ended, which leaves `nfp up` alive with the others.
-priv fn Outlook.has_lost(outlook: Outlook, there: RouteTarget, news: std.sync.Channel<News>) -> bool needs { WindowsProcesses } {
-    let .Some(named) = outlook.launch.named else { return false }
-    if job_members(outlook.job).contains(there.pid) { return false }
-    let _ = news.try_send(.Lost { name: named.parts[0].name.clone() })
-    true
 }
 
 /// The state on disk and whether it still has to be written.
@@ -160,7 +159,6 @@ priv struct Record {
     task: str,
     kept: Kept,
     pending: bool = true,
-    lost: Option<str> = .None,
 }
 
 priv fn Record.save(mut record: Record) needs { std.sys.Clock, std.sys.Fs } {
@@ -169,37 +167,59 @@ priv fn Record.save(mut record: Record) needs { std.sys.Clock, std.sys.Fs } {
     record.pending = wrote is .Err(_)
 }
 
+priv fn Record.is_stopped(record: Record) -> bool needs { std.sys.Fs } { exists(trial_file(record.home, record.task, .Stop)) }
+
 priv fn Record.finish(mut record: Record, end: TrialEnd) needs { std.sys.Clock, std.sys.Fs } {
     record.kept.endedAt = .Some(now_ms())
-    match end {
-        .Stopped => record.kept.state = .Stopped,
-        .Ended => record.kept.state = .Ended,
+    record.kept.state = match end {
+        .Stopped => .Stopped,
+        .Ended => .Ended,
         .Failed { reason } => {
-            record.kept.state = .Failed
             record.kept.reason = .Some(reason.clone())
+            TrialState.Failed
         }
+    }
+    for part in mut record.kept.parts {
+        let own = record.kept.reason is .Some(reason) && reason.part == .Some(part.name.clone())
+        part.state = if own { .Failed } else if record.kept.state is .Ended { .Ended } else { .Stopped }
     }
     record.pending = true
     record.save()
 }
 
+priv fn Record.is_ready(record: Record, name: str) -> bool {
+    for part in record.kept.parts {
+        if part.name == name { return part.state is .Ready }
+    }
+    false
+}
+
+/// The app is ready when all its parts are.
+priv fn Record.part_is_ready(mut record: Record, name: str) needs { std.sys.Clock } {
+    let all = true
+    for part in mut record.kept.parts {
+        if part.name == name { part.state = .Ready }
+        if !(part.state is .Ready) { all = false }
+    }
+    if all && !(record.kept.state is .Ready) {
+        record.kept.state = .Ready
+        record.kept.readyAt = .Some(now_ms())
+    }
+    record.pending = true
+}
+
 priv fn Record.hear(mut record: Record, news: std.sync.Channel<News>) needs { std.sys.Clock } {
     loop {
         match news.try_recv() {
-            .Ok(.Lost { name }) => record.lost = .Some(name.clone()),
-            .Ok(.Answered { side: _, port }) => {
-                record.kept.port = .Some(port)
-                record.kept.state = .Ready
-                record.kept.readyAt = .Some(now_ms())
-            }
-            .Ok(.Shared { asked, url, problem }) => {
+            .Ok(.Answered { part }) => record.part_is_ready(part),
+            .Ok(.Shared { asked, host, problem }) => {
                 record.kept.shareAsked = .Some(asked.clone())
-                record.kept.sharedUrl = url.clone()
+                record.kept.sharedHost = host.clone()
                 record.kept.shareProblem = problem.clone()
+                record.pending = true
             }
             .Err(_) => return,
         }
-        record.pending = true
     }
 }
 
@@ -228,7 +248,8 @@ priv fn take_down(job: u64, own: i64) -> bool needs { WindowsProcesses, std.sys.
     }
 }
 
-/// What is left to read of the app's two streams.
+/// What is left to read of a program's two streams.
+@derive(Copy)
 priv struct Pipes {
     out: bool = true,
     err: bool = true,
@@ -239,26 +260,26 @@ priv struct Pipes {
 @derive(Copy, Eq)
 priv enum Heard { Something, Nothing, Over }
 
-priv fn hear(mut child: std.sys.IoChild, mut log: LogWriter, stderr: bool, wait_ns: u64) -> Heard needs { std.sys.Clock, std.sys.Fs } {
+priv fn hear(mut child: std.sys.IoChild, mut log: LogWriter, mut voice: Voice, stderr: bool, wait_ns: u64) -> Heard needs { std.sys.Clock, std.sys.Fs } {
     let bytes = std.bytes.Bytes.new()
     let read: Result<u64, std.sys.IoError> = if stderr { try child.read_stderr_within(mut bytes, wait_ns) } else { try child.read_stdout_within(mut bytes, wait_ns) }
     match read {
         .Ok(0) => .Over,
         .Ok(_) => {
-            log.take(bytes.view_of(), stderr, now_ms())
+            log.take(mut voice, bytes.view_of(), stderr, now_ms())
             .Something
         }
         .Err(e) => if e.kind is .TimedOut { .Nothing } else { .Over },
     }
 }
 
-/// Writes to the log what the app has printed. Answers false once it can print no more.
-pub fn Pipes.pump(mut pipes: Pipes, mut child: std.sys.IoChild, mut log: LogWriter, wait_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+/// Writes to the log what a program has printed. Answers false once it can print no more.
+priv fn Pipes.pump(mut pipes: Pipes, mut child: std.sys.IoChild, mut log: LogWriter, mut voice: Voice, wait_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let wait = if pipes.busy { 0 } else { wait_ns }
     pipes.busy = false
     for stderr in [false, true] {
         if !(if stderr { pipes.err } else { pipes.out }) { continue }
-        let heard = hear(mut child, mut log, stderr, if stderr && pipes.out { 0 } else { wait })
+        let heard = hear(mut child, mut log, mut voice, stderr, if stderr && pipes.out { 0 } else { wait })
         if heard is .Something { pipes.busy = true }
         if heard is .Over {
             if stderr { pipes.err = false } else { pipes.out = false }
@@ -267,128 +288,307 @@ pub fn Pipes.pump(mut pipes: Pipes, mut child: std.sys.IoChild, mut log: LogWrit
     pipes.out || pipes.err
 }
 
-priv struct Watch {
+/// A program of the app, from its start to its end.
+priv struct Running {
+    part: LaunchPart,
+    child: std.sys.IoChild,
+    voice: Voice,
+    pipes: Pipes = Pipes {},
     exit: Option<i64> = .None,
     exited_at: i64 = 0,
     gone_since: Option<i64> = .None,
 }
 
-priv fn Watch.look(mut watch: Watch, mut child: std.sys.IoChild, mut record: Record, launch: Launch, job: u64, started: i64, limit_ms: i64) -> Option<TrialEnd> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    if exists(trial_file(record.home, record.task, .Stop)) { return .Some(.Stopped) }
-    let now = now_ms()
-    if watch.exit is .None {
-        let ended: Option<Option<std.sys.Exit>> = try child.try_wait()
-        if ended is .Some(.Some(exit)) {
-            watch.exit = .Some(exit_number(exit))
-            watch.exited_at = now
-        }
-    }
-    if record.lost is .Some(name) { return .Some(failed("part_ended", "'$name' ended; its log says why")) }
-    let alive = app_processes(job, record.kept.keeper.pid)
-    let ready = record.kept.state is .Ready
-    let desktop = launch.kind is .Desktop
-    let shows = desktop && window_of(alive) != 0
-    if shows && !ready {
-        record.kept.state = .Ready
-        record.kept.readyAt = .Some(now)
-        record.pending = true
-        ready = true
-    }
-    if watch.exit is .Some(_) && ready {
-        let there = if desktop { shows } else { !port_is_free(record.kept.port ?? 0, 100) }
-        if there { watch.gone_since = .None } else if watch.gone_since is .None { watch.gone_since = .Some(now) }
-    }
-    verdict(launch, Sight {
-        ready,
-        exit: watch.exit,
-        alive: alive.len(),
-        since_start_ms: now - started,
-        since_exit_ms: now - watch.exited_at,
-        gone_ms: if watch.gone_since is .Some(since) { now - since } else { 0 },
-        limit_ms,
-    })
+priv fn Running.pump(mut one: Running, mut log: LogWriter, wait_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let pipes = one.pipes
+    let more = pipes.pump(mut one.child, mut log, mut one.voice, wait_ns)
+    one.pipes = pipes
+    more
 }
 
-/// Runs the command to its end and answers how it was. Nothing of it is alive afterwards.
-priv fn attend(move child: std.sys.IoChild, mut record: Record, launch: Launch, job: u64, limit_ms: i64, news: std.sync.Channel<News>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let names: Vec<str> = if launch.named is .Some(named) { [part.name.clone() for part in named.parts] } else { [] }
-    let log = LogWriter { dir: trial_dir(record.home, record.task), names }
-    let pipes = Pipes {}
-    let watch = Watch {}
-    let started = now_ms()
+/// Reads what the program printed before it ended, for a moment.
+priv fn Running.drain(mut one: Running, mut log: LogWriter, until: i64) needs { std.sys.Clock, std.sys.Fs } {
+    if one.exit is .Some(_) {
+        while now_ms() < until && one.pump(mut log, 50_000_000) {}
+    }
+    log.settle(mut one.voice, .None)
+}
+
+/// Notes the end of the command, when it has come.
+priv fn Running.look(mut one: Running, now: i64) needs { std.sys.Process } {
+    if one.exit is .Some(_) { return }
+    let ended: Option<Option<std.sys.Exit>> = try one.child.try_wait()
+    if ended is .Some(.Some(exit)) {
+        one.exit = .Some(exit_number(exit))
+        one.exited_at = now
+    }
+}
+
+priv struct Watch {
+    job: u64,
+    started: i64,
+    limit_ms: i64,
+    wrong_port_ms: i64,
+    wrong_since: Option<i64> = .None,
+}
+
+/// Ports a debugger opens for itself.
+priv fn is_debug_port(port: i64) -> bool { port >= 9229 && port < 9260 }
+
+/// A part that has not answered while the app listens on ports nobody gave it, and nobody on its own.
+priv fn Watch.wrong_port(mut watch: Watch, launch: Launch, record: Record, alive: Vec<i64>, now: i64) -> Option<TrialEnd> needs { WindowsProcesses } {
+    let late: Option<LaunchPart> = .None
+    for part in launch.parts {
+        if late is .None && part.port is .Some(_) && !record.is_ready(part.name) { late = .Some(part.clone()) }
+    }
+    let .Some(part) = late else { return .None }
+    let open = listening_ports(alive)
+    let other: Option<i64> = .None
+    for port in open {
+        let known = is_debug_port(port)
+        for one in launch.parts { if one.port == .Some(port) { known = true } }
+        if !known { other = .Some(port) }
+    }
+    if open.contains(part.port ?? 0) || other is .None {
+        watch.wrong_since = .None
+        return .None
+    }
+    let since = watch.wrong_since ?? now
+    watch.wrong_since = .Some(since)
+    if now - since < watch.wrong_port_ms { return .None }
+    .Some(part_failed(part, "wrong_port", "the app listens on port ${other ?? 0} and nobody on ${part.port ?? 0}, the port of '${part.name}'; $PORT_ADVICE"))
+}
+
+priv fn Watch.look(mut watch: Watch, mut running: Vec<Running>, mut record: Record, launch: Launch) -> Option<TrialEnd> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if record.is_stopped() { return .Some(.Stopped) }
+    let now = now_ms()
+    let alive = app_processes(watch.job, record.kept.keeper.pid)
+    for one in mut running {
+        one.look(now)
+        let desktop = one.part.kind is .Desktop
+        let shows = desktop && window_of(alive) != 0
+        if shows && !record.is_ready(one.part.name) { record.part_is_ready(one.part.name) }
+        let ready = record.is_ready(one.part.name)
+        if one.exit is .Some(_) && ready {
+            let there = if desktop { shows } else { !port_is_free(one.part.port ?? 0, 100) }
+            if there { one.gone_since = .None } else if one.gone_since is .None { one.gone_since = .Some(now) }
+        }
+        let end = verdict(one.part, launch.parts.len() == 1, Sight {
+            ready,
+            exit: one.exit,
+            alive: alive.len(),
+            since_start_ms: now - watch.started,
+            since_exit_ms: now - one.exited_at,
+            gone_ms: if one.gone_since is .Some(since) { now - since } else { 0 },
+            limit_ms: watch.limit_ms,
+        })
+        if end is .Some(_) { return end }
+    }
+    watch.wrong_port(launch, record, alive, now)
+}
+
+priv fn abort_all(move running: Vec<Running>) needs { std.sys.Process } {
+    for one in move running { one.child.abort() }
+}
+
+/// Watches the parts until one of them, or the person, ends the app. Nothing of it is alive afterwards.
+priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, news: std.sync.Channel<News>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let looked: i64 = 0
     let end: TrialEnd = .Ended
+    let wait = PUMP_NS / running.len()
     loop {
-        if !pipes.pump(mut child, mut log, PUMP_NS) { pause_ms(50) }
-        let now = now_ms()
-        log.settle(.Some(now))
-        if now - looked < LOOK_MS { continue }
-        looked = now
+        let heard = false
+        for one in mut running {
+            if one.pump(mut log, wait) { heard = true }
+            log.settle(mut one.voice, .Some(now_ms()))
+        }
+        if !heard { pause_ms(50) }
+        if now_ms() - looked < LOOK_MS { continue }
+        looked = now_ms()
         record.hear(news)
-        let seen = watch.look(mut child, mut record, launch, job, started, limit_ms)
+        let seen = watch.look(mut running, mut record, launch)
         record.save()
         if seen is .Some(found) {
             end = found.clone()
             break
         }
     }
-    let until = now_ms() + DRAIN_OUTPUT_MS
-    while !(end is .Stopped) && now_ms() < until && app_processes(job, record.kept.keeper.pid).is_empty() && pipes.pump(mut child, mut log, 50_000_000) {}
-    log.settle(.None)
-    child.abort()
-    let _ = take_down(job, record.kept.keeper.pid)
+    let until = now_ms() + if end is .Stopped { 0 } else { DRAIN_OUTPUT_MS }
+    for one in mut running { one.drain(mut log, until) }
+    abort_all(move running)
+    let _ = take_down(watch.job, record.kept.keeper.pid)
     end
 }
 
-/// `cmd` runs the line as a terminal would, with everything it starts in a job of its own.
-priv fn start_command_line(launch: Launch, task: str, env: Vec<EnvEntry>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let passed = app_environment(env, task, launch.port)
+/// `cmd` runs the line as a terminal would.
+priv fn start_command_line(command_line: str, folder: str, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if env_value(passed, "NF_HOME") is .Some(empty) { std.sys.Fs.make_dir_all(empty)? }
-    let command = std.sys.Command.win_shell(env_value(env, "ComSpec") ?? "cmd.exe", launch.command)
-    command.cwd = launch.worktree.clone()
+    let command = std.sys.Command.win_shell(env_value(env, "ComSpec") ?? "cmd.exe", command_line)
+    command.cwd = folder.clone()
     command.env = .Some(env_lines(passed))
     std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
 }
 
+@derive(std.Json, Eq)
+priv struct InstalledPrint {
+    folder: str,
+    print: str,
+}
+
+@derive(std.Json, Eq)
+priv struct InstalledList {
+    installed: Vec<InstalledPrint>,
+}
+
+priv fn read_installed(home: str, task: str) -> Vec<InstalledPrint> needs { std.sys.Fs } {
+    let shape = nf.contracts.Shape.Fields([nf.contracts.required("installed", .List([.Fields([nf.contracts.required("folder", .Text), nf.contracts.required("print", .Text)])]))])
+    let .Some(text) = read_file(trial_file(home, task, .Installed)) else { return [] }
+    let .Some(InstalledList { installed }) = decode_text<InstalledList>(shape, text) else { return [] }
+    installed.clone()
+}
+
+/// What the packages of a folder come from, none for a step that has to run every time.
+priv fn lock_print(launch: Launch, step: LaunchStep) -> Option<str> needs { std.sys.Fs } {
+    let .Some(file) = step.lockFile else { return .None }
+    .Some("${sha256_hex(read_file(child_path(launch.worktree, file)) ?? "")}")
+}
+
+/// Whether the packages of the folder are there and nobody has asked for others since nf last looked.
+priv fn is_installed(list: Vec<InstalledPrint>, launch: Launch, step: LaunchStep, print: str) -> bool needs { std.sys.Fs } {
+    if !exists(child_path(child_path(launch.worktree, step.folder), "node_modules")) { return false }
+    for one in list {
+        if one.folder == step.folder { return one.print == print }
+    }
+    true
+}
+
+priv fn note_installed(home: str, task: str, folder: str, print: str) needs { std.sys.Clock, std.sys.Fs } {
+    let list: Vec<InstalledPrint> = [one.clone() for one in read_installed(home, task) if one.folder != folder]
+    list.push(InstalledPrint { folder: folder.clone(), print: print.clone() })
+    let _ = try replace_file(trial_file(home, task, .Installed), nf.contracts.encode(InstalledList { installed: list }))
+}
+
+/// Runs what the project asks for before its app; none when all went well.
+priv fn prepare_app(mut record: Record, mut log: LogWriter, launch: Launch, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    for step in launch.prepare {
+        let print = lock_print(launch, step)
+        if print is .Some(found) && is_installed(read_installed(record.home, record.task), launch, step, found) {
+            note_installed(record.home, record.task, step.folder, found)
+            continue
+        }
+        let voice = Voice { part: .Some(PREPARE_NAME) }
+        log.take(mut voice, "> ${step.command}\n", false, now_ms())
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, child_path(launch.worktree, step.folder), env, passed)
+        let code: i64 = 0
+        match move started {
+            .Err(e) => return .Some(failed("prepare_failed", "'${step.command}' could not be started: $e")),
+            .Ok(child) => {
+                let one = Running { part: LaunchPart { name: PREPARE_NAME, kind: .Api, folder: step.folder.clone(), command: step.command.clone(), port: .None, path: "/", ready: .None, vite: false }, child: move child, voice: move voice }
+                loop {
+                    if !one.pump(mut log, PUMP_NS) { pause_ms(20) }
+                    log.settle(mut one.voice, .Some(now_ms()))
+                    one.look(now_ms())
+                    if one.exit is .Some(_) || record.is_stopped() { break }
+                }
+                one.drain(mut log, now_ms() + DRAIN_OUTPUT_MS)
+                one.child.abort()
+                code = one.exit ?? 0
+            }
+        }
+        if record.is_stopped() { return .Some(.Stopped) }
+        if code != 0 { return .Some(failed("prepare_failed", "'${step.command}', which prepares the app, ended with code $code; its log says why")) }
+        if print is .Some(found) { note_installed(record.home, record.task, step.folder, found) }
+    }
+    .None
+}
+
+/// Starts every part in the order of the app.
+priv fn start_parts(launch: Launch, values: LaunchValues, task: str, env: Vec<EnvEntry>, mut running: Vec<Running>) -> Option<TrialEnd> needs { std.sys.Fs, std.sys.Process } {
+    for i in 0..launch.parts.len() {
+        let part = launch.parts[i].clone()
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(part.command, child_path(launch.worktree, part.folder), env, app_environment(env, task, values.parts[i]))
+        match move started {
+            .Err(e) => return .Some(part_failed(part, "cannot_start", "the command of '${part.name}' could not be started: $e")),
+            .Ok(child) => {
+                let name: Option<str> = if launch.parts.len() > 1 { .Some(part.name.clone()) } else { .None }
+                running.push(Running { part: part.clone(), child: move child, voice: Voice { part: name } })
+            }
+        }
+    }
+    .None
+}
+
+/// The name a phone will use, which Vite has to know from its start.
+priv fn name_for_phone(launch: Launch, env: Vec<EnvEntry>) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if launch.phoneHost is .Some(host) { return .Some(host.clone()) }
+    if !launch.mayShare { return .None }
+    for part in launch.parts {
+        if part.vite {
+            let found: Option<TailnetIdentity> = try tailnet_identity(TailscaleCli { env: env.clone(), until: .Some(std.sys.Clock.now() + TAILNET_LOOK_NS) })
+            return if found is .Some(own) { .Some(own.host.clone()) } else { Option<str>.None }
+        }
+    }
+    .None
+}
+
+/// With the app's processes in their job: everything between the first command and the last one.
+priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, env: Vec<EnvEntry>, job: u64) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let (home, task) = (record.home.clone(), record.task.clone())
+    let own = record.kept.keeper.pid
+    let log = LogWriter { dir: trial_dir(home, task), secrets: values.secrets.clone() }
+    if prepare_app(mut record, mut log, launch, env, app_environment(env, task, values.prepare)) is .Some(end) {
+        let _ = take_down(job, own)
+        return end.clone()
+    }
+    if name_for_phone(launch, env) is .Some(host) {
+        for i in 0..launch.parts.len() {
+            if launch.parts[i].vite { put_pair(mut values.parts[i], VITE_HOSTS, host) }
+        }
+    }
+    record.kept.state = .Starting
+    record.pending = true
+    record.save()
+    let running: Vec<Running> = []
+    if start_parts(launch, values, task, env, mut running) is .Some(end) {
+        abort_all(move running)
+        let _ = take_down(job, own)
+        return end.clone()
+    }
+    let watch = Watch {
+        job,
+        started: now_ms(),
+        limit_ms: override_ms(env_value(env, "NF_TRY_READY_MS"), 1) ?? READY_MS,
+        wrong_port_ms: override_ms(env_value(env, "NF_TRY_PORT_MS"), 1) ?? WRONG_PORT_MS,
+    }
+    let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+    let leaving: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let outlook = Outlook { home: home.clone(), task: task.clone(), env: env.clone(), launch: launch.clone() }
+    let end: TrialEnd = .Ended
+    scope {
+        let looking = fork { outlook.run(news, leaving) }
+        end = attend(move running, mut record, mut log, launch, move watch, news)
+        leaving.close()
+        let _ = std.tasks.Task.join(move looking)
+    }
+    std.sync.Channel.release(move leaving)
+    std.sync.Channel.release(move news)
+    end
+}
+
 /// The whole life of a keeper: it answers when the app is over and nothing of it is left.
 pub fn keep_app(home: str, task: str, env: Vec<EnvEntry>) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    if !is_task_key(task) { return }
+    if !is_trial_key(task) { return }
     let .Some(launch) = read_launch(home, task) else { return }
     if read_kept(home, task, launch.run) is .Some(_) { return }
     let .Some(own) = born_now(own_pid()) else { return }
-    let record = Record { home: home.clone(), task: task.clone(), kept: Kept { run: launch.run.clone(), state: .Starting, keeper: own } }
+    let first: TrialState = if launch.prepare.is_empty() { .Starting } else { .Preparing }
+    let record = Record { home: home.clone(), task: task.clone(), kept: Kept { run: launch.run.clone(), state: first, keeper: own, parts: [KeptPart { name: part.name.clone(), state: .Starting } for part in launch.parts] } }
     record.save()
-    let routes = ""
-    if launch.named is .Some(named) {
-        match ready_proxy(named, home, task, env) {
-            .Ok(dir) => routes = dir.clone(),
-            .Err(reason) => return record.finish(if exists(trial_file(home, task, .Stop)) { TrialEnd.Stopped } else { TrialEnd.Failed { reason: reason.clone() } }),
-        }
-    }
+    let .Some(values) = take_values(home, task) else { return record.finish(failed("cannot_start", "the variables of this start are not on disk; start the app again")) }
     let job = enter_own_job(job_name(launch.run))
-    if job == 0 {
-        record.finish(failed("cannot_start", "Windows did not let nf group the app's processes, so nf could not promise to stop them all"))
-        return
-    }
-    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(launch, task, env)
-    match move started {
-        .Err(e) => record.finish(failed("cannot_start", "the command could not be started: $e")),
-        .Ok(child) => {
-            let news: std.sync.Channel<News> = std.sync.Channel.new(0)
-            let leaving: std.sync.Channel<bool> = std.sync.Channel.new(1)
-            let outlook = Outlook { home: home.clone(), task: task.clone(), env: env.clone(), launch: launch.clone(), job, routes: routes.clone() }
-            let limit = override_ms(env_value(env, "NF_TRY_READY_MS"), 1) ?? READY_MS
-            scope {
-                let looking = fork { outlook.run(news, leaving) }
-                let end = attend(move child, mut record, launch, job, limit, news)
-                record.kept.sharedUrl = .None
-                record.finish(end)
-                leaving.close()
-                let _ = std.tasks.Task.join(move looking)
-            }
-            let _ = unshare_port(home, task, env)
-            std.sync.Channel.release(move leaving)
-            std.sync.Channel.release(move news)
-        }
-    }
+    if job == 0 { return record.finish(failed("cannot_start", "Windows did not let nf group the app's processes, so nf could not promise to stop them all")) }
+    let end = run_app(mut record, launch, values, env, job)
+    record.kept.sharedHost = .None
+    record.finish(end)
+    let _ = unshare_ports(home, task, env)
 }

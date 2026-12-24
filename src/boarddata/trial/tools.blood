@@ -1,0 +1,215 @@
+/// How each tool of a web project takes its port, and which port it has by itself.
+namespace nf.boarddata
+
+priv struct Tool {
+    kind: nf.contracts.PartKind,
+    packages: Vec<str>,
+    /// Its configuration, without its extension.
+    config: str,
+    usual_port: Option<i64>,
+}
+
+/// The first one a package uses says what it is: one with Next.js and Express is a page.
+priv fn known_tools() -> Vec<Tool> {
+    [
+        Tool { kind: .Desktop, packages: ["electron", "@tauri-apps/cli", "electrobun"], config: "electron.vite.config", usual_port: .None },
+        Tool { kind: .Web, packages: ["next"], config: "next.config", usual_port: .Some(3000) },
+        Tool { kind: .Web, packages: ["nuxt"], config: "nuxt.config", usual_port: .Some(3000) },
+        Tool { kind: .Web, packages: ["astro"], config: "astro.config", usual_port: .Some(4321) },
+        Tool { kind: .Web, packages: ["@angular/cli"], config: "angular", usual_port: .Some(4200) },
+        Tool { kind: .Web, packages: ["@sveltejs/kit", "@react-router/dev", "@remix-run/dev", "vite"], config: "vite.config", usual_port: .Some(5173) },
+        Tool { kind: .Web, packages: ["react-scripts"], config: "", usual_port: .Some(3000) },
+        Tool { kind: .Api, packages: ["@nestjs/core"], config: "nest-cli", usual_port: .Some(3000) },
+        Tool { kind: .Api, packages: ["wrangler"], config: "wrangler", usual_port: .Some(8787) },
+        Tool { kind: .Api, packages: ["hono", "fastify", "express", "koa", "elysia", "@hapi/hapi"], config: "", usual_port: .None },
+    ]
+}
+
+priv fn config_text(worktree: str, folder: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    if base.is_empty() { return .None }
+    for extension in ["ts", "mts", "js", "mjs", "cjs", "json", "toml"] {
+        if text_of(worktree, folder, "$base.$extension") is .Some(text) { return .Some(text) }
+    }
+    .None
+}
+
+priv fn tool_of(worktree: str, package: Package) -> Option<Tool> needs { std.sys.Fs } {
+    for tool in known_tools() {
+        for name in tool.packages {
+            if package.dependencies.contains(name) { return .Some(Tool { kind: tool.kind, packages: tool.packages.clone(), config: tool.config.clone(), usual_port: tool.usual_port }) }
+        }
+    }
+    if config_text(worktree, package.folder, "vite.config") is .Some(_) { return .Some(Tool { kind: .Web, packages: ["vite"], config: "vite.config", usual_port: .Some(5173) }) }
+    .None
+}
+
+/// The words of the last command of a line, which is the one that gets what is added at its end,
+/// without what only wraps it: `cross-env A=1 npx vite` is `vite`.
+priv fn last_command(line: str) -> Vec<str> {
+    let last = line.clone()
+    for sign in ["&&", "||", ";", "&", "|"] {
+        let at: Option<u64> = try std.text.rfind(last, sign)
+        if at is .Some(found) { last = "${last[found + sign.len()..]}" }
+    }
+    let words: Vec<str> = [word.clone() for word in nf.domain.js_trim(last).split(" ") if !word.is_empty()]
+    let from: u64 = 0
+    while from < words.len() {
+        let word = words[from]
+        let exec = (word == "pnpm" || word == "yarn" || word == "npm") && from + 1 < words.len() && (words[from + 1] == "exec" || words[from + 1] == "dlx")
+        let bun_flag = word == "bun" && from + 1 < words.len() && words[from + 1] == "--bun"
+        if exec || bun_flag { from += 2 } else if word == "npx" || word == "bunx" || word == "cross-env" || word == "--" || word == "-y" || word == "--bun" || word.contains("=") && !word.starts_with("-") { from += 1 } else { break }
+    }
+    [words[i].clone() for i in from..words.len()]
+}
+
+priv fn says(words: Vec<str>, wanted: Vec<str>) -> bool {
+    for word in words { if wanted.contains(word) { return true } }
+    false
+}
+
+/// A command that builds, tests or watches types, and serves nothing.
+priv fn serves_nothing(line: str) -> bool {
+    let words = last_command(line)
+    if words.is_empty() { return true }
+    if says([words[0].clone()], ["tsc", "tsup", "tsdown", "rollup", "esbuild", "unbuild", "swc", "vitest", "jest", "storybook", "start-storybook", "eslint", "tailwindcss", "echo"]) { return true }
+    words.len() > 1 && says([words[1].clone()], ["build", "test", "check", "typecheck"])
+}
+
+priv struct PortWay {
+    arguments: str,
+    vite: bool = false,
+}
+
+/// What a tool needs in its own command to use a port, none for one that reads PORT or that nf does
+/// not know. A server on 127.0.0.1 is found by the browser, by the other servers and by Tailscale.
+priv fn port_way(words: Vec<str>) -> Option<PortWay> {
+    if words.is_empty() { return .None }
+    let program = words[0]
+    let order = if words.len() > 1 && !words[1].starts_with("-") { words[1] } else { "" }
+    let serves = order == "" || order == "dev" || order == "serve" || order == "start"
+    match program {
+        "vite" => if serves { .Some(PortWay { arguments: "--port {port} --strictPort --host 127.0.0.1", vite: true }) } else { .None },
+        "react-router" => if order == "dev" { .Some(PortWay { arguments: "--port {port} --strictPort --host 127.0.0.1", vite: true }) } else { .None },
+        "remix" => if order == "vite:dev" { .Some(PortWay { arguments: "--port {port} --strictPort --host 127.0.0.1", vite: true }) } else { .None },
+        "astro" => if serves { .Some(PortWay { arguments: "--port {port} --host 127.0.0.1", vite: true }) } else { .None },
+        "nuxt" | "nuxi" => if serves { .Some(PortWay { arguments: "--port {port} --host 127.0.0.1" }) } else { .None },
+        "next" => if serves { .Some(PortWay { arguments: "--port {port}" }) } else { .None },
+        "ng" => if serves || order == "s" { .Some(PortWay { arguments: "--port {port} --host 127.0.0.1" }) } else { .None },
+        "wrangler" => if order == "dev" { .Some(PortWay { arguments: "--port {port} --ip 127.0.0.1" }) } else { .None },
+        "webpack" => if order == "serve" { .Some(PortWay { arguments: "--port {port}" }) } else { .None },
+        "webpack-dev-server" => .Some(PortWay { arguments: "--port {port}" }),
+        "serve" => .Some(PortWay { arguments: "-l tcp://127.0.0.1:{port}" }),
+        "http-server" => .Some(PortWay { arguments: "-p {port} -a 127.0.0.1" }),
+        _ => .None,
+    }
+}
+
+/// A command as it starts a script of a package: `cd web && bun run dev`, `npm --prefix web run dev`.
+priv struct ScriptCall {
+    folder: str,
+    text: str,
+    manager: Manager,
+}
+
+priv fn script_call(worktree: str, packages: Vec<Package>, folder: str, command: str) -> Option<ScriptCall> {
+    let words: Vec<str> = [word.replace("\"", "") for word in command.split(" ") if !word.is_empty()]
+    let place = folder.clone()
+    let from: u64 = 0
+    if words.len() > 3 && words[0] == "cd" && words[2] == "&&" {
+        place = joined_folder(folder, words[1])
+        from = 3
+    }
+    if from >= words.len() { return .None }
+    let manager: Option<Manager> = .None
+    for one in [Manager.Npm, .Pnpm, .Yarn, .Bun] { if words[from] == manager_text(one) { manager = .Some(one) } }
+    let .Some(own) = manager else { return .None }
+    let script: Option<str> = .None
+    let at = from + 1
+    while at < words.len() {
+        let word = words[at]
+        let takes = says([word.clone()], ["--prefix", "--dir", "-C", "--cwd", "--filter", "-F", "-w", "--workspace"])
+        let equal: Option<u64> = std.text.find_sub_in(word, 0, word.len(), "=")
+        if takes && at + 1 < words.len() || word.starts_with("--") && equal is .Some(_) {
+            let split = equal ?? 0
+            let flag = if takes { word.clone() } else { "${word[0..split]}" }
+            let value = if takes { words[at + 1].clone() } else { "${word[split + 1..]}" }
+            if says([flag.clone()], ["--prefix", "--dir", "-C", "--cwd"]) { place = joined_folder(folder, value) } else {
+                for package in packages { if package.name == value || package.folder == value { place = package.folder.clone() } }
+            }
+            at += if takes { 2 } else { 1 }
+            continue
+        }
+        if word == "&&" || word == "&" || word == "|" || word == "||" || word == ";" || script is .Some(_) { return .None }
+        if word != "run" && word != "--bun" { script = .Some(word.clone()) }
+        at += 1
+    }
+    let .Some(name) = script else { return .None }
+    for package in packages {
+        if package.folder == place && script_named(package, name) is .Some(text) { return .Some(ScriptCall { folder: place.clone(), text, manager: own }) }
+    }
+    .None
+}
+
+priv fn joined_folder(folder: str, inner: str) -> str {
+    let clean = inner.replace("\\", "/")
+    if clean.starts_with("./") { clean = "${clean[2..]}" }
+    while clean.ends_with("/") { clean = "${clean[0..clean.len() - 1]}" }
+    if clean.is_empty() || clean == "." { folder.clone() } else { in_folder(folder, clean) }
+}
+
+/// What to add to a command for its tool to use nf's port, empty when it reads it from a variable.
+priv fn arguments_for(worktree: str, packages: Vec<Package>, folder: str, command: str) -> PortWay {
+    if command.contains("{port}") { return PortWay { arguments: "" } }
+    if port_way(last_command(command)) is .Some(way) { return PortWay { arguments: way.arguments.clone(), vite: way.vite } }
+    let .Some(call) = script_call(worktree, packages, folder, command) else { return PortWay { arguments: "" } }
+    let .Some(way) = port_way(last_command(call.text)) else { return PortWay { arguments: "" } }
+    PortWay { arguments: if call.manager is .Npm { "-- ${way.arguments}" } else { way.arguments.clone() }, vite: way.vite }
+}
+
+priv fn is_name_byte(c: u8) -> bool { c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' }
+
+/// The variables ending in PORT that a program reads: `process.env.API_PORT`, `env["PORT"]`.
+priv fn port_variables(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: [u8] = text
+    let at: u64 = 0
+    while std.text.find_sub_in(text, at, text.len(), "env") is .Some(found) {
+        at = found + 3
+        let from = at
+        while from < raw.len && (raw[from] == '.' || raw[from] == '[' || raw[from] == '"' || raw[from] == 39 || raw[from] == '?') { from += 1 }
+        if from == at { continue }
+        let end = from
+        while end < raw.len && is_name_byte(raw[end]) { end += 1 }
+        let name = "${text[from..end]}"
+        if (name == "PORT" || name.ends_with("_PORT")) && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// The number that comes right after a word: `port: 5173`, `PORT ?? 3001`, `.listen(3001`.
+priv fn number_after(text: str, word: str) -> Option<i64> {
+    let raw: [u8] = text
+    let at: u64 = 0
+    while std.text.find_sub_in(text, at, text.len(), word) is .Some(found) {
+        at = found + word.len()
+        let from = at
+        while from < raw.len && from < at + 12 && !std.text.is_ascii_digit(raw[from]) && !is_name_byte(raw[from]) && raw[from] != ',' && raw[from] != ';' && raw[from] != '\n' { from += 1 }
+        let end = from
+        while end < raw.len && std.text.is_ascii_digit(raw[end]) { end += 1 }
+        if from == at || end - from < 2 || end - from > 5 { continue }
+        let number: Option<i64> = try std.num.parse_i64(text[from..end])
+        if number is .Some(port) && port <= 65535 { return .Some(port) }
+    }
+    .None
+}
+
+/// `--port 5173`, `--port=5173` or `-p 5173` in a command.
+priv fn flag_port(line: str) -> Option<i64> {
+    let words = line.replace("=", " ").split(" ")
+    for i in 0..words.len() {
+        if words[i] != "--port" && words[i] != "-p" || i + 1 >= words.len() { continue }
+        let number: Option<i64> = try std.num.parse_i64(words[i + 1])
+        if number is .Some(_) { return number }
+    }
+    .None
+}
