@@ -30,17 +30,18 @@ pub struct Look {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Block { Head, Actions, Wrong, Sides, Address, More, Parts, Facts, Steps, Said, Log, Pictures, Changed, Orders, Link, Checks, Back, Values }
+pub enum Block { Head, Actions, Wrong, Sides, Address, More, Parts, Facts, Steps, Said, Log, Pictures, Changed, Orders, Link, Checks, Back, Values, Choose, Kept, Database }
 
 pub fn Look.wide(k: Look) -> bool { k.w >= WIDE }
 
 priv fn beside(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>) -> Vec<Block> {
     let app = if s.trial.view is .Some(view) { view.app is .Some(_) } else { false }
     match k.stage {
-        .Idle => [.Parts, .Facts],
+        .Idle => [.Parts, .Database, .Facts],
+        .Choose => [.Choose, .Actions, .Kept],
         .Starting => [.Parts, .Steps, .Log],
-        .Running | .Outdated | .Restart => [.Parts, .Log],
-        .Failed | .Ended => if s.trial.how { [.Parts, .Orders, .Log] } else { [.Parts, .Log] },
+        .Running | .Outdated | .Restart => [.Parts, .Database, .Log],
+        .Failed | .Ended => if s.trial.how { [.Parts, .Database, .Orders, .Log] } else { [.Parts, .Database, .Log] },
         .Accept => [.Orders],
         .Changed => [.Changed, .Orders],
         .Missing => [.Parts, .Facts],
@@ -64,11 +65,12 @@ priv fn blocks(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>) -
         match k.stage {
             .Starting => for own in [Block.Steps, .Said, .Actions] { out.push(own) },
             .Running | .Outdated | .Restart => for own in [Block.Actions, .Address, .More] { out.push(own) },
-            .Failed | .Ended => { out.push(.Actions); if s.trial.how { out.push(.Orders) }; out.push(.Said) }
+            .Failed | .Ended => { out.push(.Actions); if s.trial.how { out.push(.Orders) }; out.push(.Said); out.push(.Database) }
             .Changed => { out.push(.Changed); if k.here { out.push(.Orders) }; out.push(.Actions) }
             .Accept => for own in [Block.Orders, .Actions] { out.push(own) },
             .Elsewhere => if has_pictures(task) { out.push(.Pictures) },
-            .Idle | .Missing => for own in [Block.Actions, .Facts] { out.push(own) },
+            .Choose => for own in [Block.Choose, .Actions, .Kept] { out.push(own) },
+            .Idle | .Missing => for own in [Block.Actions, .Database, .Facts] { out.push(own) },
             .Nothing => out.push(.Actions),
         }
         if k.stage is .Idle || k.stage is .Missing { out.push(.Link) }
@@ -77,7 +79,7 @@ priv fn blocks(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>) -
         return [own for own in out if tall(s, k, task, own) > 0.0]
     }
     out.push(.Head)
-    if !k.wide() { out.push(.Actions) }
+    if !k.wide() && !(k.stage is .Choose) { out.push(.Actions) }
     if s.trial.wrong != "" { out.push(.Wrong) }
     let place = s.trial.view is .Some(view) && view.worktree is .Some(_)
     if place { out.push(.Sides) }
@@ -130,6 +132,12 @@ priv fn actions(s: nf.page.State, k: Look) -> Vec<Act> {
         .Elsewhere => [],
         .Idle => if view.mayStart { [Act { key: "main", text: "Start the app", icon: nf.page.icon.PLAY.clone(), primary: true, msg: .Start, doing: .Some(.Start) }] } else { [] },
         .Accept | .Changed => if k.here { [Act { key: "main", text: "Accept and start", icon: nf.page.icon.PLAY.clone(), primary: true, msg: .Start, doing: .Some(.Start) }] } else { [again()] },
+        .Choose => {
+            let out: Vec<Act> = []
+            if view.mayStart && nf.page.trial_database.picked(s, k) is .Some(_) { out.push(Act { key: "main", text: nf.page.trial_database.go_words(s, k), icon: nf.page.icon.PLAY.clone(), primary: true, msg: .Start, doing: .Some(.Start) }) }
+            if s.trial.choosing && s.trial.doing is .None { out.push(Act { key: "other", text: "Cancel", msg: .Choosing(false) }) }
+            out
+        }
         .Missing => if k.here && !(k.side is .Environment) { [Act { key: "main", text: "Give it a value", primary: true, msg: .Side(.Environment) }] } else { [] },
         .Starting => [Act { key: "main", text: "Cancel", msg: .Stop, doing: .Some(.Stop) }],
         .Running => {
@@ -187,6 +195,7 @@ priv fn words(s: nf.page.State, k: Look, now_ms: i64) -> (nf.page.trial_words.Ma
         .Accept => (.Later, "Accept what this app runs", if k.here { "Nothing runs before that. NF asks once, and again if a branch changes something." } else { "Accept it on your PC, and then you can start the app from here." }),
         .Changed => (.Later, "This branch changes a command", if k.here { "NF does not run it until you accept it again." } else { "Accept it on your PC, and then you can start the app from here." }),
         .Missing => missing_words(view, k),
+        .Choose => (.Later, nf.page.trial_database.title(s), nf.page.trial_database.note(s)),
         .Starting => (.Busy, "Starting$on_pc", "You can leave: it goes on without you."),
         .Running => (.Done, "Running$on_pc", since),
         .Outdated => (.Later, "Running with older values", outdated_note(view)),
@@ -204,6 +213,7 @@ priv fn has_run(view: nf.page.trial_words.View) -> bool { if view.run is .Some(r
 priv fn idle_note(s: nf.page.State, k: Look, view: nf.page.trial_words.View) -> str {
     if !view.mayStart { return "Starting apps from the phone is off in NF's settings." }
     if is_desktop(s) { return "This app has a window of its own, which opens on this PC." }
+    if k.here && view.app is .Some(app) && app.database is .Some(database) && database.chosen is .Some(chosen) && chosen.choice.is_own() { return "It starts beside the app you use every day, on a database of its own." }
     if k.here { "It starts a copy beside the app you use every day, which stays as it is." } else { "It starts a copy on your PC and opens it here. The app you use every day stays as it is." }
 }
 
@@ -225,10 +235,10 @@ priv fn missing_words(view: nf.page.trial_words.View, k: Look) -> (nf.page.trial
 }
 
 /// Whether the mark of the state asks for the person.
-priv fn asks(stage: nf.page.trial_words.Stage) -> bool { stage is .Accept || stage is .Changed || stage is .Missing || stage is .Outdated || stage is .Restart }
+priv fn asks(stage: nf.page.trial_words.Stage) -> bool { stage is .Accept || stage is .Changed || stage is .Missing || stage is .Choose || stage is .Outdated || stage is .Restart }
 
 priv fn head_room(s: nf.page.State, k: Look, sp: nf.page.theme.Space) -> f32 {
-    if !k.wide() || k.compact { return k.w }
+    if !k.wide() || k.compact || k.stage is .Choose { return k.w }
     let taken = acts_width(actions(s, k), sp)
     if taken == 0.0 { k.w } else { k.w - taken - sp.section }
 }
@@ -243,7 +253,7 @@ priv fn head(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf.page.
     let sp = t.space
     let room = head_room(s, k, sp)
     v.row("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v => state(mut v, s, k, room, t) }
-    if !k.wide() || k.compact { return }
+    if !k.wide() || k.compact || k.stage is .Choose { return }
     v.spacer("rest", .Fill, .Fixed(1.0))
     let list = actions(s, k)
     v.row("buttons", ui.Box { w: .Fixed(acts_width(list, sp)), h: .Fixed(sp.pressed(sp.control)), gap: sp.items }) { mut v =>
@@ -394,6 +404,9 @@ priv fn tall(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>, own
         .Link => LINK,
         .Checks => checks_of(k, task, t).1,
         .Values => nf.page.trial_env.height(s, k, sp),
+        .Choose => nf.page.trial_database.choose_height(s, k, sp),
+        .Kept => nf.page.prose.height(nf.page.trial_database.kept_words(s), TEXT, REGULAR, k.w),
+        .Database => nf.page.trial_database.kept_height(s, k, sp),
     }
 }
 
@@ -429,6 +442,9 @@ priv fn column(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, own: Bloc
         .Changed => nf.page.trial_parts.changed(mut v, s, k, t),
         .Orders => nf.page.trial_parts.orders(mut v, s, k, t),
         .Values => nf.page.trial_env.draw(mut v, s, k, t),
+        .Choose => nf.page.trial_database.choose(mut v, s, k, t),
+        .Kept => nf.page.prose.draw(mut v, "kept", nf.page.trial_database.kept_words(s), TEXT, REGULAR, t.quiet, k.w),
+        .Database => nf.page.trial_database.kept(mut v, s, k, t),
         _ => {},
     }
 }
@@ -436,7 +452,7 @@ priv fn column(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, own: Bloc
 priv fn key_of(own: Block) -> str {
     match own {
         .Head => "Head", .Actions => "Actions", .Wrong => "Wrong", .Sides => "Sides", .Address => "Address", .More => "More", .Parts => "Parts", .Facts => "Facts", .Steps => "Steps"
-        .Said => "Said", .Log => "Log", .Pictures => "Pictures", .Changed => "Changed", .Orders => "Orders", .Link => "Link", .Checks => "Checks", .Back => "Back", .Values => "Values",
+        .Said => "Said", .Log => "Log", .Pictures => "Pictures", .Changed => "Changed", .Orders => "Orders", .Link => "Link", .Checks => "Checks", .Back => "Back", .Values => "Values", .Choose => "Choose", .Kept => "Kept", .Database => "Database",
     }
 }
 

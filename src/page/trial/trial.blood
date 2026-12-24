@@ -34,6 +34,15 @@ pub struct State {
     pub wrong: str = ""
     /// The run that has to start again before a phone can open it.
     pub restart: str = ""
+    /// The migrations of the task, for whoever reviews it; none until the server says.
+    pub brings: Option<nf.page.trial_words.Brings> = .None
+    /// Where the person picked that the migrations run, and whether they are picking though they did before.
+    pub choice: Option<nf.page.trial_words.Where> = .None
+    pub choosing: bool = false
+    /// The database that the worktree has is made again.
+    pub fresh: bool = false
+    /// The server that is far away, as the person writes it.
+    pub server: str = ""
     /// The commands are shown under an app that failed.
     pub how: bool = false
     /// The last lines of an app that failed, each after its part.
@@ -58,6 +67,10 @@ pub enum Msg {
     Restart
     Stop
     Open
+    Choose(nf.page.trial_words.Where)
+    Choosing(bool)
+    Fresh(bool)
+    Server(str)
     How
     /// What NF made of the files written by hand has been seen.
     Found
@@ -73,7 +86,9 @@ priv const SOON_MS: i64 = 1_000
 priv const LATER_MS: i64 = 3_000
 
 pub fn stage(s: nf.page.State) -> nf.page.trial_words.Stage {
-    match s.trial.view { .Some(own) => nf.page.trial_words.stage_of(own, s.trial.restart), .None => .Nothing }
+    let .Some(own) = s.trial.view else { return .Nothing }
+    let now = nf.page.trial_words.stage_of(own, s.trial.restart)
+    if s.trial.choosing && (now is .Idle || now is .Failed || now is .Ended) { .Choose } else { now }
 }
 
 /// What the tab shows now.
@@ -99,6 +114,7 @@ pub fn show(mut s: nf.page.State, home: str, owner: str, live: bool, mut cmds: u
     nf.page.env.clear(mut s)
     s.trial = State { home: home.clone(), owner: owner.clone(), live, open, turn }
     s.pieces.show_log(LOG, nf.kit.log_viewer.LogStore {})
+    if live && owner != "" { look_at_migrations(mut s) }
     if open { begin(mut s, mut cmds) }
 }
 
@@ -119,7 +135,12 @@ pub fn turn(mut s: nf.page.State, on: bool, mut cmds: ui.Cmds<nf.page.Msg>) {
 }
 
 /// The window is in view again.
-pub fn seen(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) { if s.trial.open { begin(mut s, mut cmds) } }
+pub fn seen(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if s.trial.live && s.trial.owner != "" { look_at_migrations(mut s) }
+    if s.trial.open { begin(mut s, mut cmds) }
+}
+
+priv fn look_at_migrations(mut s: nf.page.State) { let home = "${s.trial.home}"; ask(mut s, "brings", "GET", "$home/migrations", "") }
 
 priv fn begin(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
     if s.trial.home == "" || !s.trial.live { return }
@@ -220,6 +241,7 @@ priv fn news(before: nf.page.trial_words.Stage, now: nf.page.trial_words.Stage, 
         .Outdated => "The app runs with older values",
         .Failed => "The app did not start. ${why(view)}",
         .Ended => "The app ended. ${why(view)}",
+        .Choose => if before is .Accept || before is .Changed || before is .Missing { "The branch has migrations. Choose where they run" } else { "" },
         .Idle => if before.runs() { "The app is stopped" } else { "" },
         _ => "",
     }
@@ -269,7 +291,7 @@ priv fn listed(mut s: nf.page.State, body: str) {
     for own in told.runs { if own.task == view.task { mine = .Some(own.clone()) } }
     let known = if s.trial.listed is .None { view.run.clone() } else { s.trial.listed.clone() }
     let same = match (mine, known) {
-        (.Some(now), .Some(old)) => now.run == old.run && now.state == old.state && now.outdated == old.outdated && now.sharedUrl == old.sharedUrl && now.parts == old.parts,
+        (.Some(now), .Some(old)) => now.run == old.run && now.state == old.state && now.outdated == old.outdated && now.databaseStep == old.databaseStep && now.sharedUrl == old.sharedUrl && now.parts == old.parts,
         (.None, .None) => true,
         _ => false,
     }
@@ -304,12 +326,14 @@ priv fn answered(mut s: nf.page.State, key: str, status: i64, body: str, mut cmd
     match what {
         "view" => if good && (try std.json.decode<nf.page.trial_words.View>(body)).ok() is .Some(view) { take(mut s, view.clone()); begin_again(mut s, mut cmds) }
             else if s.trial.view is .None { s.trial.error = nf.page.env_words.sentence(refusal(status, body).error) },
+        "brings" => if good { s.trial.brings = (try std.json.decode<nf.page.trial_words.Brings>(body)).ok() },
         "runs" => if good { listed(mut s, body) },
         "log" => if good { logged(mut s, body, mut cmds) },
         "env" => if good { s.trial.env_error = ""; keep_env(mut s, body) } else if s.trial.env is .None { s.trial.env_error = nf.page.env_words.sentence(refusal(status, body).error) },
         "found" => if good { read_env(mut s) } else { s.trial.wrong = nf.page.env_words.sentence(refusal(status, body).error) },
         "start" | "stop" | "open" => {
             s.trial.doing = .None
+            if good && what == "start" { s.trial.choosing = false; s.trial.choice = .None; s.trial.fresh = false; s.trial.server = "" }
             if !good { refused(mut s, status, body) }
             else if what == "open" { opened(mut s, body) }
             else if (try std.json.decode<nf.page.trial_words.View>(body)).ok() is .Some(view) { take(mut s, view.clone()) }
@@ -347,6 +371,14 @@ pub fn env_changed(mut s: nf.page.State, body: str) {
 @derive(std.Json)
 priv struct Accept { accept: str }
 
+@derive(std.Json)
+priv struct Pick { database: nf.page.trial_words.Answer }
+
+/// How the tab is drawn now, for what depends on what the person sees.
+priv fn look_now(s: nf.page.State) -> nf.page.trial_page.Look {
+    nf.page.trial_page.Look { w: 0.0, compact: nf.page.detail.is_compact(s), here: if s.trial.view is .Some(view) { view.mayAccept } else { false }, stage: stage(s), side: side(s) }
+}
+
 priv fn act(mut s: nf.page.State, doing: Doing, body: str) {
     if s.trial.doing is .Some(_) || !s.trial.live { return }
     s.trial.doing = .Some(doing)
@@ -360,6 +392,7 @@ priv fn act(mut s: nf.page.State, doing: Doing, body: str) {
 priv fn start_body(s: nf.page.State) -> str {
     let own = stage(s)
     if (own is .Accept || own is .Changed) && s.trial.view is .Some(view) && view.app is .Some(app) { return std.json.encode(Accept { accept: app.fingerprint.clone() }) }
+    if own is .Choose && nf.page.trial_database.answer(s, look_now(s)) is .Some(answer) { return std.json.encode(Pick { database: answer.clone() }) }
     "{}"
 }
 
@@ -394,6 +427,17 @@ pub fn on(mut s: nf.page.State, move msg: Msg, mut cmds: ui.Cmds<nf.page.Msg>) {
             if s.trial.view is .Some(view) && direct(view) is .Some(url) { s.trial.wrong = ""; s.effects.push(.OpenLink(url.clone())); return }
             act(mut s, .Open, "{}")
         }
+        .Choose(choice) => { s.trial.choice = .Some(choice); s.trial.wrong = "" }
+        .Choosing(on) => {
+            s.trial.choosing = on
+            s.trial.choice = .None
+            s.trial.fresh = false
+            s.trial.server = ""
+            s.trial.wrong = ""
+            s.pieces.scroll(AREA, nf.page.scroller.Offset {})
+        }
+        .Fresh(on) => s.trial.fresh = on,
+        .Server(text) => s.trial.server = move text,
         .How => s.trial.how = !s.trial.how,
         .Found => { let home = "${s.trial.home}"; ask(mut s, "found", "POST", "$home/env/seen", "{}") }
         .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
@@ -402,5 +446,5 @@ pub fn on(mut s: nf.page.State, move msg: Msg, mut cmds: ui.Cmds<nf.page.Msg>) {
 
 /// Whether the value that is asked for is the last thing the app needs.
 pub fn starts_after(s: nf.page.State) -> bool {
-    if s.trial.view is .Some(view) && view.app is .Some(app) { app.accepted && app.missing.len() == 1u64 } else { false }
+    if s.trial.view is .Some(view) && view.app is .Some(app) { app.accepted && app.missing.len() == 1u64 && !(app.database is .Some(own) && own.pending) } else { false }
 }
