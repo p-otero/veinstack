@@ -81,7 +81,7 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
     app entera cuando esa lista cambia, y el registro por su cursor. La página conserva las últimas 10.000 líneas.
   - En estrecho, la dirección lleva `check=environment` o `check=logs`.
   - `trial_database` pregunta dónde corren las migraciones de la rama. El aviso de Review sale de
-    `GET /api/tasks/<TAREA>/migrations`, que solo se pide al abrir esa pestaña.
+    `GET /api/tasks/<TAREA>/migrations`, que se pide al abrir la tarea.
 
 ### Lo que el diseño pide y NF no sabe
 

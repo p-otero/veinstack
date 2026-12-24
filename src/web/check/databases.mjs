@@ -39,7 +39,10 @@ const done = ask("SELECT name FROM migrated")
 for (const name of readdirSync("drizzle").filter((name) => name.endsWith(".sql")).sort()) {
   if (done.includes(name)) continue
   console.log("applying " + name)
-  ask(readFileSync("drizzle/" + name, "utf8"))
+  try { ask(readFileSync("drizzle/" + name, "utf8")) } catch (error) {
+    if (error.code?.startsWith("ERR_")) console.error(error.message)
+    process.exit(1)
+  }
   ask("INSERT INTO migrated VALUES ('" + name + "')")
 }
 `
