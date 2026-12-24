@@ -135,6 +135,9 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
 
   const scrollTo = (own, group) => {
     if (!own) return
+    // What the app adds reaches here later than where it moves: a box too short would stop before, as if a person had gone back.
+    if (group.offX + group.w > group.sizeW) put(own.content.style, 'width', `${(group.sizeW = group.offX + group.w)}px`)
+    if (group.offY + group.h > group.sizeH) put(own.content.style, 'height', `${(group.sizeH = group.offY + group.h)}px`)
     own.x = group.offX
     own.y = group.offY
     if (Math.abs(own.left - group.offX) >= 1) own.box.scrollLeft = own.left = group.offX

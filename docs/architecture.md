@@ -75,7 +75,11 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
   entrada de la historia desde la que se abrió, si la recuerda (`src/web/page/address.js`).
 - «Esperan a la persona» son las tareas del proyecto que piden aprobación, tienen una decisión pendiente o una pregunta
   de la bandeja que las bloquea (`detail_queue`).
-- `Try it` irá entre Review y Changes: basta con añadirla a `nf.page.detail.TABS`. No hay botón hasta que las pantallas usen el motor.
+- `Try it`, entre Review y Changes, está en `src/page/trial`: `trial` habla con el servidor, `trial_page` decide qué bloques
+  enseña cada estado, `trial_parts` dibuja la app y `trial_env` su entorno, con la lista de claves de `src/page/env`.
+  - Solo pregunta con la pestaña a la vista: `GET /api/try` cada segundo mientras algo se mueve y cada tres si no. Lee la
+    app entera cuando esa lista cambia, y el registro por su cursor. La página conserva las últimas 10.000 líneas.
+  - En estrecho, la dirección lleva `check=environment` o `check=logs`.
 
 ### Lo que el diseño pide y NF no sabe
 

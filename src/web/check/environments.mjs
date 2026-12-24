@@ -8,7 +8,7 @@ import { delimiter, dirname, join, resolve } from "node:path"
 import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "./fake-tailscale.ts"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { launch, sleep, until } from "./browser.mjs"
-import { assert, helpers, option, press, same, seen } from "./person.mjs"
+import { assert, control, helpers, hit, option, press, same, seen } from "./person.mjs"
 
 const exe = resolve(process.argv[2]), port = Number(option("--port") ?? 4893)
 const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nf-env-"))), tailscale = fakeTailscale()
@@ -72,6 +72,9 @@ const settled = (key, state = "ready") => until(`${key} to be ${state}`, async (
 const portOf = (url) => Number(new URL(url).port)
 const visit = (url, path = "/") => send(portOf(url), "GET", path, { host: new URL(url).host })
 const isOpen = (number) => send(number, "GET", "/", { host: "localhost" }).then(() => true, () => false)
+const shows = (page, words, ms = 9000) => until(`"${words}" to show`, () => seen(page, words), ms)
+/** The page of a task, on «Try it». */
+const tryIt = (key) => chrome.open(`http://localhost:${port}/?project=SH&task=${key}&tab=try`, { before: helpers })
 const change = (key, ...changes) => good(post(`/api/tasks/${key}/env/change`, { changes }), "a change")
 const keyOf = (view, name) => view.files.flatMap((file) => file.keys.map((own) => ({ ...own, file: file.path }))).find((own) => own.key === name)
 
@@ -147,7 +150,21 @@ try {
   const offered = await good(get("/api/tasks/SH-001/try"), "the app")
   same([offered.state, offered.app.accepted, offered.app.prepare.map((step) => step.command), offered.app.parts.map((part) => part.name)], ["idle", false, ["npm install"], ["api", "web"]], "what is offered")
   same((await post("/api/tasks/SH-001/try/start", {})).json.code, "command_not_accepted", "nothing runs unread")
-  await good(post("/api/tasks/SH-001/try/start", { accept: offered.app.fingerprint }), "a start")
+  chrome = await launch("chrome")
+  const page = chrome && await tryIt("SH-001")
+  if (page) {
+    await shows(page, "Accept what this app runs")
+    for (const words of ["npm install", "node --env-file-if-exists=.env src/index.js", "vite"]) await shows(page, words)
+    same((await good(get("/api/tasks/SH-001/try"), "the app")).state, "idle", "looking starts nothing")
+    await hit(page, "Accept and start")
+    await shows(page, "Starting")
+    await shows(page, "Running", 120_000)
+    await shows(page, "the key is ")
+    console.log("ok   on the page: accepts, starts and shows what it says")
+  } else {
+    console.log("--   no Chrome on this machine")
+    await good(post("/api/tasks/SH-001/try/start", { accept: offered.app.fingerprint }), "a start")
+  }
   same((await good(get("/api/tasks/SH-002/try"), "the other")).app.accepted, true, "the same commands are accepted for the other worktree")
   await good(post("/api/tasks/SH-002/try/start", {}), "a start")
   const [runOne, runTwo] = [await settled("SH-001"), await settled("SH-002")]
@@ -162,21 +179,51 @@ try {
   }
   console.log("ok   two worktrees at once, each with its page and its API")
 
-  chrome = await launch("chrome")
-  if (chrome) {
+  if (page) {
     const pages = []
     await change("SH-002", { file: "apps/api/.env", key: "GREETING", value: "second", scope: "worktree", action: "set" })
     await good(post("/api/tasks/SH-002/try/start", { restart: true }), "a restart")
     await settled("SH-002")
     for (const [run, greeting] of [[runOne, "hello"], [runTwo, "second"]]) {
-      const page = await chrome.open(run.url, { context: pages[0]?.context, ready: `document.querySelector('h1')?.textContent === '${greeting}'` })
-      pages.push(page)
+      pages.push(await chrome.open(run.url, { context: pages[0]?.context, ready: `document.querySelector('h1')?.textContent === '${greeting}'` }))
     }
-    same(await Promise.all(pages.map((page) => page.evaluate("document.cookie"))), ["session=hello", "session=second"], "the session of each one")
+    same(await Promise.all(pages.map((own) => own.evaluate("document.cookie"))), ["session=hello", "session=second"], "the session of each one")
+    console.log("ok   Chrome keeps a session for each worktree")
+
+    await press(page, "Environment")
+    assert(!(await seen(page, "hello")), "no value in view")
+    await hit(page, "Edit GREETING")
+    await until("its value", async () => (await good(get("/api/tasks/SH-001/env"), "the variables")) && page.evaluate("document.activeElement.value === 'hello'"))
+    await page.key("a", { code: "KeyA", vk: 65, modifiers: 2, commands: ["selectAll"] })
+    await page.call("Input.insertText", { text: "from the page" })
+    await page.settle(200)
+    await press(page, "Save")
+    await shows(page, "Running with older values")
+    same((await good(get("/api/tasks/SH-001/try"), "the app")).run.run, (await settled("SH-001")).run, "a change starts nothing again")
+    await hit(page, "Restart")
+    await until("the restart", async () => (await good(get("/api/tasks/SH-001/try"), "the app")).run.run !== runOne.run)
+    await settled("SH-001")
+    await shows(page, "Running")
+    await until("no older values", async () => !(await seen(page, "Running with older values")))
+    // Its tab goes behind the new one, where nothing is drawn: there is no frame to wait for.
+    const open = await control(page, "Open the app")
+    await page.click(open.x, open.y)
+    const opened = await until("the app in a tab of its own", async () => (await chrome.send("Target.getTargets")).targetInfos.find((own) => own.type === "page" && own.browserContextId === page.context && own.url === runOne.url))
+    await chrome.send("Target.closeTarget", { targetId: opened.targetId })
+    await page.call("Page.bringToFront")
+    same((await visit(runOne.parts[0].url)).json.greeting, "from the page", "the app has the value")
+    await hit(page, "Use the shared value of GREETING")
+    await hit(page, "Stop")
+    await shows(page, "Try this branch")
+    same(await isOpen(portOf(runOne.url)), false, "it stopped")
+    await hit(page, "Start the app")
+    await settled("SH-001")
+    await shows(page, "Running")
+    same(page.errors, [], "errors of the page")
     await chrome.close()
     chrome = null
-    console.log("ok   Chrome keeps a session for each worktree")
-  } else console.log("--   no Chrome on this machine")
+    console.log("ok   on the page: changes a value, restarts, opens and stops")
+  }
 
   const before = await good(get("/api/tasks/SH-001/env"), "the variables")
   same([keyOf(before, "GREETING").source, keyOf(before, "CORS_ORIGIN").template], ["common", "{url:web}"], "where they come from")
