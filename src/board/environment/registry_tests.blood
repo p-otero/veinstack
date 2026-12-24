@@ -1,0 +1,90 @@
+namespace nf.board
+
+priv fn place(dir: str, name: str, project: str, task: Option<str>, branch: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    let worktree = child_path(dir, name)
+    std.sys.Fs.make_dir_all(worktree)?
+    Place { worktree, main: "$dir", project: project.clone(), task: task.clone(), branch: .Some(branch.clone()) }
+}
+
+test "a name is a DNS label, and two equal ones are told apart" {
+    assert dns_label("TDW-005") == "tdw-005"
+    assert dns_label("feat/Búsqueda rápida__x/") == "feat-b-squeda-r-pida-x"
+    assert dns_label("///") == "app"
+    assert dns_label("a".replace("a", "0123456789abcdef0123456789abcdef0123456789abcdef-0123")).len() == 48
+    let taken: Set<str> = Set.new()
+    for name in ["main", "main-ab"] { let _ = taken.insert(name.clone()) }
+    assert free_name("other", "AB", taken) == "other"
+    assert free_name("main", "CD", taken) == "main-cd"
+    assert free_name("main", "AB", taken) == "main-ab-2"
+}
+
+test "a worktree keeps its name and ports, and gives them back when it is gone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = child_path(dir.path(), "home")
+        let one = place(dir.path(), "one", "TDW", .Some("TDW-005"), "feat/a")?
+        let two = place(dir.path(), "two", "AB", .None, "tdw-005")?
+        let first = reserve_environment(home, one, ["web", "api"])?
+        assert first.name == "tdw-005"
+        let web = first.port_of("web") ?? 0
+        assert web % 10 == 0 && first.port_of("api") == .Some(web + 1)
+        let second = reserve_environment(home, two, ["web"])?
+        assert second.name == "tdw-005-ab"
+        assert (second.port_of("web") ?? 0) / 10 != web / 10
+        assert reserve_environment(home, one, ["web", "api"])? == first
+        assert reserve_environment(home, one, ["web", "jobs"])?.port_of("jobs") == .Some(web + 2)
+        let named = reserve_environment(home, Place { task: .Some("AB-007"), ..two.clone() }, ["web"])?
+        assert named.name == "ab-007" && named.ports == second.ports
+        std.sys.Fs.rename(one.worktree, child_path(dir.path(), "away"))?
+        let three = place(dir.path(), "three", "TDW", .Some("TDW-005"), "feat/b")?
+        let third = reserve_environment(home, three, ["web"])?
+        assert third.name == "tdw-005" && third.port_of("web") == .Some(web)
+        assert read_environments(home)?.len() == 2
+    }
+}
+
+test "a port somebody else holds is changed for another one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = child_path(dir.path(), "home")
+        let first = reserve_environment(home, place(dir.path(), "one", "TDW", .None, "main")?, ["web", "api"])?
+        let web = first.port_of("web") ?? 0
+        let moved = move_ports(home, first.id, ["web"])?
+        assert moved.port_of("web") == .Some(web + 2) && moved.port_of("api") == .Some(web + 1)
+        write_file(index_file(home), "{")?
+        let damaged: Result<Vec<Environment>, nf.contracts.NfError> = try read_environments(home)
+        assert (damaged.err() ?? { assert false; return }).code == "environments_unreadable"
+    }
+}
+
+priv fn reserve_many(home: str, dir: str, name: str) -> Vec<i64> needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let out: Vec<i64> = []
+    for i in 0..6 {
+        let made: Option<Place> = try place(dir, "$name$i", "TDW", .None, "$name$i")
+        let .Some(own) = made else { return [] }
+        let given: Option<Environment> = try reserve_environment(home, own, ["web", "api"])
+        if given is .Some(found) { for one in found.ports { out.push(one.port) } }
+    }
+    out
+}
+
+test "two that reserve at once never get the same port" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = child_path(dir.path(), "home")
+        let root = "${dir.path()}"
+        let ports: Vec<i64> = []
+        scope {
+            let a = fork { reserve_many(home, root, "a") }
+            let b = fork { reserve_many(home, root, "b") }
+            if std.tasks.Task.join(move a) is .Ok(found) { for port in found { ports.push(port) } }
+            if std.tasks.Task.join(move b) is .Ok(found) { for port in found { ports.push(port) } }
+        }
+        assert ports.len() == 24
+        let distinct: Set<i64> = Set.new()
+        for port in ports { assert distinct.insert(port) }
+    }
+}

@@ -1,0 +1,228 @@
+/// `<home>/environments/index.json`: which name and which ports each worktree has, for as long as it exists.
+namespace nf.board
+
+priv const FIRST_PORT: i64 = 4310
+priv const LAST_PORT: i64 = 9990
+/// A worktree gets its ports in blocks of ten, so that they are easy to tell apart.
+priv const BLOCK: i64 = 10
+/// Blocks with a port that nf's board, a browser or a well-known program keeps for itself.
+priv const KEPT_BLOCKS: [i64; 17] = [4640, 4750, 5000, 5060, 5170, 5430, 6000, 6370, 6560, 6660, 6690, 8000, 8080, 8440, 9000, 9220, 9090]
+
+@derive(std.Json, Eq, Show)
+pub struct PartPort {
+    pub part: str,
+    pub port: i64,
+}
+
+/// A worktree with the name and the ports that are its own.
+@derive(std.Json, Eq, Show)
+pub struct Environment {
+    /// Names its own file beside the index.
+    pub id: str,
+    pub name: str,
+    pub worktree: str,
+    /// The main checkout, whose `.env` files are the common ones.
+    pub main: str,
+    pub project: str,
+    pub task: Option<str>,
+    pub branch: Option<str>,
+    pub ports: Vec<PartPort>,
+    pub at: i64,
+}
+
+/// A worktree as nf finds it.
+@derive(Eq, Show)
+pub struct Place {
+    pub worktree: str,
+    pub main: str,
+    pub project: str,
+    pub task: Option<str> = .None,
+    pub branch: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct EnvironmentIndex {
+    environments: Vec<Environment>,
+}
+
+priv fn index_shape() -> nf.contracts.Shape {
+    .Fields([nf.contracts.required("environments", .List([.Fields([
+        nf.contracts.required("id", .Text),
+        nf.contracts.required("name", .Text),
+        nf.contracts.required("worktree", .Text),
+        nf.contracts.required("main", .Text),
+        nf.contracts.required("project", .Text),
+        nf.contracts.required("task", or_null(.Text)),
+        nf.contracts.required("branch", or_null(.Text)),
+        nf.contracts.required("ports", .List([.Fields([nf.contracts.required("part", .Text), nf.contracts.required("port", .Int)])])),
+        nf.contracts.required("at", .Int),
+    ])]))])
+}
+
+priv fn environments_dir(home: str) -> str { child_path(home, "environments") }
+
+priv fn index_file(home: str) -> str { child_path(environments_dir(home), "index.json") }
+
+/// The same for every way of writing the folder.
+pub fn environment_id(worktree: str) -> str needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(worktree)
+    let path = (real ?? normal_path(worktree)).replace("\\", "/")
+    if path.starts_with("//?/") { path = "${path[4..]}" }
+    "${sha256_hex(if is_windows() { nf.domain.js_lower(path) } else { path })[0..16]}"
+}
+
+/// Every environment there is. An index that cannot be read is not taken for an empty one: starting
+/// again would give ports that other worktrees have written in their files.
+pub fn read_environments(home: str) -> Vec<Environment> needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let file = index_file(home)
+    let .Some(text) = read_file(file) else {
+        if exists(file) { fail no("environments_unreadable", "$file cannot be read; try again") }
+        return []
+    }
+    let .Some(index) = decode_text<EnvironmentIndex>(index_shape(), text) else { fail no("environments_unreadable", "$file is damaged; delete it to give every worktree a new name and new ports") }
+    index.environments.clone()
+}
+
+pub fn find_environment(list: Vec<Environment>, id: str) -> Option<Environment> {
+    for one in list {
+        if one.id == id { return .Some(one.clone()) }
+    }
+    .None
+}
+
+pub fn Environment.port_of(environment: Environment, part: str) -> Option<i64> {
+    for one in environment.ports {
+        if one.part == part { return .Some(one.port) }
+    }
+    .None
+}
+
+/// The file whose lock lets only one change the index, and the `.env` files that follow from it.
+priv fn environments_lock(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(environments_dir(home))?
+    child_path(environments_dir(home), "lock")
+}
+
+/// Gone with its folder, while the repository it came from is still there: a drive that is not
+/// connected takes both away and nothing is lost.
+priv fn is_gone(one: Environment) -> bool needs { std.sys.Fs } { !exists(one.worktree) && exists(one.main) }
+
+/// The ports a worktree still needs, from its own block while it has room and from a free one then.
+priv fn give_ports(mut own: Environment, parts: Vec<str>, others: Vec<Environment>, avoid: Vec<i64>) needs { std.sys.Net } fails { nf.contracts.NfError } {
+    let taken: Set<i64> = Set.new()
+    for one in others {
+        for given in one.ports { let _ = taken.insert(given.port / BLOCK * BLOCK) }
+    }
+    let used: Set<i64> = Set.new()
+    let blocks: Vec<i64> = []
+    for given in own.ports {
+        let _ = used.insert(given.port)
+        let block = given.port / BLOCK * BLOCK
+        if !blocks.contains(block) { blocks.push(block) }
+    }
+    for port in avoid { let _ = used.insert(port) }
+    let next = FIRST_PORT
+    for part in parts {
+        if own.port_of(part) is .Some(_) { continue }
+        let found: Option<i64> = .None
+        let at: u64 = 0
+        while found is .None {
+            if at == blocks.len() {
+                while next <= LAST_PORT && (taken.contains(next) || blocks.contains(next) || is_kept_block(next)) { next += BLOCK }
+                if next > LAST_PORT { fail no("no_port", "every port nf gives to worktrees is taken; remove the worktrees you do not use") }
+                blocks.push(next)
+            }
+            for i in 0..BLOCK {
+                let port = blocks[at] + i
+                if !used.contains(port) && is_open_port(port) {
+                    found = .Some(port)
+                    break
+                }
+            }
+            at += 1
+        }
+        if found is .Some(port) {
+            let _ = used.insert(port)
+            own.ports.push(PartPort { part: part.clone(), port })
+        }
+    }
+}
+
+priv fn is_kept_block(block: i64) -> bool {
+    for kept in KEPT_BLOCKS {
+        if kept == block { return true }
+    }
+    false
+}
+
+priv fn write_index(home: str, list: Vec<Environment>) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    replace_file(index_file(home), nf.contracts.encode(EnvironmentIndex { environments: list.clone() }))?
+}
+
+priv fn suits(found: Environment, place: Place, parts: Vec<str>) -> bool {
+    if place.task is .Some(_) && found.task != place.task { return false }
+    for part in parts {
+        if found.port_of(part) is .None { return false }
+    }
+    true
+}
+
+/// With the lock held. Worktrees that are gone give back what they had.
+priv fn reserve_locked(home: str, place: Place, parts: Vec<str>) -> Environment needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { nf.contracts.NfError } {
+    let id = environment_id(place.worktree)
+    let others: Vec<Environment> = []
+    let own: Option<Environment> = .None
+    for one in read_environments(home)? {
+        if one.id == id { own = .Some(one.clone()) } else if is_gone(one) { remove_file(child_path(environments_dir(home), "${one.id}.json"))? } else { others.push(one.clone()) }
+    }
+    let taken: Set<str> = Set.new()
+    for one in others { let _ = taken.insert(one.name.clone()) }
+    let is_new = own is .None
+    let environment = own ?? Environment {
+        id, name: "", worktree: place.worktree.clone(), main: place.main.clone(), project: place.project.clone(), task: .None, branch: place.branch.clone(), ports: [], at: now_ms(),
+    }
+    if is_new || place.task is .Some(_) && environment.task != place.task {
+        environment.task = place.task.clone()
+        environment.name = free_name(wanted_name(place), place.project, taken)
+    }
+    give_ports(mut environment, parts, others, [])?
+    others.push(environment.clone())
+    write_index(home, others)?
+    environment
+}
+
+/// The name and the ports of a worktree, given the first time it is seen and the same ones after.
+pub fn reserve_environment(home: str, place: Place, parts: Vec<str>) -> Environment needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { nf.contracts.NfError } {
+    if find_environment(read_environments(home)?, environment_id(place.worktree)) is .Some(found) && suits(found, place, parts) { return found.clone() }
+    try { std.sys.Fs.with_lock(environments_lock(home)?, .Exclusive, { => reserve_locked(home, place, parts)? })? } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+/// Gives other ports to the parts whose own is held by some other program.
+pub fn move_ports(home: str, id: str, parts: Vec<str>) -> Environment needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { nf.contracts.NfError } {
+    try { std.sys.Fs.with_lock(environments_lock(home)?, .Exclusive, { => move_locked(home, id, parts)? })? } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+priv fn move_locked(home: str, id: str, parts: Vec<str>) -> Environment needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { nf.contracts.NfError } {
+    let others: Vec<Environment> = []
+    let own: Option<Environment> = .None
+    for one in read_environments(home)? {
+        if one.id == id { own = .Some(one.clone()) } else { others.push(one.clone()) }
+    }
+    let .Some(environment) = own else { fail no("no_environment", "nf no longer has this worktree; try again") }
+    let kept: Vec<PartPort> = []
+    let left: Vec<i64> = []
+    for given in environment.ports {
+        if parts.contains(given.part) { left.push(given.port) } else { kept.push(given.clone()) }
+    }
+    environment.ports = kept
+    give_ports(mut environment, parts, others, left)?
+    others.push(environment.clone())
+    write_index(home, others)?
+    environment
+}
