@@ -1,0 +1,193 @@
+namespace nf.board
+
+/// Notes the address it was given, and fails while there is a file called `broken` beside it.
+priv const MIGRATE_SCRIPT: str = "@echo %1 %DATABASE_URL% %DIRECT_URL%>>\"%~dp0ran.txt\"\r\n@if exist \"%~dp0broken\" ( echo cannot reach %DATABASE_URL% & exit /b 3 )\r\n"
+
+priv fn database_app(names: Vec<str>) -> TrialApp {
+    let step = PrepareStep { command: ".\\tool.cmd migrate" }
+    let database = DatabasePlan {
+        tool: .Some("Prisma"), migrate: .Some(step), seed: .Some(PrepareStep { command: ".\\tool.cmd seed" }), marked: .Some(true),
+        brought: [BranchMigration { name: name.clone(), print: "p-$name" } for name in names], whole: std.text.join(names, "+"),
+    }
+    TrialApp { database: .Some(database), ..web_only(run_script("server.ps1")) }
+}
+
+priv fn seen_of(app: TrialApp) -> str { if app.database is .Some(plan) { plan.seen() } else { "" } }
+
+priv fn choosing(app: TrialApp, choice: DatabaseChoice) -> StartAsk { StartAsk { accept: .Some(fingerprint(app)), database: .Some(DatabaseAsk { choice, seen: seen_of(app) }) } }
+
+priv fn database_seen(bench: TrialBench, app: TrialApp) -> DatabaseView needs { WindowsProcesses, DatabaseServers } fails { nf.contracts.NfError } {
+    let view = trial_view(bench.caller.home, one_app(bench, app), .Here)
+    let .Some(found) = view.app else { fail no("bad", "no app") }
+    found.database ?? fail no("bad", "no database")
+}
+
+priv fn options_of(view: DatabaseView) -> Vec<bool> { [one.problem is .None for one in view.options] }
+
+/// One start to its end: how it went, with the reason of a failure.
+priv fn started(bench: TrialBench, app: TrialApp, ask: StartAsk, wanted: TrialState) -> str needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } fails { nf.contracts.NfError } {
+    let code = start_code(bench, one_app(bench, app), ask)
+    if code != "ok" { return code }
+    let _ = with_keeper(bench, wanted, false)
+    let .Some(run) = trial_run(bench.caller.home, "TT-1") else { return "no run" }
+    forget_run(bench.caller.home)?
+    if run.reason is .Some(why) { "${why.code}: ${why.message}" } else { nf.contracts.Literal.text(run.state) }
+}
+
+priv fn moves(bench: TrialBench) -> Vec<str> needs { std.sys.Fs } { [nf.domain.js_trim(line) for line in (read_file(child_path(bench.worktree, "ran.txt")) ?? "").split("\n") if !line.is_empty()] }
+
+priv fn rows_in(file: str) -> i64 needs { DatabaseServers } fails { nf.contracts.NfError } {
+    let rows: i64 = -1
+    try { provide { nf.sqlite.Open(file, nf.sqlite.Options { read_only: true, journal_wal: false }) } { rows = sql.scalar("SELECT COUNT(*) FROM berth", [])? } } catch { e => fail no("bad", "$e") }
+    rows
+}
+
+test "nothing changes a database until the person chooses, and what fails is told and tried again" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, nf.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-choose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 43210)?
+        let shared = child_path(dir.path(), "dev.db")
+        provide { nf.sqlite.Open(shared, nf.sqlite.Options {}) } { sql.exec_script("CREATE TABLE berth (n INTEGER); INSERT INTO berth VALUES (1)")? }
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=file:./dev.db\nDIRECT_URL=\"file:./dev.db\"\nOTHER=file:./other.db\n")?
+        write_file(child_path(bench.worktree, "tool.cmd"), MIGRATE_SCRIPT)?
+        write_file(child_path(bench.worktree, "server.ps1"), SERVER)?
+        write_file(child_path(bench.worktree, "broken"), "")?
+        let app = database_app(["0014_layers", "0015_order"])
+        assert started(bench, app, accepting(app), .Ready)? == "choose_database"
+        let old = StartAsk { database: .Some(DatabaseAsk { choice: .Copy, seen: "another" }), ..accepting(app) }
+        assert started(bench, app, old, .Ready)? == "database_changed"
+        let first = database_seen(bench, app)?
+        assert first.pending && first.shared == .Some("dev.db") && first.own == .Some("dev_tt_1.db") && !first.ownReady
+        assert options_of(first) == [true, true, true, true]
+        assert moves(bench).is_empty()
+
+        let failed_run = started(bench, app, choosing(app, .Copy), .Failed)?
+        assert failed_run == "database_failed: '.\\tool.cmd migrate' ended with code 3; its log says why. The shared database was not touched"
+        let broken = database_seen(bench, app)?
+        assert !broken.pending && broken.ownReady && broken.chosen is .Some(chosen) && chosen.migratedAt is .None && chosen.failure is .Some(why) && why.step == .Migrate
+        let own = made_for(read_notes(bench.caller.home)?, environment_id(bench.worktree)) ?? fail no("bad", "it is not noted")
+        assert rows_in(own.name)? == 1
+        let address = "file:${own.name.replace("\\", "/")}"
+        assert moves(bench) == ["migrate $address $address"]
+        let env = parse_env(read_file(child_path(bench.worktree, ".env")) ?? "")
+        assert [env_line_value(env, key) ?? "-" for key in ["DATABASE_URL", "DIRECT_URL", "OTHER"]] == [address.clone(), address.clone(), "file:./other.db"]
+
+        remove_file(child_path(bench.worktree, "broken"))?
+        assert started(bench, app, StartAsk {}, .Ready)? == "stopped"
+        assert started(bench, app, StartAsk {}, .Ready)? == "stopped"
+        assert moves(bench).len() == 2
+
+        let more = database_app(["0014_layers", "0015_order", "0016_tide"])
+        assert started(bench, more, StartAsk {}, .Ready)? == "choose_database"
+        assert started(bench, more, choosing(more, .Copy), .Ready)? == "stopped"
+        assert moves(bench).len() == 3
+        let same = made_for(read_notes(bench.caller.home)?, environment_id(bench.worktree)) ?? fail no("bad", "it is not noted")
+        assert same.name == own.name && same.at == own.at
+
+        assert started(bench, more, choosing(more, .Empty), .Ready)? == "stopped"
+        let lines = moves(bench)
+        assert lines.len() == 5 && lines[3].starts_with("migrate file:") && lines[4].starts_with("seed file:")
+        assert started(bench, more, choosing(more, .Shared), .Ready)? == "stopped"
+        let last = moves(bench)
+        assert last.len() == 6 && last[5].starts_with("migrate file:${shared.replace("\\", "/")} ")
+        assert started(bench, more, choosing(more, .Unmigrated), .Ready)? == "stopped"
+        assert moves(bench).len() == 6
+        assert rows_in(shared)? == 1
+    }
+}
+
+test "a branch without migrations is asked nothing, and cannot choose" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, nf.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-choose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 43220)?
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=file:./dev.db\n")?
+        let app = database_app([])
+        assert app_commands(app).len() == 1
+        let view = trial_view(bench.caller.home, one_app(bench, app), .Here)
+        assert view.app is .Some(found) && found.database is .None
+        assert start_code(bench, one_app(bench, app), choosing(app, .Copy)) == "no_migrations"
+        assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
+        assert read_notes(bench.caller.home)?.chosen.is_empty()
+    }
+}
+
+test "a database far away is only for whoever says its name at the computer, and its password for nobody" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, nf.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-choose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 43230)?
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=postgres://me:private-word@db.example.com/shop\n")?
+        let app = database_app(["0014_layers"])
+        let plan = TrialPlan { from_phone: true, ..one_app(bench, app) }
+        let view = database_seen(bench, app)?
+        assert view.far == .Some("db.example.com") && view.place == .Some("db.example.com:5432") && view.own == .Some("shop_tt_1")
+        assert !nf.contracts.encode(view).contains("private-word")
+        assert start_code(bench, plan, choosing(app, .Shared)) == "database_far"
+        accept(bench.caller.home, "TT", app)?
+        assert start_code(bench, plan, StartAsk { seat: .Phone, accept: .None, ..choosing(app, .Shared) }) == "accept_on_computer"
+        let far = StartAsk { accept: .Some(fingerprint(app)), database: .Some(DatabaseAsk { choice: .Shared, seen: seen_of(app), far: .Some("db.example.com") }) }
+        assert start_code(bench, plan, far) == "ok"
+        assert !(read_file(trial_file(bench.caller.home, "TT-1", .Launch)) ?? "private-word").contains("private-word")
+    }
+}
+
+test "each choice that cannot be made says why" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, nf.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-choose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 43240)?
+        let app = database_app(["0014_layers"])
+        let lost = database_seen(bench, app)?
+        assert lost.problem == .Some("DATABASE_URL is in none of the .env files nf reads") && options_of(lost) == [false, false, true, true]
+        assert start_code(bench, one_app(bench, app), choosing(app, .Copy)) == "database_unavailable"
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=mysql://me:private-word@localhost/shop\n")?
+        assert options_of(database_seen(bench, app)?) == [false, false, true, true]
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=file:./dev.db\n")?
+        assert options_of(database_seen(bench, app)?) == [false, true, true, true]
+        let manual = TrialApp { database: .Some(DatabasePlan { migrate: .None, ..app.database ?? DatabasePlan {} }), ..app.clone() }
+        let by_hand = database_seen(bench, manual)?
+        assert options_of(by_hand) == [false, false, false, true] && by_hand.options[2].problem == .Some(NO_MIGRATE)
+        let own_way = TrialApp { database: .Some(DatabasePlan { migrate: .None, migrating_part: .Some("web"), ..app.database ?? DatabasePlan {} }), ..app.clone() }
+        assert options_of(database_seen(bench, own_way)?) == [false, true, true, false]
+    }
+}
+
+test "the worktrees that use the shared database are told, and those with their own are not" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, nf.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nf-choose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 43250)?
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=file:./dev.db\n")?
+        let all = read_environments(bench.caller.home)?
+        for name in ["tt-2", "tt-3"] {
+            let tree = child_path(dir.path(), name)
+            std.sys.Fs.make_dir_all(tree)?
+            all.push(Environment { id: environment_id(tree), name: name.clone(), worktree: tree, main: bench.caller.cwd.clone(), project: "TT", task: .None, branch: .None, ports: [], fixed: [], at: 0 })
+        }
+        write_index(bench.caller.home, all)?
+        note_database(bench.caller.home, .Choice(ChosenDatabase { environment: all[2].id.clone(), choice: .Empty, covered: [], at: 1, migrated: [], whole: .None, migratedAt: .None, failure: .None }))?
+        let view = database_seen(bench, database_app(["0014_layers"]))?
+        assert ["${one.name} ${one.running}" for one in view.users] == ["tt-2 false"]
+    }
+}
+
+test "every way a variable names the shared database gets the worktree's own, and no other does" {
+    let swap = DatabaseSwap { engine: .Postgres, host: "localhost", port: 5432, base: "shop", name: "shop_tt_1" }
+    let pairs: Vec<EnvPair> = [
+        EnvPair { key: "DATABASE_URL", value: "postgres://me:x@127.0.0.1/shop?schema=public" },
+        EnvPair { key: "SHADOW", value: "postgres://me:x@localhost/shop_shadow" },
+        EnvPair { key: "REMOTE", value: "postgres://me:x@db.example.com/shop" },
+        EnvPair { key: "JDBC", value: "jdbc:postgresql://localhost:5432/shop" },
+        EnvPair { key: "PGDATABASE", value: "shop" },
+        EnvPair { key: "TITLE", value: "shop" },
+    ]
+    swap_pairs(mut pairs, .Some(swap))
+    assert [one.value.clone() for one in pairs] == ["postgres://me:x@127.0.0.1/shop_tt_1?schema=public", "postgres://me:x@localhost/shop_shadow", "postgres://me:x@db.example.com/shop", "jdbc:postgresql://localhost:5432/shop_tt_1", "shop_tt_1", "shop"]
+}
