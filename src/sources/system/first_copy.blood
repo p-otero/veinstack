@@ -4,6 +4,8 @@ namespace nf.sources
 
 priv const NF_FOLDER: str = ".nf"
 priv const LOCK_RETRY_MS: i64 = 50
+/// Windows refuses to open the lock while its last holder deletes it. After two seconds the folder is what refuses.
+priv const DENIED_OPENS: u64 = 40
 
 @derive(Eq, Show)
 pub struct HomeCopy {
@@ -89,10 +91,18 @@ priv fn still_named(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } {
     a.file_id() == b.file_id()
 }
 
+priv fn open_lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0u64..DENIED_OPENS {
+        try { return std.sys.Fs.open(path, .ReadWriteCreateNoFollow)? } catch { e => if !(e.kind is .Denied) { fail e } }
+        std.sys.Clock.sleep(std.time.millis(LOCK_RETRY_MS))
+    }
+    std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+}
+
 /// Waits for whoever holds the lock. The system releases it when a process dies.
 priv fn take_lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     loop {
-        let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+        let fd = open_lock(path)?
         let locked = try std.sys.Fs.lock(fd, .Exclusive)
         if locked.is_ok() && still_named(fd, path) { return fd }
         std.sys.Fs.close(move fd)?
