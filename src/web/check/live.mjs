@@ -101,7 +101,7 @@ const CASES = {
     same([first.path, first.headers.accept, first.headers["x-nf-board-token"]], ["/api/board?project=TDW", "application/json", undefined], "the read")
     server.task("TDW-005").title = "Quay map"
     await shows(page, "Quay map")
-    const [a, b] = server.heard.map((own) => own.at)
+    const [a, b] = server.heard.filter((own) => own.path.startsWith("/api/board")).map((own) => own.at)
     assert(b - a > 4900 && b - a < 6500, "the time between two reads", b - a)
     await hide(page, true)
     const before = reads(server)

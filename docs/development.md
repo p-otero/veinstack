@@ -14,7 +14,8 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `python src/pack/pack.py OUT.exe` | The program with its page, fonts and skills. `--quick` skips the slow optimizations |
 | `node src/web/build.mjs FOLDER` | Only the page |
 | `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
-| `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying |
+| `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying, and the board on a phone. With an ffmpeg that has quirc it reads the QR code |
+| `node src/kit/qr/dev/qr.mjs` | The QR codes, read by ffmpeg's quirc |
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node --no-warnings src/web/check/environments.mjs EXE` | The environment of each worktree with an invented shop and a fake Tailscale. It installs Vite from npm |
 | `node src/web/check/real.mjs FOLDER EXE HOME` | The page against the real program. `NF_STACK` names a checkout of nf-stack, which writes the invented data |
