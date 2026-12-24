@@ -18,8 +18,10 @@ pub enum Overlay {
     None, Projects, Palette, Appearance, Drawer, Profile, Model
     /// A list that the screen in view hangs from one of its own buttons.
     Menu
-    /// The dialogs: rejecting a review, a task's detail, and whatever the screen in view opens.
-    Reject, TaskDetail, Screen
+    /// The dialogs: rejecting a review, approving one, and whatever the screen in view opens.
+    Reject, Approve, Screen
+    /// Over a task's page: the other tasks, the parts of its changes and its pictures.
+    Switcher, Scope, Viewer
 }
 
 /// What a host does for the page.
@@ -208,7 +210,7 @@ pub fn State.title(s: State) -> str {
     if waiting > 0u64 { "($waiting) VeinStack" } else { "VeinStack" }
 }
 
-/// The task whose detail is over the page, for its address.
+/// The task whose page is in view, for its address.
 pub fn State.task_in_view(s: State) -> str { "${s.detail.task}" }
 
 pub fn State.is_folded(s: State, column: str) -> bool {
@@ -292,24 +294,32 @@ priv fn toggle(mut list: Vec<str>, value: str) {
     list = move kept
 }
 
+/// Closes what is over the page and gives the keyboard back to what opened it.
 priv fn close(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let back = if s.opener.is_none() { place_of(s, s.detail.came_from()) } else { s.opener }
+    let shown = detail.shown_picture(s)
+    let back = if !shown.is_none() { shown } else if s.opener.is_none() { detail.landing(s) } else { s.opener }
+    uncover(mut s)
+    if !back.is_none() { cmds.focus(back) }
+}
+
+/// Closes what is over the page and leaves the keyboard to whoever asks.
+pub fn uncover(mut s: State) {
     reject.dropped(mut s)
-    detail.closed(mut s)
+    detail.uncovered(mut s)
     s.overlay = .None
     s.find = ""
     s.picked = 0u64
-    if !back.is_none() { cmds.focus(back) }
     s.opener = ui.Id.none()
 }
 
-/// After a rejection is recorded: back to the detail it was made from, or to the page.
+/// After a rejection is recorded: back to the page it was made from.
 pub fn leave_reject(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.overlay is .Reject { close(mut s, mut cmds) } else if s.overlay is .TaskDetail { reject.settle(mut s); cmds.focus(detail.area_id()) }
+    close(mut s, mut cmds)
+    if s.detail.task != "" { cmds.focus(detail.landing(s)) }
 }
 
 /// Where a task is in the view of the tasks that is open: its card, its row or its line.
-priv fn place_of(s: State, task: str) -> ui.Id {
+pub fn place_of(s: State, task: str) -> ui.Id {
     if task == "" || !(s.screen is .Tasks) { return ui.Id.none() }
     let .Some(board) = s.board else { return ui.Id.none() }
     let shown = model.shown(board, model.name_of(board, s.project), s.filters)
@@ -358,8 +368,20 @@ priv fn by_hand(msg: Msg) -> bool {
     !(msg is .Piece(_) || msg is .Load(_) || msg is .Fail(_) || msg is .SystemDark(_) || msg is .Clock(_) || msg is .Away(_) || msg is .Zone(_) || msg is .Seen(_) || msg is .Untyped(_) || msg is .Answered(_, _, _) || msg is .Choose(_, _))
 }
 
-/// Whether a message only moves things, takes the keyboard to one of them or writes in a field, which the measures of the board survive.
-priv fn moves(msg: Msg) -> bool { msg is .Piece(_) || msg is .Focus(_) || msg is .Pan(_) }
+/// Whether the measures of the board survive a message: it only moves things, takes the keyboard to one of them, writes in a
+/// field, or is about the page of a task.
+priv fn moves(msg: Msg) -> bool {
+    match msg {
+        .Piece(_) | .Focus(_) | .Pan(_) | .Task(_) => true,
+        .Detail(own) => detail.is_apart(own),
+        .Answered(key, _, _) => key.starts_with("git:") || key.starts_with("diff:"),
+        .All(list) => {
+            for own in list { if !moves(own) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if !moves(msg) { s.sized = .None }
@@ -382,7 +404,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     s.board = .Some(move board)
                     s.load = .Ready
                     inbox.on(mut s, .Loaded, mut cmds)
-                    if detail.loaded(mut s, mut cmds) { close(mut s, mut cmds) }
+                    if detail.loaded(mut s, mut cmds) { detail.leave(mut s, mut cmds) }
                 }
                 .None => s.load = .Failed("The board's answer is not in a form this page reads."),
             }
@@ -396,6 +418,9 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Go(screen) => {
             if !s.offers(screen) { return }
             let came = s.screen != screen
+            let inside = s.detail.task != ""
+            detail.leave(mut s, mut cmds)
+            if inside && !came { return }
             s.screen = screen
             s.pieces.scroll(TASKS, scroller.Offset {})
             s.rewind()
@@ -410,6 +435,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Project(project) => {
             if !s.live { return }
+            detail.leave(mut s, mut cmds)
             s.project = move project
             s.rewind()
             if !(s.overlay is .None) { close(mut s, mut cmds) }
@@ -435,10 +461,11 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.pieces.scroll(PALETTE, scroller.Offset {})
             s.find = ""
             s.picked = 0u64
+            if overlay is .Switcher { detail_switcher.opened(mut s) }
             if !landing.is_none() { cmds.focus(landing) }
         }
         .Focus(id) => cmds.focus(id),
-        .Close => if !detail.back(mut s, mut cmds) { close(mut s, mut cmds) },
+        .Close => if s.overlay is .None { detail.on(mut s, .Back, mut cmds) } else { close(mut s, mut cmds) },
         .Paint(scheme) => {
             s.scheme = scheme
             for (own, name) in SCHEMES { if own == scheme { keep(mut s, SCHEME_KEY, name) } }
@@ -464,7 +491,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Stage(id) => { toggle(mut s.filters.stages, id); s.rewind() }
         .ClearFilters => { s.filters = model.Filters {}; s.rewind() }
         .Fold(column) => toggle(mut s.folded, column),
-        .Task(id) => detail.on(mut s, .Open(move id, ui.Id.none()), mut cmds),
+        .Task(id) => detail.open_own(mut s, move id, mut cmds),
         .Approve(id) => detail.approve(mut s, id),
         .Reject(id, opener) => reject.open(mut s, id, opener, mut cmds),
         .SendBack => reject.send(mut s, mut cmds),
@@ -472,10 +499,14 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .NotifyAgain(id) => detail.notify(mut s, id),
         .Find(text) => { s.find = move text; s.picked = 0u64; s.pieces.scroll(PALETTE, scroller.Offset {}) }
         .Pick(by) => {
-            let count = commands(s).len().to_i64()
+            let count = (if s.overlay is .Switcher { detail_switcher.found(s).len() } else { commands(s).len() }).to_i64()
             if count > 0 { s.picked = ((s.picked.to_i64() + by + count) % count).to_u64() }
         }
         .Run(at) => {
+            if s.overlay is .Switcher {
+                if detail_switcher.at(s, at) is .Some(id) { detail.on(mut s, .Open(id.clone(), ui.Id.none()), mut cmds) }
+                return
+            }
             let list = commands(s)
             if at < list.len() { take(mut s, list[at].msg.clone(), mut cmds) }
         }
@@ -528,6 +559,9 @@ priv fn fits(wanted: str, label: str, words: str) -> bool {
     wanted == "" || nf.domain.js_lower(label).contains(wanted) || nf.domain.js_lower(words).contains(wanted)
 }
 
+/// The palette shows no more tasks than these: past them it is better to go on writing.
+priv const MOST_TASKS: u64 = 20
+
 pub fn commands(s: State) -> Vec<Command> {
     let wanted = nf.domain.js_lower(nf.domain.js_trim(s.find))
     let out: Vec<Command> = []
@@ -537,6 +571,17 @@ pub fn commands(s: State) -> Vec<Command> {
         }
     }
     let .Some(board) = s.board else { return move out }
+    if wanted != "" {
+        let most = out.len() + MOST_TASKS
+        for task in board.tasks {
+            if out.len() == most { break }
+            if !fits(wanted, task.id, task.title) { continue }
+            out.push(Command {
+                group: "Tasks", label: "${task.id} ${task.title}", icon: marks.status_mark(task.status)
+                msg: .Detail(.Open("${task.id}", s.opener)), current: s.detail.task == task.id
+            })
+        }
+    }
     if !s.live { return move out }
     if fits(wanted, "All projects", "project") {
         out.push(Command {

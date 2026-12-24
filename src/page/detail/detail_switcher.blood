@@ -1,0 +1,223 @@
+/// Another task without leaving the page: those of the project in view, first the ones that wait for the person.
+namespace nf.page.detail_switcher
+
+priv const REGULAR: u8 = nf.page.metrics.REGULAR
+priv const MEDIUM: u8 = nf.page.metrics.MEDIUM
+priv const MONO: u8 = nf.page.metrics.MONO
+priv const TEXT: nf.page.theme.Type = nf.page.theme.TEXT
+priv const SMALL: nf.page.theme.Type = nf.page.theme.SMALL
+priv const MARK: f32 = 16.0
+priv const WIDE: f32 = 512.0
+priv const DROP: f32 = 4.0
+/// The most of the window the list takes.
+priv const SHARE: f32 = 0.6
+priv const NONE: f32 = 68.0
+
+pub const NAME: str = "task-switcher"
+
+priv const GROUPS: [str; 3] = ["Waiting for you", "Not ready to review", "Finished"]
+
+priv fn group_of(board: nf.page.model.BoardData, task: nf.contracts.TaskView) -> u64 {
+    if nf.page.detail_queue.waits(board, task) { return 0u64 }
+    if task.status is .Done || task.status is .Cancelled { 2u64 } else { 1u64 }
+}
+
+/// The tasks that what is written finds, with the group of each, in the order they are shown.
+pub fn found(s: nf.page.State) -> Vec<(u64, u64)> {
+    let .Some(board) = s.board else { return [] }
+    let project = nf.page.model.name_of(board, s.project)
+    let wanted = nf.domain.js_lower(nf.domain.js_trim(s.find))
+    let groups: Vec<Vec<u64>> = [[], [], []]
+    for i in 0u64..board.tasks.len() {
+        let task = board.tasks[i]
+        if !nf.page.model.in_project(task, project) { continue }
+        if wanted != "" && !nf.domain.js_lower("${task.id} ${task.title}").contains(wanted) { continue }
+        groups[group_of(board, task)].push(i)
+    }
+    let out: Vec<(u64, u64)> = []
+    for group in 0u64..3u64 { for i in groups[group] { out.push((i, group)) } }
+    move out
+}
+
+pub fn at(s: nf.page.State, row: u64) -> Option<str> {
+    let list = found(s)
+    let .Some(board) = s.board else { return .None }
+    if row < list.len() { .Some("${board.tasks[list[row].0].id}") } else { .None }
+}
+
+/// Starts at the task in view.
+pub fn opened(mut s: nf.page.State) {
+    let list = found(s)
+    let at: u64 = 0u64
+    if s.board is .Some(board) { for i in 0..list.len() { if board.tasks[list[i].0].id == s.detail.task { at = i } } }
+    s.picked = at
+    let made = Made.of(list, s.theme(), s.width, HEIGHT, nf.page.detail.is_compact(s))
+    s.pieces.scroll(NAME, made.area.reveal(nf.page.scroller.Offset {}, made.rows.tops[made.line_of(at)], made.rows.tops[made.line_of(at) + 1u64]))
+}
+
+/// The height taken for the window's before the panel is drawn, only to bring the task in view near.
+priv const HEIGHT: f32 = 640.0
+
+pub fn field_id() -> ui.Id { ui.key("nf").child("overlay").child("place").child("line").child("tasks").child("query").child("find").child("field") }
+
+/// Where the row that is picked is.
+pub fn picked_id(s: nf.page.State) -> ui.Id {
+    let .Some(task) = at(s, s.picked) else { return field_id() }
+    ui.key("nf").child("overlay").child("place").child("line").child("tasks").child(NAME).child("across").child("rows").child(task).child("hit")
+}
+
+@derive(Copy)
+priv enum Line { Title(u64), Task(u64) }
+
+/// The list measured: only the rows in sight are drawn.
+priv struct Made {
+    lines: Vec<Line>
+    rows: nf.page.scroller.Rows
+    area: nf.page.scroller.Area
+    w: f32
+    h: f32
+    narrow: bool
+}
+
+priv fn row_height(sp: nf.page.theme.Space, narrow: bool) -> f32 { if narrow { TEXT.line + SMALL.line + 2.0 * sp.items } else { sp.pressed(sp.control_small) } }
+
+priv fn Made.of(list: Vec<(u64, u64)>, t: nf.page.theme.Theme, window: f32, tall: f32, narrow: bool) -> Made {
+    let sp = t.space
+    let w = if narrow { window - 2.0 * sp.items } else { WIDE.min(window - 2.0 * sp.group) }
+    let lines: Vec<Line> = []
+    let heights: Vec<f32> = []
+    let last: u64 = 3u64
+    for i in 0..list.len() {
+        if list[i].1 != last {
+            last = list[i].1
+            lines.push(.Title(last))
+            heights.push(SMALL.line + 2.0 * sp.inline + (if i > 0u64 { sp.inline } else { 0.0 }))
+        }
+        lines.push(.Task(i))
+        heights.push(row_height(sp, narrow))
+    }
+    if list.is_empty() { lines.push(.Title(3u64)); heights.push(NONE) }
+    let rows = nf.page.scroller.Rows.of(heights)
+    let inner = w - 2.0 - 2.0 * sp.inline
+    let field = sp.pressed(sp.control)
+    let around = 2.0 + 2.0 * sp.inline + field + 1.0 + sp.inline
+    let room = rows.height().min((tall * SHARE - around).max(row_height(sp, narrow)))
+    let area = nf.page.scroller.Area { name: "$NAME", label: "Tasks", w: inner, h: room, inner_w: inner, inner_h: rows.height() }
+    Made { lines: move lines, rows: move rows, area: move area, w, h: around + room, narrow }
+}
+
+priv fn Made.line_of(m: Made, row: u64) -> u64 {
+    for i in 0..m.lines.len() { if m.lines[i] is .Task(own) { if own == row { return i } } }
+    0u64
+}
+
+/// Picks the row `by` places on and brings it into view.
+priv fn Made.pick(m: Made, s: nf.page.State, count: u64, by: i64) -> nf.page.Msg {
+    if count == 0u64 { return .Pick(by) }
+    let to = ((s.picked.to_i64() + by + count.to_i64()) % count.to_i64()).to_u64()
+    let line = m.line_of(to)
+    let top = if line == 1u64 { 0.0 } else { m.rows.tops[line] }
+    .All([.Pick(by), .Piece(.Scroll("$NAME", m.area.reveal(m.area.at(s), top, m.rows.tops[line + 1u64])))])
+}
+
+/// The panel under what opened it, at `x` and `y` of the window.
+pub fn draw(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let list = found(s)
+    let made = Made.of(list, t, v.width(), v.height(), nf.page.detail.compact_at(s, v.width()))
+    let x = if made.narrow { sp.items } else { nf.page.detail_bar.switch_x(s, t).min(v.width() - made.w - sp.group) }
+    nf.page.at(mut v, x, nf.page.detail_bar.height(sp, made.narrow) - 1.0 + DROP) { mut v => panel(mut v, s, list, made, t) }
+}
+
+priv fn panel(mut v: ui.View<nf.page.Msg>, s: nf.page.State, list: Vec<(u64, u64)>, made: Made, t: nf.page.theme.Theme) {
+    let sp = t.space
+    nf.page.floating(mut v, "tasks", t, made.w, made.h, sp.inline, 0.0) { mut v =>
+        v.describe_dialog()
+        v.key(.Down, ui.Mods {}, made.pick(s, list.len(), 1))
+        v.key(.Up, ui.Mods {}, made.pick(s, list.len(), -1))
+        v.key(.Enter, ui.Mods {}, .Run(s.picked))
+        nf.page.controls.search(mut v, "query", "Find a task", s.find, made.area.w, sp.pressed(sp.control), sp.item_pad_x - 1.0, sp.inline, sp.entry().size, t, false, 0.0, false) { move text => .Find(move text) }
+        v.rect("edge", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.edge_on(t.popover)) }) })
+        v.decorative()
+        nf.page.controls.gap_h(mut v, "above", sp.inline)
+        nf.page.scroller.list(mut v, s, made.area, t, made.rows) { mut v, i => line(mut v, s, list, made, i, t) }
+    }
+}
+
+priv fn line(mut v: ui.View<nf.page.Msg>, s: nf.page.State, list: Vec<(u64, u64)>, made: Made, i: u64, t: nf.page.theme.Theme) {
+    let h = made.rows.tops[i + 1u64] - made.rows.tops[i]
+    match made.lines[i] {
+        .Title(group) => title(mut v, group, h, t),
+        .Task(row) => {
+            let .Some(board) = s.board else { return }
+            let task = board.tasks[list[row].0]
+            let own = Row { at: row, task: task.id.clone(), title: task.title.clone(), status: task.status, note: if list[row].1 == 0u64 { nf.page.detail_queue.note(board, task) } else { "" }, picked: row == s.picked, current: task.id == s.detail.task }
+            choice(mut v, own, made, h, t)
+        }
+    }
+}
+
+priv fn title(mut v: ui.View<nf.page.Msg>, group: u64, h: f32, t: nf.page.theme.Theme) {
+    let sp = t.space
+    if group == 3u64 {
+        v.col("none", ui.Box { w: .Fill, h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+            nf.page.controls.line(mut v, "text", "No task has these words.", TEXT.size, REGULAR, t.quiet, TEXT.line)
+        }
+        return
+    }
+    v.col(GROUPS[group], ui.Box { w: .Fill, h: .Fixed(h), justify: .End, pad: ui.Insets { left: sp.item_pad_x, right: 0.0, top: 0.0, bottom: sp.inline } }) { mut v =>
+        nf.page.controls.line(mut v, "text", GROUPS[group], SMALL.size, MEDIUM, t.quiet, SMALL.line)
+    }
+}
+
+priv struct Row {
+    at: u64
+    task: str
+    title: str
+    status: nf.contracts.TaskStatus
+    note: str
+    picked: bool
+    current: bool
+}
+
+priv fn choice(mut v: ui.View<nf.page.Msg>, own: Row, made: Made, h: f32, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let base = t.popover
+    let round = t.shape.control_at(h).min((t.shape.floating_at(made.h) - sp.inline).max(t.shape.choice_at(h)))
+    let skin = if own.picked {
+        nf.page.controls.Skin { fill: t.picked(base), hover: t.picked(base), edge: .Some(t.picked_edge(base)), radius: round }
+    } else {
+        nf.page.controls.Skin.ghost(t, base, round)
+    }
+    let more = if own.note == "" { "" } else { ", ${own.note}" }
+    let name = "${own.task} ${own.title}, ${nf.page.model.status_label(own.status)}$more${if own.current { ", current" } else { "" }}"
+    nf.page.controls.pressable(mut v, own.task, name, made.area.w, h, skin, .Run(own.at), ui.SELECTABLE | (if own.picked { ui.SELECTED } else { 0u8 })) { mut v =>
+        nf.page.controls.gap_w(mut v, "lead", sp.item_pad_x)
+        nf.page.controls.glyph(mut v, "status", nf.page.marks.status_mark(own.status), MARK, nf.page.marks.status_ink(t, own.status))
+        nf.page.controls.gap_w(mut v, "gap", sp.items)
+        if made.narrow { two_lines(mut v, own, made.area.w - 2.0 * sp.item_pad_x - MARK - sp.items, t) } else { one_line(mut v, own, made.area.w - 2.0 * sp.item_pad_x - MARK - sp.items, t) }
+    }
+}
+
+priv fn one_line(mut v: ui.View<nf.page.Msg>, own: Row, room: f32, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let key = nf.page.metrics.width(own.task, SMALL.size, MONO) + sp.items
+    let tail = if own.note == "" { 0.0 } else { nf.page.metrics.width(own.note, SMALL.size, REGULAR) + sp.items }
+    nf.page.controls.line(mut v, "id", own.task, SMALL.size, MONO, t.quiet, SMALL.line)
+    nf.page.controls.gap_w(mut v, "gap-2", sp.items)
+    nf.page.controls.clipped(mut v, "title", own.title, TEXT.size, REGULAR, t.ink, TEXT.line, room - key - tail)
+    v.spacer("rest", .Fill, .Fixed(1.0))
+    if own.note != "" { nf.page.controls.line(mut v, "note", own.note, SMALL.size, REGULAR, t.quiet, SMALL.line) }
+    nf.page.controls.gap_w(mut v, "trail", sp.item_pad_x)
+}
+
+/// On a narrow page the title takes a line by itself, so that a long one is still read.
+priv fn two_lines(mut v: ui.View<nf.page.Msg>, own: Row, room: f32, t: nf.page.theme.Theme) {
+    v.col("words", ui.Box { w: .Fixed(room), h: .Fixed(TEXT.line + SMALL.line) }) { mut v =>
+        nf.page.controls.clipped(mut v, "title", own.title, TEXT.size, MEDIUM, t.ink, TEXT.line, room)
+        v.row("under", ui.Box { w: .Fill, h: .Fixed(SMALL.line) }) { mut v =>
+            nf.page.controls.line(mut v, "id", own.task, SMALL.size, MONO, t.quiet, SMALL.line)
+            if own.note != "" { nf.page.controls.line(mut v, "note", " · ${own.note}", SMALL.size, REGULAR, t.quiet, SMALL.line) }
+        }
+    }
+}

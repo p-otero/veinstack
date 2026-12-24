@@ -12,10 +12,12 @@ import { touches } from './touch.js'
 import { localZone } from './zone.js'
 
 const RELAY = '\uE800'
-const COMMAND = 1, SHIFT = 2
+const COMMAND = 1, SHIFT = 2, ALT = 4
 const KEYS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight: 63235, Home: 63273, End: 63275, Delete: 63272, Enter: 13, Tab: 9, F8: 63243 }
 /** What stays with the browser and the fields even if a view asks for it. */
 const BROWSER = new Set([...'acfjlnoprtuvwxz0123456789+-='])
+/** The only keys the page takes with Alt: the others are the browser's or write a letter. */
+const VERTICAL = new Set(['ArrowUp', 'ArrowDown'])
 const LINE = 40
 const PAGE_BYTES = 65536
 const CHOICES = 'nf-board.'
@@ -30,7 +32,11 @@ const editsField = (e, command) => isTyping(e.target) && (e.key === 'ArrowLeft' 
 
 const relayed = (e, takes) => {
   const command = isMac ? e.metaKey : e.ctrlKey
-  if (e.altKey || (isMac ? e.ctrlKey : e.metaKey) || editsField(e, command)) return null
+  if (e.altKey) {
+    const code = KEYS[e.key]
+    return !command && !e.shiftKey && VERTICAL.has(e.key) && takes(code, ALT) ? { mods: ALT, code } : null
+  }
+  if ((isMac ? e.ctrlKey : e.metaKey) || editsField(e, command)) return null
   const mods = (command ? COMMAND : 0) | (e.shiftKey ? SHIFT : 0)
   const key = e.key.toLowerCase()
   if (command && key.length === 1) return !BROWSER.has(key) && takes(key.codePointAt(0), mods) ? { mods, code: key.codePointAt(0) } : null

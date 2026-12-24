@@ -1,4 +1,6 @@
-const NAMES = ['project', 'view', 'task', 'repo', 'branch', 'commit', 'worktree']
+const NAMES = ['project', 'view', 'task', 'repo', 'branch', 'commit', 'worktree', 'tab', 'check', 'file']
+/** What the page closes on the way back, and how many addresses it remembers to find where that was opened. */
+const CLOSES = ['task', 'check', 'file'], KEPT = 20
 
 const read = () => {
   const params = new URLSearchParams(location.search)
@@ -22,9 +24,12 @@ export const address = go => {
       arriving = false
       if (NAMES.every(name => from[name] === to[name])) return
       for (const name of NAMES) to[name] ? url.searchParams.set(name, to[name]) : url.searchParams.delete(name)
-      // Closing a task goes back to where it was opened, rather than leaving its address behind.
-      if (step && from.task && !to.task && history.state?.from === url.href) history.back()
-      else if (step) history.pushState({ from: location.href }, '', url)
+      const trail = history.state?.trail ?? []
+      // Closing something goes back to where it was opened, rather than leaving its address behind.
+      const closes = CLOSES.some(name => from[name] && !to[name]) && NAMES.every(name => name === 'tab' || CLOSES.includes(name) || from[name] === to[name])
+      const opened = closes ? trail.lastIndexOf(url.href) : -1
+      if (step && opened >= 0) history.go(opened - trail.length)
+      else if (step) history.pushState({ trail: [...trail, location.href].slice(-KEPT) }, '', url)
       else history.replaceState(history.state, '', url)
     },
   }

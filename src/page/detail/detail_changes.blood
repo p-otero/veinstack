@@ -1,0 +1,564 @@
+/// What a task's branch changes, over all of its page: the files at one side and their lines at the other, and on a
+/// narrow page the files by folder and one of them at a time.
+namespace nf.page.detail_changes
+
+priv const REGULAR: u8 = nf.page.metrics.REGULAR
+priv const MEDIUM: u8 = nf.page.metrics.MEDIUM
+priv const TEXT: nf.page.theme.Type = nf.page.theme.TEXT
+priv const SMALL: nf.page.theme.Type = nf.page.theme.SMALL
+priv const MARK: f32 = 16.0
+priv const PICTURE: f32 = 24.0
+priv const WIDEST: f32 = 384.0
+priv const PANE: str = nf.page.changes.PANE
+/// The diff of the file that takes a narrow page by itself.
+pub const FILE: str = "task-file"
+/// Up to these many files each one says its folder, and past them they go under it.
+priv const FEW: u64 = 12
+/// The part of the list that leaves out what was seen, and the start of what says that a folder is open or shut.
+priv const HIDE: str = "hide-viewed"
+priv const OPEN: str = "open:"
+priv const SHUT: str = "shut:"
+/// Between the panel with the parts and what opens it.
+priv const DROP: f32 = 4.0
+priv const PANEL: f32 = 400.0
+
+/// How many files the branch changes, once that is known.
+pub fn count(s: nf.page.State) -> Option<i64> {
+    let .Some(own) = s.git.task.changes else { return .None }
+    let .Some(totals) = own.all else { return .None }
+    if totals.files > 0 { .Some(totals.files) } else { .None }
+}
+
+/// `src/map` and `legend.ts` of `src/map/legend.ts`.
+fn parted(path: str) -> (str, str) {
+    let cut = path.rfind("/") ?? return ("", "$path")
+    ("${path[0u64..cut]}", "${path[cut + 1u64..path.len]}")
+}
+
+/// What the page shows, with the place of its answer.
+priv enum Shown {
+    Diff
+    Worktree(u64)
+    Commit(u64, str)
+    Wait(str)
+    /// Why, and the address to read again.
+    Failed(str, str)
+    Nothing(str)
+    NoBranch
+}
+
+priv fn shows(g: nf.page.changes.State) -> Shown {
+    let .Some(own) = g.changes else {
+        return match g.branch {
+            .Failed(_) => .Failed(g.branch.text(), g.branch_href()),
+            .Loading => .Wait("Reading this task's branch"),
+            _ => .NoBranch,
+        }
+    }
+    match own.pane(g.asked) {
+        .Diff { .. } => .Diff,
+        .Worktree => match g.reads.changes(g.worktree_href()) { .Some(at) => .Worktree(at), .None => .Wait("Reading the uncommitted work") },
+        .Commit(sha) => {
+            let href = g.commit_href(sha)
+            if g.reads.commit(href) is .Some(at) { return .Commit(at, sha.clone()) }
+            if g.reads.failure(href) is .Some(why) { return .Failed(nf.view.commit_failure_text(why), href) }
+            .Wait(nf.view.reading_commit_text(sha))
+        }
+        .Waiting(what) => .Wait(what.clone()),
+        .Failed(why) => .Failed(why.clone(), if own.selected(g.asked) == nf.view.WORKTREE_CHANGES { g.worktree_href() } else { g.compare_href() }),
+        .Nothing(why) => .Nothing(why.clone()),
+    }
+}
+
+priv fn has_files(own: Shown) -> bool { own is .Diff || own is .Worktree(_) || own is .Commit(_, _) }
+
+pub fn draw(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme, w: f32, h: f32, compact: bool) {
+    let own = shows(s.git.task)
+    if s.git.task.changes is .None { alone(mut v, s, own, t, w, h); return }
+    if compact {
+        if s.detail.file != "" { code(mut v, s, t, w, h) } else { files(mut v, s, own, t, w, h) }
+        return
+    }
+    beside(mut v, s, own, t, w, h)
+}
+
+/// What there is to say when there is nothing to list, in the middle of the page.
+priv fn alone(mut v: ui.View<nf.page.Msg>, s: nf.page.State, own: Shown, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let _ = s
+    v.col("changes", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => told(mut v, own, t, (w - 2.0 * t.space.section).min(WIDEST)) }
+}
+
+priv fn told(mut v: ui.View<nf.page.Msg>, own: Shown, t: nf.page.theme.Theme, room: f32) {
+    let sp = t.space
+    match own {
+        .Wait(what) => v.row("coming", ui.Box { w: .Hug, h: .Fixed(TEXT.line), gap: sp.items, align: .Center }) { mut v =>
+            nf.page.marks.spinner(mut v, "mark", MARK, t.quiet, t.page, t)
+            nf.page.controls.line(mut v, "text", what, TEXT.size, REGULAR, t.quiet, TEXT.line)
+        },
+        .Failed(why, href) => again(mut v, why, href, t, room),
+        .Nothing(why) => middle(mut v, "none", why, room, t),
+        .NoBranch => v.col("none", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.items, align: .Center }) { mut v =>
+            nf.page.controls.glyph(mut v, "picture", nf.page.icon.GIT_BRANCH, PICTURE, t.quiet)
+            nf.page.controls.line(mut v, "title", nf.view.NO_CHANGES_TITLE, TEXT.size, MEDIUM, t.ink, TEXT.line)
+            middle(mut v, "why", nf.view.NO_CHANGES_TEXT, room, t)
+        },
+        _ => {},
+    }
+}
+
+priv fn middle(mut v: ui.View<nf.page.Msg>, key: str, text: str, room: f32, t: nf.page.theme.Theme) {
+    nf.page.git_page.centred(mut v, key, text, nf.page.metrics.lines(text, TEXT.size, REGULAR, room), room, t)
+}
+
+/// What could not be read, with a button that reads it again.
+priv fn again(mut v: ui.View<nf.page.Msg>, why: str, href: str, t: nf.page.theme.Theme, w: f32) {
+    let sp = t.space
+    let h = sp.pressed(sp.control_small)
+    v.col("failed", ui.Box { w: .Fixed(w), h: .Hug, gap: sp.items }) { mut v =>
+        nf.page.prose.draw(mut v, "why", why, TEXT, REGULAR, t.tint(.Destructive).solid, w)
+        let skin = nf.page.controls.Skin.outline(t, t.page, t.shape.control_at(h))
+        nf.page.controls.text_button(mut v, "retry", "Retry", "Retry", h, sp.control_pad + 1.0, t.ink, skin, .Git(.Task(.Retry("$href"))))
+    }
+}
+
+/// How many files of the diff in view were seen, of how many.
+priv fn progress(s: nf.page.State) -> (u64, u64) {
+    let at = s.pieces.diff(PANE) ?? return (0u64, 0u64)
+    let seen: u64 = 0
+    for own in s.pieces.diffs[at].1.viewed { if own { seen += 1u64 } }
+    (seen, s.pieces.diffs[at].1.viewed.len())
+}
+
+priv fn progress_text(s: nf.page.State) -> str {
+    let (seen, all) = progress(s)
+    "$seen of $all viewed"
+}
+
+/// The files beside their lines.
+priv fn beside(mut v: ui.View<nf.page.Msg>, s: nf.page.State, own: Shown, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let sp = t.space
+    let side = nf.page.detail_page.side_width(w)
+    let room = w - side
+    let (across, down) = (room - 2.0 * sp.section, h - 2.0 * sp.group)
+    v.col("files", ui.Box { w: .Fixed(side - 1.0), h: .Fixed(h) }) { mut v =>
+        let inner = side - 1.0 - 2.0 * sp.group
+        let pad = v.style(ui.Style { pad: ui.Insets { left: sp.group, right: sp.group, top: sp.group, bottom: 0.0 } })
+        let head = sp.group + sp.control + sp.items + (if has_files(own) { TEXT.line + sp.items } else { 0.0 })
+        v.col("head", ui.Box { w: .Fill, h: .Fixed(head), gap: sp.items, style: pad }) { mut v =>
+            scope_button(mut v, s, t, inner, sp.control)
+            if has_files(own) { nf.page.controls.line(mut v, "viewed", progress_text(s), TEXT.size, MEDIUM, t.ink, TEXT.line) }
+        }
+        if has_files(own) {
+            v.row("tree", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: sp.items, right: sp.items, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                nf.page.diff.files_tree(mut v, s, PANE, t, side - 1.0 - 2.0 * sp.items, h - head, across)
+            }
+        }
+    }
+    v.rect("side-edge", ui.Box { w: .Fixed(1.0), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.edge) }) })
+    v.decorative()
+    if !has_files(own) { alone(mut v, s, own, t, room, h); return }
+    let around = v.style(ui.Style { pad: ui.Insets { left: sp.section, right: sp.section, top: sp.group, bottom: sp.group } })
+    v.col("changes", ui.Box { w: .Fixed(room), h: .Fixed(h), style: around }) { mut v => lines_of(mut v, s, own, t, across, down) }
+}
+
+priv fn lines_of(mut v: ui.View<nf.page.Msg>, s: nf.page.State, own: Shown, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let g = s.git.task
+    match own {
+        .Diff => nf.page.diff.draw(mut v, s, PANE, t, w, h, false, .Elsewhere),
+        .Worktree(at) => { if g.reads.reads[at].answer is .Some(.Changes(told)) { nf.page.git_panes.changes(mut v, s, told, PANE, t, w, h, false, .Elsewhere) } }
+        .Commit(at, sha) => {
+            if g.reads.reads[at].answer is .Some(.Commit(told)) { nf.page.git_panes.commit(mut v, s, told, PANE, .Some(.Git(.Task(.Full(sha.clone())))), t, w, h, false, .Elsewhere) }
+        }
+        _ => {},
+    }
+}
+
+/// How much was seen, and how much there is.
+priv fn totals(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme, w: f32) {
+    let at = s.pieces.diff(PANE) ?? return
+    let (plus, minus) = nf.view.change_totals(s.pieces.diffs[at].1.doc.files)
+    v.row("progress", ui.Box { w: .Fixed(w), h: .Fixed(TEXT.line), align: .Center }) { mut v =>
+        nf.page.controls.line(mut v, "viewed", progress_text(s), TEXT.size, MEDIUM, t.ink, TEXT.line)
+        v.spacer("rest", .Fill, .Fixed(1.0))
+        nf.page.diff.stat(mut v, "stat", "+$plus", "−$minus", nf.view.changes_spoken(plus, minus), .None, t)
+    }
+}
+
+pub fn scope_id() -> ui.Id { nf.page.detail.panes_id().child("files").child("head").child("scope").child("hit") }
+
+/// The part of the branch in view, which opens the list of the others.
+priv fn scope_button(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let sp = t.space
+    let g = s.git.task
+    let .Some(own) = g.changes else { return }
+    let picked = own.selected(g.asked)
+    let title = "Changes"
+    for item in own.items(s.now_ms) { if item.id == picked { title = "${item.title}" } }
+    let open = s.overlay is .Scope
+    let skin = nf.page.controls.Skin.outline(t, t.page, t.shape.control_at(h))
+    if open { skin.fill = skin.hover }
+    let hit = v.scope_id().child("scope").child("hit")
+    nf.page.controls.pressable(mut v, "scope", "$title. Choose which changes to see", w, h, skin, .Open(.Scope, hit, scopes_landing(s)), if open { ui.EXPANDED } else { 0u8 }) { mut v =>
+        nf.page.controls.gap_w(mut v, "lead", sp.item_pad_x + 1.0)
+        nf.page.controls.glyph(mut v, "icon", nf.page.icon.LAYERS, MARK, t.quiet)
+        nf.page.controls.gap_w(mut v, "gap", sp.items)
+        nf.page.controls.clipped(mut v, "text", title, TEXT.size, MEDIUM, t.ink, TEXT.line, w - 2.0 * sp.item_pad_x - 2.0 * MARK - 2.0 * sp.items - 2.0)
+        v.spacer("rest", .Fill, .Fixed(1.0))
+        nf.page.controls.glyph(mut v, "arrow", nf.page.icon.CHEVRON_DOWN, MARK, t.quiet)
+        nf.page.controls.gap_w(mut v, "trail", sp.item_pad_x + 1.0)
+    }
+}
+
+/// The parts of the branch: everything, the work without a commit and each commit.
+pub fn scopes(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let g = s.git.task
+    let .Some(own) = g.changes else { return }
+    let compact = nf.page.detail.compact_at(s, v.width())
+    let x = if compact { sp.items } else { nf.page.sidebar_width(s, sp) + sp.group }
+    let y = nf.page.detail_bar.height(sp, compact) + nf.page.detail_page.views_height(sp, compact) + sp.group + sp.pressed(sp.control) + DROP
+    let w = if compact { v.width() - 2.0 * sp.items } else { PANEL.min(v.width() - x - sp.group) }
+    let inner = w - 2.0 - 2.0 * sp.inline
+    let list = nf.page.changes_list.List.of(g, own, s.now_ms, inner, sp)
+    let cut = if own.commits_cut { nf.page.marks.PILL + 2.0 * sp.inline } else { 0.0 }
+    let room = list.h.min((v.height() - y - sp.group - 2.0 - 2.0 * sp.inline - cut).max(sp.control))
+    let area = nf.page.scroller.Area { name: "task-scopes", label: "Parts of the branch", w: inner, h: room, inner_w: inner, inner_h: list.h }
+    nf.page.at(mut v, x, y) { mut v =>
+        nf.page.floating(mut v, "scopes", t, w, room + cut + 2.0 + 2.0 * sp.inline, sp.inline, 0.0) { mut v =>
+            v.describe(ui.EXPANDED, "Parts of the branch")
+            scope_rows(mut v, s, list, area, t, inner)
+            if own.commits_cut { cut_note(mut v, t, cut) }
+        }
+    }
+}
+
+priv fn scope_rows(mut v: ui.View<nf.page.Msg>, s: nf.page.State, list: nf.page.changes_list.List, area: nf.page.scroller.Area, t: nf.page.theme.Theme, w: f32) {
+    nf.page.scroller.draw(mut v, s, area, t) { mut v => nf.page.changes_list.draw(mut v, s, list, nf.page.changes_list.Within { area: .Some(area.clone()), y: 0.0 }, t, t.popover, w) }
+}
+
+priv fn cut_note(mut v: ui.View<nf.page.Msg>, t: nf.page.theme.Theme, h: f32) {
+    let sp = t.space
+    let text = nf.view.COMMITS_CUT_TEXT
+    v.row("cut", ui.Box { w: .Fill, h: .Fixed(h), align: .Center }) { mut v =>
+        nf.page.controls.gap_w(mut v, "lead", sp.item_pad_x)
+        nf.page.marks.pill(mut v, "pill", nf.page.marks.pill_width(text, false, sp), text, t.badge(.Neutral, t.popover), false, t, sp)
+    }
+}
+
+/// The first of the parts and the last.
+pub fn scopes_ends(s: nf.page.State) -> nf.page.place.Ends {
+    let .Some(own) = s.git.task.changes else { return nf.page.place.Ends {} }
+    let items = own.items(s.now_ms)
+    if items.is_empty() { return nf.page.place.Ends {} }
+    nf.page.place.Ends { first: scope_row(items[0].id), before: scope_row(items[items.len() - 1u64].id) }
+}
+
+/// The part in view, for the keyboard as they open.
+pub fn scopes_landing(s: nf.page.State) -> ui.Id {
+    let .Some(own) = s.git.task.changes else { return ui.Id.none() }
+    scope_row(own.selected(s.git.task.asked))
+}
+
+priv fn scope_row(id: str) -> ui.Id {
+    let base = ui.key("nf").child("overlay").child("place").child("line").child("scopes").child("task-scopes").child("down").child("across").child("content").child("list")
+    base.child(id).child("hit")
+}
+
+/// A line of the list of a narrow page.
+@derive(Copy)
+priv enum Line { Folder(u64), Under(u64), Whole(u64) }
+
+priv struct Folder {
+    name: str
+    files: Vec<u64>
+    seen: u64
+    open: bool
+}
+
+/// The files of a narrow page, laid out.
+priv struct Listing {
+    lines: Vec<Line>
+    rows: nf.page.scroller.Rows
+    folders: Vec<Folder>
+    many: bool
+    found: u64
+}
+
+priv fn file_height(sp: nf.page.theme.Space) -> f32 { TEXT.line + SMALL.line + 2.0 * sp.items + 1.0 }
+
+priv fn line_height(sp: nf.page.theme.Space) -> f32 { sp.pressed(sp.control) + 1.0 }
+
+priv fn Listing.of(s: nf.page.State, d: nf.page.diff.State, sp: nf.page.theme.Space) -> Listing {
+    let count = d.doc.files.len()
+    let many = count > FEW
+    let wanted = nf.domain.js_lower(nf.domain.js_trim(s.detail.sought))
+    let hides = many && s.detail.is_open(HIDE)
+    let out = Listing { lines: [], rows: nf.page.scroller.Rows { tops: [0.0] }, folders: [], many, found: 0u64 }
+    let heights: Vec<f32> = []
+    if !many || wanted != "" {
+        for i in 0..count {
+            if wanted != "" && !nf.domain.js_lower(d.doc.files[i].path).contains(wanted) || hides && d.viewed[i] { continue }
+            out.lines.push(.Whole(i))
+            heights.push(file_height(sp))
+        }
+        out.found = out.lines.len()
+        out.rows = nf.page.scroller.Rows.of(heights)
+        return move out
+    }
+    let known: std.Map<str, u64> = std.Map.new()
+    for i in 0..count {
+        let (name, _) = parted(d.doc.files[i].path)
+        let at = known.lookup(name) ?? out.folders.len()
+        if at == out.folders.len() { known.insert("$name", at); out.folders.push(Folder { name, files: [], seen: 0u64, open: false }) }
+        out.folders[at].files.push(i)
+        if d.viewed[i] { out.folders[at].seen += 1u64 }
+    }
+    let reading = true
+    for at in 0..out.folders.len() {
+        let left = out.folders[at].seen < out.folders[at].files.len()
+        let (opened, shut) = (s.detail.is_open("$OPEN${out.folders[at].name}"), s.detail.is_open("$SHUT${out.folders[at].name}"))
+        out.folders[at].open = opened || reading && left && !shut
+        if left { reading = false }
+        if hides && !left { continue }
+        out.lines.push(.Folder(at))
+        heights.push(line_height(sp))
+        if !out.folders[at].open { continue }
+        for i in out.folders[at].files {
+            if hides && d.viewed[i] { continue }
+            out.lines.push(.Under(i))
+            heights.push(line_height(sp))
+        }
+    }
+    out.found = count
+    out.rows = nf.page.scroller.Rows.of(heights)
+    move out
+}
+
+priv fn files(mut v: ui.View<nf.page.Msg>, s: nf.page.State, own: Shown, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let sp = t.space
+    let side = sp.pressed(sp.control)
+    let room = w - 2.0 * sp.group
+    let pad = v.style(ui.Style { pad: ui.Insets { left: sp.group, right: sp.group, top: sp.group, bottom: 0.0 } })
+    let at = s.pieces.diff(PANE)
+    let ready = has_files(own) && at is .Some(_)
+    let list: Option<Listing> = .None
+    if ready { if at is .Some(nth) { list = .Some(Listing.of(s, s.pieces.diffs[nth].1, sp)) } }
+    let many = if list is .Some(made) { made.many } else { false }
+    let commit = if own is .Commit(_, sha) { "$sha" } else { "" }
+    let head = sp.group + side + sp.items + (if many { side + sp.items } else { 0.0 }) + (if ready { TEXT.line + sp.items } else { 0.0 }) + (if commit != "" { side + sp.items } else { 0.0 })
+    v.col("files", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Fixed(head), gap: sp.items, style: pad }) { mut v =>
+            scope_button(mut v, s, t, room, side)
+            if commit != "" { nf.kit.bars.button(mut v, "commit", "Open the commit in Git", "Open the commit in Git", nf.page.icon.GIT_COMMIT, room, side, .Plain, t, t.page, nf.page.Msg.Git(.Task(.Full("$commit")))) }
+            if many { finder(mut v, s, t, room, side) }
+            if list is .Some(made) {
+                if s.detail.sought != "" { nf.page.controls.line(mut v, "found", "${made.found} of ${progress(s).1} files", TEXT.size, MEDIUM, t.ink, TEXT.line) } else { totals(mut v, s, t, room) }
+            }
+        }
+        if list is .Some(made) {
+            if at is .Some(nth) { rows(mut v, s, made, s.pieces.diffs[nth].1, t, w, h - head) }
+        } else { alone(mut v, s, own, t, w, h - head) }
+    }
+}
+
+priv fn finder(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme, room: f32, side: f32) {
+    let sp = t.space
+    v.row("find", ui.Box { w: .Fixed(room), h: .Fixed(side), gap: sp.items }) { mut v =>
+        nf.page.controls.search(mut v, "search", "Find a file", s.detail.sought, room - side - sp.items, side, sp.control_pad, sp.inline, sp.entry().size, t, true, 0.0, false) { move text => .Detail(.Seek(move text)) }
+        nf.page.controls.toggle(mut v, "left", "Hide viewed files", nf.page.icon.EYE_OFF, side, s.detail.is_open(HIDE), t, t.page, nf.page.Msg.Detail(.Toggle("$HIDE")))
+    }
+}
+
+priv fn list_area(rows: nf.page.scroller.Rows, w: f32, h: f32, sp: nf.page.theme.Space) -> nf.page.scroller.Area {
+    nf.page.scroller.Area { name: nf.page.detail.FILES, label: "Changed files", w, h, inner_w: w, inner_h: rows.height() + sp.group }
+}
+
+priv fn rows(mut v: ui.View<nf.page.Msg>, s: nf.page.State, made: Listing, d: nf.page.diff.State, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let sp = t.space
+    if made.lines.is_empty() {
+        v.col("none", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+            nf.page.controls.line(mut v, "text", if s.detail.sought != "" { "No file has these words." } else if s.detail.is_open(HIDE) { "Every file is viewed." } else { "No files." }, TEXT.size, REGULAR, t.quiet, TEXT.line)
+        }
+        return
+    }
+    nf.page.scroller.list(mut v, s, list_area(made.rows, w, h, sp), t, made.rows) { mut v, i => list_line(mut v, made, d, i, t, w) }
+}
+
+priv fn row_key(line: Line) -> str {
+    match line { .Folder(i) => "folder$i", .Under(i) | .Whole(i) => "file$i" }
+}
+
+priv fn list_line(mut v: ui.View<nf.page.Msg>, made: Listing, d: nf.page.diff.State, i: u64, t: nf.page.theme.Theme, w: f32) {
+    let sp = t.space
+    let room = w - 2.0 * sp.group
+    let h = made.rows.tops[i + 1u64] - made.rows.tops[i]
+    v.row(row_key(made.lines[i]), ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        nf.page.controls.gap_w(mut v, "lead", if made.lines[i] is .Under(_) { sp.group + MARK + sp.items } else { sp.group })
+        match made.lines[i] {
+            .Folder(at) => folder(mut v, made.folders[at], t, room, h),
+            .Under(at) => file(mut v, d, at, false, t, room - MARK - sp.items, h),
+            .Whole(at) => file(mut v, d, at, true, t, room, h),
+        }
+    }
+}
+
+/// What opens a folder, or closes it, whatever it was before.
+priv fn turned(own: Folder) -> nf.page.Msg {
+    let (open, shut) = ("$OPEN${own.name}", "$SHUT${own.name}")
+    if own.open { .Detail(.Turn { off: open, on: shut }) } else { .Detail(.Turn { off: shut, on: open }) }
+}
+
+priv fn folder(mut v: ui.View<nf.page.Msg>, own: Folder, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let sp = t.space
+    let count = "${own.seen} of ${own.files.len()}"
+    let name = if own.name == "" { "Top folder" } else { "${own.name}" }
+    v.col("row", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        nf.page.controls.pressable(mut v, "open", "$name, $count viewed", w, h - 1.0, nf.page.controls.Skin.ghost(t, t.page, t.shape.choice_at(h - 1.0)), turned(own), if own.open { ui.EXPANDED } else { 0u8 }) { mut v =>
+            let tail = nf.page.metrics.width(count, SMALL.size, REGULAR)
+            nf.page.controls.glyph(mut v, "chevron", if own.open { nf.page.icon.CHEVRON_DOWN } else { nf.page.icon.CHEVRON_RIGHT }, MARK, t.quiet)
+            nf.page.controls.gap_w(mut v, "gap", sp.items)
+            nf.page.controls.clipped(mut v, "name", name, TEXT.size, MEDIUM, t.ink, TEXT.line, w - MARK - 3.0 * sp.items - tail)
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            nf.page.controls.line(mut v, "count", count, SMALL.size, REGULAR, t.quiet, SMALL.line)
+            nf.page.controls.gap_w(mut v, "trail", sp.items)
+        }
+        nf.kit.bars.rule(mut v, "edge", t.edge)
+    }
+}
+
+/// A press opens the file; the round mark at the end says it was seen, without opening it.
+priv fn file(mut v: ui.View<nf.page.Msg>, d: nf.page.diff.State, i: u64, whole: bool, t: nf.page.theme.Theme, w: f32, h: f32) {
+    let sp = t.space
+    let own = d.doc.files[i]
+    let side = sp.pressed(sp.control)
+    let seen = d.viewed[i]
+    v.col("row", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(h - 1.0), align: .Center }) { mut v =>
+            let change = nf.view.ChangeSummary.of(own.diff)
+            let name = "${own.path}, ${own.diff.status.title()}${if change.counted { ", ${change.spoken}" } else { "" }}${if seen { ", viewed" } else { "" }}"
+            nf.page.controls.pressable(mut v, "open", name, w - side, h - 1.0, nf.page.controls.Skin.ghost(t, t.page, t.shape.choice_at(h - 1.0)), .Detail(.File("${own.path}")), 0u8) { mut v => file_words(mut v, own, change, seen, whole, t, w - side) }
+            nf.kit.bars.tick(mut v, "viewed", "Viewed ${own.path}", side, seen, t, t.page, nf.page.Msg.Piece(.Diff("$PANE", .View(i))))
+        }
+        nf.kit.bars.rule(mut v, "edge", t.edge)
+    }
+}
+
+priv fn file_words(mut v: ui.View<nf.page.Msg>, own: nf.view.DiffFile, change: nf.view.ChangeSummary, seen: bool, whole: bool, t: nf.page.theme.Theme, w: f32) {
+    let sp = t.space
+    let (folder, name) = parted(own.path)
+    let tail = if change.binary { nf.page.metrics.width("Binary", SMALL.size, REGULAR) } else if change.counted { nf.page.diff.stat_width(change.additions, change.deletions, false, sp) } else { 0.0 }
+    let room = w - MARK - 3.0 * sp.items - tail
+    let where = if own.group != "" { if folder == "" { "${own.group}" } else { "${own.group} · $folder" } } else { folder }
+    nf.page.controls.glyph(mut v, "icon", nf.page.diff.status_mark(own.diff.status), MARK, nf.page.diff.status_ink(own.diff.status, t))
+    nf.page.controls.gap_w(mut v, "gap", sp.items)
+    v.col("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+        nf.page.controls.clipped(mut v, "name", name, TEXT.size, MEDIUM, if seen { t.quiet } else { t.ink }, TEXT.line, room)
+        if whole && where != "" { nf.page.controls.clipped(mut v, "folder", where, SMALL.size, REGULAR, t.quiet, SMALL.line, room) }
+    }
+    nf.page.controls.gap_w(mut v, "gap-2", sp.items)
+    if change.binary { nf.page.controls.line(mut v, "binary", "Binary", SMALL.size, REGULAR, t.quiet, SMALL.line) }
+    else if change.counted { nf.page.diff.stat(mut v, "stat", change.additions, change.deletions, change.spoken, .None, t) }
+}
+
+/// The place among the files of the one that takes the page.
+priv fn place(s: nf.page.State) -> Option<(u64, u64)> {
+    let at = s.pieces.diff(PANE) ?? return .None
+    let own = s.pieces.diffs[at].1.doc.file_at(s.detail.file) ?? return .None
+    .Some((at, own))
+}
+
+/// From file to file, as the bar of a task goes from task to task.
+pub fn file_bar(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme, w: f32, side: f32) {
+    let sp = t.space
+    let (folder, name) = parted(s.detail.file)
+    let room = w - 3.0 * side - sp.items
+    let (before, after, words): (str, str, str) = ("", "", folder.clone())
+    if place(s) is .Some((at, own)) {
+        let files = s.pieces.diffs[at].1.doc.files
+        if own > 0u64 { before = "${files[own - 1u64].path}" }
+        if own + 1u64 < files.len() { after = "${files[own + 1u64].path}" }
+        words = "${own + 1u64} of ${files.len()}${if folder == "" { "" } else { " · $folder" }}"
+    }
+    let ghost = nf.page.controls.Skin.ghost(t, t.page, t.shape.control_at(side))
+    nf.page.controls.icon_button(mut v, "back", "Back to the files", nf.page.icon.ARROW_LEFT, side, t.ink, ghost, .Detail(.File("")), 0u8, 20.0)
+    nf.page.controls.gap_w(mut v, "gap", sp.items)
+    v.col("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+        nf.page.controls.clipped(mut v, "name", name, TEXT.size, MEDIUM, t.ink, TEXT.line, room)
+        nf.page.controls.clipped(mut v, "place", words, SMALL.size, REGULAR, t.quiet, SMALL.line, room)
+    }
+    nf.kit.bars.turn(mut v, "before", "Previous file", nf.page.icon.CHEVRON_UP, side, before != "", t, t.page, nf.page.Msg.Detail(.File(before.clone())))
+    nf.kit.bars.turn(mut v, "after", "Next file", nf.page.icon.CHEVRON_DOWN, side, after != "", t, t.page, nf.page.Msg.Detail(.File(after.clone())))
+}
+
+priv fn code(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme, w: f32, h: f32) {
+    v.col("code", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if place(s) is .None { told(mut v, .Wait("Reading ${parted(s.detail.file).1}"), t, w); return }
+        nf.page.diff.bare(mut v, s, FILE, t, w, h)
+    }
+}
+
+/// Whether the file that takes the page was seen.
+pub fn is_seen(s: nf.page.State) -> bool {
+    let .Some((at, own)) = place(s) else { return false }
+    s.pieces.diffs[at].1.viewed[own]
+}
+
+/// Where the row of a file is, once the list is moved to it.
+priv fn row_of(mut s: nf.page.State, path: str) -> ui.Id {
+    let at = s.pieces.diff(PANE) ?? return ui.Id.none()
+    let own = s.pieces.diffs[at].1.doc.file_at(path) ?? return ui.Id.none()
+    let sp = s.theme().space
+    let made = Listing.of(s, s.pieces.diffs[at].1, sp)
+    let line = made.lines.find_index({ line => match line { .Under(i) | .Whole(i) => i == own, .Folder(_) => false } }) ?? return ui.Id.none()
+    let (top, bottom) = (made.rows.tops[line], made.rows.tops[line + 1u64])
+    let from = s.pieces.offset(nf.page.detail.FILES).y
+    if top < from || bottom > from + NEAR { s.pieces.scroll(nf.page.detail.FILES, nf.page.scroller.Offset { x: 0.0, y: (top - NEAR / 2.0).max(0.0) }) }
+    nf.page.detail.panes_id().child("files").child(nf.page.detail.FILES).child("across").child("rows").child("file$own").child("row").child("line").child("open").child("hit")
+}
+
+/// So much of the list is always in view.
+priv const NEAR: f32 = 240.0
+
+/// Gives a file the narrow page, or gives it back to the list.
+pub fn show_file(mut s: nf.page.State, move path: str, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let before = "${s.detail.file}"
+    if before == path { return }
+    s.detail.file = move path
+    if s.detail.file == "" {
+        let row = row_of(mut s, before)
+        s.pieces.empty_diff(FILE)
+        if !row.is_none() { cmds.focus(row) }
+        return
+    }
+    refresh(mut s)
+    if before == "" { cmds.focus(nf.page.detail_bar.back_id()) }
+}
+
+/// Puts in the diff of one file what is known of it now.
+pub fn refresh(mut s: nf.page.State) {
+    if s.detail.file == "" { return }
+    let at = s.pieces.diff(PANE) ?? return
+    if s.pieces.diffs[at].1.doc.files.is_empty() { return }
+    let own = s.pieces.diffs[at].1.doc.file_at(s.detail.file) ?? { s.detail.file = ""; return }
+    let .Some((_, source)) = nf.page.changes.source_of(s.git.task) else { return }
+    let file = s.pieces.diffs[at].1.doc.files[own]
+    let one = source.only(file.group, file.diff.path())
+    s.pieces.show_diff(FILE, move one)
+}
+
+/// Marks the file as seen and goes on to the next one that was not, or takes the mark away.
+pub fn seen(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let .Some((at, own)) = place(s) else { return }
+    let was = s.pieces.diffs[at].1.viewed[own]
+    nf.page.pieces.on(mut s, .Diff("$PANE", .View(own)), mut cmds)
+    if was { return }
+    let count = s.pieces.diffs[at].1.viewed.len()
+    for by in 1u64..count {
+        let next = (own + by) % count
+        if !s.pieces.diffs[at].1.viewed[next] {
+            show_file(mut s, "${s.pieces.diffs[at].1.doc.files[next].path}", mut cmds)
+            return
+        }
+    }
+    show_file(mut s, "", mut cmds)
+}

@@ -1,8 +1,8 @@
 /// What a task's branch changes, for the detail of the task: what it asks the server and what it knows.
-/// `changes_line` draws the line of the branch and `changes_view` the section with the diffs.
+/// `changes_line` draws the line of the branch and `detail_changes` the diffs.
 namespace nf.page.changes
 
-/// The diff of the section.
+/// The diff of what is in view.
 pub const PANE: str = "task-diff"
 /// The start of the keys of what is asked here, after `git:`.
 priv const KEY: str = "task:"
@@ -12,9 +12,9 @@ priv fn everything() -> str { "${nf.view.ALL_CHANGES}" }
 priv fn reads() -> nf.page.git_reads.State { nf.page.git_reads.State { of_task: true } }
 
 pub struct State {
-    /// The task in view, or none while no detail is open.
+    /// The task in view, or none while no page of one is.
     pub task: str = ""
-    /// Whether the section is open, and the row of it that was asked for.
+    /// Whether the diffs are in view, and the part of the branch that was asked for.
     pub open: bool = false
     pub asked: str = everything()
     pub branch: nf.view.TaskBranchState = .Unavailable
@@ -29,8 +29,6 @@ pub struct State {
 
 @derive(Eq, Show)
 pub enum Act {
-    /// Opens the section, or closes it.
-    Fold
     /// A row of the list: everything, the uncommitted work or a commit.
     Choose(str)
     /// Reads one address again after an error.
@@ -43,23 +41,22 @@ pub enum Act {
     Full(str)
 }
 
-/// The detail shows `task`; a snapshot of the board, which is not `live`, has no server to ask.
+/// The page shows `task`; a snapshot of the board, which is not `live`, has no server to ask.
 pub fn show(mut s: nf.page.State, task: str, live: bool, mut cmds: ui.Cmds<nf.page.Msg>) {
     if s.git.task.task == task && s.git.task.live == live { return }
-    let open = s.git.task.task != "" && s.git.task.open
-    let asked = if open { "${s.git.task.asked}" } else { everything() }
     let turn = s.git.task.turn + 1u64
-    s.git.task = State { task: "$task", live, open, asked, reads: std.mem.replace(mut s.git.task.reads, reads()), turn }
+    s.git.task = State { task: "$task", live, reads: std.mem.replace(mut s.git.task.reads, reads()), turn }
     settle(mut s, true)
     if live { arm(turn, mut cmds) }
 }
 
-/// The detail closed.
+/// The page of the task closed.
 pub fn hide(mut s: nf.page.State) {
     let turn = s.git.task.turn + 1u64
     s.git.task = State { reads: std.mem.replace(mut s.git.task.reads, reads()), turn }
     s.git.task.reads.lighten()
     s.pieces.empty_diff(PANE)
+    s.pieces.empty_diff(nf.page.detail_changes.FILE)
 }
 
 priv fn arm(turn: u64, mut cmds: ui.Cmds<nf.page.Msg>) {
@@ -137,44 +134,57 @@ priv fn State.stamp(g: State, href: str) -> str {
     "$href#${g.reads.reads[at].turn}"
 }
 
-priv fn fill(mut s: nf.page.State) {
-    let g = s.git.task
-    if !g.open { return }
-    let .Some(own) = g.changes else { return }
-    let task = "${g.task}"
+/// What the diff has to hold with what is known, and the answer that it comes from.
+pub fn source_of(g: State) -> Option<(str, nf.page.diff.Source)> {
+    let .Some(own) = g.changes else { return .None }
     match own.pane(g.asked) {
         .Diff { label, .. } => {
             let href = g.compare_href()
-            let state = g.stamp(href)
-            if g.shown == state { return }
-            let at = g.reads.compare(href) ?? return
-            let .Some(.Compare(told)) = g.reads.reads[at].answer else { return }
-            let source = nf.page.git_panes.compare_source(told, "task $task", label, href)
-            s.pieces.show_diff(PANE, move source)
-            s.git.task.shown = move state
+            let at = g.reads.compare(href) ?? return .None
+            let .Some(.Compare(told)) = g.reads.reads[at].answer else { return .None }
+            .Some((g.stamp(href), nf.page.git_panes.compare_source(told, "task ${g.task}", label, href)))
         }
         .Worktree => {
             let href = g.worktree_href()
-            let state = g.stamp(href)
-            if g.shown == state { return }
-            let at = g.reads.changes(href) ?? return
-            let .Some(.Changes(told)) = g.reads.reads[at].answer else { return }
-            let source = nf.page.git_panes.worktree_source(told, href)
-            s.pieces.show_diff(PANE, move source)
-            s.git.task.shown = move state
+            let at = g.reads.changes(href) ?? return .None
+            let .Some(.Changes(told)) = g.reads.reads[at].answer else { return .None }
+            .Some((g.stamp(href), nf.page.git_panes.worktree_source(told, href)))
         }
         .Commit(sha) => {
             let href = g.commit_href(sha)
-            let state = g.stamp(href)
-            if g.shown == state { return }
-            let at = g.reads.commit(href) ?? return
-            let .Some(.Commit(told)) = g.reads.reads[at].answer else { return }
-            let source = nf.page.git_panes.commit_source(told, href)
-            s.pieces.show_diff(PANE, move source)
-            s.git.task.shown = move state
+            let at = g.reads.commit(href) ?? return .None
+            let .Some(.Commit(told)) = g.reads.reads[at].answer else { return .None }
+            .Some((g.stamp(href), nf.page.git_panes.commit_source(told, href)))
         }
-        _ => {},
+        _ => .None,
     }
+}
+
+/// The address that the diff in view comes from.
+priv fn State.pane_href(g: State) -> str {
+    let .Some(own) = g.changes else { return "" }
+    match own.pane(g.asked) {
+        .Diff { .. } => g.compare_href(),
+        .Worktree => g.worktree_href(),
+        .Commit(sha) => g.commit_href(sha),
+        _ => "",
+    }
+}
+
+priv fn fill(mut s: nf.page.State) {
+    if !s.git.task.open { return }
+    let href = s.git.task.pane_href()
+    if href == "" || s.git.task.shown == s.git.task.stamp(href) { return }
+    let .Some((state, source)) = source_of(s.git.task) else { return }
+    s.pieces.show_diff(PANE, source.clone())
+    s.git.task.shown = "$state"
+    nf.page.detail_changes.refresh(mut s)
+}
+
+/// Says whether the diffs are in view: only then are they read and kept.
+pub fn turn(mut s: nf.page.State, on: bool) {
+    s.git.task.open = on
+    if on { settle(mut s, false) }
 }
 
 /// Takes the answer to a call of this part; says whether it was one.
@@ -187,12 +197,14 @@ pub fn answered(mut s: nf.page.State, key: str, status: i64, body: str) -> bool 
 
 pub fn on(mut s: nf.page.State, move act: Act, mut cmds: ui.Cmds<nf.page.Msg>) {
     match move act {
-        .Fold => {
-            s.git.task.open = !s.git.task.open
-            settle(mut s, false)
-        }
         .Choose(id) => {
             s.git.task.asked = move id
+            s.detail.file = ""
+            s.pieces.scroll(nf.page.detail.FILES, nf.page.scroller.Offset {})
+            if s.overlay is .Scope {
+                nf.page.uncover(mut s)
+                cmds.focus(nf.page.detail_changes.scope_id())
+            }
             settle(mut s, false)
         }
         .Retry(href) => {
@@ -201,7 +213,6 @@ pub fn on(mut s: nf.page.State, move act: Act, mut cmds: ui.Cmds<nf.page.Msg>) {
         }
         .Poll(turn) => {
             if turn != s.git.task.turn || s.git.task.task == "" { return }
-            if s.overlay is .None { hide(mut s); return }
             if !s.hidden { read_again(mut s) }
             arm(turn, mut cmds)
         }
@@ -210,7 +221,7 @@ pub fn on(mut s: nf.page.State, move act: Act, mut cmds: ui.Cmds<nf.page.Msg>) {
     }
 }
 
-/// Leaves the detail for the branch in the Git screen, or for one of its commits.
+/// Leaves the task for the branch in the Git screen, or for one of its commits.
 priv fn visit(mut s: nf.page.State, commit: Option<str>, mut cmds: ui.Cmds<nf.page.Msg>) {
     let .Known(branch) = s.git.task.branch else { return }
     let project = nf.view.project_of_task(branch.task) ?? return

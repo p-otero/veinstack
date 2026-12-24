@@ -1,30 +1,19 @@
-/// What a task changes in git, by itself: the line of its branch and the section with the diffs.
+/// What a task changes in git, by itself: the line of its branch and the page with the diffs.
 namespace nf.page.tests
 
-priv const ROOM: f32 = 1000.0
+priv const ROOM: f32 = 1300.0
 
-priv fn section_area(s: nf.page.State, w: f32, h: f32) -> nf.page.scroller.Area {
-    let sp = s.theme().space
-    let tall = nf.page.changes_line.height(s, w, sp) + sp.items + nf.page.changes_view.height(s, spot(w, .None, 0.0), sp)
-    nf.page.scroller.Area { name: "own-detail", label: "Task", w, h, inner_w: w, inner_h: tall }
-}
-
-priv fn spot(w: f32, area: Option<nf.page.scroller.Area>, y: f32) -> nf.page.changes_view.Place {
-    nf.page.changes_view.Place { w, narrow: w < 760.0, within: nf.page.changes_list.Within { area: area.clone(), y } }
-}
-
-priv fn own_detail(s: nf.page.State, mut v: ui.View<nf.page.Msg>) {
+/// The line of the branch over the page of its changes, as the views of a task would show them.
+priv fn own_page(s: nf.page.State, mut v: ui.View<nf.page.Msg>) {
     let t = s.theme()
     let (w, h) = (v.width(), v.height())
-    let area = section_area(s, w, h)
     let line = nf.page.changes_line.height(s, w, t.space)
-    nf.page.scroller.draw(mut v, s, area, t) { mut v => own_parts(mut v, s, area, line + t.space.items, t) }
-}
-
-priv fn own_parts(mut v: ui.View<nf.page.Msg>, s: nf.page.State, area: nf.page.scroller.Area, y: f32, t: nf.page.theme.Theme) {
-    v.col("own", ui.Box { w: .Fixed(area.w), h: .Fixed(area.inner_h), gap: t.space.items }) { mut v =>
-        nf.page.changes_line.draw(mut v, s, t, t.page, area.w)
-        nf.page.changes_view.draw(mut v, s, spot(area.w, .Some(area.clone()), y), t, t.page)
+    v.stack("own", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            nf.page.changes_line.draw(mut v, s, t, t.page, w)
+            v.row("panes", ui.Box { w: .Fixed(w), h: .Fixed(h - line) }) { mut v => nf.page.detail_changes.draw(mut v, s, t, w, h - line, w < 700.0) }
+        }
+        if s.overlay is .Scope { nf.page.detail_changes.scopes(mut v, s, t) }
     }
 }
 
@@ -49,17 +38,18 @@ struct Slip {
     broken: Vec<str> = []
     held: Vec<str> = []
     asked: Vec<str> = []
+    many: bool = false
 }
 
-fn Slip.look(mut b: Slip) { let _ = b.w.step_with(b.s, mut b.sh, ui.OutlineText {}, own_detail) }
+fn Slip.look(mut b: Slip) { let _ = b.w.step_with(b.s, mut b.sh, ui.OutlineText {}, own_page) }
 
 fn Slip.send(mut b: Slip, move msg: nf.page.Msg) {
-    ui.dispatch_with(mut b.w, mut b.s, move msg, own_detail, on)
+    ui.dispatch_with(mut b.w, mut b.s, move msg, own_page, on)
     b.look()
 }
 
 fn Slip.act(mut b: Slip, ev: ui.Input) {
-    b.w.input_with(mut b.s, ev, own_detail, on)
+    b.w.input_with(mut b.s, ev, own_page, on)
     b.look()
 }
 
@@ -75,7 +65,7 @@ fn Slip.serve(mut b: Slip) {
             if any_in(b.held, path) { continue }
             let (status, body): (i64, str) = if any_in(b.broken, path) { (500, "{\"error\":\"git is locked\"}") }
                 else if path.ends_with("/branch") { (200, b.branch.clone()) }
-                else if path.contains("/compare?") { (200, compare_json()) }
+                else if path.contains("/compare?") { (200, if b.many { many_files() } else { compare_json() }) }
                 else if path.contains("/worktree?") { (200, tree_json("$TREES/late", "docs/new.md")) }
                 else { (200, detail_json(if path.contains(TOP) { TOP } else { SIDE })) }
             b.send(.Answered("$key", status, move body))
@@ -88,10 +78,11 @@ priv fn begin(mut s: nf.page.State) {
     nf.page.changes.show(mut s, "TDW-006", true, mut cmds)
 }
 
-fn Slip.open(width: f32, height: f32, move branch: str, broken: Vec<str>, held: Vec<str>) -> Slip {
-    let b = Slip { w: ui.Scene.open<nf.page.Msg>(4096u64, width, height), s: nf.page.State.open(.Some("TDW")), sh: ui.FakeShell {}, branch: move branch, broken: broken.clone(), held: held.clone() }
+fn Slip.open(width: f32, height: f32, move branch: str, broken: Vec<str>, held: Vec<str>, many: bool = false) -> Slip {
+    let b = Slip { w: ui.Scene.open<nf.page.Msg>(4096u64, width, height), s: nf.page.State.open(.Some("TDW")), sh: ui.FakeShell {}, branch: move branch, broken: broken.clone(), held: held.clone(), many }
     b.w.prefer(.Instant)
-    b.s.overlay = .TaskDetail
+    b.s.detail.task = "TDW-006"
+    b.s.detail.tab = .Changes
     begin(mut b.s)
     b.look()
     b.serve()
@@ -117,13 +108,25 @@ fn Slip.click(mut b: Slip, id: ui.Id) -> bool {
     true
 }
 
-priv fn own_at() -> ui.Id { ui.key("own-detail").child("down").child("across").child("content").child("own") }
+priv fn own_at() -> ui.Id { ui.key("own") }
 
-priv fn line_at(i: u64, key: str) -> ui.Id { own_at().child("task-git").child("line").index(i).child(key) }
+priv fn line_at(i: u64, key: str) -> ui.Id { own_at().child("page").child("task-git").child("line").index(i).child(key) }
 
-priv fn fold_at() -> ui.Id { own_at().child("task-changes").child("fold").child("hit") }
+priv fn scope_at() -> ui.Id { own_at().child("page").child("panes").child("files").child("head").child("scope").child("hit") }
 
-priv fn change_at(id: str) -> ui.Id { own_at().child("task-changes").child("body").child("parts").child("list").child(id).child("hit") }
+priv fn change_at(id: str) -> ui.Id {
+    own_at().child("place").child("line").child("scopes").child("task-scopes").child("down").child("across").child("content").child("list").child(id).child("hit")
+}
+
+/// Goes to the changes, as their tab does.
+fn Slip.turn(mut b: Slip) {
+    nf.page.changes.turn(mut b.s, true)
+    b.send(.All([]))
+    b.serve()
+}
+
+/// Chooses a part of the branch in its list.
+fn Slip.choose(mut b: Slip, id: str) -> bool { b.click(scope_at()) && b.click(change_at(id)) }
 
 test "the line says how the branch stands and what of it is only here" {
     let b = Slip.whole()
@@ -136,46 +139,47 @@ test "the line says how the branch stands and what of it is only here" {
 
 fn Slip.asks(b: Slip, part: str) -> bool { holds(b.asked, part) }
 
-test "the section starts closed, opens on everything and goes to each part" {
+test "it shows everything first, and each part once it is chosen" {
     let b = Slip.whole()
-    assert b.flags(fold_at()) & ui.EXPANDED == 0u8
-    assert !b.reads("All changes vs main")
-    assert b.click(fold_at())
-    assert b.flags(fold_at()) & ui.EXPANDED != 0u8
+    assert !b.reads("Show changes in src/a.ts")
+    b.turn()
     assert b.reads("All changes vs main")
+    assert b.reads("0 of 3 viewed")
+    assert b.reads("Show changes in src/a.ts")
+    assert b.click(scope_at())
+    assert b.s.overlay is .Scope
     assert b.reads(nf.view.COMMITS_CUT_TEXT)
     assert b.flags(change_at(nf.view.ALL_CHANGES)) & ui.SELECTED != 0u8
-    assert b.reads("Show changes in src/a.ts")
     assert b.click(change_at(nf.view.WORKTREE_CHANGES))
+    assert b.s.overlay is .None
     assert b.asked.is_empty()
     assert b.reads("Uncommitted changes")
-    assert b.click(change_at(TOP))
+    assert b.choose(TOP)
     assert b.asked == ["/api/git/commit?project=TDW&repo=web&sha=$TOP&patches=first"]
-    assert b.flags(change_at(TOP)) & ui.SELECTED != 0u8
     assert b.reads("Commit c1aaaaa")
-    assert b.click(change_at(nf.view.ALL_CHANGES))
-    assert b.click(change_at(TOP))
+    assert b.choose(nf.view.ALL_CHANGES)
+    assert b.choose(TOP)
     assert b.asked.is_empty()
 }
 
-test "the arrow keys walk the list and Enter chooses" {
+test "the arrow keys walk the parts and Enter chooses" {
     let b = Slip.whole()
-    assert b.click(fold_at())
+    b.turn()
+    assert b.click(scope_at())
     b.send(.Focus(change_at(nf.view.ALL_CHANGES)))
     b.act(.Key { key: .Down, mods: ui.Mods {} })
     assert b.w.focused() == change_at(nf.view.WORKTREE_CHANGES)
     b.act(.Key { key: .End, mods: ui.Mods {} })
     assert b.w.focused() == change_at(SIDE)
-    assert b.flags(change_at(nf.view.ALL_CHANGES)) & ui.SELECTED != 0u8
     b.act(.Key { key: .Enter, mods: ui.Mods {} })
     b.serve()
-    assert b.flags(change_at(SIDE)) & ui.SELECTED != 0u8
+    assert b.s.git.task.selected() == SIDE
 }
 
-test "a row that is gone gives its place back to everything" {
+test "a part that is gone gives its place back to everything" {
     let b = Slip.whole()
-    assert b.click(fold_at())
-    assert b.click(change_at(SIDE))
+    b.turn()
+    assert b.choose(SIDE)
     b.branch = work_json("\"main\"", "null", pushed(commit_json(TOP, "", "Move the hold", ""), true))
     b.send(.Git(.Task(.Poll(1u64))))
     b.serve()
@@ -183,12 +187,13 @@ test "a row that is gone gives its place back to everything" {
     b.send(.Git(.Task(.Poll(1u64))))
     b.serve()
     assert !b.asks("/worktree?")
+    assert b.click(scope_at())
     assert b.w.rect_of(change_at(SIDE)) is .None
     assert b.w.rect_of(change_at(nf.view.WORKTREE_CHANGES)) is .None
     assert b.flags(change_at(nf.view.ALL_CHANGES)) & ui.SELECTED != 0u8
 }
 
-test "it reads again while the detail is open and stops when it closes" {
+test "it reads again while the task is open and stops when it closes" {
     let b = Slip.whole()
     b.send(.Git(.Task(.Poll(1u64))))
     b.serve()
@@ -196,7 +201,7 @@ test "it reads again while the detail is open and stops when it closes" {
     b.send(.Git(.Task(.Poll(7u64))))
     b.serve()
     assert b.asked.is_empty()
-    b.s.overlay = .None
+    b.send(.Detail(.Leave))
     b.send(.Git(.Task(.Poll(1u64))))
     b.serve()
     assert b.asked.is_empty()
@@ -209,16 +214,16 @@ priv fn Slip.weight(b: Slip) -> u64 {
     out
 }
 
-test "closing the detail lets the diff go, and coming back shows it again" {
+test "leaving the task lets the diff go, and coming back shows it again" {
     let b = Slip.whole()
-    assert b.click(fold_at())
+    b.turn()
     assert b.weight() > 0u64
     nf.page.changes.hide(mut b.s)
     assert b.weight() == 0u64
     begin(mut b.s)
     b.look()
     b.serve()
-    assert b.click(fold_at())
+    b.turn()
     assert b.reads("Show changes in src/a.ts")
 }
 
@@ -240,7 +245,7 @@ test "a branch that cannot be read says why and can be read again" {
     b.broken = []
     assert b.click(line_at(0u64, "bit1").child("retry").child("hit"))
     assert b.reads("No branch: this task's attempts haven't created one")
-    assert b.click(fold_at())
+    b.turn()
     assert b.reads(nf.view.NO_CHANGES_TITLE)
 }
 
@@ -248,14 +253,14 @@ test "each part of the changes fails by itself" {
     let b = Slip.open(ROOM, 900.0, work_json("\"main\"", "\"$TREES/late\"", two_commits()), ["/compare?", "/worktree?", "/commit?"], [])
     assert b.reads("Couldn't read uncommitted work")
     assert b.reads("Retry uncommitted")
-    assert b.click(fold_at())
+    b.turn()
     assert b.reads("Couldn't read the diff: git is locked")
-    let retry = own_at().child("task-changes").child("body").child("parts").child("failed").child("retry").child("hit")
+    let retry = own_at().child("page").child("panes").child("changes").child("failed").child("retry").child("hit")
     b.broken = ["/worktree?", "/commit?"]
     assert b.click(retry)
     assert b.asked == ["/api/git/compare?project=TDW&repo=web&base=main&head=$TOP&patches=first"]
     assert b.reads("Show changes in src/a.ts")
-    assert b.click(change_at(TOP))
+    assert b.choose(TOP)
     assert b.reads("Couldn't read the commit: git is locked")
     b.broken = []
     assert b.click(retry)
@@ -265,7 +270,7 @@ test "each part of the changes fails by itself" {
 test "a branch without a base has nothing to compare with" {
     let b = Slip.open(ROOM, 900.0, work_json("null", "null", two_commits()), [], [])
     assert b.asked == ["/api/tasks/TDW-006/branch"]
-    assert b.click(fold_at())
+    b.turn()
     assert b.reads("All changes vs feat/late")
     assert b.reads("No diff against the base.")
 }
@@ -291,9 +296,74 @@ test "the branch and a commit lead to their place in the Git screen" {
     assert c.s.git.location == nf.view.GitLocation { repo: .Some("web"), branch: .Some("feat/late"), commit: .Some("$TOP"), worktree: .Some("$TREES/late") }
 }
 
-test "on a narrow page the list is over the diff, and nothing goes past the edge" {
-    let b = Slip.open(340.0, 844.0, work_json("\"main\"", "\"$TREES/late\"", two_commits()), [], [])
-    assert b.click(fold_at())
-    let .Some(list) = b.w.rect_of(change_at(SIDE)) else { assert false; return }
-    assert list.w > 300.0 && list.x + list.w <= 340.0
+/// A branch with files enough for a narrow page to put them by folder.
+priv fn many_files() -> str {
+    let names: Vec<str> = []
+    for i in 0u64..9u64 { names.push("src/map/part$i.ts") }
+    for i in 0u64..6u64 { names.push("docs/page$i.md") }
+    let list = ["{\"path\":\"$name\",\"status\":\"modified\",\"from\":null,\"additions\":1,\"deletions\":1,\"mark\":\"m\"}" for name in names]
+    let patch = std.text.join(["diff --git a/$name b/$name\\nindex 1..2 100644\\n--- a/$name\\n+++ b/$name\\n@@ -4,2 +4,2 @@\\n-before $name\\n+after $name\\n same\\n" for name in names], "")
+    "{\"base\":\"main\",\"head\":\"$TOP\",\"mergeBase\":\"$BASE\",\"ahead\":2,\"behind\":1,\"commits\":[],\"commitsTruncated\":false,\"files\":[${std.text.join(list, ",")}],\"patch\":\"$patch\",\"truncated\":false}"
+}
+
+/// A narrow page with those files.
+fn Slip.pocket() -> Slip {
+    let b = Slip.open(390.0, 844.0, work_json("\"main\"", "null", two_commits()), [], [], true)
+    b.s.fit(390.0)
+    b.turn()
+    move b
+}
+
+priv fn list_at(key: str) -> ui.Id { own_at().child("page").child("panes").child("files").child(nf.page.detail.FILES).child("across").child("rows").child(key).child("row") }
+
+priv fn file_at(i: u64) -> ui.Id { list_at("file$i").child("line").child("open").child("hit") }
+
+priv fn folder_at(i: u64) -> ui.Id { list_at("folder$i").child("open").child("hit") }
+
+test "a narrow page has the files by folder, with the first one still to read open" {
+    let b = Slip.pocket()
+    assert b.reads("src/map, 0 of 9 viewed")
+    assert b.reads("docs, 0 of 6 viewed")
+    assert b.w.rect_of(file_at(0u64)) is .Some(_)
+    assert b.w.rect_of(file_at(9u64)) is .None
+    assert b.click(folder_at(1u64))
+    assert b.w.rect_of(file_at(9u64)) is .Some(_)
+    assert b.click(folder_at(0u64))
+    assert b.w.rect_of(file_at(0u64)) is .None
+    b.send(.Detail(.Seek("PAGE3")))
+    assert b.reads("1 of 15 files")
+    assert b.w.rect_of(file_at(12u64)) is .Some(_)
+    b.send(.Detail(.Seek("nothing")))
+    assert b.reads("0 of 15 files")
+}
+
+test "a file takes the narrow page, Viewed goes on to the next and the list has its row again" {
+    let b = Slip.pocket()
+    assert b.click(file_at(7u64))
+    assert b.s.detail.file == "src/map/part7.ts"
+    let own = b.s.pieces.diff(nf.page.detail_changes.FILE) ?? 99u64
+    assert b.s.pieces.diffs[own].1.doc.files.len() == 1u64
+    assert b.s.pieces.diffs[own].1.wrap
+    b.send(.Detail(.Seen))
+    assert b.s.detail.file == "src/map/part8.ts"
+    b.send(.Detail(.Seen))
+    assert b.s.detail.file == "docs/page0.md"
+    b.send(.Detail(.File("src/map/part8.ts")))
+    assert nf.page.detail_changes.is_seen(b.s)
+    b.send(.Detail(.Seen))
+    assert b.s.detail.file == "src/map/part8.ts"
+    assert !nf.page.detail_changes.is_seen(b.s)
+    b.send(.Detail(.Back))
+    assert b.s.detail.file == ""
+    assert b.s.detail.task == "TDW-006"
+    assert b.reads("1 of 15 viewed")
+    assert b.w.rect_of(file_at(8u64)) is .Some(_)
+}
+
+test "files that were viewed can be left out of the narrow list" {
+    let b = Slip.pocket()
+    b.send(.Piece(.Diff(nf.page.changes.PANE, .View(0u64))))
+    b.send(.Detail(.Toggle("hide-viewed")))
+    assert b.w.rect_of(file_at(0u64)) is .None
+    assert b.w.rect_of(file_at(1u64)) is .Some(_)
 }
