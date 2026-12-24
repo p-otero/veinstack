@@ -1,0 +1,159 @@
+/// The first copy of the board that NF, the TypeScript version, keeps in a folder of its own.
+namespace nf.store
+
+/// What NF calls its database.
+priv const NF_DATABASE: str = "nf.db"
+priv const COPY_TRIES: u64 = 20
+priv const COPY_RETRY_MS: i64 = 100
+priv const LEFT_TO_NF: str = "NF was to send this when its board was copied; send it again only if NF did not"
+
+@derive(Eq, Show)
+pub struct StoreCopy {
+    /// NF's folder, which is only read.
+    pub from: str,
+    /// An empty folder that receives the database.
+    pub into: str,
+    /// Where `into` will stand once it is complete: the paths in the copy name it.
+    pub home: str,
+}
+
+/// Whether NF has a database in `from`.
+pub fn has_nf_store(from: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(child(from, NF_DATABASE)) ?? false }
+
+/// The database header says that it works with a write-ahead log.
+priv fn is_wal(file: str) -> bool needs { std.sys.Fs } {
+    let read = try read_header(file)
+    let Option.Some(header) = read.ok() else { return false }
+    header.len() == HEADER_BYTES && header.byte(18) == 2u8
+}
+
+/// Nobody has a database in WAL open while it has no `-shm`. SQLite would leave one behind, and a `-wal`,
+/// even to read it.
+priv fn is_at_rest(file: str) -> bool needs { std.sys.Fs } { is_wal(file) && !(std.sys.Fs.exists("$file-shm") ?? true) }
+
+/// Size and time of a file, or nothing without it.
+priv fn trace(file: str) -> (u64, i64) needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+    if stat is .Some(found) { (found.len, found.modified.ns) } else { (0, 0) }
+}
+
+/// Copies a database at rest with its log. False when somebody opened it meanwhile: the copy is no good.
+priv fn copy_at_rest(file: str, into: str) -> bool needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let log = "$file-wal"
+    let (data_before, log_before) = (trace(file), trace(log))
+    try {
+        let _ = std.sys.Fs.copy_file(file, into)?
+        if std.sys.Fs.exists(log)? { let _ = std.sys.Fs.copy_file(log, "$into-wal")? }
+    } catch {
+        e => if !(e.kind is .NotFound) { fail io_error(e) }
+    }
+    is_at_rest(file) && trace(file) == data_before && trace(log) == log_before
+}
+
+priv fn vacuum_into(file: str, read_only: bool, target: str) needs { nf.sqlite.Sys } fails { nf.contracts.NfError } {
+    try {
+        provide { nf.sqlite.Open(file, nf.sqlite.Options { read_only, journal_wal: false }) } { exec(sql"VACUUM INTO $target")? }
+    } catch {
+        nf.contracts.NfError { code, message } => fail nf.contracts.NfError { code, message },
+        e => fail sql_error(e),
+    }
+}
+
+priv fn drop_files(file: str) needs { std.sys.Fs } {
+    for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$file$end") }
+}
+
+/// A consistent copy of `file` in `target`, whatever other processes write meanwhile. SQLite makes it when
+/// the database is in use.
+priv fn snapshot_of_nf(file: str, target: str) needs { nf.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { nf.contracts.NfError } {
+    let resting = "$target.resting"
+    for _ in 0..COPY_TRIES {
+        if !is_at_rest(file) { return vacuum_into(file, true, target)? }
+        let whole = copy_at_rest(file, resting)?
+        if whole { vacuum_into(resting, false, target)? }
+        drop_files(resting)
+        if whole { return }
+        std.sys.Clock.sleep(std.time.millis(COPY_RETRY_MS))
+    }
+    fail nf.contracts.NfError { code: "store_failed", message: "other programs keep opening and closing ${NF_DATABASE}; try again" }
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    let plain = std.path.normalize_in(std.path.host_flavor(), path).replace("\\", "/")
+    ["$part" for part in plain.split("/") if !part.is_empty()]
+}
+
+priv fn same_segment(a: str, b: str) -> bool {
+    if std.path.host_flavor() is .Windows { nf.domain.js_lower(a) == nf.domain.js_lower(b) } else { a == b }
+}
+
+/// The path under `home` of a file that lay among the attachments of `from`; none for any other path.
+priv fn moved_path(path: str, from: str, home: str) -> Option<str> {
+    let (parts, base) = (segments(path), segments(from))
+    if parts.len() < base.len() + 2 || parts[base.len()] != "artifacts" { return .None }
+    for i in 0..base.len() {
+        if !same_segment(parts[i], base[i]) { return .None }
+    }
+    let out = std.path.normalize_in(std.path.host_flavor(), home)
+    for i in base.len()..parts.len() { out = child(out, parts[i]) }
+    .Some(out)
+}
+
+@derive(sql.Row)
+priv struct StoredPath {
+    priv id: str,
+    priv path: str,
+}
+
+priv fn move_paths(copy: StoreCopy) needs { sql.Db, nf.sqlite.Info } fails { nf.contracts.NfError } {
+    for (table, column) in [("attempt_attachments", "path"), ("question_files", "path"), ("attempts", "diff_location"), ("tasks", "design_ref")] {
+        let (from_table, name) = (sql.frag(table), sql.frag(column))
+        for row in rows<StoredPath>(sql"SELECT id, $name AS path FROM $from_table WHERE $name IS NOT NULL")? {
+            if moved_path(row.path, copy.from, copy.home) is .Some(path) { exec(sql"UPDATE $from_table SET $name = $path WHERE id = ${row.id}")? }
+        }
+    }
+}
+
+/// What NF has still to send stays NF's: both boards would write to the same threads. A person can send it
+/// from the copy.
+priv fn leave_messages_to_nf() needs { sql.Db, nf.sqlite.Info } fails { nf.contracts.NfError } {
+    let unsent = sql"(state IN ('pending','sending') OR (state = 'failed' AND coalesce(error_kind, '') NOT IN ('thread_not_found','rejected')))"
+    exec(sql"UPDATE coordinator_notices SET state = 'expired', error_kind = NULL, reason = $LEFT_TO_NF WHERE $unsent")?
+    exec(sql"UPDATE coordinator_messages SET state = 'failed', error_kind = 'rejected', reason = $LEFT_TO_NF WHERE $unsent")?
+}
+
+priv fn check_whole() needs { sql.Db, nf.sqlite.Info } fails { nf.contracts.NfError } {
+    let said = one_cell(sql"SELECT quick_check AS cell FROM pragma_quick_check LIMIT 1")? ?? "ok"
+    if said != "ok" { fail corrupt("the database is damaged: $said") }
+}
+
+priv fn settle(copy: StoreCopy) needs { sql.Db, nf.sqlite.Info } fails { nf.contracts.NfError } {
+    let version = user_version()?
+    if version > LATEST { fail newer_store(version) }
+    check_whole()?
+    if version > 0 && !exists(sql"SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'projects'")? {
+        fail corrupt("${NF_DATABASE} is not a database of NF")
+    }
+    migrate()?
+    transaction { tx =>
+        provide { sql.InTx(tx) } {
+            move_paths(copy)?
+            leave_messages_to_nf()?
+        }
+    }?
+}
+
+/// Copies NF's database into `copy.into`, with the latest schema and its paths under `copy.home`. After a
+/// failure `copy.into` may hold a half-made one.
+pub fn copy_nf_store(copy: StoreCopy) needs { nf.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { nf.contracts.NfError } {
+    let file = child(copy.from, NF_DATABASE)
+    if stored_version(file) is .Some(version) && version > LATEST { fail newer_store(version) }
+    let target = db_path(copy.into)
+    snapshot_of_nf(file, target)?
+    try {
+        provide { nf.sqlite.Open(target, connection()) } { settle(copy)? }
+    } catch {
+        nf.contracts.NfError { code, message } => fail nf.contracts.NfError { code, message },
+        e => fail sql_error(e),
+    }
+}

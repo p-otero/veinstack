@@ -15,7 +15,7 @@ Un solo `nf.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pablo 
                      │
         reglas de tareas, intentos y revisiones (`nf.work`)
                      │
-     SQLite en `~/.nf`   ·   git (en el proceso o `git.exe`)   ·   lectura de T3 Code, Pi y GitHub
+     SQLite en `~/.veinstack`  ·   git (en el proceso o `git.exe`)   ·   lectura de T3 Code, Pi y GitHub
 ```
 
 ## Las caras

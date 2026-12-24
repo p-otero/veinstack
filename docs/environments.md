@@ -19,11 +19,11 @@ usa (`nf env`, `nf run`) o arranca su app, y lo conserva mientras exista el work
 
 | Parte | Qué es | Dónde se guarda |
 |---|---|---|
-| Nombre y puertos | `tdw-005`, y un puerto fijo por parte | `~/.nf/environments/index.json` |
-| Cambios de `.env` | Las claves que cambian solo en ese worktree | `~/.nf/environments/<id>.json` |
+| Nombre y puertos | `tdw-005`, y un puerto fijo por parte | `~/.veinstack/environments/index.json` |
+| Cambios de `.env` | Las claves que cambian solo en ese worktree | `~/.veinstack/environments/<id>.json` |
 | `.env` final | Los valores comunes, los cambios y las direcciones | En el worktree |
-| Cómo arranca | Partes, orden y preparación | Detectado en la rama; se corrige en `~/.nf/projects/<PREFIJO>.yaml` |
-| La app en marcha | Estado y registros | `~/.nf/try/<TAREA>/` |
+| Cómo arranca | Partes, orden y preparación | Detectado en la rama; se corrige en `~/.veinstack/projects/<PREFIJO>.yaml` |
+| La app en marcha | Estado y registros | `~/.veinstack/try/<TAREA>/` |
 
 Cuando la carpeta de un worktree desaparece, NF libera su nombre, sus puertos y sus cambios la siguiente vez que mira. Si
 falta también el checkout principal (un disco sin conectar), no toca nada.
@@ -159,12 +159,12 @@ arranque.
   `post`. Otro puerto u otra variable no vuelven a preguntar.
 - Si una rama cambia algo de eso, NF no arranca y enseña lo nuevo y lo aceptado antes. Se acepta justo lo que se enseñó.
 - Una orden con caracteres de control, que podría enseñarse distinta de como es, se rechaza.
-- Lo aceptado se guarda en `~/.nf/try/accepted/<PREFIJO>.json`, fuera del repositorio.
+- Lo aceptado se guarda en `~/.veinstack/try/accepted/<PREFIJO>.json`, fuera del repositorio.
 - Se acepta en la ventana, en la web de este PC o respondiendo en una terminal. Un agente que lance `nf try` se queda ahí.
 
 **Lo que esto no hace:** el código de la rama se ejecuta, con los permisos del usuario. La huella protege la orden, no
 los ficheros que ejecuta (`build.ps1`, `vite.config.ts`), ni los scripts de otro paquete elegido con `--filter`. NF no
-aísla a los agentes del PC: uno que ya corre como el usuario podría escribir en `~/.nf`.
+aísla a los agentes del PC: uno que ya corre como el usuario podría escribir en `~/.veinstack`.
 
 ## Cómo corre
 
@@ -180,7 +180,7 @@ nf try / ventana / web ──▶ launch.json ──▶ guardián (`nf` sin conso
 - **Job Object:** el árbol entero muere al parar, y también si el guardián muere.
 - **PID reutilizado:** el estado guarda el PID del guardián y cuándo nació, y solo se reconoce si coinciden los dos.
 - Los valores pasan al guardián en un fichero que él borra al leerlo.
-- La app no recibe variables `NF_*` ni las de la sesión de un agente. Recibe un `NF_HOME` propio y vacío: probar una rama
+- La app no recibe variables `VSTACK_*`, `NF_*` ni las de la sesión de un agente. Recibe un `NF_HOME` propio y vacío: probar una rama
   de NF no toca la base real.
 - Una app sigue hasta que alguien la para, se cierra o se apaga el PC. No hay parada por falta de uso.
 
@@ -220,7 +220,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | | Este PC | Móvil, persona dueña |
 |---|---|---|
 | Ver estado y registros, abrir y parar | Sí | Sí |
-| Arrancar órdenes ya aceptadas | Sí | Sí; `try.fromPhone: false` en `~/.nf/config.yaml` lo apaga |
+| Arrancar órdenes ya aceptadas | Sí | Sí; `try.fromPhone: false` en `~/.veinstack/config.yaml` lo apaga |
 | App de escritorio | Sí | No |
 | Aceptar órdenes, ver o editar valores, puerto fijo, configuración | Sí | No |
 

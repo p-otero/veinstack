@@ -1,0 +1,128 @@
+namespace nf.sources
+
+/// An invented NF folder, with what is copied and what is not.
+priv fn invented_nf(root: str) -> str needs { std.sys.Fs, std.sys.Clock, nf.sqlite.Sys } fails { std.sys.IoError, nf.contracts.NfError, sql.Error } {
+    let from = child(root, ".nf")
+    let made = child(root, "made")
+    let options = nf.store.Options { home: made.clone() }
+    let file = nf.store.database(options)?
+    provide { nf.store.Notice.Silent } {
+        provide { nf.sqlite.Open(file, nf.store.connection()), nf.store.Migrated(options) } {
+            sql.exec_script("INSERT INTO sync_state (source, last_run_at, last_status) VALUES ('t3', 't', 'ok')")?
+        }
+    }
+    std.sys.Fs.make_dir_all(from)?
+    std.sys.Fs.rename(file, child(from, "nf.db"))?
+    for name in ["machine-id", "config.yaml", "policy.yaml", "openrouter-models.json", "policy.yaml.bak-20260101T000000Z", "policy.proposal.json", "notes.txt"] {
+        write_file(child(from, name), "NF's $name")?
+    }
+    for (folder, name) in [("projects", "APP.yaml"), ("artifacts/One", "a.png"), ("backups", "nf-20260101T000000Z.db"), ("serve", "server.json"), ("boards", "b.html")] {
+        std.sys.Fs.make_dir_all(child(from, folder))?
+        write_file(child(child(from, folder), name), "NF's $name")?
+    }
+    from
+}
+
+/// Every file under `folder`, with `/`.
+priv fn files_under(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind is .Dir {
+            for name in files_under(child(folder, entry.name))? { out.push("${entry.name}/$name") }
+        } else {
+            out.push(entry.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn first_refusal(copy: HomeCopy, asked: bool) -> str needs { nf.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    try {
+        if asked {
+            copy_on_request(copy)?
+            "copied"
+        } else {
+            if copy_on_first_use(copy)? { "copied" } else { "not copied" }
+        }
+    } catch { nf.contracts.NfError { code, message } => "$code: $message" }
+}
+
+test "the first use copies the board and what sets it up, and leaves NF as it was" {
+    provide { std.sys.Host, nf.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("home-first")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = invented_nf(dir.path())?
+        let before = files_under(from)?
+        let copy = HomeCopy { from: from.clone(), home: child(dir.path(), "new") }
+        assert first_refusal(copy, false) == "copied"
+        let store = file_name(nf.store.db_path(copy.home))
+        let wanted: Vec<str> = ["artifacts/One/a.png", "config.yaml", "machine-id", "openrouter-models.json", "policy.yaml", "projects/APP.yaml", store]
+        wanted.sort()
+        assert files_under(copy.home)? == wanted
+        assert std.sys.Fs.read_text(child(copy.home, "policy.yaml"))? == "NF's policy.yaml"
+        assert files_under(from)? == before
+        let left: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list(dir.path())?]
+        assert left == [".nf", "made", "new"]
+        write_file(child(from, "policy.yaml"), "changed later")?
+        assert first_refusal(copy, false) == "not copied"
+        assert std.sys.Fs.read_text(child(copy.home, "policy.yaml"))? == "NF's policy.yaml"
+    }
+}
+
+test "without an NF, or with one that holds nothing of a board, there is nothing to copy" {
+    provide { std.sys.Host, nf.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("home-none")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let copy = HomeCopy { from: child(dir.path(), ".nf"), home: child(dir.path(), "new") }
+        assert first_refusal(copy, false) == "not copied"
+        std.sys.Fs.make_dir_all(child(copy.from, "serve"))?
+        assert first_refusal(copy, false) == "not copied"
+        assert first_refusal(copy, true) == "not_found: ${copy.from} holds no NF board"
+        assert !path_exists(copy.home)
+    }
+}
+
+test "a copy that was cut off starts again from nothing" {
+    provide { std.sys.Host, nf.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("home-cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let copy = HomeCopy { from: invented_nf(dir.path())?, home: child(dir.path(), "new") }
+        std.sys.Fs.make_dir_all(child("${copy.home}.copy", "artifacts"))?
+        write_file(child("${copy.home}.copy", "stale.txt"), "left by a dead process")?
+        write_file("${copy.home}.copy-lock", "")?
+        assert first_refusal(copy, false) == "copied"
+        assert !path_exists(child(copy.home, "stale.txt"))
+        assert !path_exists("${copy.home}.copy") && !path_exists("${copy.home}.copy-lock")
+    }
+}
+
+test "a board that cannot be copied is explained and leaves nothing" {
+    provide { std.sys.Host, nf.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("home-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let copy = HomeCopy { from: invented_nf(dir.path())?, home: child(dir.path(), "new") }
+        let file = child(copy.from, "nf.db")
+        provide { nf.sqlite.Open(file, nf.sqlite.Options {}) } { sql.exec_script("PRAGMA user_version = 99")? }
+        let newer = first_refusal(copy, false)
+        assert newer.starts_with("nf_not_copied: the NF board in ${copy.from} cannot be copied: store schema v99 is newer")
+        assert newer.ends_with("Nothing was copied and NF keeps its data; create the folder ${copy.home} to start with an empty board")
+        write_file(file, "this is plain text, long enough to be mistaken for the header of a database file")?
+        assert first_refusal(copy, false).contains("file is not a database")
+        let left: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list(dir.path())?]
+        assert left == [".nf", "made"]
+    }
+}
+
+test "asked for, the copy goes into a new or an empty folder only" {
+    provide { std.sys.Host, nf.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("home-asked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = invented_nf(dir.path())?
+        let copy = HomeCopy { from: "$from/", home: "${child(child(dir.path(), "deep"), "new")}/" }
+        std.sys.Fs.make_dir_all(copy.home)?
+        assert first_refusal(copy, true) == "copied"
+        assert path_exists(child(copy.home, "policy.yaml"))
+        assert first_refusal(copy, true).ends_with("already holds data; copy NF into a new folder")
+    }
+}
