@@ -1,6 +1,5 @@
-/// The way in from the person's phone: what the page knows of it, what it asks the server for, and the
-/// code that the phone's camera reads. A screen draws from [[stage]] and sends [[Msg]]. Here too is what the
-/// board of a narrow window remembers, and which sheet is over the page.
+/// The way in from the person's phone: what the page knows of it and what it asks the server for. A screen draws from
+/// [[stage]] and sends [[Msg]]. Here too is what the board of a narrow window remembers, and which sheet is over the page.
 namespace nf.page.phone
 
 pub const API: str = "/api/phone"
@@ -32,7 +31,7 @@ priv enum Doing { Nothing, Reading, TurningOn, TurningOff }
 
 /// What this part of the page opens over the rest.
 @derive(Copy, Eq, Show)
-pub enum Sheet { Filters }
+pub enum Sheet { Filters, Access }
 
 pub struct State {
     /// The column that the board of a narrow window shows.
@@ -40,6 +39,8 @@ pub struct State {
     pub sheet: Sheet = .Filters
     /// The filter whose options are unfolded in the sheet.
     pub field: Option<nf.page.phone_filters.Field> = .None
+    /// Whoever draws the page wants to know how it is once the board is in.
+    pub curious: bool = false
     doing: Doing = .Nothing
     report: Option<nf.contracts.PhoneReport> = .None
     elsewhere: bool = false
@@ -52,7 +53,6 @@ pub enum Msg {
     Look
     TurnOn
     TurnOff
-    CopyAddress
     /// The server's answer to an `Ask.Call` whose key began with `phone:`.
     Answered(i64, str)
     Column(str)
@@ -70,11 +70,14 @@ pub fn State.column_in(p: State, columns: Vec<nf.page.model.Column>) -> u64 {
 
 pub fn on(mut s: nf.page.State, move msg: Msg, mut cmds: ui.Cmds<nf.page.Msg>) {
     match move msg {
-        .Look => ask(mut s, .Reading, "GET", API),
-        .TurnOn => ask(mut s, .TurningOn, "POST", "$API/on"),
-        .TurnOff => ask(mut s, .TurningOff, "POST", "$API/off"),
-        .CopyAddress => if s.phone.address() is .Some(url) { s.asks.push(.Copy(move url)) },
-        .Answered(status, body) => hear(mut s.phone, status, body),
+        .Look => ask(mut s, .Reading, "GET", API, mut cmds),
+        .TurnOn => ask(mut s, .TurningOn, "POST", "$API/on", mut cmds),
+        .TurnOff => ask(mut s, .TurningOff, "POST", "$API/off", mut cmds),
+        .Answered(status, body) => {
+            let pressed = s.phone.doing is .TurningOn || s.phone.doing is .TurningOff
+            hear(mut s.phone, status, body)
+            settle(mut s, pressed, mut cmds)
+        }
         .Column(id) => s.phone.column = move id,
         .Show(sheet, opener) => show(mut s, sheet, opener, mut cmds),
         .Unfold(field) => {
@@ -97,21 +100,40 @@ priv fn show(mut s: nf.page.State, sheet: Sheet, opener: ui.Id, mut cmds: ui.Cmd
     s.phone.sheet = sheet
     s.phone.field = .None
     s.pieces.scroll(nf.page.dialog.NAME, nf.page.scroller.Offset {})
-    s.pieces.first = match sheet { .Filters => nf.page.phone_filters.first(s) }
+    if sheet is .Access { ask(mut s, .Reading, "GET", API, mut cmds) }
+    s.pieces.first = match sheet { .Filters => nf.page.phone_filters.first(s), .Access => nf.page.access.first(s) }
     cmds.focus(s.pieces.first)
+}
+
+/// The board is in: the topbar can say whether a phone can come in.
+pub fn loaded(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if !s.phone.curious { return }
+    s.phone.curious = false
+    ask(mut s, .Reading, "GET", API, mut cmds)
+}
+
+/// The dialog has changed under the person: the keyboard goes to what comes next, and a press gets its answer aloud.
+priv fn settle(mut s: nf.page.State, pressed: bool, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if !(s.overlay is .Phone && s.phone.sheet is .Access) { return }
+    if pressed { s.asks.push(.Say(nf.page.access.title(s))) }
+    let first = nf.page.access.first(s)
+    if first == s.pieces.first { return }
+    s.pieces.first = first
+    cmds.focus(first)
 }
 
 /// Draws the sheet that is open.
 pub fn draw(mut v: ui.View<nf.page.Msg>, s: nf.page.State, t: nf.page.theme.Theme) {
     let own = if v.width() < nf.page.WIDE { nf.page.theme.Theme { space: t.space.narrow(), ..t } } else { t }
-    match s.phone.sheet { .Filters => nf.page.phone_filters.draw(mut v, s, own) }
+    match s.phone.sheet { .Filters => nf.page.phone_filters.draw(mut v, s, own), .Access => nf.page.access.draw(mut v, s, own) }
 }
 
-priv fn ask(mut s: nf.page.State, doing: Doing, method: str, path: str) {
+priv fn ask(mut s: nf.page.State, doing: Doing, method: str, path: str, mut cmds: ui.Cmds<nf.page.Msg>) {
     if !s.live || !(s.phone.doing is .Nothing) { return }
     s.phone.doing = doing
     s.phone.failure = .None
     s.asks.push(.Call { key: "phone:access", method: "$method", path: "$path", body: "" })
+    settle(mut s, false, mut cmds)
 }
 
 @derive(std.Json)
@@ -127,7 +149,11 @@ priv fn hear(mut p: State, status: i64, body: str) {
     if status == 200 && report is .Some(own) { p.report = .Some(own.clone()) } else { p.failure = .Some(refusal.error ?? "the server answered $status") }
 }
 
-pub fn State.address(p: State) -> Option<str> { if p.report is .Some(own) { own.url.clone() } else { .None } }
+/// Whether an answer is on its way.
+pub fn asks(s: nf.page.State) -> bool { !(s.phone.doing is .Nothing) }
+
+/// Whether nothing was in the way the last time the server said.
+pub fn State.was_clear(p: State) -> bool { p.report is .Some(own) && own.trouble is .None }
 
 /// What a screen shows now.
 pub fn stage(s: nf.page.State) -> Stage {
