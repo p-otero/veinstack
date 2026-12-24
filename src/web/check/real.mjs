@@ -28,12 +28,12 @@ const write = async (page, text) => {
 /** Opens a task that waits for a person. */
 const review = async (open, id) => {
   const page = await open({ query: `?project=BX&task=${id}` })
-  await until("the task", () => page.evaluate(`document.querySelector('#access-overlay [aria-label^="Approve"]') !== null`), 9000)
+  await until("the task", () => page.evaluate(`document.querySelector('button[aria-label^="Approve"]') !== null`), 9000)
   return page
 }
 /** Presses a control of the task in view. */
 const decide = async (page, name) => {
-  const [x, y] = await page.evaluate(`(({ left, top, width, height }) => [left + width / 2, top + height / 2])(document.querySelector('#access-overlay [aria-label^=${JSON.stringify(name)}]').getBoundingClientRect())`)
+  const [x, y] = await page.evaluate(`(({ left, top, width, height }) => [left + width / 2, top + height / 2])(document.querySelector('button[aria-label^=${JSON.stringify(name)}]').getBoundingClientRect())`)
   await page.click(x, y)
   await page.settle(250)
 }
@@ -53,8 +53,11 @@ const CASES = {
     const page = await review(open, "BX-012")
     await shot(page, "real-detail")
     await decide(page, "Approve")
+    await shot(page, "real-approve")
+    await page.key("Tab", { vk: 9 })
+    await page.key("Enter", { vk: 13, text: "\r" })
     await until("the task to be done", () => task(home, "UI to accept").status === "done", 8000)
-    await until("the message that did not arrive", () => page.evaluate(`document.querySelector('#access-overlay [aria-label^="Notify again"]') !== null`), 12000)
+    await until("the message that did not arrive", () => page.evaluate(`document.querySelector('button[aria-label^="Notify again"]') !== null`), 12000)
     await shot(page, "real-notice")
     const sends = () => readFileSync(logs.t3, "utf8").split("\n").filter((line) => line.includes("BX-012")).length
     const before = sends()
@@ -72,7 +75,7 @@ const CASES = {
     await until("the task to go back", () => task(home, LARGE).status === "working", 8000)
     const { id } = task(home, LARGE)
     assert(rows(home, `SELECT * FROM task_events WHERE task_id = '${id}'`).some((own) => Object.values(own).join().includes("One more screen\nand the empty one")), "its comment is recorded in two lines", rows(home, `SELECT * FROM task_events WHERE task_id = '${id}'`).at(-1))
-    await until("the decision to leave", () => page.evaluate(`document.querySelector('#access-overlay [aria-label^="Approve"]') === null`), 8000)
+    await until("the decision to leave", () => page.evaluate(`document.querySelector('button[aria-label^="Approve"]') === null`), 8000)
   },
   "refuses a decision on a task that changed meanwhile": async (open, { home }, shot) => {
     const late = await review(open, "BX-003"), first = await review(open, "BX-003")
@@ -120,13 +123,17 @@ const CASES = {
     }
     assert(found.length > 0, "no task has a branch")
     const detail = await open({ query: `?project=BX&task=${found[0]}`, height: 1400 })
-    await shows(detail, "Branch history")
-    await until("the count of its changes", () => detail.evaluate(`/^Changes.*files/.test(document.querySelector('#access-overlay [aria-label^="Changes"]')?.ariaLabel ?? "")`), 6000)
+    await until("the count of its changes", () => detail.evaluate(`/^Changes [1-9]/.test(document.querySelector('button[aria-label^="Changes"]')?.ariaLabel ?? "")`), 9000)
+    await shot(detail, "real-review")
     await decide(detail, "Changes")
-    await shows(detail, "All changes", 6000)
+    await shows(detail, "0 of ", 6000)
+    await until("the lines of a file", () => detail.evaluate("wordsOf().some(node => node.textContent.startsWith('@@'))"), 6000)
     await shot(detail, "real-changes")
-    await press(detail, "Branch history")
+    await decide(detail, "Details")
+    await decide(detail, "Branch history")
     await until("the branch in Git", () => detail.evaluate("location.search.includes('view=git') && location.search.includes('branch=')"), 6000)
+    await detail.evaluate("history.back()")
+    await until("the task again", () => detail.evaluate(`location.search.includes('task=${found[0]}') && document.querySelector('button[aria-label^="Back to"]') !== null`), 3000)
   },
   "saves the board as one file that opens from the disk": async (open, { home, env }, shot) => {
     const file = join(home, "saved.html")

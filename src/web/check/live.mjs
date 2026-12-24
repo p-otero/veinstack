@@ -47,6 +47,41 @@ const bands = (width, height) => {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", deflateSync(Buffer.concat(Array(height).fill(row)))), chunk("IEND", Buffer.alloc(0))])
 }
 
+/** The task's page: what has its name on it, by view. */
+const VIEWS = { review: /^(Review of|Criteria of|What proves it)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
+const reaches = (page, wanted, ms = 2000) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), ms).catch(async (error) => { throw Error(`${error.message}, it is ${await page.evaluate("location.search")}`) })
+const control = (page, name) => page.evaluate(`(() => { const own = document.querySelector('[aria-label^=${JSON.stringify(name)}]')?.getBoundingClientRect(); return own ? { x: own.left + own.width / 2, y: own.top + own.height / 2, w: own.width, h: own.height } : null })()`)
+const hit = async (page, name) => {
+  await until(`"${name}" to be there`, () => control(page, name), 3000)
+  const { x, y } = await control(page, name)
+  await page.click(x, y)
+  await page.settle(250)
+}
+const tap = async (page, name) => {
+  await until(`"${name}" to be there`, () => control(page, name), 3000)
+  const { x, y } = await control(page, name)
+  await page.touch("touchStart", [[x, y]])
+  await page.settle(60)
+  await page.touch("touchEnd", [])
+  await page.settle(250)
+}
+/** Waits for the page of the task `id`, or for no task with an empty one. */
+const inTask = (page, id) => until(id ? `the page of ${id}` : "no task", async () => ((await control(page, "Back to")) !== null) === (id !== "") && (!id || (await control(page, `${id} `)) !== null), 2500)
+const PHONE = { width: 390, height: 844, scale: 2, touch: true }
+
+/** Gives a task a branch with three changed files, in two folders. */
+const branched = (server, id) => {
+  const [head, base] = ["a", "b"].map((own) => own.repeat(40))
+  const file = (path) => ({ path, status: "modified", from: null, additions: 1, deletions: 1, mark: path })
+  const paths = ["docs/quay.md", "src/map/berths.ts", "src/map/legend.ts"]
+  const patch = paths.map((path) => `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- a/${path}\n+++ b/${path}\n@@ -1,2 +1,2 @@\n first of ${path}\n-old of ${path}\n+new of ${path}\n`).join("")
+  const commit = { sha: head, parents: [base], author: "Ada Pilot", email: "ada@example.com", date: "2026-07-30T09:12:00Z", subject: "Number the berths", body: "", refs: [], filesChanged: 3, insertions: 3, deletions: 3, pushed: true }
+  const none = { files: [], patch: "", truncated: false }
+  server.rules[`/api/tasks/${id}/branch`] = () => [200, { task: id, attempt: `${id}-A1`, repo: "web", repoPath: "C:/work/web", name: "feat/berths", head, base: "main", upstream: "origin/feat/berths", ahead: 1, behind: 0, unpushed: 0, worktree: null, uncommitted: 0, commits: [commit], commitsTruncated: false, pullRequest: null }]
+  server.rules["/api/git/compare"] = () => [200, { base: "main", head, mergeBase: base, ahead: 1, behind: 0, commits: [], commitsTruncated: false, files: paths.map(file), patch, truncated: false }]
+  server.rules["/api/git/worktree"] = () => [200, { repo: "web", path: "C:/work/web", branch: "feat/berths", head, staged: none, unstaged: none, untracked: none, untrackedTruncated: false }]
+}
+
 const CASES = {
   "reads the board every five seconds, and not while hidden": async (open, server, shot) => {
     const page = await open()
@@ -124,8 +159,8 @@ const CASES = {
     const page = await open({ height: 420 })
     await shows(page, "Harbour map")
     await press(page, "Harbour map")
-    await until("the keyboard in the task", async () => (await holder(page)).startsWith("Details of"), 1000)
-    const passed = await tabTo(page, "Usage for A2")
+    await until("the keyboard in the task", async () => VIEWS.review.test(await holder(page)), 1000)
+    const passed = await tabTo(page, "What proves it")
     assert(passed.some((name) => name.startsWith("Approve")) && passed.some((name) => name.startsWith("Reject")), "it goes by both decisions", passed)
     await shot(page, "low-window")
     const back = await tabTo(page, "Reject TDW-005", true)
@@ -175,32 +210,184 @@ const CASES = {
       return ${JSON.stringify(across)}.map(part => ['red', 'green', 'blue'].find((_, i) => pixel(part).some(data => data[i] > 200 && data[(i + 1) % 3] < 50 && data[(i + 2) % 3] < 50)) ?? 'none')
     })()`)
     await until("the picture", async () => (await colours([0.5]))?.[0] === "green", 4000)
+    await shot(page, "picture-of-a-task")
+    same(await colours([0.05, 0.95]), ["red", "blue"], "the review shows it whole")
+    await press(page, "Details")
+    await until("its thumbnail", async () => (await colours([0.05]))?.[0] === "green", 2000)
     await shot(page, "thumbnail")
-    same(await colours([0.05, 0.95]), ["green", "green"], "the thumbnail shows its middle and does not squeeze it")
+    same(await colours([0.05, 0.5, 0.95]), ["green", "green", "green"], "the thumbnail shows its middle and does not squeeze it")
   },
   "a task has its address": async (open) => {
     const page = await open()
-    const reaches = (wanted) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), 2000)
-    const shown = (on) => until(`the task ${on ? "in" : "out of"} view`, () => page.evaluate(`(document.querySelector('[aria-label^="Details of TDW-006"]') !== null) === ${on}`), 2000)
     await shows(page, "Hold a berth")
     const first = await page.evaluate("history.length")
     await press(page, "Hold a berth")
-    await reaches("?project=TDW&task=TDW-006")
-    await shown(true)
+    await reaches(page, "?project=TDW&task=TDW-006")
+    await inTask(page, "TDW-006")
     await page.evaluate("history.back()")
-    await reaches("?project=TDW")
-    await shown(false)
+    await reaches(page, "?project=TDW")
+    await inTask(page, "")
     await page.evaluate("history.forward()")
-    await reaches("?project=TDW&task=TDW-006")
-    await shown(true)
+    await reaches(page, "?project=TDW&task=TDW-006")
+    await inTask(page, "TDW-006")
     await page.key("Escape", { vk: 27 })
-    await reaches("?project=TDW")
-    await shown(false)
+    await reaches(page, "?project=TDW")
+    await inTask(page, "")
     same(await page.evaluate("history.length"), first + 1, "closing leaves no step")
     const straight = await open({ query: "?project=TDW&view=table&task=TDW-006" })
-    await until("the task at once", async () => (await holder(straight)).startsWith("Details of TDW-006"), 2000)
+    await inTask(straight, "TDW-006")
+    assert(VIEWS.review.test(await holder(straight)), "the keyboard is in the task", await holder(straight))
     await straight.key("Escape", { vk: 27 })
-    await until("the table's address", () => straight.evaluate("location.search === '?project=TDW&view=table'"), 2000)
+    await reaches(straight, "?project=TDW&view=table")
+  },
+  "the views of a task have theirs, and going back leaves them all at once": async (open, server, shot) => {
+    branched(server, "TDW-006")
+    const page = await open()
+    await shows(page, "Hold a berth")
+    const first = await page.evaluate("history.length")
+    await press(page, "Hold a berth")
+    await inTask(page, "TDW-006")
+    await hit(page, "Changes")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes")
+    await shows(page, "new of docs/quay.md", 3000)
+    await shot(page, "changes-of-a-task")
+    await hit(page, "Details")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=details")
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes")
+    await shows(page, "new of docs/quay.md", 1000)
+    await page.evaluate("location.reload()")
+    await sleep(500)
+    await inTask(page, "TDW-006")
+    await shows(page, "new of docs/quay.md", 4000)
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes")
+    await hit(page, "Back to Tasks")
+    await reaches(page, "?project=TDW")
+    await inTask(page, "")
+    await page.evaluate("history.forward()")
+    await reaches(page, "?project=TDW&task=TDW-006")
+    assert((await page.evaluate("history.length")) <= first + 3, "no step more than those taken")
+  },
+  "going back leaves the board as it was": async (open, _server, shot) => {
+    const page = await open({ width: 1000, height: 460 })
+    await shows(page, "Harbour map")
+    await page.evaluate("mainArea().scrollTop = 120")
+    await page.settle(300)
+    const places = () => page.evaluate("[...document.querySelectorAll('.area')].map(own => [own.scrollLeft, own.scrollTop])")
+    const card = await page.evaluate("(() => { const own = [...document.querySelectorAll('button')].filter(own => own.ariaLabel?.startsWith('Open TDW-')).map(own => ({ name: own.ariaLabel, box: own.getBoundingClientRect() })).find(({ box }) => box.top > 120 && box.bottom < 440); return own && { name: own.name, x: own.box.left + 30, y: own.box.top + own.box.height / 2 } })()")
+    assert(card, "a card in view")
+    const before = await places()
+    await page.click(card.x, card.y)
+    await inTask(page, card.name.split(" ")[1])
+    await page.key("Escape", { vk: 27 })
+    await inTask(page, "")
+    await page.settle(300)
+    same(await places(), before, "where the board was")
+    same(await holder(page), card.name, "the card has the keyboard again")
+    await shot(page, "back-on-the-board")
+  },
+  "goes from one task to another": async (open, server, shot) => {
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    await inTask(page, "TDW-005")
+    const first = await page.evaluate("history.length")
+    await page.key("ArrowDown", { vk: 40, modifiers: 1 })
+    await reaches(page, "?project=TDW&task=TDW-006")
+    await inTask(page, "TDW-006")
+    assert(await seen(page, "2 of "), "its place among those that wait")
+    await page.key("ArrowUp", { vk: 38, modifiers: 1 })
+    await reaches(page, "?project=TDW&task=TDW-005")
+    await hit(page, "Next task waiting")
+    await reaches(page, "?project=TDW&task=TDW-006")
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW&task=TDW-005")
+    await page.key("e", { vk: 69, modifiers: 2 })
+    await until("the search", () => page.evaluate("document.activeElement.tagName === 'INPUT'"), 1500)
+    await say(page, "tide")
+    await until("only what is searched", async () => (await seen(page, "Tide tables")) && !(await seen(page, "Round invoice")), 1500)
+    assert(!(await seen(page, "Search inside notes")), "only those of the project")
+    await shot(page, "switch")
+    await page.key("Enter", { vk: 13, text: "\r" })
+    await reaches(page, "?project=TDW&task=TDW-002")
+    await inTask(page, "TDW-002")
+    assert((await page.evaluate("history.length")) > first, "it is a step")
+    await page.key("Escape", { vk: 27 })
+    await inTask(page, "")
+    await reaches(page, "?project=TDW")
+  },
+  "comes back to where it was opened": async (open, server) => {
+    for (const [query, words] of [["?project=TDW&view=table", "Hold a berth"], ["?project=TDW&view=backlog", "Design the guest"], ["?project=TDW&view=inbox", "TDW-006"]]) {
+      const page = await open({ query })
+      await shows(page, words)
+      await press(page, words)
+      await until(`a task from ${query}`, () => control(page, "Back to"), 2000)
+      await page.evaluate("history.back()")
+      await inTask(page, "")
+      await reaches(page, query)
+    }
+    const page = await open({ query: "?project=TDW" })
+    await shows(page, "Harbour map")
+    await page.key("k", { vk: 75, modifiers: 2 })
+    await page.settle(300)
+    await say(page, "Season prices")
+    await page.key("Enter", { vk: 13, text: "\r" })
+    await until("a task from the search", () => control(page, "Back to"), 2000)
+    await page.key("Escape", { vk: 27 })
+    await inTask(page, "")
+  },
+  "a phone goes to a criterion, a file and back": async (open, server, shot) => {
+    branched(server, "TDW-006")
+    const page = await open(PHONE)
+    await shows(page, "Hold a berth")
+    await tap(page, "Open TDW-006")
+    await inTask(page, "TDW-006")
+    const fits = async () => same(await page.evaluate("[...document.querySelectorAll('button[aria-label]')].map(own => [own.ariaLabel, own.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && box.height < 44).map(([name, box]) => [name, box.height])"), [], "what is small for a finger")
+    await fits()
+    await shot(page, "phone-review")
+    await tap(page, "The harbour master can end it early")
+    await reaches(page, "?project=TDW&task=TDW-006&check=2")
+    await shot(page, "phone-criterion")
+    await fits()
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW&task=TDW-006")
+    await tap(page, "Changes")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes")
+    await shows(page, "legend.ts", 3000)
+    await shot(page, "phone-changes")
+    await fits()
+    await press(page, "legend.ts")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes&file=src%2Fmap%2Flegend.ts")
+    await shows(page, "new of src/map/legend.ts", 2000)
+    await shot(page, "phone-file")
+    await fits()
+    await tap(page, "Viewed")
+    await shows(page, "new of docs/quay.md", 2000)
+    await tap(page, "Next file")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes&file=src%2Fmap%2Fberths.ts")
+    await page.evaluate("location.reload()")
+    await sleep(500)
+    await shows(page, "new of src/map/berths.ts", 4000)
+    await tap(page, "Back to")
+    await reaches(page, "?project=TDW&task=TDW-006&tab=changes")
+    await tap(page, "Details")
+    await page.settle(300)
+    await shot(page, "phone-details")
+    await fits()
+    await tap(page, "Back to Tasks")
+    await reaches(page, "?project=TDW")
+    await inTask(page, "")
+  },
+  "a decision in the task, with the keyboard": async (open, server, shot) => {
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    await inTask(page, "TDW-005")
+    await page.key("Enter", { vk: 13, modifiers: 2 })
+    await shows(page, "Approve anyway", 1500)
+    await shot(page, "approve-with-gaps")
+    server.touch(server.task("TDW-005"))
+    await hit(page, "Approve anyway")
+    await until("an answer", () => posts(server).length === 1)
+    await page.settle(500)
+    same(server.task("TDW-005").status, "review", "what changed as it was looked at is not approved")
+    await shot(page, "approve-changed")
   },
   "no server, one that breaks and one that comes back": async (open, server, shot) => {
     server.rules["/api/board"] = () => [500, { error: "the store is locked" }]
@@ -249,8 +436,8 @@ const CASES = {
     await until("the note to go", async () => !(await seen(page, "The board's server does not answer")), 2000)
   },
   "copies without the clipboard of a secure page": async (open, server, shot) => {
-    const page = await open({ query: "?project=TDW&task=TDW-006", before: "Object.defineProperty(navigator, 'clipboard', { value: undefined })" })
-    await until("the task", async () => (await holder(page)).startsWith("Details of"), 3000)
+    const page = await open({ query: "?project=TDW&task=TDW-006&tab=details", before: "Object.defineProperty(navigator, 'clipboard', { value: undefined })" })
+    await until("the task", async () => VIEWS.details.test(await holder(page)), 3000)
     const buttons = await page.evaluate("[...document.querySelectorAll('[aria-label*=\\'opy\\']')].map(node => { const { left, top, width, height } = node.getBoundingClientRect(); return { name: node.getAttribute('aria-label'), x: left + width / 2, y: top + height / 2 } })")
     assert(buttons.length > 0, "a button that copies", buttons)
     await page.click(buttons[0].x, buttons[0].y)
@@ -262,7 +449,7 @@ const CASES = {
   },
   "a link opens beside the board, which stays": async (open, server) => {
     server.task("TDW-006").attempts.at(-1).thread.href = `${server.url}api/health`
-    const page = await open({ query: "?project=TDW&task=TDW-006", before: "const real = window.open; window.open = (...given) => { const opened = real.apply(window, given); window.__opened = { href: given[0], own: opened }; return opened }" })
+    const page = await open({ query: "?project=TDW&task=TDW-006&tab=details", before: "const real = window.open; window.open = (...given) => { const opened = real.apply(window, given); window.__opened = { href: given[0], own: opened }; return opened }" })
     await shows(page, "Open in T3")
     const { x, y } = await box(page, "Open in T3")
     // The new window takes the screen, and a page out of sight draws nothing to wait for.
@@ -273,7 +460,7 @@ const CASES = {
   },
   "a link opens in place of the board where there are no new windows": async (open, server) => {
     server.task("TDW-006").attempts.at(-1).thread.href = `${server.url}api/health`
-    const page = await open({ query: "?project=TDW&task=TDW-006", before: "window.open = () => null" })
+    const page = await open({ query: "?project=TDW&task=TDW-006&tab=details", before: "window.open = () => null" })
     await page.call("Emulation.setFocusEmulationEnabled", { enabled: true })
     await shows(page, "Open in T3")
     await press(page, "Open in T3")
