@@ -1,0 +1,97 @@
+namespace nf.boarddata
+
+/// `nfp` as these tests need it: it answers for the folder it runs in, from a file beside it.
+priv const FAKE_NFP: str = r##"const fs = require('fs'), path = require('path')
+const [order, option] = process.argv.slice(2)
+const root = process.cwd()
+const extra = JSON.parse(fs.readFileSync(path.join(__dirname, 'extra.json'), 'utf8'))
+if (extra.error) { console.error('nfp.json: ' + extra.error); process.exit(1) }
+if (order === 'detect' && option === '--json') console.log(JSON.stringify({ root, packageManager: extra.manager ?? 'npm', stacks: [] }))
+if (order === 'up' && option === '--print') console.log(JSON.stringify({ branch: 'x', launches: [
+  { name: 'shop', directory: path.join(root, 'apps', 'web'), role: 'front', script: 'dev', url: 'https://x.shop.localhost', env: extra.web ?? {} },
+  { name: 'api.shop', directory: path.join(root, 'apps', 'api'), role: 'back', script: 'dev', url: 'https://x.api.shop.localhost', env: {} }
+] }))
+"##
+
+priv struct PortsBench {
+    main: str,
+    tree: str,
+}
+
+priv fn write_at(root: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = at_path(root, file)
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? root)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn ports_bench(dir: str) -> PortsBench needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bench = PortsBench { main: at_path(dir, "main"), tree: at_path(dir, "tree") }
+    for root in [bench.main.clone(), bench.tree.clone()] {
+        write_at(root, "node_modules/nf-ports/dist/bin.js", FAKE_NFP)?
+        write_at(root, "node_modules/nf-ports/dist/extra.json", "{}")?
+        write_at(root, "node_modules/portless/package.json", r##"{"bin":{"portless":"dist/cli.js"}}"##)?
+        write_at(root, "package.json", r##"{"devDependencies":{"nf-ports":"0.2.0"},"scripts":{"dev":"nfp up"}}"##)?
+        write_at(root, "apps/web/package.json", r##"{"scripts":{"dev":"npm run gen && vite","gen":"node gen.js","deploy":"rm"}}"##)?
+        write_at(root, "apps/api/package.json", r##"{"scripts":{"dev":"node api.js"}}"##)?
+        write_at(root, "t3.json", r##"{"scripts":[{"name":"Dev","command":"npx --no nfp up","previewUrl":"https://shop.localhost"}]}"##)?
+    }
+    bench
+}
+
+priv fn answers(bench: PortsBench, extra: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_at(bench.main, "node_modules/nf-ports/dist/extra.json", extra)? }
+
+test "a project with nf-ports offers what nfp says, once, and the entry of its name completes it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-ports")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = ports_bench(dir.path())?
+        // The branch cannot answer for itself: its own nfp is never run to look at it.
+        write_at(bench.tree, "node_modules/nf-ports/dist/bin.js", "process.exit(9)")?
+        let offer = offered_apps(bench.tree, bench.main, [nf.contracts.TryApp { name: "shop", ready: .Some("/health"), url: .Some("/start") }, nf.contracts.TryApp { name: "Desk", kind: .Some(.Desktop), command: .Some("desk.exe") }])
+        assert offer.problem is .None
+        assert [app.name.clone() for app in offer.apps] == ["shop", "Desk"]
+        let app = offer.apps[0].clone()
+        assert app.command == "npx --no nfp up" && app.ready == .Some("/health") && app.path == "/start"
+        assert ["${one.name} = ${one.text}" for one in app.scripts] == ["apps/web: dev = npm run gen && vite", "apps/web: gen = node gen.js", "apps/api: dev = node api.js"]
+        let named = app.named.clone() ?? { assert false; return }
+        assert ["${part.name} ${part.role} ${part.folder} ${part.url}" for part in named.parts] == ["shop front apps/web https://x.shop.localhost", "api.shop back apps/api https://x.api.shop.localhost"]
+        assert named.portless.replace("\\", "/").ends_with("main/node_modules/portless/dist/cli.js")
+        assert named.phoneProblem is .None && named.setup == "npx --no nfp setup"
+
+        let before = nf.board.fingerprint(app)
+        write_at(bench.tree, "nfp.json", "{\n  \"apps\": {\"apps/web\": {\"env\": {\"A\": \"1\"}}}\n}")?
+        let configured = offered_apps(bench.tree, bench.main, []).apps[0].clone()
+        assert configured.scripts[0] == nf.board.ScriptText { name: "nfp.json", text: "{\"apps\":{\"apps/web\":{\"env\":{\"A\":\"1\"}}}}" }
+        assert nf.board.fingerprint(configured) != before
+        let replaced = offered_apps(bench.tree, bench.main, [nf.contracts.TryApp { name: "shop", command: .Some("vite") }]).apps[0].clone()
+        assert replaced.command == "vite" && replaced.named is .None
+    }
+}
+
+test "what nf-ports cannot do is said before anything starts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-ports")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = ports_bench(dir.path())?
+        answers(bench, r##"{"manager":"bun","web":{"VITE_API_URL":"https://x.api.shop.localhost/v1"}}"##)?
+        let app = offered_apps(bench.tree, bench.main, []).apps[0].clone()
+        assert app.command == "bunx --no-install nfp up"
+        let problem = if app.named is .Some(named) { named.phoneProblem ?? "" } else { "" }
+        assert problem.starts_with("'shop' calls 'api.shop' at https://x.api.shop.localhost,")
+        answers(bench, r##"{"web":{"PORTLESS_FUNNEL":"1"}}"##)?
+        let public = offered_apps(bench.tree, bench.main, [])
+        assert public.apps == [] && (public.problem ?? "").contains("PORTLESS_FUNNEL")
+        answers(bench, r##"{"error":"apps must be an object"}"##)?
+        assert offered_apps(bench.tree, bench.main, []).problem == .Some("nf-ports cannot read this project: nfp.json: apps must be an object")
+        std.sys.Fs.remove(at_path(bench.tree, "node_modules/nf-ports/dist/bin.js"))?
+        assert (offered_apps(bench.tree, bench.main, []).problem ?? "").starts_with("the worktree has no dependencies installed")
+        std.sys.Fs.remove(at_path(bench.main, "node_modules/nf-ports/dist/bin.js"))?
+        let missing = offered_apps(bench.tree, bench.main, [])
+        assert missing.apps == [] && (missing.problem ?? "").contains("main checkout does not have it installed")
+        write_at(bench.tree, "package.json", "{}")?
+        assert [app.name.clone() for app in offered_apps(bench.tree, bench.main, []).apps] == ["Dev"]
+        write_at(bench.tree, "t3.json", "{}")?
+        let none = offered_apps(bench.tree, bench.main, [])
+        assert none.apps == [] && none.problem is .None
+    }
+}

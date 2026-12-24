@@ -3,15 +3,22 @@ namespace nf.board
 
 priv const SEGMENT_BYTES: u64 = 512 * 1024
 pub const MAX_LOG_PART: u64 = 64 * 1024
+/// A longer line is kept as several, so that a part of the log always holds whole ones.
+priv const MAX_LINE_BYTES: u64 = 8 * 1024
+/// A line left without its end, as a question to whoever is at the terminal, is written after this long.
+priv const SETTLE_MS: i64 = 1_000
+priv const MAX_COLOUR_BYTES: u64 = 32
 priv const ESCAPE: u8 = 27
 priv const BELL: u8 = 7
 
 @derive(Copy, Eq)
 priv enum Escape { None, Began, Csi, Osc, OscEnding }
 
-/// Turns what a program prints for a terminal into plain lines of UTF-8.
+/// Turns what a program prints for a terminal into lines of UTF-8 that keep only their colours.
 pub struct Cleaner {
     escape: Escape = .None,
+    /// The order to the terminal being read, which counts only when it is a colour.
+    order: Vec<u8> = [],
     after_return: bool = false,
     /// The start of a character whose end has not arrived.
     held: Vec<u8> = [],
@@ -31,15 +38,30 @@ priv fn whole_chars(raw: [u8]) -> u64 {
     raw.len
 }
 
-/// None when the byte is part of a colour or of another order to the terminal.
-priv fn Cleaner.plain(mut cleaner: Cleaner, c: u8) -> bool {
+/// Whether the byte is text. A whole colour goes to `out`; any other order to the terminal is lost.
+priv fn Cleaner.is_text(mut cleaner: Cleaner, c: u8, mut out: Vec<u8>) -> bool {
     match cleaner.escape {
         .None => {
             if c != ESCAPE { return true }
             cleaner.escape = .Began
         }
-        .Began => cleaner.escape = if c == '[' { .Csi } else if c == ']' { .Osc } else { .None },
-        .Csi => if c >= 64 && c <= 126 { cleaner.escape = .None },
+        .Began => {
+            cleaner.escape = if c == '[' { .Csi } else if c == ']' { .Osc } else { .None }
+            cleaner.order = []
+        }
+        .Csi => {
+            if c >= 64 && c <= 126 {
+                cleaner.escape = .None
+                if c == 'm' && cleaner.order.len() <= MAX_COLOUR_BYTES {
+                    out.push(ESCAPE)
+                    out.push('[')
+                    for one in cleaner.order { out.push(one) }
+                    out.push('m')
+                }
+            } else if cleaner.order.len() <= MAX_COLOUR_BYTES {
+                cleaner.order.push(if c >= '0' && c <= ';' { c } else { '0' })
+            }
+        }
         .Osc => if c == BELL { cleaner.escape = .None } else if c == ESCAPE { cleaner.escape = .OscEnding },
         .OscEnding => cleaner.escape = .None,
     }
@@ -49,7 +71,7 @@ priv fn Cleaner.plain(mut cleaner: Cleaner, c: u8) -> bool {
 pub fn Cleaner.clean(mut cleaner: Cleaner, bytes: [u8]) -> str {
     let out = std.mem.take(mut cleaner.held)
     for c in bytes {
-        if !cleaner.plain(c) { continue }
+        if !cleaner.is_text(c, mut out) { continue }
         let after_return = cleaner.after_return
         cleaner.after_return = c == '\r'
         if c == '\r' { out.push('\n') } else if c == '\n' {
@@ -60,6 +82,54 @@ pub fn Cleaner.clean(mut cleaner: Cleaner, bytes: [u8]) -> str {
     for i in whole..out.len() { cleaner.held.push(out[i]) }
     out.truncate(whole)
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A line the app printed.
+@derive(std.Json, Eq, Show)
+pub struct LogLine {
+    /// The part of the app that printed it, when nf knows.
+    pub app: Option<str>,
+    /// It came through the standard error, where many programs also write what is no error.
+    pub stderr: bool,
+    /// It may carry terminal colours, `ESC [ … m`, and nothing else for a terminal.
+    pub text: str,
+}
+
+/// The text of a line without its colours.
+pub fn without_colours(text: str) -> str {
+    let raw: [u8] = text
+    let out: Vec<u8> = []
+    let skipping = false
+    for c in raw {
+        if c == ESCAPE { skipping = true } else if !skipping { out.push(c) } else if c == 'm' { skipping = false }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `o` or `e` for its stream, the part of the app, a tab and the text.
+priv fn kept_line(line: LogLine) -> str { "${if line.stderr { "e" } else { "o" }}${line.app ?? ""}\t${line.text}\n" }
+
+priv fn read_line(kept: str) -> Option<LogLine> {
+    let tab = kept.find("\t") ?? return .None
+    if tab == 0 { return .None }
+    .Some(LogLine { app: if tab == 1 { .None } else { .Some("${kept[1..tab]}") }, stderr: kept.starts_with("e"), text: "${kept[tab + 1..]}" })
+}
+
+priv fn read_lines(kept: str) -> Vec<LogLine> {
+    let out: Vec<LogLine> = []
+    for one in kept.split("\n") {
+        if read_line(one) is .Some(line) { out.push(line.clone()) }
+    }
+    out
+}
+
+/// `nfp up` starts each line with the name of the app that printed it, in brackets.
+priv fn attributed(names: Vec<str>, stderr: bool, text: str) -> LogLine {
+    for name in names {
+        let mark = "[$name] "
+        if text.starts_with(mark) { return LogLine { app: .Some(name.clone()), stderr, text: "${text[mark.len()..]}" } }
+    }
+    LogLine { app: .None, stderr, text: text.clone() }
 }
 
 @derive(Copy, Eq, Show)
@@ -90,12 +160,22 @@ priv fn clear_log(dir: str) needs { std.sys.Fs } {
     for one in segments(dir) { let _ = try std.sys.Fs.remove(segment_file(dir, one.from)) }
 }
 
+/// One of the two streams of an app, up to the line it has not ended.
+priv struct Stream {
+    cleaner: Cleaner = Cleaner {},
+    pending: str = "",
+    heard_at: i64 = 0,
+}
+
 pub struct LogWriter {
     dir: str,
+    /// The names that may start a line, for the apps nf-ports runs together.
+    names: Vec<str> = [],
     from: u64 = 0,
     len: u64 = 0,
     before: Option<u64> = .None,
-    cleaner: Cleaner = Cleaner {},
+    out: Stream = Stream {},
+    err: Stream = Stream {},
 }
 
 /// The output matters less than the app: text that cannot be written is lost, and the app goes on.
@@ -111,9 +191,37 @@ priv fn LogWriter.put(mut writer: LogWriter, text: str) needs { std.sys.Fs } {
     if wrote is .Ok(_) { writer.len += text.len() }
 }
 
-pub fn LogWriter.take(mut writer: LogWriter, bytes: [u8]) needs { std.sys.Fs } {
-    let text = writer.cleaner.clean(bytes)
+/// The lines `text` ends, ready to be kept; what is left waits for its end.
+priv fn Stream.lines(mut stream: Stream, names: Vec<str>, stderr: bool, text: str) -> str {
+    let all = "${stream.pending}$text"
+    let out = ""
+    let at: u64 = 0
+    let raw: [u8] = all
+    for i in 0u64..raw.len {
+        let ends = raw[i] == '\n'
+        if !ends && (i - at < MAX_LINE_BYTES || !std.text.is_char_boundary(all, i)) { continue }
+        out.push(kept_line(attributed(names, stderr, "${all[at..i]}")))
+        at = if ends { i + 1 } else { i }
+    }
+    stream.pending = "${all[at..]}"
+    out
+}
+
+pub fn LogWriter.take(mut writer: LogWriter, bytes: [u8], stderr: bool, now: i64) needs { std.sys.Fs } {
+    let text = if stderr {
+        writer.err.heard_at = now
+        writer.err.lines(writer.names, true, writer.err.cleaner.clean(bytes))
+    } else {
+        writer.out.heard_at = now
+        writer.out.lines(writer.names, false, writer.out.cleaner.clean(bytes))
+    }
     writer.put(text)
+}
+
+/// Writes the lines nobody has ended for a while; all of them with `.None`, when the app is over.
+pub fn LogWriter.settle(mut writer: LogWriter, now: Option<i64>) needs { std.sys.Fs } {
+    if !writer.out.pending.is_empty() && (now ?? writer.out.heard_at + SETTLE_MS) - writer.out.heard_at >= SETTLE_MS { writer.put(writer.out.lines(writer.names, false, "\n")) }
+    if !writer.err.pending.is_empty() && (now ?? writer.err.heard_at + SETTLE_MS) - writer.err.heard_at >= SETTLE_MS { writer.put(writer.err.lines(writer.names, true, "\n")) }
 }
 
 /// A part of the log. `next` is the cursor of the part after it.
@@ -123,10 +231,10 @@ pub struct LogPart {
     pub run: Option<str>,
     pub from: u64,
     pub next: u64,
-    pub text: str,
-    /// There is more text already written after this part.
+    pub lines: Vec<LogLine>,
+    /// There are more lines already written after this part.
     pub more: bool,
-    /// Text between the cursor asked for and `from` was deleted to keep the limit.
+    /// Lines between the cursor asked for and `from` were deleted to keep the limit.
     pub dropped: bool,
 }
 
@@ -145,10 +253,11 @@ priv fn read_part(dir: str, one: Segment, at: u64, limit: u64) -> Option<str> ne
     }
 }
 
-/// At most `limit` bytes from the cursor, or from the oldest text left.
+/// At most `limit` bytes from the cursor, or from the oldest line left. A cursor in the middle of a
+/// line goes on to the next one.
 priv fn read_log_part(dir: str, from: u64, limit: u64) -> LogPart needs { std.sys.Fs } {
     let all = segments(dir)
-    let part = LogPart { run: .None, from, next: from, text: "", more: false, dropped: false }
+    let part = LogPart { run: .None, from, next: from, lines: [], more: false, dropped: false }
     if all.is_empty() { return LogPart { from: 0, next: 0, ..part } }
     let end = all[all.len() - 1].from + all[all.len() - 1].len
     if from > end { part.from = end }
@@ -159,9 +268,15 @@ priv fn read_log_part(dir: str, from: u64, limit: u64) -> LogPart needs { std.sy
     part.next = part.from
     for one in all {
         if part.from < one.from || part.from >= one.from + one.len { continue }
-        if read_part(dir, one, part.from, limit) is .Some(text) {
-            part.next = part.from + text.len()
-            part.text = text.clone()
+        let back: u64 = if part.from > one.from { 1 } else { 0 }
+        if read_part(dir, one, part.from - back, limit + back) is .Some(text) {
+            let start: u64 = if back == 0 { 0 } else { (text.find("\n") ?? text.len()) + 1 }
+            let last: Option<u64> = try std.text.rfind(text, "\n")
+            if last is .Some(at) && at + 1 > start {
+                part.lines = read_lines("${text[start..at]}")
+                part.from += start - back
+                part.next += at + 1 - back
+            }
         }
         break
     }
@@ -170,21 +285,21 @@ priv fn read_log_part(dir: str, from: u64, limit: u64) -> LogPart needs { std.sy
 }
 
 /// The last lines with something in them, oldest first.
-priv fn last_lines(dir: str, count: u64) -> Vec<str> needs { std.sys.Fs } {
+priv fn last_lines(dir: str, count: u64) -> Vec<LogLine> needs { std.sys.Fs } {
     let all = segments(dir)
     if all.is_empty() { return [] }
     let last = all[all.len() - 1]
     let end = last.from + last.len
-    let text = read_log_part(dir, if last.len > 8192 { end - 8192 } else { last.from }, 8192).text
+    let found: Vec<LogLine> = []
     if last.len < 1024 && all.len() > 1 {
         let before = all[all.len() - 2]
-        text = "${read_log_part(dir, if before.len > 8192 { last.from - 8192 } else { before.from }, 8192).text}$text"
+        found = read_log_part(dir, if before.len > MAX_LOG_PART { last.from - MAX_LOG_PART } else { before.from }, MAX_LOG_PART).lines
     }
-    let found: Vec<str> = []
-    for line in text.split("\n") {
-        if !nf.domain.js_trim(line).is_empty() { found.push(trim_end(line)) }
+    for line in read_log_part(dir, if last.len > MAX_LOG_PART { end - MAX_LOG_PART } else { last.from }, MAX_LOG_PART).lines { found.push(line.clone()) }
+    let out: Vec<LogLine> = []
+    for line in found {
+        if !nf.domain.js_trim(without_colours(line.text)).is_empty() { out.push(LogLine { text: trim_end(line.text), ..line.clone() }) }
     }
-    let out: Vec<str> = []
-    for i in (if found.len() > count { found.len() - count } else { 0 })..found.len() { out.push(found[i].clone()) }
-    out
+    if out.len() <= count { return out }
+    [out[i].clone() for i in out.len() - count..out.len()]
 }

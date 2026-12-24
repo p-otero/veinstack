@@ -47,6 +47,10 @@ pub struct TrialAppView {
     /// The command accepted last for this name, when this one is not accepted.
     pub acceptedBefore: Option<AcceptedCommand>,
     pub missingEnv: Vec<str>,
+    /// The apps it starts together, the one to open first; empty unless nf-ports runs it.
+    pub parts: Vec<AppPart>,
+    /// Why a phone could not use it even while it runs.
+    pub phoneProblem: Option<str>,
 }
 
 /// The last run of a task's app.
@@ -68,8 +72,10 @@ pub struct TrialRun {
     pub endedAt: Option<i64>,
     pub reason: Option<TrialReason>,
     /// The last lines of the log, only for an app that failed.
-    pub tail: Vec<str>,
+    pub tail: Vec<LogLine>,
     pub missingEnv: Vec<str>,
+    pub parts: Vec<AppPart>,
+    pub phoneProblem: Option<str>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -146,9 +152,18 @@ priv fn seen_now(home: str, task: str) -> Option<Seen> needs { WindowsProcesses,
     .Some(Seen { launch, kept: last })
 }
 
+priv fn parts_of(named: Option<NamedApps>) -> Vec<AppPart> { if named is .Some(apps) { apps.parts.clone() } else { [] } }
+
+priv fn phone_problem(kind: nf.contracts.TryKind, named: Option<NamedApps>) -> Option<str> {
+    if kind is .Desktop { return .Some("it is a desktop app: it opens on the computer and cannot be seen from the phone") }
+    if named is .Some(apps) { apps.phoneProblem.clone() } else { .None }
+}
+
 priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs } {
     let Seen { launch, kept } = seen
-    let port = launch.port ?? 0
+    let port = if launch.port is .Some(_) { launch.port } else { kept.port }
+    let parts = parts_of(launch.named)
+    let base = if parts.is_empty() { "http://localhost:${port ?? 0}" } else { parts[0].url.clone() }
     TrialRun {
         task: task.clone(),
         run: launch.run.clone(),
@@ -157,8 +172,8 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         state: kept.state,
         command: launch.command.clone(),
         worktree: launch.worktree.clone(),
-        port: launch.port,
-        url: if launch.kind is .Web { .Some("http://localhost:$port${launch.path}") } else { .None },
+        port,
+        url: if launch.kind is .Web { .Some("$base${launch.path}") } else { .None },
         sharedUrl: kept.sharedUrl.clone(),
         shareProblem: kept.shareProblem.clone(),
         startedAt: launch.at,
@@ -167,6 +182,8 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         reason: kept.reason.clone(),
         tail: if kept.state is .Failed { last_lines(trial_dir(home, task), TAIL_LINES) } else { [] },
         missingEnv: launch.missingEnv.clone(),
+        parts,
+        phoneProblem: phone_problem(launch.kind, launch.named),
     }
 }
 
@@ -200,6 +217,8 @@ pub fn trial_view(home: str, plan: TrialPlan, seat: Seat) -> TrialView needs { W
             accepted: known,
             acceptedBefore: if known { .None } else { accepted_before(accepted, app.name) },
             missingEnv: app.missing_env.clone(),
+            parts: parts_of(app.named),
+            phoneProblem: phone_problem(app.kind, app.named),
         })
     }
     let run = trial_run(home, plan.task)
@@ -223,7 +242,8 @@ pub fn trial_log(home: str, task: str, from: u64) -> LogPart needs { std.sys.Fs 
 
 priv fn chosen_app(plan: TrialPlan, name: Option<str>) -> TrialApp fails { nf.contracts.NfError } {
     if plan.apps.is_empty() {
-        fail no("no_apps", "${plan.project} offers no app to try: give a script of t3.json a previewUrl, or list one under 'try' in the project's nf configuration")
+        if plan.problem is .Some(problem) { fail no("no_apps", problem) }
+        fail no("no_apps", "${plan.project} offers no app to try: use nf-ports in it, give a script of t3.json a previewUrl, or list one under 'try' in the project's nf configuration")
     }
     let names = std.text.join([app.name.clone() for app in plan.apps], ", ")
     let .Some(wanted) = name else {
@@ -293,7 +313,7 @@ priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, worktree: str
     }
     if unshare_port(home, plan.task, caller.env) is .Some(problem) { fail no("still_shared", problem) }
     let port: Option<i64> = .None
-    if app.kind is .Web {
+    if app.kind is .Web && app.named is .None {
         port = pick_port(last_port, ports_in_use(home, plan.task))
         if port is .None { fail no("no_port", "nf found no free port for the app") }
     }
@@ -310,6 +330,7 @@ priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, worktree: str
         path: app.path.clone(),
         ready: app.ready.clone(),
         missingEnv: app.missing_env.clone(),
+        named: app.named.clone(),
     }
     for old in [TrialFile.Stop, TrialFile.Share, TrialFile.State] { remove_file(trial_file(home, plan.task, old))? }
     clear_log(trial_dir(home, plan.task))
@@ -377,6 +398,7 @@ priv fn share_with_phone(home: str, task: str, run: str) -> str needs { WindowsP
 pub fn open_trial(caller: Caller, task: str, seat: Seat) -> TrialOpened needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nf.contracts.NfError } {
     let .Some(run) = trial_run(caller.home, task) else { fail no("not_ready", "nothing is running for $task") }
     if run.kind is .Desktop && seat is .Phone { fail no("desktop_from_phone", "'${run.app}' is a desktop app: it opens on the computer and cannot be seen from the phone") }
+    if seat is .Phone && run.phoneProblem is .Some(problem) { fail no("not_for_phone", problem) }
     if !(run.state is .Ready) { fail no("not_ready", "'${run.app}' is not ready: it is ${run.state.text()}") }
     if run.kind is .Desktop {
         let window = window_of(members_of(job_name(run.run)))
@@ -424,5 +446,5 @@ pub layer Trials.Idle: Trials {
     fn start(_plan: TrialPlan, _ask: StartAsk) fails { nf.contracts.NfError } { fail no("unsupported", "no app can be tried here") }
     fn stop(_task: str) fails { nf.contracts.NfError } { () }
     fn open(_task: str, _seat: Seat) -> TrialOpened fails { nf.contracts.NfError } { fail no("not_ready", "nothing is running") }
-    fn log(_task: str, from: u64) -> LogPart { LogPart { run: .None, from, next: from, text: "", more: false, dropped: false } }
+    fn log(_task: str, from: u64) -> LogPart { LogPart { run: .None, from, next: from, lines: [], more: false, dropped: false } }
 }

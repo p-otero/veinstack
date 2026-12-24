@@ -5,16 +5,21 @@ Lo marcado con (D) es una decisión pendiente de Pablo; está puesta la opción 
 
 ## Qué se arranca
 
-Cada proyecto ofrece una o varias apps. Salen de dos sitios que se suman:
+Cada proyecto ofrece una o varias apps. Su app web sale del primero de estos sitios que la tenga:
 
-1. **`t3.json` del worktree.** Cada script con `previewUrl` es una app web: NF usa su `name`, su `command` y la ruta
-   de la dirección. T3 no admite claves propias en ese fichero, así que lo demás va en el segundo sitio.
-2. **`try` en `~/.nf/projects/<PREFIJO>.yaml`**, para lo que falta. Una entrada con el nombre de un script lo
-   completa; con `command`, lo sustituye o añade una app nueva.
+1. **nf-ports**, si el worktree depende de él en `package.json` o tiene `nfp.json`. NF arranca `nfp up` con el gestor
+   de paquetes del proyecto. Nombres, papeles, puertos y direcciones son los de `nfp detect --json` y
+   `nfp up --print`; NF no los calcula ni elige puerto. Es una sola app con varias partes (front, api…).
+2. **`t3.json` del worktree**, si no usa nf-ports. Cada script con `previewUrl` es una app web: NF usa su `name`, su
+   `command` y la ruta de la dirección. Con nf-ports no se mira, así que el script que lanza `nfp up` no sale dos
+   veces.
+
+**`try` en `~/.nf/projects/<PREFIJO>.yaml`** completa o sustituye. Una entrada con el nombre de una app (con nf-ports,
+el del front) le añade lo que falta; con `command`, la sustituye o añade otra, como una de escritorio.
 
 ```yaml
 try:
-  - name: Web                      # script de t3.json; solo añade lo que falta
+  - name: Web                      # app de nf-ports o script de t3.json; añade lo que falta
     ready: /health                 # se espera un 2xx o 3xx; sin esto vale cualquier respuesta
     envFiles: [.env.local]         # se avisa si faltan
   - name: Escritorio
@@ -26,14 +31,27 @@ try:
 ```
 
 **Aviso:** solo la NF en Blood entiende `try`. La NF en TypeScript rechaza las claves que no conoce, así que
-escribirla mientras se usan las dos rompe la segunda. Hasta el cambio basta con `t3.json`.
+escribirla mientras se usan las dos rompe la segunda. Hasta el cambio bastan nf-ports o `t3.json`.
 
 ### El puerto
 
-NF elige uno libre y lo da por tres vías: la variable `PORT`, `{port}` en la orden, y el puerto de `previewUrl` si
-la orden lo lleva escrito (`vite --port 5173` pasa a llevar el nuevo). Una app que ignora las tres nunca llega a
-«lista», y el fallo lo explica. Al volver a arrancar se repite el último puerto si sigue libre, para no perder la
-sesión del navegador.
+Con nf-ports lo ponen nf-ports y portless. En lo demás, NF elige uno libre y lo da por tres vías: la variable `PORT`,
+`{port}` en la orden, y el puerto de `previewUrl` si la orden lo lleva escrito (`vite --port 5173` pasa a llevar el
+nuevo). Una app que ignora las tres nunca llega a «lista», y el fallo lo explica. Al volver a arrancar se repite el
+último puerto si sigue libre, para no perder la sesión del navegador.
+
+### nf-ports
+
+- **Mirar no ejecuta la rama.** Las preguntas las responde el nf-ports instalado en el checkout principal, que solo
+  lee los ficheros del worktree. El `nfp` de la rama corre al arrancar, ya con permiso. Tarda cerca de 1 segundo.
+- **Hacen falta las dependencias** en el checkout principal y en el worktree. Si faltan, NF dice dónde instalarlas.
+- **El proxy de portless es de todos los worktrees.** `nfp up` lo arranca si falta, y dentro del Job de una tarea
+  moriría al pararla. Por eso el guardián lo deja en marcha antes, fuera de todo Job, y NF no lo para nunca.
+- **El certificado lo acepta una persona.** Sin él, cada app abriría un diálogo de Windows. NF lo comprueba con
+  `portless doctor --json`, no arranca nada y dice qué ejecutar: `nfp setup`.
+- **Lista** es que el front responda, con hasta 15 segundos más para que escuchen los back. El puerto sale de
+  `routes.json` de portless, y solo vale si la ruta es de un proceso de esta app.
+- Si el front muere y los demás siguen, la app pasa a `failed` con `part_ended`.
 
 ## Quién decide qué se ejecuta
 
@@ -42,6 +60,8 @@ sesión del navegador.
 - Cada app tiene una huella: tipo, orden, dirección, comprobación y, si la orden usa `npm|pnpm|yarn|bun`, también
   el texto de los scripts del `package.json` del worktree a los que llega, con sus `pre` y `post`, y los que esos
   llaman a su vez.
+- Con nf-ports entran `nfp.json` entero y los scripts de cada app que arranca. Las direcciones no, porque cambian
+  con la rama: aceptarla una vez vale para todas las ramas que no toquen lo anterior.
 - Una orden con caracteres de control, que podría enseñarse distinta de como es, se rechaza.
 - Las huellas aceptadas se guardan en `~/.nf/try/accepted/<PREFIJO>.json`, fuera del repositorio.
 - Si una rama cambia algo de eso, la huella es otra: NF no arranca y enseña la orden nueva y la aceptada antes.
@@ -50,9 +70,8 @@ sesión del navegador.
   opción que lo salte, así que un agente que lance `nf try` se queda ahí. Desde el móvil no se acepta (D).
 
 **Lo que esto no hace:** el código de la rama se ejecuta, que es justo lo que se quiere probar, con los permisos del
-usuario. La huella protege la orden, no lo que hace el programa. Un agente que ya corre como el usuario también
-podría escribir en `~/.nf`; NF no aísla a los agentes del PC. Tampoco cubre
-esto:
+usuario. La huella protege la orden, no lo que hace el programa. Un agente que ya corre como el usuario también podría
+escribir en `~/.nf`; NF no aísla a los agentes del PC. Tampoco cubre esto:
 
 - los ficheros que la orden ejecuta (`build.ps1`, `vite.config.ts`) no entran en la huella;
 - los scripts de otro paquete elegido con `--filter` o `--workspace` no se siguen: se ve la orden, no su texto;
@@ -88,12 +107,19 @@ nf try / ventana / web ──▶ launch.json ──▶ guardián (`nf` sin conso
 | `stopped` | La paró la persona |
 
 `reason.code` de un fallo: `exit_code`, `ended_early` (acabó sin error antes de estar lista), `not_ready`,
-`cannot_start`, `keeper_lost` (alguien cerró el guardián) y `restarted` (el PC se reinició).
+`cannot_start`, `needs_setup` (falta el certificado de portless), `part_ended`, `keeper_lost` (alguien cerró el
+guardián) y `restarted` (el PC se reinició).
 
 ## Registros
 
-Salida normal y de error juntas, sin códigos de color. En disco, 1 MB por tarea como mucho: dos trozos de 512 KB, y
-se borra el más viejo. Se leen por partes de hasta 64 KB con un cursor que no cambia al borrar.
+En disco, 1 MB por tarea como mucho: dos trozos de 512 KB, y se borra el más viejo. Se leen por partes de hasta 64 KB
+con un cursor que no cambia al borrar. Cada parte son líneas enteras, `lines: [{app, stderr, text}]`:
+
+- `app`: con nf-ports, el nombre de la parte que la escribió (`shop`, `api.shop`); en lo demás, `null`.
+- `stderr`: vino por la salida de error. No siempre es un error: muchos programas escriben ahí sus avisos. El orden
+  entre las dos salidas es el de llegada, con 0,1 segundos de margen.
+- `text`: conserva los colores del terminal (`ESC[…m`) y ningún otro código. NF pide colores con `FORCE_COLOR=1`,
+  porque sin terminal casi ningún programa los pone. Las líneas de más de 8 KB se parten.
 
 ## Datos
 
@@ -114,7 +140,24 @@ se borra el más viejo. Se leen por partes de hasta 64 KB con un cursor que no c
 La entrada de Tailscale la pone y la quita el guardián, solo mientras la app corre, y nunca con Funnel. Si no pudo
 quitarla, el puerto queda apuntado y se reintenta al abrir NF y con `nf try status`. A diferencia del tablero, la app no
 comprueba quién entra: la ve cualquiera de tu red de Tailscale (D).
-Algunos servidores de desarrollo rechazan nombres que no conocen: Vite necesita el del PC en `server.allowedHosts`.
+Con Vite, el nombre del PC tiene que estar en `server.allowedHosts`.
+
+**Con nf-ports, desde el móvil.** `https://rama.app.localhost` no existe en el móvil, así que se publica el puerto del
+front. Si la página llama a otra parte por su `.localhost`, se abriría rota: NF no la publica y lo dice
+(`phoneProblem` en la vista, antes de pulsar, y `not_for_phone` al abrir). Tampoco deja publicada una app que rechaza el
+nombre del PC, como hace Vite: retira la entrada y explica qué permitir.
+
+Se comprobó con `lumen-notes` que publicar también el back y darle a la página la dirección del PC en Tailscale lo
+resuelve: con `{port:api.lumen}` en `nfp.json`, la página pidió los datos a esa dirección y el back escuchaba en ese
+puerto. Para no tener que escribirlo en cada proyecto, haría falta en nf-ports (propuesta, sin hacer):
+
+1. `nfp up --public-host <nombre>`: las variables de API del front y las de origen de los back usan
+   `http://<nombre>:<puerto>` en vez de `.localhost`, con puertos fijados antes de arrancar.
+2. Añadir ese nombre a los permitidos de Vite. Hoy portless fija `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` a
+   `.localhost`.
+3. `--print` o una salida en JSON con el puerto de cada parte, para no leer `routes.json`.
+
+Las direcciones se dan al arrancar, así que ver la app en el móvil pediría reiniciarla en ese modo.
 
 ## Quién puede
 
@@ -125,6 +168,21 @@ Algunos servidores de desarrollo rechazan nombres que no conocen: Vite necesita 
 | Aceptar una orden nueva | Sí | No |
 
 «Persona dueña» es la regla de aprobar: la cuenta de Tailscale dueña del PC. Los demás no pasan de la puerta.
+
+Desde el móvil no se cambia ningún ajuste: `try.fromPhone` y el acceso privado se encienden y se apagan en el PC.
+
+## Parar por falta de uso
+
+NF no lo hace: una app sigue hasta que alguien la para, se cierra o se apaga el PC. Si la pantalla dice «se para tras
+30 minutos sin uso», hoy no es verdad. Para hacerlo habría que decidir qué es uso:
+
+- **Web:** una conexión abierta a su puerto que no sea de NF, mirando la tabla TCP de Windows cada minuto. Una
+  pestaña con recarga en caliente mantiene una abierta aunque nadie la mire, así que contaría como uso; una página
+  estática no mantiene ninguna, así que cada visita reiniciaría la cuenta.
+- **Escritorio:** solo se sabe si su ventana está delante. Parar una app con trabajo a medio hacer pierde datos.
+
+Recomendación: no poner límite, y enseñar desde cuándo lleva en marcha (`startedAt`). Si se pone, solo para web, y
+contando desde la última conexión.
 
 ## Operaciones
 
@@ -140,8 +198,9 @@ Algunos servidores de desarrollo rechazan nombres que no conocen: Vite necesita 
 que solo lee `~/.nf/try`.
 
 La vista de una tarea es `{task, state, worktree, problem, apps, run, mayStart, mayAccept}`. Cada app lleva
-`fingerprint`, que se devuelve en `accept`, y `acceptedBefore` (`{command, scripts}`) si la orden cambió desde la última
-aceptada. `run` lleva `state`, `port`, `url`, `sharedUrl`, `shareProblem`, `reason`, `tail` y `missingEnv`.
+`fingerprint`, que se devuelve en `accept`, `parts` (`{name, role, folder, url}`), `phoneProblem` y `acceptedBefore`
+(`{command, scripts}`) si la orden cambió desde la última aceptada. `run` lleva `state`, `port`, `url`, `sharedUrl`,
+`shareProblem`, `reason`, `tail`, `missingEnv`, `parts` y `phoneProblem`.
 
 | Código de rechazo | Qué pasa |
 |---|---|
@@ -151,7 +210,7 @@ aceptada. `run` lleva `state`, `port`, `url`, `sharedUrl`, `shareProblem`, `reas
 | `already_running`, `not_ready`, `no_window` | Ya hay otra en marcha, aún no está lista, o no tiene ventana |
 | `not_shared`, `still_shared` | Tailscale no la publicó, o no se pudo quitar la entrada anterior |
 | `no_port`, `cannot_start`, `unsupported`, `unreadable_command` | No se puede arrancar; el mensaje dice por qué |
-| `not_from_phone`, `accept_on_computer`, `desktop_from_phone` (403) | Desde el móvil no |
+| `not_from_phone`, `accept_on_computer`, `desktop_from_phone`, `not_for_phone` (403) | Desde el móvil no |
 
 ## Por probar con Tailscale de verdad
 

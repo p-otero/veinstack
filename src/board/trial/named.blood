@@ -1,0 +1,164 @@
+/// Apps that nf-ports starts (`nfp up`): it gives each one its port and its `.localhost` name, behind a
+/// proxy of portless that every worktree of the machine shares.
+namespace nf.board
+
+priv const ASK_PORTLESS_NS: u64 = 20_000_000_000
+priv const PROXY_START_MS: i64 = 40_000
+priv const PROXY_LOOK_MS: i64 = 500
+/// How long the page waits for the other apps once it answers itself.
+priv const OTHERS_MS: i64 = 15_000
+
+/// One of the apps that `nfp up` starts together.
+@derive(std.Json, Eq, Show)
+pub struct AppPart {
+    /// The name nf-ports gives it, which also starts each line it prints.
+    pub name: str,
+    /// `front`, `back` or `unknown`.
+    pub role: str,
+    /// Its folder inside the worktree, `.` for the root.
+    pub folder: str,
+    pub url: str,
+}
+
+/// How to run and find the apps of a project that uses nf-ports.
+@derive(std.Json, Eq, Show)
+pub struct NamedApps {
+    /// The first one is the one to open.
+    pub parts: Vec<AppPart>,
+    /// The command line of portless, from the main checkout and not from the branch.
+    pub portless: str,
+    /// What the person runs, once per machine, to trust its certificate.
+    pub setup: str,
+    /// Why a phone cannot use the page; none when it can.
+    pub phoneProblem: Option<str>,
+}
+
+pub fn NamedApps.shape() -> nf.contracts.Shape {
+    .Fields([
+        nf.contracts.required("parts", .List([.Fields([
+            nf.contracts.required("name", .Text),
+            nf.contracts.required("role", .Text),
+            nf.contracts.required("folder", .Text),
+            nf.contracts.required("url", .Text),
+        ])])),
+        nf.contracts.required("portless", .Text),
+        nf.contracts.required("setup", .Text),
+        nf.contracts.required("phoneProblem", or_null(.Text)),
+    ])
+}
+
+@derive(std.Json)
+priv struct Finding {
+    status: str,
+    message: str,
+}
+
+/// What `portless doctor --json` answers.
+@derive(std.Json)
+priv struct Doctor {
+    stateDir: str,
+    mode: str,
+    findings: Vec<Finding>,
+}
+
+priv fn read_doctor(text: str) -> Option<Doctor> {
+    decode_text<Doctor>(.Fields([
+        nf.contracts.required("stateDir", .Text),
+        nf.contracts.required("mode", .Text),
+        nf.contracts.required("findings", .List([.Fields([nf.contracts.required("status", .Text), nf.contracts.required("message", .Text)])])),
+    ]), text)
+}
+
+priv fn Doctor.says(doctor: Doctor, status: str, start: str) -> Option<str> {
+    for one in doctor.findings {
+        if one.status == status && one.message.starts_with(start) { return .Some(one.message.clone()) }
+    }
+    .None
+}
+
+/// Without a trusted certificate each app would open a dialog of Windows and wait for it.
+priv fn Doctor.is_trusted(doctor: Doctor) -> bool {
+    !doctor.mode.starts_with("HTTPS") || doctor.says("ok", "Local CA is trusted") is .Some(_) || doctor.says("ok", "Proxy is configured with a custom TLS certificate") is .Some(_)
+}
+
+/// What the shared proxy receives: nothing of the app, of nf or of an agent's session.
+priv fn proxy_environment(env: Vec<EnvEntry>) -> Vec<EnvEntry> { [entry.clone() for entry in env if !is_kept_from_app(entry.name)] }
+
+priv fn find_node(env: Vec<EnvEntry>) -> Option<str> needs { std.sys.Fs } {
+    for dir in (env_value(env, "PATH") ?? "").split(";") {
+        let clean = nf.domain.js_trim(dir).replace("\"", "")
+        if clean.is_empty() { continue }
+        let path = child_path(clean, "node.exe")
+        if exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn ask_doctor(node: str, portless: str, home: str, env: Vec<EnvEntry>) -> Option<Doctor> needs { std.sys.Process } {
+    let command = std.sys.command(node)
+    command.args = [portless.clone(), "doctor", "--json"]
+    command.cwd = home.clone()
+    command.env = .Some(env_lines(env))
+    command.timeout_ns = ASK_PORTLESS_NS
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+    let .Some(output) = ran else { return .None }
+    read_doctor(output.stdout)
+}
+
+/// Leaves the shared proxy running, started outside every job so that stopping one task never ends it
+/// for the others. Answers the folder where portless writes its routes.
+priv fn ready_proxy(apps: NamedApps, home: str, task: str, env: Vec<EnvEntry>) -> Result<str, TrialReason> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(node) = find_node(env) else { return .Err(TrialReason { code: "cannot_start", message: "node is not on the PATH, and nf-ports needs it" }) }
+    let passed = proxy_environment(env)
+    let until = now_ms() + PROXY_START_MS
+    let started = false
+    while now_ms() < until && !exists(trial_file(home, task, .Stop)) {
+        if ask_doctor(node, apps.portless, home, passed) is .Some(doctor) {
+            if doctor.says("ok", "Proxy is responding") is .Some(_) {
+                if !doctor.is_trusted() {
+                    return .Err(TrialReason { code: "needs_setup", message: "this computer does not trust the certificate of portless yet: run '${apps.setup}' in the project, accept the Windows dialog and try again" })
+                }
+                return .Ok(doctor.stateDir.clone())
+            }
+            if doctor.says("fail", "Port ") is .Some(problem) { return .Err(TrialReason { code: "cannot_start", message: "the proxy of portless cannot start: $problem" }) }
+            if !started {
+                started = true
+                let args: Vec<str> = [apps.portless.clone(), "proxy", "start", "--skip-trust"]
+                if create_outside_job(node, args, home, passed) is .None { let _ = spawn_detached(node, args, home, passed, .Null) }
+            }
+        }
+        pause_ms(PROXY_LOOK_MS)
+    }
+    .Err(TrialReason { code: "cannot_start", message: "the proxy of portless did not start; run '${apps.setup}' in the project to see why" })
+}
+
+/// A line of `routes.json`: which local port a name goes to, and the `portless run` that asked for it.
+@derive(std.Json, Copy, Eq, Show)
+priv struct RouteTarget {
+    port: i64,
+    pid: i64,
+}
+
+@derive(std.Json)
+priv struct NameRoute {
+    hostname: str,
+    port: i64,
+    pid: i64,
+}
+
+priv fn host_of(url: str) -> str {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    if parsed is .Some(found) { found.host.clone() } else { "" }
+}
+
+/// Where a name goes now, when one of these processes asked for it: a killed run leaves its route behind.
+priv fn named_route(state_dir: str, url: str, pids: Vec<i64>) -> Option<RouteTarget> needs { std.sys.Fs } {
+    let shape = nf.contracts.Shape.List([.Fields([nf.contracts.required("hostname", .Text), nf.contracts.required("port", .Int), nf.contracts.required("pid", .Int)])])
+    let .Some(text) = read_file(child_path(state_dir, "routes.json")) else { return .None }
+    let .Some(routes) = decode_text<Vec<NameRoute>>(shape, text) else { return .None }
+    let host = host_of(url)
+    for route in routes {
+        if route.hostname == host && pids.contains(route.pid) { return .Some(RouteTarget { port: route.port, pid: route.pid }) }
+    }
+    .None
+}

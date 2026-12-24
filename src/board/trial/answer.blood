@@ -3,6 +3,7 @@ namespace nf.board
 
 priv const ASK_SLICE_NS: u64 = 200_000_000
 priv const CONNECT_MS: i64 = 400
+priv const HOST_CHECK_MS: i64 = 10_000
 
 /// Where a local server may listen: many listen only on one of the two.
 @derive(Copy, Eq, Show)
@@ -44,14 +45,14 @@ priv fn await_status(fd: std.os.Fd, until: u64, leaving: std.sync.Channel<bool>)
 }
 
 /// The status the app gives to `path`; none when nobody answers in time.
-priv fn ask_status(side: Side, port: i64, path: str, limit_ms: i64, leaving: std.sync.Channel<bool>) -> Option<u16> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn ask_status(side: Side, port: i64, host: str, path: str, limit_ms: i64, leaving: std.sync.Channel<bool>) -> Option<u16> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let until = std.sys.Clock.now() + limit_ms.to_u64() * 1_000_000
     let limit = std.os.Timespec { sec: 0, nsec: CONNECT_MS * 1_000_000 }
     let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(side_address(side, port), .Some(limit))
     match move dialled {
         .Err(_) => .None,
         .Ok(fd) => {
-            let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: localhost:$port\r\nAccept: text/html,*/*\r\nConnection: close\r\n\r\n")
+            let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: $host\r\nAccept: text/html,*/*\r\nConnection: close\r\n\r\n")
             let status: Option<u16> = if sent is .Ok(_) { await_status(fd, until, leaving) ?? .None } else { .None }
             std.sys.Net.close_quiet(move fd)
             status
@@ -64,9 +65,16 @@ priv fn is_good(status: u16, ready: Option<str>) -> bool { if ready is .Some(_) 
 
 priv fn answering_side(port: i64, path: str, ready: Option<str>, limit_ms: i64, leaving: std.sync.Channel<bool>) -> Option<Side> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     for side in [Side.V4, Side.V6] {
-        if ask_status(side, port, ready ?? path, limit_ms, leaving) is .Some(status) && is_good(status, ready) { return .Some(side) }
+        if ask_status(side, port, "localhost:$port", ready ?? path, limit_ms, leaving) is .Some(status) && is_good(status, ready) { return .Some(side) }
     }
     .None
+}
+
+/// Whether the app answers its own page to `localhost` and refuses it to that host, as Vite does with
+/// the names it was not told about.
+priv fn refuses_host(port: i64, host: str, path: str, leaving: std.sync.Channel<bool>) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let there = ask_status(.V4, port, host, path, HOST_CHECK_MS, leaving) ?? 200
+    there >= 400 && (ask_status(.V4, port, "localhost:$port", path, HOST_CHECK_MS, leaving) ?? 500) < 400
 }
 
 /// Whether nobody holds the port on either address.
