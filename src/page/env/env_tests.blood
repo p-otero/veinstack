@@ -1,0 +1,197 @@
+/// The keys of a `.env` and the form of one value, with the invented answers of a server.
+namespace nf.page.env.tests
+
+priv const FILE: str = "apps/api/.env"
+
+priv fn key(name: str, source: str, shared: bool, more: str) -> str { "{\"key\":\"$name\",\"value\":\"••••••••\",\"source\":\"$source\",\"changed\":false,\"shared\":$shared$more}" }
+
+/// An environment as `GET …/env` tells it.
+fn environment_json(missing: str) -> str {
+    let keys = std.text.join([
+        key("PORT", "nf", false, ",\"template\":\"{port:api}\",\"found\":null,\"was\":null")
+        key("DATABASE_URL", "worktree", true, ",\"template\":null")
+        key("MAP_KEY", "worktree", false, "")
+        key("SMTP_URL", "common", true, "")
+    ], ",")
+    "{\"id\":\"abc\",\"name\":\"tdw-005\",\"project\":\"TDW\",\"main\":false,\"files\":[{\"path\":\"$FILE\",\"state\":\"written\",\"keys\":[$keys],\"found\":false,\"without\":[\"LOG_LEVEL\"]},{\"path\":\"apps/web/.env\",\"state\":\"git\",\"keys\":[${key("SITE", "git", false, "")}],\"found\":false,\"without\":[]}],\"missing\":[$missing],\"changedAt\":1}"
+}
+
+priv fn files() -> Vec<nf.page.env.File> {
+    let .Ok(own) = try std.json.decode<nf.page.env_words.Environment>(environment_json("{\"file\":\"$FILE\",\"key\":\"MAIL_FROM\",\"example\":\"\",\"about\":\"Who signs\"}")) else { assert false; return [] }
+    nf.page.env_words.files_of(own)
+}
+
+priv fn home() -> nf.page.env.Home { nf.page.env.Home { api: "/api/tasks/TDW-005", name: "TDW-005" } }
+
+struct Desk {
+    w: ui.Scene<nf.page.Msg>
+    s: nf.page.State
+    sh: ui.FakeShell
+    width: f32
+}
+
+priv const DATA: str = "{\"tasks\":[],\"stages\":[],\"inbox\":{\"questions\":[],\"messages\":[],\"coordinators\":[],\"waiting\":{}},\"projects\":[],\"generatedAt\":\"2026-12-22T20:42:29.000Z\"}"
+
+priv fn draw(s: nf.page.State, mut v: ui.View<nf.page.Msg>) {
+    let t = s.theme()
+    v.stack("nf", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let own = nf.page.env_list.Look { home: home(), w: v.width() }
+        v.col("page", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            nf.page.env_list.tools(mut v, s, own, files(), "", t)
+            nf.page.env_list.files(mut v, s, own, nf.page.env_words.found(files(), s.env.find), t)
+        }
+        if s.overlay is .Env { v.stack("overlay", ui.Box { w: .Fill, h: .Fill }) { mut v => nf.page.env_form.draw(mut v, s, t) } }
+    }
+}
+
+priv fn on(mut s: nf.page.State, move msg: nf.page.Msg, move cmds: ui.Cmds<nf.page.Msg>) -> ui.Cmds<nf.page.Msg> {
+    let queue = move cmds
+    nf.page.on(mut s, move msg, mut queue)
+    move queue
+}
+
+priv fn open(width: f32, touch: bool = false) -> Desk {
+    let d = Desk { w: ui.Scene.open<nf.page.Msg>(4096u64, width, 1200.0), s: nf.page.State.open(.None), sh: ui.FakeShell {}, width }
+    d.w.prefer(.Instant)
+    d.s.touch = touch
+    d.send(.Load("$DATA"))
+    let _ = d.s.take_asks()
+    move d
+}
+
+fn Desk.show(mut d: Desk) { let _ = d.w.step_with(d.s, mut d.sh, ui.OutlineText {}, draw) }
+
+fn Desk.send(mut d: Desk, move msg: nf.page.Msg) { ui.dispatch_with(mut d.w, mut d.s, move msg, draw, on); d.show() }
+
+fn Desk.act(mut d: Desk, ev: ui.Input) { d.w.input_with(mut d.s, ev, draw, on); d.show() }
+
+fn Desk.click(mut d: Desk, id: ui.Id) {
+    let .Some(r) = d.w.rect_of(id) else { assert false; return }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { d.act(ev) }
+}
+
+/// What was asked of the server: its key, its path and its body.
+fn Desk.call(mut d: Desk) -> (str, str, str) {
+    for ask in d.s.take_asks() { if ask is .Call { key, path, body, .. } { return ("$key", "$path", "$body") } }
+    ("", "", "")
+}
+
+fn Desk.edit(mut d: Desk, i: u64) { d.send(.Env(.Edit(home(), "$FILE", files()[0u64].keys[i].clone(), ui.Id.none()))) }
+
+test "each key says where its value comes from" {
+    let all = files()
+    assert [own.from for own in all[0u64].keys] == [nf.page.env.From.Filled, .Here, .Here, .Shared, .Nobody, .Nobody]
+    assert [own.back for own in all[0u64].keys] == [false, true, false, false, true, false]
+    assert all[0u64].keys[0u64].template == "{port:api}"
+    assert all[1u64].fixed && !all[0u64].fixed && nf.page.env_words.writable(all) == ["$FILE"]
+}
+
+test "a search keeps the keys with those letters, and counts them" {
+    let left = nf.page.env_words.found(files(), " url ")
+    assert left.len() == 1u64 && [own.name.clone() for own in left[0u64].keys] == ["DATABASE_URL", "SMTP_URL"]
+    assert nf.page.env_list.count(files(), "url") == "2 of 7 keys"
+    assert nf.page.env_words.found(files(), "").len() == 2u64
+}
+
+test "the files that all worktrees share say who has a value of its own" {
+    let text = "{\"project\":\"TDW\",\"id\":\"abc\",\"worktree\":\"C:/x\",\"files\":[{\"path\":\"$FILE\",\"state\":\"main\",\"keys\":[{\"key\":\"A\",\"value\":\"••••••••\",\"set\":true,\"template\":null,\"own\":[\"TDW-005\"]},{\"key\":\"B\",\"value\":\"\",\"set\":false,\"template\":null,\"own\":[]},{\"key\":\"C\",\"value\":\"••••••••\",\"set\":true,\"template\":\"{url:web}\",\"own\":[]}]}]}"
+    let .Ok(own) = try std.json.decode<nf.page.env_words.Shared>(text) else { assert false; return }
+    let keys = nf.page.env_words.shared_files_of(own)[0u64].keys.clone()
+    assert [one.from for one in keys] == [nf.page.env.From.Shared, .Nobody, .Filled]
+    assert keys[0u64].own == ["TDW-005"]
+}
+
+test "a value is asked for by itself, stays in sight and is covered again" {
+    let d = open(900.0)
+    d.send(.Env(.Look(home(), "$FILE", "SMTP_URL")))
+    let (at, path, body) = d.call()
+    assert path == "/api/tasks/TDW-005/env/reveal" && body == "{\"file\":\"$FILE\",\"key\":\"SMTP_URL\",\"shared\":false}"
+    assert d.s.env.waits(home(), FILE, "SMTP_URL")
+    d.send(.Env(.Look(home(), "$FILE", "SMTP_URL")))
+    assert d.call().0 == ""
+    d.send(.Answered(at, 200, "{\"value\":\"smtp://demo\"}"))
+    assert d.s.env.value(home(), FILE, "SMTP_URL") == .Some("smtp://demo")
+    assert d.s.env.value(home(), FILE, "DATABASE_URL") is .None
+    d.send(.Env(.Look(home(), "$FILE", "SMTP_URL")))
+    assert d.s.env.value(home(), FILE, "SMTP_URL") is .None && d.call().0 == ""
+}
+
+test "a change goes to this worktree unless it is asked for all" {
+    let d = open(900.0)
+    d.edit(1u64)
+    assert d.s.overlay is .Env
+    let (fill, _, _) = d.call()
+    d.send(.Env(.Save))
+    assert d.call().0 == ""
+    d.send(.Answered(fill, 200, "{\"value\":\"old\"}"))
+    assert d.s.env.form is .Some(form) && form.value == "old" && form.reach is .Worktree
+    d.send(.Env(.Write("new")))
+    d.send(.Env(.Save))
+    let (at, path, body) = d.call()
+    assert path == "/api/tasks/TDW-005/env/change"
+    assert body == "{\"changes\":[{\"file\":\"$FILE\",\"key\":\"DATABASE_URL\",\"scope\":\"worktree\",\"action\":\"set\",\"value\":\"new\"}]}"
+    d.send(.Answered(at, 409, "{\"error\":\"git does not ignore it\",\"code\":\"not_ignored\"}"))
+    assert d.s.env.form is .Some(form) && form.error == "Git does not ignore it." && !form.sending
+    d.send(.Env(.Reach(.All)))
+    d.send(.Env(.Save))
+    let (again, _, all) = d.call()
+    assert all.contains("\"scope\":\"all\"")
+    d.send(.Answered(again, 200, "{\"behind\":[\"tdw-007\"],\"environment\":{}}"))
+    assert d.s.overlay is .None && d.s.env.form is .None && d.s.env.behind == ["tdw-007"]
+}
+
+test "a new key needs a name that can be one, and going back is one call" {
+    let d = open(900.0)
+    d.send(.Env(.Add(home(), ["$FILE", "apps/web/.env"], ui.Id.none())))
+    d.send(.Env(.Name("1A")))
+    d.send(.Env(.Save))
+    assert d.call().0 == "" && d.s.env.form is .Some(form) && form.error != ""
+    d.send(.Env(.Name("A_1")))
+    d.send(.Env(.File("apps/web/.env")))
+    d.send(.Env(.Save))
+    assert d.call().2.contains("\"file\":\"apps/web/.env\",\"key\":\"A_1\"")
+    d.send(.Close)
+    assert d.s.overlay is .None && d.s.env.form is .None
+    d.send(.Env(.Reset(home(), "$FILE", "DATABASE_URL")))
+    assert d.call().2 == "{\"changes\":[{\"file\":\"$FILE\",\"key\":\"DATABASE_URL\",\"scope\":\"worktree\",\"action\":\"reset\"}]}"
+}
+
+test "the form of a page is not a dialog, and closing one leaves it" {
+    let d = open(900.0)
+    nf.page.env.ask_for(mut d.s, home(), FILE, "MAIL_FROM")
+    d.send(.Env(.Write("x")))
+    nf.page.env.ask_for(mut d.s, home(), FILE, "MAIL_FROM")
+    nf.page.uncover(mut d.s)
+    assert d.s.env.form is .Some(form) && form.value == "x" && form.in_page
+}
+
+test "what is said of its height is what the list takes, wide and narrow" {
+    for width in [900.0f32, 380.0f32] {
+        for touch in [false, true] {
+            let d = open(width, touch)
+            let sp = d.s.theme().space
+            let own = nf.page.env_list.Look { home: home(), w: width }
+            let .Some(box) = d.w.rect_of(ui.key("nf").child("page").child("files")) else { assert false; return }
+            assert box.h == nf.page.env_list.height(files(), own, sp)
+            let .Some(last) = d.w.rect_of(ui.key("nf").child("page").child("files").child("apps/web/.env")) else { assert false; return }
+            assert (last.y + last.h - box.y - box.h).abs() < 0.5
+        }
+    }
+}
+
+test "the button of a row opens its form, wide and narrow" {
+    for width in [900.0f32, 380.0f32] {
+        let d = open(width, width < 400.0)
+        let hit = ui.key("nf").child("page").child("files").child(FILE).child("keys").child("row").index(3u64).child("line").child("edit").child("hit")
+        d.click(hit)
+        assert d.s.overlay is .Env && d.s.env.form is .Some(form) && form.key == "SMTP_URL"
+        assert d.w.focused() == nf.page.env_form.field_id(nf.page.env_form.VALUE)
+    }
+}
+
+test "a sentence of the server begins with a capital, but the name of a file does not change" {
+    assert nf.page.env_words.sentence("say the value of A") == "Say the value of A."
+    assert nf.page.env_words.sentence("apps/web/.env has no A.") == "apps/web/.env has no A."
+    assert nf.page.env_words.sentence("") == ""
+}
