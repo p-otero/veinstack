@@ -8,7 +8,7 @@ para la web. Están listos para sacarlos algún día a una biblioteca; hoy son u
 | Carpeta | Contiene |
 |---|---|
 | `look` | Tema (colores, esquinas, densidad), medidas de las letras, iconos, colores de un cambio y de una terminal |
-| `parts` | Botón, botón de icono, interruptor, píldora, búsqueda, texto en líneas, desplazamiento, avisos al pasar el ratón |
+| `parts` | Botón, botón de icono, interruptor, píldora, búsqueda, texto en líneas, desplazamiento, avisos al pasar el ratón ; en `bars`, barra al pie de una pantalla, botón ancho, flecha de anterior o siguiente y marca redonda de visto |
 | `log` | `log_viewer`: almacén, índice, visor y barra |
 
 `parts/hears.blood` dice qué pide el paquete a quien lo usa: convertir en mensajes suyos los del paquete (`Hears`) y
