@@ -234,16 +234,30 @@ priv fn app_processes(job: u64, own: i64) -> Vec<i64> needs { WindowsProcesses }
     out
 }
 
-/// Ends whatever the app left alive and waits until nothing is.
-priv fn take_down(job: u64, own: i64) -> bool needs { WindowsProcesses, std.sys.Clock } {
+/// The processes of the app, each told apart from a later one with its pid.
+priv fn app_born(job: u64, own: i64) -> Vec<Born> needs { WindowsProcesses } {
+    let out: Vec<Born> = []
+    for pid in app_processes(job, own) {
+        if born_now(pid) is .Some(who) { out.push(who) }
+    }
+    out
+}
+
+/// Ends whatever the app left alive and waits until nothing is. Windows takes a process out of its job
+/// a moment before it is over, so the ones of `known` are asked for by themselves.
+priv fn take_down(job: u64, own: i64, move known: Vec<Born>) -> bool needs { WindowsProcesses, std.sys.Clock } {
     let until = std.sys.Clock.now() + TAKE_DOWN_MS.to_u64() * 1_000_000
     loop {
-        let left = app_processes(job, own)
-        if left.is_empty() { return true }
-        if std.sys.Clock.now() >= until { return false }
-        for pid in left {
-            if born_now(pid) is .Some(who) { let _ = end_process(who) }
+        for who in app_born(job, own) {
+            if !known.contains(who) { known.push(who) }
         }
+        let left: Vec<Born> = []
+        for who in known {
+            if still_lives(who) { left.push(who) }
+        }
+        if left.is_empty() && app_processes(job, own).is_empty() { return true }
+        if std.sys.Clock.now() >= until { return false }
+        for who in left { let _ = end_process(who) }
         pause_ms(50)
     }
 }
@@ -415,8 +429,9 @@ priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWrite
     }
     let until = now_ms() + if end is .Stopped { 0 } else { DRAIN_OUTPUT_MS }
     for one in mut running { one.drain(mut log, until) }
+    let known = app_born(watch.job, record.kept.keeper.pid)
     abort_all(move running)
-    let _ = take_down(watch.job, record.kept.keeper.pid)
+    let _ = take_down(watch.job, record.kept.keeper.pid, move known)
     end
 }
 
@@ -537,7 +552,7 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
     let own = record.kept.keeper.pid
     let log = LogWriter { dir: trial_dir(home, task), secrets: values.secrets.clone() }
     if prepare_app(mut record, mut log, launch, env, app_environment(env, task, values.prepare)) is .Some(end) {
-        let _ = take_down(job, own)
+        let _ = take_down(job, own, [])
         return end.clone()
     }
     if name_for_phone(launch, env) is .Some(host) {
@@ -550,8 +565,9 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
     record.save()
     let running: Vec<Running> = []
     if start_parts(launch, values, task, env, mut running) is .Some(end) {
+        let known = app_born(job, own)
         abort_all(move running)
-        let _ = take_down(job, own)
+        let _ = take_down(job, own, move known)
         return end.clone()
     }
     let watch = Watch {
