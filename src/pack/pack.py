@@ -1,4 +1,4 @@
-"""Builds VeinStack as one Windows program that carries its page, fonts, skills and model traits.
+"""Builds VeinStack as one Windows program that carries its icon, page, fonts, skills and model traits.
 
   python src/pack/pack.py OUT.exe                 builds the program and the page
   python src/pack/pack.py OUT.exe --page FOLDER --program BUILT.exe   takes what is built already
@@ -12,7 +12,9 @@ import ctypes as C
 import gzip
 import hashlib
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BLOOD = os.environ.get("BLOOD", "blood")
-MANIFEST = 24
+NAME = "VeinStack"
+ICON, ICON_GROUP, VERSION, MANIFEST = 3, 14, 16, 24
+LANGUAGE = 0x409
+# What Windows asks for at 100, 125, 150, 200, 250 and 300 %, in the title bar, the taskbar, Alt+Tab and the folders.
+ICON_SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 64, 80, 96, 256)
 # Only the window uses them, or some commands: a program that waits for all of them starts slower.
 LATE = "d3d12 dxgi DWrite dcomp dwmapi COMCTL32 IMM32 ole32 OLEAUT32 USER32 SHELL32 winsqlite3 icu WS2_32 ADVAPI32".split()
 # Opened with the mouse, nf is a window: Windows must not make a console for it.
@@ -81,21 +87,59 @@ def packed(files):
     return bodies + table + b"NF-FILES" + b"%08d%08d" % (len(table), len(bodies))
 
 
-def set_manifest(program):
+def manifest_of(program):
     content = program.read_bytes()
     start = content.index(b"<assembly ")
     manifest = content[start : content.index(b"</assembly>", start) + len(b"</assembly>")]
     if manifest.count(b"</windowsSettings>") != 1:
         sys.exit("the program's manifest has no settings to add to")
-    manifest = manifest.replace(b"</windowsSettings>", NO_CONSOLE + b"</windowsSettings>")
+    return manifest.replace(b"</windowsSettings>", NO_CONSOLE + b"</windowsSettings>")
+
+
+def icons():
+    """Each picture, and the group that says which one is of each size."""
+    pictures = [(ROOT / f"src/assets/logo/logo-{side}.png").read_bytes() for side in ICON_SIZES]
+    group = struct.pack("<HHH", 0, 1, len(pictures))
+    for at, (side, picture) in enumerate(zip(ICON_SIZES, pictures), 1):
+        group += struct.pack("<BBBBHHIH", side % 256, side % 256, 0, 0, 1, 32, len(picture), at)
+    return {**{(ICON, at): picture for at, picture in enumerate(pictures, 1)}, (ICON_GROUP, 1): group}
+
+
+def version_node(key, value=b"", children=(), text=False):
+    """A block of VS_VERSIONINFO: its parts start at multiples of four, and a text is measured in characters."""
+    block = bytes(6) + f"{key}\0".encode("utf-16le")
+    for part in (value, *children):
+        block += bytes(-len(block) % 4) + part
+    return struct.pack("<HHH", len(block), len(value) // 2 if text else len(value), text) + block[6:]
+
+
+def version_info():
+    source = (ROOT / "src/cli/version.blood").read_text(encoding="utf-8")
+    version = re.search(r'VERSION: str = "((\d+)\.(\d+)\.(\d+)[^"]*)"', source)
+    major, minor, patch = (int(part) for part in version.groups()[1:])
+    number = (major << 16 | minor, patch << 16)
+    fixed = struct.pack("<13I", 0xFEEF04BD, 0x10000, *number, *number, 0x3F, 0, 0x40004, 1, 0, 0, 0)
+    words = {"FileDescription": NAME, "FileVersion": version[1], "InternalName": NAME.lower(), "OriginalFilename": f"{NAME.lower()}.exe",
+             "ProductName": NAME, "ProductVersion": version[1]}
+    texts = [version_node(key, f"{value}\0".encode("utf-16le"), text=True) for key, value in words.items()]
+    return version_node("VS_VERSION_INFO", fixed, [
+        version_node("StringFileInfo", children=[version_node(f"{LANGUAGE:04x}04b0", children=texts)]),
+        version_node("VarFileInfo", children=[version_node("Translation", struct.pack("<HH", LANGUAGE, 1200))]),
+    ])
+
+
+def set_resources(program):
+    """Before the files are put after the program's end, which Windows would drop."""
+    resources = {(MANIFEST, 1): manifest_of(program), (VERSION, 1): version_info(), **icons()}
     kernel = C.WinDLL("kernel32", use_last_error=True)
     kernel.BeginUpdateResourceW.restype = W.HANDLE
     kernel.BeginUpdateResourceW.argtypes = [W.LPCWSTR, W.BOOL]
     kernel.UpdateResourceW.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, W.WORD, C.c_char_p, W.DWORD]
     kernel.EndUpdateResourceW.argtypes = [W.HANDLE, W.BOOL]
     update = kernel.BeginUpdateResourceW(str(program), False)
-    if not (update and kernel.UpdateResourceW(update, MANIFEST, 1, 0x409, manifest, len(manifest)) and kernel.EndUpdateResourceW(update, False)):
-        sys.exit(f"the manifest cannot be written: {C.WinError(C.get_last_error())}")
+    done = update and all(kernel.UpdateResourceW(update, kind, name, LANGUAGE, data, len(data)) for (kind, name), data in resources.items())
+    if not (done and kernel.EndUpdateResourceW(update, False)):
+        sys.exit(f"the program's resources cannot be written: {C.WinError(C.get_last_error())}")
     if program.read_bytes().count(b"<assembly ") != 1:
         sys.exit("the program has two manifests")
 
@@ -126,7 +170,7 @@ def main():
             shutil.copy(given.program, program)
         if b"vcruntime140" in program.read_bytes().lower():
             sys.exit("the program needs VCRUNTIME140.dll, which a PC may not have")
-        set_manifest(program)
+        set_resources(program)
         out.write_bytes(program.read_bytes() + packed(carried(page)))
     print(f"{out} ({out.stat().st_size:,} bytes)")
 

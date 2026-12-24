@@ -18,6 +18,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node src/web/check/real.mjs FOLDER EXE HOME` | The page against the real program. `NF_STACK` names a checkout of nf-stack, which writes the invented data |
 | `node src/samples/run.mjs FOLDER web` | The samples of drawings, diffs and logs |
+| `python src/assets/logo/logo.py` | Draws the logo again in all its sizes |
 
 Tests set a temporary `NF_HOME` and `LOCALAPPDATA`, and a port. Without a port, `nf serve` takes 4646, where the real
 board may be.
@@ -41,9 +42,10 @@ board may be.
 - `v.canvas_static` takes 256 strokes and 128 triangles.
 - Tests that read files need `test_caps: [.Fs]`.
 - `step_with` does not draw again when the state changed outside `dispatch`.
+- `pkg/ui` draws a picture without smaller copies of it: give it the size in pixels where it is shown, at a whole pixel.
 
 ## One program
 
-`pack.py` puts the page, the fonts, the skills, the model traits and the notices after the end of the `.exe`, packed with
+`pack.py` gives the program its icon and its version, and puts the page, the fonts, the skills, the model traits and the notices after the end of the `.exe`, packed with
 gzip; `nf.packed` reads them. Windows takes fonts only from files, so the window leaves them in
 `%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.
