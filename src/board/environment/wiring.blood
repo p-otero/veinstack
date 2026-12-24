@@ -1,0 +1,124 @@
+/// The addresses a project writes for itself, `http://localhost:3001`, turned into those of a worktree.
+namespace nf.board
+
+priv const PUBLIC_PREFIXES: [str; 7] = ["VITE_", "NEXT_PUBLIC_", "NUXT_PUBLIC_", "PUBLIC_", "REACT_APP_", "EXPO_PUBLIC_", "GATSBY_"]
+priv const LOCAL_HOSTS: [str; 3] = ["localhost:", "127.0.0.1:", "0.0.0.0:"]
+
+priv fn is_public(key: str) -> bool {
+    for prefix in PUBLIC_PREFIXES {
+        if key.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// `VITE_API_URL`, `API_ORIGIN`, `BACKEND_URL`…
+priv fn names_an_api(key: str) -> bool {
+    let upper = std.text.ascii_upper_str(key)
+    if upper.ends_with("BACKEND_URL") { return true }
+    if !upper.contains("API") { return false }
+    for end in ["URL", "ORIGIN", "BASE", "HOST"] {
+        if upper.ends_with(end) { return true }
+    }
+    false
+}
+
+/// `CORS_ORIGIN`, `FRONTEND_URL`, `APP_URL`…
+priv fn names_a_page(key: str) -> bool {
+    let upper = std.text.ascii_upper_str(key)
+    for whole in ["CORS_ORIGIN", "CORS_ORIGINS", "ALLOWED_ORIGIN", "ALLOWED_ORIGINS", "ORIGIN"] {
+        if upper == whole { return true }
+    }
+    for start in ["FRONTEND", "FRONT", "WEB", "APP", "CLIENT", "SITE", "UI", "PUBLIC"] {
+        if upper == "${start}_URL" || upper == "${start}_ORIGIN" { return true }
+    }
+    false
+}
+
+pub fn folder_of(path: str) -> str {
+    let at: Option<u64> = try std.text.rfind(path, "/")
+    if at is .Some(end) { "${path[0..end]}" } else { "." }
+}
+
+/// The only part whose usual port is that one.
+priv fn part_at(parts: Vec<Part>, port: i64) -> Option<Part> {
+    let found: Option<Part> = .None
+    for part in parts {
+        if !part.has_address() || part.usual_port != .Some(port) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(part.clone())
+    }
+    found
+}
+
+/// Without a part known to live at that port, what the key says, as long as nothing says where the
+/// part usually is: an address of another program is never touched.
+priv fn part_of_key(parts: Vec<Part>, key: str) -> Option<Part> {
+    for part in parts {
+        if part.kind is .Api && names_an_api(key) || part.kind is .Web && names_a_page(key) {
+            return if part.usual_port is .None { .Some(part.clone()) } else { Option<Part>.None }
+        }
+    }
+    .None
+}
+
+/// A page is reached by its name, so that the session of a worktree is its own. A server on Windows
+/// cannot find names of `.localhost`, so what one server asks another goes to 127.0.0.1.
+priv fn host_for(target: Part, key: str, folder: str, host: str) -> str {
+    if target.kind is .Web || is_public(key) || target.folder == folder { host.clone() } else { "127.0.0.1" }
+}
+
+/// `value` with every local address of a part changed for the one it has in this worktree.
+priv fn moved_addresses(key: str, value: str, folder: str, parts: Vec<Part>, addresses: Addresses) -> str {
+    let raw: [u8] = value
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < raw.len {
+        let host: Option<str> = .None
+        for known in LOCAL_HOSTS {
+            if std.text.is_char_boundary(value, at) && value[at..].starts_with(known) && (at == 0 || !is_key_byte(raw[at - 1], false)) { host = .Some(known.clone()) }
+        }
+        let .Some(found) = host else {
+            at += 1
+            continue
+        }
+        let digits = at + found.len()
+        let end = digits_from(raw, digits)
+        let port: Option<i64> = try std.num.parse_i64(value[digits..end])
+        let target: Option<Part> = if port is .Some(number) { part_at(parts, number) } else { .None }
+        if target is .None && port is .Some(_) && value.contains("://") { target = part_of_key(parts, key) }
+        if target is .Some(part) && addresses.port(part.name) is .Some(own) {
+            out.push("${value[from..at]}${host_for(part, key, folder, addresses.host)}:$own")
+            from = end
+        }
+        at = if end > at { end } else { at + 1 }
+    }
+    out.push("${value[from..]}")
+    out
+}
+
+/// The port a variable names: that of the part of its folder, or of the one that usually has it.
+priv fn moved_port(key: str, value: str, folder: str, parts: Vec<Part>, addresses: Addresses) -> Option<i64> {
+    if key != "PORT" && !key.ends_with("_PORT") {
+        return .None
+    }
+    let own: Option<Part> = .None
+    let count: u64 = 0
+    for part in parts {
+        if part.folder == folder && part.port_variable == key && part.has_address() {
+            own = .Some(part.clone())
+            count += 1
+        }
+    }
+    if count == 1 && own is .Some(part) { return addresses.port(part.name) }
+    let port: Option<i64> = try std.num.parse_i64(value)
+    if port is .Some(number) && part_at(parts, number) is .Some(part) { return addresses.port(part.name) }
+    .None
+}
+
+/// What nf writes for a key of the project, none when it has nothing to change.
+pub fn wired_value(key: str, value: str, folder: str, parts: Vec<Part>, addresses: Addresses) -> Option<str> {
+    if moved_port(key, value, folder, parts, addresses) is .Some(port) { return .Some("$port") }
+    let moved = moved_addresses(key, value, folder, parts, addresses)
+    if moved == value { .None } else { .Some(moved) }
+}

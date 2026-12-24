@@ -1,0 +1,137 @@
+/// The parts of a project's app, as its branch and its configuration describe them.
+namespace nf.board
+
+/// A line of `package.json` the command runs without naming it.
+@derive(std.Json, Eq, Show)
+pub struct ScriptText {
+    pub name: str,
+    pub text: str,
+}
+
+@derive(Eq)
+pub struct Part {
+    pub name: str,
+    pub kind: nf.contracts.PartKind,
+    /// Its folder inside the worktree, `.` for the root.
+    pub folder: str = ".",
+    /// As the project runs it. `{port}` is its port; `{port:x}` and `{url:x}`, those of another part.
+    pub command: str,
+    /// What nf adds to it so that its tool listens on the port.
+    pub port_arguments: str = "",
+    /// The variable it reads its port from.
+    pub port_variable: str = "PORT",
+    /// The port it has when nobody gives it one: what the project's own addresses say.
+    pub usual_port: Option<i64> = .None,
+    /// It asks for exactly this port, so only one worktree at a time may run it.
+    pub fixed_port: Option<i64> = .None,
+    /// Path and query to open.
+    pub path: str = "/",
+    /// Path that has to answer well before the part counts as ready.
+    pub ready: Option<str> = .None,
+    pub scripts: Vec<ScriptText> = [],
+    /// Its own variables, as templates.
+    pub env: Vec<EnvPair> = [],
+    /// Other names the project's settings may use for it.
+    pub aliases: Vec<str> = [],
+    /// What has to be done before a phone can use it.
+    pub phone_note: Option<str> = .None,
+    /// It refuses a name it was not told about unless a variable of its tool says it.
+    pub is_vite: bool = false,
+}
+
+pub fn Part.has_address(part: Part) -> bool { !(part.kind is .Desktop) }
+
+/// The parts in use with the addresses this worktree gives them.
+pub struct Addresses {
+    pub host: str,
+    pub ports: Vec<PartPort>,
+}
+
+pub fn local_host(environment: Environment, parts: Vec<Part>) -> str {
+    for part in parts {
+        if part.fixed_port is .Some(_) { return "localhost" }
+    }
+    "${environment.name}.localhost"
+}
+
+/// A part with a fixed port brings the whole app to `localhost`: what asks for a fixed port asks for a
+/// known address, and the session has to reach every part.
+pub fn addresses_of(environment: Environment, parts: Vec<Part>, phone: Option<str>) -> Addresses {
+    let ports: Vec<PartPort> = []
+    for part in parts {
+        if !part.has_address() { continue }
+        let port = if part.fixed_port is .Some(_) { part.fixed_port } else { environment.port_of(part.name) }
+        if port is .Some(number) { ports.push(PartPort { part: part.name.clone(), port: number }) }
+    }
+    Addresses { host: phone.clone() ?? local_host(environment, parts), ports }
+}
+
+pub fn Addresses.port(addresses: Addresses, name: str) -> Option<i64> {
+    for one in addresses.ports {
+        if one.part == name { return .Some(one.port) }
+    }
+    .None
+}
+
+pub fn Addresses.url(addresses: Addresses, name: str) -> Option<str> {
+    if addresses.port(name) is .Some(port) { .Some("http://${addresses.host}:$port") } else { .None }
+}
+
+/// The names of the parts nf gives a port of its own to.
+pub fn port_names(parts: Vec<Part>) -> Vec<str> { [part.name.clone() for part in parts if part.has_address() && part.fixed_port is .None] }
+
+/// The part a template names: by its name, its folder, another name of it or what it is.
+priv fn part_named(parts: Vec<Part>, wanted: str) -> Option<Part> {
+    for part in parts {
+        if part.name == wanted || part.folder == wanted || part.aliases.contains(wanted) { return .Some(part.clone()) }
+    }
+    for part in parts {
+        if part.kind is .Web && (wanted == "web" || wanted == "front") || part.kind is .Api && (wanted == "api" || wanted == "back") { return .Some(part.clone()) }
+    }
+    .None
+}
+
+/// What the templates of a project may say.
+pub struct TemplateWords {
+    pub parts: Vec<Part>,
+    pub addresses: Addresses,
+    pub task: str,
+    pub branch: str,
+}
+
+/// `TDW-005` as `tdw_005`, which also serves as the name of a database.
+pub fn task_word(environment: Environment) -> str { dns_label(environment.task ?? environment.name).replace("-", "_") }
+
+/// What stands for `{word}`, none when it is no template, as the braces of a JSON value.
+priv fn TemplateWords.word(words: TemplateWords, word: str, own: Option<str>, what: str) -> Option<str> fails { nf.contracts.NfError } {
+    if word == "task" { return .Some(words.task.clone()) }
+    if word == "branch" { return .Some(words.branch.clone()) }
+    if word == "host" { return .Some(words.addresses.host.clone()) }
+    let is_url = word.starts_with("url:")
+    if !is_url && !word.starts_with("port:") && word != "port" { return .None }
+    let name = if word == "port" { own.clone() ?? "" } else { nf.domain.js_trim("${word[if is_url { 4 } else { 5 }..]}") }
+    let found: Option<Part> = part_named(words.parts, name)
+    if found is .Some(part) && words.addresses.port(part.name) is .Some(port) {
+        return .Some(if is_url { "http://${words.addresses.host}:$port" } else { "$port" })
+    }
+    fail no("unknown_part", "$what asks for {$word}, and the app has no part with that name and an address")
+}
+
+/// The text with its templates filled. `what` names it in an error, which never repeats the text.
+pub fn TemplateWords.fill(words: TemplateWords, text: str, own: Option<str>, what: str) -> str fails { nf.contracts.NfError } {
+    let out = ""
+    let from: u64 = 0
+    while std.text.find_sub_in(text, from, text.len(), "{") is .Some(open) {
+        let close = std.text.find_sub_in(text, open, text.len(), "}")
+        let .Some(end) = close else { break }
+        if words.word("${text[open + 1..end]}", own, what)? is .Some(value) {
+            out.push("${text[from..open]}$value")
+            from = end + 1
+        } else {
+            out.push("${text[from..open + 1]}")
+            from = open + 1
+        }
+    }
+    out.push("${text[from..]}")
+    out
+}

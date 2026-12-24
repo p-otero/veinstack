@@ -1,0 +1,154 @@
+namespace nf.board
+
+/// A project with a page and an API, two worktrees and its common `.env` in the main checkout.
+priv struct Shop {
+    home: str,
+    main: str,
+}
+
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { nf.contracts.NfError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder_of(child_path(root, path)))?
+    write_file(child_path(root, path), text)?
+}
+
+priv fn small_shop_parts() -> Vec<Part> {
+    [
+        Part { name: "web", kind: .Web, folder: "web", command: "npm run dev", usual_port: .Some(5173) },
+        Part { name: "api", kind: .Api, folder: "api", command: "npm run dev", usual_port: .Some(3001) },
+    ]
+}
+
+priv fn Shop.setup(shop: Shop, name: str) -> EnvSetup needs { std.sys.Fs } fails { nf.contracts.NfError, std.sys.IoError } {
+    let worktree = "${shop.main}/../$name"
+    for folder in ["web", "api"] { std.sys.Fs.make_dir_all(child_path(worktree, folder))? }
+    EnvSetup {
+        place: Place { worktree, main: shop.main.clone(), project: "SHOP", task: .Some(std.text.ascii_upper_str(name)), branch: .Some(name.clone()) },
+        files: [EnvFilePlan { path: path.clone(), tracked: false, ignored: true } for path in [".env", "api/.env", "web/.env", "web/.env.local"]],
+        examples: ["api/.env.example"],
+        parts: small_shop_parts(),
+        env: [EnvPair { key: "DATABASE_URL", value: "postgres://localhost/shop_{task}" }],
+    }
+}
+
+priv fn Shop.settle(shop: Shop, setup: EnvSetup) -> SettledEnv needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { nf.contracts.NfError } {
+    let environment = reserve_environment(shop.home, setup.place, ["web", "api"])?
+    settle_environment(shop.home, setup, environment)?
+}
+
+priv fn value_in(root: str, path: str, key: str) -> str needs { std.sys.Fs } { env_line_value(parse_env(read_file(child_path(root, path)) ?? ""), key) ?? "-" }
+
+priv fn change_one(shop: Shop, setup: EnvSetup, others: Vec<EnvSetup>, change: EnvChange) -> EnvSaved needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { nf.contracts.NfError } {
+    let environment = reserve_environment(shop.home, setup.place, ["web", "api"])?
+    change_environment(shop.home, setup, environment, SharedPlace { others: others.clone(), writable: [".env", "api/.env", "web/.env"] }, [change.clone()])?
+}
+
+priv const COMMON_API: str = "# Keys of the shop\nSTRIPE_KEY='common-stripe' # test\nCORS_ORIGIN=http://localhost:5173\n\nPORT=3001\nLIMIT=5\n"
+
+priv fn open_shop(dir: str) -> Shop needs { std.sys.Fs } fails { nf.contracts.NfError, std.sys.IoError } {
+    let shop = Shop { home: child_path(dir, "home"), main: child_path(dir, "main") }
+    put(shop.main, "api/.env", COMMON_API)?
+    put(shop.main, "web/.env.local", "VITE_API_URL=http://localhost:3001/v1\nVITE_TITLE=Shop\n")?
+    shop
+}
+
+test "each worktree has the common values with its own addresses" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shop = open_shop(dir.path())?
+        let one = shop.setup("shop-1")?
+        put(one.place.worktree, "api/.env.example", "STRIPE_KEY=\nMAIL_KEY=from-example\nPORT=3001\nDATABASE_URL=\n")?
+        let settled = shop.settle(one)?
+        let own = reserve_environment(shop.home, one.place, ["web", "api"])?
+        let (web, api) = (own.port_of("web") ?? 0, own.port_of("api") ?? 0)
+        assert read_file(child_path(one.place.worktree, "api/.env")) == .Some("# Keys of the shop\nSTRIPE_KEY='common-stripe' # test\nCORS_ORIGIN=http://shop-1.localhost:$web\n\nPORT=$api\nLIMIT=5\n")
+        assert value_in(one.place.worktree, "web/.env.local", "VITE_API_URL") == "http://shop-1.localhost:$api/v1"
+        assert value_in(one.place.worktree, ".env", "DATABASE_URL") == "postgres://localhost/shop_shop_1"
+        assert [one.key.clone() for one in settled.missing] == ["MAIL_KEY"]
+        assert settled.missing[0].file == "api/.env"
+        assert read_file(child_path(shop.main, "api/.env")) == .Some(COMMON_API)
+        let two = shop.setup("shop-2")?
+        let _ = shop.settle(two)?
+        assert value_in(two.place.worktree, "api/.env", "PORT") != "$api"
+        let given = process_values(one, own, settled, "api", .None, false)?
+        assert pair_value(given, "STRIPE_KEY") is .None
+        let view = nf.contracts.encode(environment_view(shop.home, one, own, settled))
+        assert !view.contains("common-stripe") && !view.contains("postgres://")
+        assert secret_values(settled) == ["common-stripe"]
+    }
+}
+
+test "a file written by hand is not lost, and neither is what somebody changes in it later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shop = open_shop(dir.path())?
+        let one = shop.setup("shop-1")?
+        put(one.place.worktree, "api/.env", "# mine\nSTRIPE_KEY=by-hand\nEXTRA=\"two words\"\nPORT=3001\n")?
+        let _ = shop.settle(one)?
+        let file = child_path(one.place.worktree, "api/.env")
+        let text = read_file(file) ?? ""
+        assert text.starts_with("# mine\nSTRIPE_KEY=by-hand\nEXTRA=\"two words\"\nPORT=")
+        assert value_in(one.place.worktree, "api/.env", "LIMIT") == "5"
+        put(one.place.worktree, "api/.env", text.replace("LIMIT=5\n", "").replace("by-hand", "again"))?
+        let _ = shop.settle(one)?
+        assert value_in(one.place.worktree, "api/.env", "STRIPE_KEY") == "again"
+        assert value_in(one.place.worktree, "api/.env", "LIMIT") == "-"
+        remove_file(file)?
+        let _ = shop.settle(one)?
+        assert value_in(one.place.worktree, "api/.env", "STRIPE_KEY") == "again"
+        assert value_in(one.place.worktree, "api/.env", "EXTRA") == "two words"
+    }
+}
+
+test "a value changes in one worktree or in all of them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shop = open_shop(dir.path())?
+        let one = shop.setup("shop-1")?
+        let two = shop.setup("shop-2")?
+        let three = shop.setup("shop-3")?
+        for setup in [one.clone(), two.clone(), three.clone()] { let _ = shop.settle(setup)? }
+        put(three.place.worktree, "api/.env", (read_file(child_path(three.place.worktree, "api/.env")) ?? "").replace("LIMIT=5", "LIMIT=33"))?
+        let only = EnvChange { file: "api/.env", key: "LIMIT", scope: .Worktree, action: .Set, value: .Some("7") }
+        let _ = change_one(shop, one, [two.clone(), three.clone()], only)?
+        assert value_in(one.place.worktree, "api/.env", "LIMIT") == "7" && value_in(two.place.worktree, "api/.env", "LIMIT") == "5"
+        let _ = change_one(shop, two, [one.clone(), three.clone()], EnvChange { file: "api/.env", key: "LIMIT", scope: .All, action: .Set, value: .Some("9 a") })?
+        assert read_file(child_path(shop.main, "api/.env")) == .Some(COMMON_API.replace("LIMIT=5", "LIMIT='9 a'"))
+        assert value_in(two.place.worktree, "api/.env", "LIMIT") == "9 a"
+        assert value_in(one.place.worktree, "api/.env", "LIMIT") == "7"
+        assert value_in(three.place.worktree, "api/.env", "LIMIT") == "33"
+        let _ = change_one(shop, one, [], EnvChange { action: .Reset, value: .None, ..only.clone() })?
+        assert value_in(one.place.worktree, "api/.env", "LIMIT") == "9 a"
+        let _ = change_one(shop, one, [], EnvChange { action: .Remove, value: .None, ..only.clone() })?
+        assert value_in(one.place.worktree, "api/.env", "LIMIT") == "-"
+        let _ = change_one(shop, one, [two.clone(), three.clone()], EnvChange { file: "api/.env", key: "MAIL_KEY", scope: .All, action: .Set, value: .Some("m") })?
+        assert value_in(three.place.worktree, "api/.env", "MAIL_KEY") == "m"
+        let refused: Result<EnvSaved, nf.contracts.NfError> = try change_one(shop, one, [], EnvChange { file: ".env", key: "DATABASE_URL", scope: .Worktree, action: .Set, value: .Some("private-text") })
+        let why = refused.err() ?? { assert false; return }
+        assert why.code == "set_by_nf" && !why.message.contains("private-text")
+    }
+}
+
+test "a file git has or would add is never written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nf-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shop = open_shop(dir.path())?
+        let one = shop.setup("shop-1")?
+        one.files = [EnvFilePlan { path: "api/.env", tracked: false, ignored: false }, EnvFilePlan { path: "web/.env", tracked: true, ignored: false }]
+        put(one.place.worktree, "web/.env", "VITE_API_URL=http://localhost:3001\n")?
+        let settled = shop.settle(one)?
+        assert !exists(child_path(one.place.worktree, "api/.env"))
+        assert value_in(one.place.worktree, "web/.env", "VITE_API_URL") == "http://localhost:3001"
+        let own = reserve_environment(shop.home, one.place, ["web", "api"])?
+        let api = process_values(one, own, settled, "api", .None, false)?
+        assert pair_value(api, "STRIPE_KEY") == .Some("common-stripe")
+        assert pair_value(process_values(one, own, settled, "web", .None, false)?, "VITE_API_URL") == .Some("http://shop-1.localhost:${own.port_of("api") ?? 0}")
+        for path in ["api/.env", "web/.env"] {
+            let refused: Result<EnvSaved, nf.contracts.NfError> = try change_one(shop, one, [], EnvChange { file: path.clone(), key: "LIMIT", scope: .Worktree, action: .Set, value: .Some("1") })
+            assert (refused.err() ?? { assert false; return }).code == if path == "api/.env" { "not_ignored" } else { "tracked_file" }
+        }
+    }
+}

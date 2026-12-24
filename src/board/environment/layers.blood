@@ -1,0 +1,428 @@
+/// The `.env` files of a worktree: what its branch brings, the common values of the main checkout, the
+/// changes of this worktree and the addresses nf gives it. Each layer goes over the one before.
+namespace nf.board
+
+/// A `.env` file of the project, by its path inside the worktree.
+@derive(Eq, Show)
+pub struct EnvFilePlan {
+    pub path: str,
+    /// Git has it: nf reads it and never writes it.
+    pub tracked: bool,
+    /// Git ignores it, the only files nf writes.
+    pub ignored: bool,
+}
+
+/// All that is known of the variables of a worktree without looking at a value.
+pub struct EnvSetup {
+    pub place: Place,
+    pub files: Vec<EnvFilePlan>,
+    /// `.env.example` and the like, inside the worktree.
+    pub examples: Vec<str> = [],
+    pub parts: Vec<Part> = [],
+    /// Variables of the whole app, as templates.
+    pub env: Vec<EnvPair> = [],
+    /// Keys nf leaves as the project wrote them.
+    pub keep: Vec<str> = [],
+}
+
+pub fn EnvSetup.is_main(setup: EnvSetup) -> bool needs { std.sys.Fs } { environment_id(setup.place.worktree) == environment_id(setup.place.main) }
+
+/// Where the value a program will see comes from.
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum EnvSource {
+    @std.Json(rename: "git") Git,
+    @std.Json(rename: "common") Common,
+    @std.Json(rename: "worktree") Worktree,
+    @std.Json(rename: "nf") Nf,
+}
+
+/// How a file is kept.
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum EnvFileState {
+    /// nf writes it.
+    @std.Json(rename: "written") Written,
+    /// It belongs to the branch.
+    @std.Json(rename: "git") Git,
+    /// Git would add it to the branch: nf does not write it and gives its values to the programs it starts.
+    @std.Json(rename: "not_ignored") NotIgnored,
+    /// It is the main checkout's own, where the common values are.
+    @std.Json(rename: "main") Main,
+}
+
+@derive(Eq)
+pub struct Valued {
+    pub key: str,
+    pub value: str,
+    pub source: EnvSource,
+    /// This worktree has a value of its own, which nf's may cover.
+    pub changed: bool = false,
+}
+
+@derive(Eq)
+pub struct SettledFile {
+    pub path: str,
+    pub state: EnvFileState,
+    /// It is in the worktree, where a program finds it by itself.
+    pub is_there: bool,
+    pub values: Vec<Valued>,
+}
+
+/// A key of an example that nobody gave a value to.
+@derive(std.Json, Eq, Show)
+pub struct MissingKey {
+    /// Where its value would be written.
+    pub file: str,
+    pub key: str,
+    /// What the example says, which is no secret: it is in git.
+    pub example: str,
+}
+
+pub struct SettledEnv {
+    pub files: Vec<SettledFile>,
+    pub missing: Vec<MissingKey>,
+}
+
+/// What nf wrote for a key, without keeping the value a second time.
+@derive(std.Json, Eq)
+priv struct KeyPrint {
+    key: str,
+    print: str,
+}
+
+@derive(std.Json, Eq)
+priv struct FileRecord {
+    path: str,
+    set: Vec<EnvPair>,
+    /// Common keys this worktree goes without.
+    unset: Vec<str>,
+    /// None until nf writes the file.
+    written: Option<Vec<KeyPrint>>,
+}
+
+/// `<home>/environments/<id>.json`, the changes of a worktree.
+@derive(std.Json, Eq)
+priv struct EnvRecord {
+    salt: str,
+    /// When its files last changed: an app started before still has the old values.
+    changedAt: i64,
+    files: Vec<FileRecord>,
+}
+
+priv fn record_shape() -> nf.contracts.Shape {
+    .Fields([
+        nf.contracts.required("salt", .Text),
+        nf.contracts.required("changedAt", .Int),
+        nf.contracts.required("files", .List([.Fields([
+            nf.contracts.required("path", .Text),
+            nf.contracts.required("set", .List([.Fields([nf.contracts.required("key", .Text), nf.contracts.required("value", .Text)])])),
+            nf.contracts.required("unset", .List([.Text])),
+            nf.contracts.required("written", or_null(.List([.Fields([nf.contracts.required("key", .Text), nf.contracts.required("print", .Text)])]))),
+        ])])),
+    ])
+}
+
+priv fn record_file(home: str, id: str) -> str { child_path(environments_dir(home), "$id.json") }
+
+/// A damaged record is not replaced: it may hold values that are nowhere else.
+priv fn read_env_record(home: str, id: str) -> EnvRecord needs { std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    let file = record_file(home, id)
+    let .Some(text) = read_file(file) else {
+        if exists(file) { fail no("environments_unreadable", "$file cannot be read; try again") }
+        return EnvRecord { salt: new_token()?, changedAt: 0, files: [] }
+    }
+    decode_text<EnvRecord>(record_shape(), text) ?? fail no("environments_unreadable", "$file is damaged; it has the .env changes of a worktree")
+}
+
+/// When the variables of a worktree last changed, 0 when nf never wrote them.
+pub fn environment_changed_at(home: str, id: str) -> i64 needs { std.sys.Fs } {
+    let .Some(text) = read_file(record_file(home, id)) else { return 0 }
+    if decode_text<EnvRecord>(record_shape(), text) is .Some(record) { record.changedAt } else { 0 }
+}
+
+priv fn print_of(salt: str, key: str, value: str) -> str { "${sha256_hex("$salt|$key|$value")[0..24]}" }
+
+priv fn pair_value(pairs: Vec<EnvPair>, key: str) -> Option<str> {
+    for pair in pairs {
+        if pair.key == key { return .Some(pair.value.clone()) }
+    }
+    .None
+}
+
+priv fn put_own(mut file: FileRecord, key: str, value: str) {
+    forget_own(mut file, key)
+    file.set.push(EnvPair { key: key.clone(), value: value.clone() })
+}
+
+/// Leaves the key as the common files have it.
+priv fn forget_own(mut file: FileRecord, key: str) {
+    file.set = [pair.clone() for pair in file.set if pair.key != key]
+    file.unset = [name.clone() for name in file.unset if name != key]
+}
+
+priv fn file_record(record: EnvRecord, path: str) -> FileRecord {
+    for file in record.files {
+        if file.path == path { return file.clone() }
+    }
+    FileRecord { path: path.clone(), set: [], unset: [], written: .None }
+}
+
+priv fn keep_file(mut record: EnvRecord, file: FileRecord) {
+    let out: Vec<FileRecord> = [one.clone() for one in record.files if one.path != file.path]
+    out.push(file.clone())
+    record.files = out
+}
+
+/// The keys of a file once each, with the value a program reads.
+priv fn pairs_of(text: str) -> Vec<EnvPair> {
+    let lines = parse_env(text)
+    let seen: Set<str> = Set.new()
+    let out: Vec<EnvPair> = []
+    for line in lines {
+        if seen.insert(line.key.clone()) { out.push(EnvPair { key: line.key.clone(), value: env_line_value(lines, line.key) ?? "" }) }
+    }
+    out
+}
+
+/// What somebody wrote in the file of a worktree since nf did, or before nf ever did, becomes a
+/// change of that worktree.
+priv fn adopt(mut file: FileRecord, salt: str, common: Vec<EnvPair>, own: Vec<EnvPair>) {
+    let before: Map<str, str> = Map.new()
+    for one in file.written ?? [] { before.insert(one.key.clone(), one.print.clone()) }
+    for pair in own {
+        let print = before.lookup(pair.key)
+        if print is .Some(known) {
+            if known == print_of(salt, pair.key, pair.value) { continue }
+        } else if pair_value(file.set, pair.key) == .Some(pair.value.clone()) {
+            continue
+        }
+        if pair_value(common, pair.key) == .Some(pair.value.clone()) { forget_own(mut file, pair.key) } else { put_own(mut file, pair.key, pair.value) }
+    }
+    for one in file.written ?? [] {
+        if pair_value(own, one.key) is .Some(_) { continue }
+        forget_own(mut file, one.key)
+        if pair_value(common, one.key) is .Some(_) { file.unset.push(one.key.clone()) }
+    }
+}
+
+priv fn layered(file: FileRecord, common: Vec<EnvPair>) -> Vec<Valued> {
+    let out: Vec<Valued> = []
+    for pair in common {
+        if file.unset.contains(pair.key) { continue }
+        let own = pair_value(file.set, pair.key)
+        out.push(Valued { key: pair.key.clone(), value: own.clone() ?? pair.value.clone(), source: if own is .Some(_) { .Worktree } else { .Common }, changed: own is .Some(_) })
+    }
+    for pair in file.set {
+        if pair_value(common, pair.key) is .None { out.push(Valued { key: pair.key.clone(), value: pair.value.clone(), source: .Worktree, changed: true }) }
+    }
+    out
+}
+
+priv fn valued(pairs: Vec<EnvPair>, source: EnvSource) -> Vec<Valued> { [Valued { key: pair.key.clone(), value: pair.value.clone(), source } for pair in pairs] }
+
+/// The files with their first three layers, and the changes found on the way noted in the record.
+priv fn read_layers(setup: EnvSetup, mut record: EnvRecord) -> Vec<SettledFile> needs { std.sys.Fs } {
+    let main = setup.is_main()
+    let out: Vec<SettledFile> = []
+    for plan in setup.files {
+        let own = read_file(child_path(setup.place.worktree, plan.path))
+        if plan.tracked || main {
+            out.push(SettledFile { path: plan.path.clone(), state: if plan.tracked { .Git } else { .Main }, is_there: own is .Some(_), values: valued(pairs_of(own.clone() ?? ""), if plan.tracked { .Git } else { .Common }) })
+            continue
+        }
+        let common = pairs_of(read_file(child_path(setup.place.main, plan.path)) ?? "")
+        if !plan.ignored {
+            out.push(SettledFile { path: plan.path.clone(), state: .NotIgnored, is_there: own is .Some(_), values: if own is .Some(text) { valued(pairs_of(text), .Worktree) } else { valued(common, .Common) } })
+            continue
+        }
+        let file = file_record(record, plan.path)
+        if own is .Some(text) { adopt(mut file, record.salt, common, pairs_of(text)) }
+        keep_file(mut record, file)
+        out.push(SettledFile { path: plan.path.clone(), state: .Written, is_there: true, values: layered(file, common) })
+    }
+    out
+}
+
+/// `.env.local` goes over `.env`, and what is only for a mode, over both.
+priv fn precedence(path: str) -> u64 {
+    if path.ends_with(".env") { 0 } else if path.ends_with(".env.local") { 2 } else if path.ends_with(".local") { 3 } else { 1 }
+}
+
+/// The file where a key of that folder has to be written for the programs to see it: the one that
+/// already says it, or the most particular one nf may write.
+priv fn target_of(files: Vec<SettledFile>, folder: str, key: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let says = false
+    for i in 0..files.len() {
+        let file = files[i]
+        if folder_of(file.path) != folder || file.state is .Git || !(file.path.ends_with(".env") || file.path.ends_with(".env.local")) { continue }
+        let holds = false
+        for one in file.values { if one.key == key { holds = true } }
+        if says && !holds { continue }
+        if best is .Some(b) && holds == says && precedence(files[b].path) >= precedence(file.path) { continue }
+        best = .Some(i)
+        says = holds
+    }
+    best
+}
+
+priv fn put_nf(mut file: SettledFile, key: str, value: str) {
+    for one in mut file.values {
+        if one.key == key {
+            one.value = value.clone()
+            one.source = .Nf
+            return
+        }
+    }
+    file.values.push(Valued { key: key.clone(), value: value.clone(), source: .Nf })
+}
+
+/// A variable the project's settings ask for, with its value.
+@derive(Eq)
+priv struct Asked {
+    folder: str,
+    pair: EnvPair,
+}
+
+priv fn asked_values(setup: EnvSetup, words: TemplateWords) -> Vec<Asked> fails { nf.contracts.NfError } {
+    let out: Vec<Asked> = []
+    for pair in setup.env { out.push(Asked { folder: ".", pair: EnvPair { key: pair.key.clone(), value: words.fill(pair.value, .None, pair.key)? } }) }
+    for part in setup.parts {
+        for pair in part.env { out.push(Asked { folder: part.folder.clone(), pair: EnvPair { key: pair.key.clone(), value: words.fill(pair.value, .Some(part.name.clone()), pair.key)? } }) }
+    }
+    out
+}
+
+/// Puts nf's own layer over the others: first what the project's addresses become, then what its
+/// settings ask for.
+priv fn add_own_layer(mut files: Vec<SettledFile>, setup: EnvSetup, addresses: Addresses, asked: Vec<Asked>) {
+    for file in mut files {
+        for one in mut file.values {
+            if setup.keep.contains(one.key) { continue }
+            if wired_value(one.key, one.value, folder_of(file.path), setup.parts, addresses) is .Some(value) {
+                one.value = value
+                one.source = .Nf
+            }
+        }
+    }
+    for one in asked {
+        if target_of(files, one.folder, one.pair.key) is .Some(i) { put_nf(mut files[i], one.pair.key, one.pair.value) }
+    }
+}
+
+priv fn says_key(files: Vec<SettledFile>, folder: str, key: str) -> bool {
+    for file in files {
+        let there = folder_of(file.path)
+        if folder != "." && there != folder && there != "." { continue }
+        for one in file.values { if one.key == key { return true } }
+    }
+    false
+}
+
+priv fn missing_keys(setup: EnvSetup, files: Vec<SettledFile>, asked: Vec<Asked>) -> Vec<MissingKey> needs { std.sys.Fs } {
+    let out: Vec<MissingKey> = []
+    for example in setup.examples {
+        let folder = folder_of(example)
+        for pair in pairs_of(read_file(child_path(setup.place.worktree, example)) ?? "") {
+            if says_key(files, folder, pair.key) { continue }
+            let given = false
+            for one in asked { if one.pair.key == pair.key { given = true } }
+            for one in out { if one.key == pair.key && folder_of(one.file) == folder { given = true } }
+            if given || is_port_of_part(setup, folder, pair.key) { continue }
+            let name = if target_of(files, folder, pair.key) is .Some(i) { files[i].path.clone() } else if folder == "." { ".env" } else { "$folder/.env" }
+            out.push(MissingKey { file: name, key: pair.key.clone(), example: pair.value.clone() })
+        }
+    }
+    out
+}
+
+/// nf gives a part its port when it starts it, whether or not a file says it.
+priv fn is_port_of_part(setup: EnvSetup, folder: str, key: str) -> bool {
+    for part in setup.parts {
+        if part.has_address() && part.folder == folder && part.port_variable == key { return true }
+    }
+    false
+}
+
+/// What is now true of the variables of a worktree, nothing written.
+priv struct Computed {
+    settled: SettledEnv,
+    record: EnvRecord,
+}
+
+priv fn template_words(setup: EnvSetup, environment: Environment, phone: Option<str>) -> TemplateWords {
+    TemplateWords { parts: setup.parts.clone(), addresses: addresses_of(environment, setup.parts, phone), task: task_word(environment), branch: setup.place.branch.clone() ?? "" }
+}
+
+priv fn compute(home: str, setup: EnvSetup, environment: Environment, phone: Option<str>) -> Computed needs { std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    let record = read_env_record(home, environment.id)?
+    let files = read_layers(setup, mut record)
+    let words = template_words(setup, environment, phone)
+    let asked = asked_values(setup, words)?
+    add_own_layer(mut files, setup, words.addresses, asked)
+    let missing = missing_keys(setup, files, asked)
+    Computed { settled: SettledEnv { files, missing }, record }
+}
+
+/// The variables as they are, with the addresses for this machine or for a phone. Writes nothing.
+pub fn look_at_env(home: str, setup: EnvSetup, environment: Environment, phone: Option<str>) -> SettledEnv needs { std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    let Computed { settled, .. } = compute(home, setup, environment, phone)?
+    settled
+}
+
+/// The text of the file with those values and nothing else changed.
+priv fn text_with(base: str, values: Vec<Valued>) -> str fails { nf.contracts.NfError } {
+    let out = base.clone()
+    let there = pairs_of(base)
+    let wanted: Set<str> = Set.new()
+    for one in values {
+        let _ = wanted.insert(one.key.clone())
+        if pair_value(there, one.key) != .Some(one.value.clone()) { out = with_env_value(out, one.key, one.value)? }
+    }
+    for pair in there {
+        if !wanted.contains(pair.key) { out = without_env_key(out, pair.key) }
+    }
+    out
+}
+
+/// With the lock held: brings the files of the worktree to what they have to say.
+priv fn settle_locked(home: str, setup: EnvSetup, environment: Environment) -> SettledEnv needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    let Computed { settled, record } = compute(home, setup, environment, .None)?
+    let changed = false
+    for file in settled.files {
+        if !(file.state is .Written) { continue }
+        let path = child_path(setup.place.worktree, file.path)
+        let own = read_file(path)
+        if own is .None && (file.values.is_empty() || !exists(child_path(setup.place.worktree, folder_of(file.path)))) { continue }
+        let text = text_with(own.clone() ?? read_file(child_path(setup.place.main, file.path)) ?? "", file.values)?
+        let kept = file_record(record, file.path)
+        let before = kept.written.clone()
+        kept.written = .Some([KeyPrint { key: one.key.clone(), print: print_of(record.salt, one.key, one.value) } for one in file.values])
+        keep_file(mut record, kept)
+        // What somebody wrote by hand is safe in the record before the file changes.
+        if own != .Some(text.clone()) {
+            changed = true
+            record.changedAt = now_ms()
+            write_env_record(home, environment.id, record)?
+            let wrote: Result<(), nf.contracts.NfError> = try replace_file(path, text)
+            if wrote is .Err(e) {
+                // The file still says what it did, and must not read as a change of somebody.
+                kept.written = before
+                keep_file(mut record, kept)
+                write_env_record(home, environment.id, record)?
+                fail no(e.code, e.message)
+            }
+        }
+    }
+    if !changed && record != read_env_record(home, environment.id)? { write_env_record(home, environment.id, record)? }
+    settled
+}
+
+priv fn write_env_record(home: str, id: str, record: EnvRecord) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } { replace_file(record_file(home, id), nf.contracts.encode(record))? }
+
+/// Brings the `.env` files of a worktree up to date and answers what they say.
+pub fn settle_environment(home: str, setup: EnvSetup, environment: Environment) -> SettledEnv needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    try { std.sys.Fs.with_lock(environments_lock(home)?, .Exclusive, { => settle_locked(home, setup, environment)? })? } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}

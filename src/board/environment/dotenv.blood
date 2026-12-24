@@ -1,0 +1,161 @@
+/// `.env` files: what they say, and changes that leave everything else in them as it was.
+namespace nf.board
+
+/// A `KEY=value` and the place of its value in the text, quotes included.
+@derive(Eq)
+pub struct EnvLine {
+    pub key: str,
+    pub value: str,
+    from: u64,
+    to: u64,
+    quote: Option<u8>,
+    line_from: u64,
+    /// After its end of line.
+    line_to: u64,
+}
+
+/// A key with its value, which never goes to a log, an error or the phone.
+@derive(std.Json, Eq)
+pub struct EnvPair {
+    pub key: str,
+    pub value: str,
+}
+
+priv fn is_key_byte(c: u8, first: bool) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || !first && (std.text.is_ascii_digit(c) || c == '.' || c == '-')
+}
+
+pub fn is_env_key(text: str) -> bool {
+    let raw: [u8] = text
+    for i in 0u64..raw.len { if !is_key_byte(raw[i], i == 0) { return false } }
+    raw.len > 0
+}
+
+priv fn line_end(raw: [u8], from: u64) -> u64 {
+    let at = from
+    while at < raw.len && raw[at] != '\n' { at += 1 }
+    at
+}
+
+/// The quote that closes the one at `from`; an escaped one does not.
+priv fn closing_quote(raw: [u8], from: u64) -> Option<u64> {
+    let at = from + 1
+    while at < raw.len {
+        if raw[at] == raw[from] && raw[at - 1] != '\\' { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn unquoted_end(raw: [u8], from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && raw[at] != '#' { at += 1 }
+    while at > from && raw[at - 1] <= 32 { at -= 1 }
+    at
+}
+
+/// The keys of a file in its order. A value in quotes may take several lines; what is no `KEY=value`
+/// is passed over, as `dotenv` does.
+pub fn parse_env(text: str) -> Vec<EnvLine> {
+    let out: Vec<EnvLine> = []
+    let raw: [u8] = text
+    let at: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while at < raw.len {
+        let line_from = at
+        let end = line_end(raw, at)
+        while at < end && is_blank(raw[at]) { at += 1 }
+        if at + 7 < end && text[at..].starts_with("export") && is_blank(raw[at + 6]) {
+            at += 6
+            while at < end && is_blank(raw[at]) { at += 1 }
+        }
+        let key_from = at
+        while at < end && is_key_byte(raw[at], at == key_from) { at += 1 }
+        let key = "${text[key_from..at]}"
+        while at < end && is_blank(raw[at]) { at += 1 }
+        if key.is_empty() || at >= end || raw[at] != '=' {
+            at = end + 1
+            continue
+        }
+        let after = at + 1
+        at = after
+        while at < end && is_blank(raw[at]) { at += 1 }
+        let quoted: Option<u64> = if at < end && (raw[at] == '"' || raw[at] == 39 || raw[at] == '`') { closing_quote(raw, at) } else { .None }
+        if quoted is .Some(close) {
+            let inner = "${text[at + 1..close]}"
+            let last = line_end(raw, close)
+            out.push(EnvLine { key, value: if raw[at] == '"' { inner.replace("\\n", "\n").replace("\\r", "\r") } else { inner }, from: at, to: close + 1, quote: .Some(raw[at]), line_from, line_to: if last < raw.len { last + 1 } else { last } })
+            at = last + 1
+            continue
+        }
+        let stop = unquoted_end(raw, at, end)
+        let from = if stop == at { after } else { at }
+        out.push(EnvLine { key, value: "${text[at..stop]}", from, to: if stop == at { after } else { stop }, quote: .None, line_from, line_to: if end < raw.len { end + 1 } else { end } })
+        at = end + 1
+    }
+    out
+}
+
+/// The value a program reads: the last one, when the file repeats the key.
+pub fn env_line_value(lines: Vec<EnvLine>, key: str) -> Option<str> {
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if lines[i].key == key { return .Some(lines[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn is_plain(value: str) -> bool {
+    let raw: [u8] = value
+    for c in raw {
+        if !(is_key_byte(c, false) || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == ',' || c == '=') { return false }
+    }
+    true
+}
+
+priv fn quote_text(quote: u8) -> str { if quote == '"' { "\"" } else if quote == '`' { "`" } else { "'" } }
+
+/// Whether `value` reads back as it is between those quotes.
+priv fn fits(value: str, quote: u8) -> bool { !value.contains(quote_text(quote)) && !value.ends_with("\\") && !(quote == '"' && value.contains("\\")) }
+
+/// The value as it is written, in the quotes it had while they serve.
+priv fn written_value(key: str, value: str, before: Option<u8>) -> str fails { nf.contracts.NfError } {
+    if before is .None && is_plain(value) { return value.clone() }
+    let quotes: Vec<u8> = if before is .Some(own) { [own, 39, '"', '`'] } else { [39, '"', '`'] }
+    if !value.contains("\0") {
+        for quote in quotes {
+            if fits(value, quote) { return "${quote_text(quote)}$value${quote_text(quote)}" }
+        }
+    }
+    fail no("unwritable_value", "the value of $key mixes every kind of quote, and a .env file cannot hold it")
+}
+
+/// The text with the key at that value, in its place or in a new last line.
+pub fn with_env_value(text: str, key: str, value: str) -> str fails { nf.contracts.NfError } {
+    let out = text.clone()
+    let lines = parse_env(text)
+    let found = false
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if lines[i].key != key { continue }
+        found = true
+        out = "${out[0..lines[i].from]}${written_value(key, value, lines[i].quote)?}${out[lines[i].to..]}"
+    }
+    if found { return out }
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    if !out.is_empty() && !out.ends_with("\n") { out.push(end) }
+    out.push("$key=${written_value(key, value, .None)?}$end")
+    out
+}
+
+pub fn without_env_key(text: str, key: str) -> str {
+    let out = text.clone()
+    let lines = parse_env(text)
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if lines[i].key == key { out = "${out[0..lines[i].line_from]}${out[lines[i].line_to..]}" }
+    }
+    out
+}

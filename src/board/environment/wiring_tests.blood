@@ -1,0 +1,50 @@
+namespace nf.board
+
+priv fn shop_parts() -> Vec<Part> {
+    [
+        Part { name: "web", kind: .Web, folder: "apps/web", command: "npm run dev", usual_port: .Some(5173) },
+        Part { name: "api", kind: .Api, folder: "apps/api", command: "npm run dev", usual_port: .Some(3001), aliases: ["@shop/server"] },
+    ]
+}
+
+priv fn shop_addresses() -> Addresses { Addresses { host: "tt-1.localhost", ports: [PartPort { part: "web", port: 4310 }, PartPort { part: "api", port: 4311 }] } }
+
+priv fn wired(key: str, value: str, folder: str) -> str { wired_value(key, value, folder, shop_parts(), shop_addresses()) ?? "-" }
+
+test "the project's own addresses become those of the worktree, and no other" {
+    assert wired("VITE_API_URL", "http://localhost:3001/v1", "apps/web") == "http://tt-1.localhost:4311/v1"
+    assert wired("API_URL", "http://localhost:3001", "apps/web") == "http://127.0.0.1:4311"
+    assert wired("AUTH_URL", "http://localhost:3001", "apps/api") == "http://tt-1.localhost:4311"
+    assert wired("CORS_ORIGIN", "http://localhost:5173,https://shop.example.test,http://127.0.0.1:5173", "apps/api") == "http://tt-1.localhost:4310,https://shop.example.test,http://tt-1.localhost:4310"
+    assert wired("VITE_WS", "ws://localhost:3001/live", ".") == "ws://tt-1.localhost:4311/live"
+    assert wired("DATABASE_URL", "postgres://localhost:5432/shop", "apps/api") == "-"
+    assert wired("PAYMENTS_API_URL", "http://localhost:9000", "apps/api") == "-"
+    assert wired("VITE_API_URL", "https://api.example.test", "apps/web") == "-"
+    assert wired("X", "notlocalhost:3001", ".") == "-"
+    assert wired("PORT", "3001", "apps/api") == "4311"
+    assert wired("API_PORT", "3001", ".") == "4311"
+    assert wired("DB_PORT", "5432", ".") == "-"
+    let unsure = shop_parts()
+    unsure[1].usual_port = .None
+    assert wired_value("VITE_API_URL", "http://localhost:8080/x", "apps/web", unsure, shop_addresses()) == .Some("http://tt-1.localhost:4311/x")
+}
+
+test "a template says the addresses of the parts, and an unknown one is refused without its text" {
+    let words = TemplateWords { parts: shop_parts(), addresses: shop_addresses(), task: "tt_1", branch: "feat/x" }
+    assert words.fill("{url:api}/v1 {port:@shop/server} {port} {task} {\"a\":{}} {", .Some("web"), "X")? == "http://tt-1.localhost:4311/v1 4311 4310 tt_1 {\"a\":{}} {"
+    assert words.fill("postgres://u:p@localhost/shop_{task}", .None, "X")? == "postgres://u:p@localhost/shop_tt_1"
+    let wrong: Result<str, nf.contracts.NfError> = try words.fill("secret {url:jobs}", .None, "JOBS_URL")
+    let e = wrong.err() ?? { assert false; return }
+    assert e.code == "unknown_part" && e.message.starts_with("JOBS_URL asks for {url:jobs}") && !e.message.contains("secret")
+}
+
+test "a part with a fixed port takes the app to localhost" {
+    let own = Environment { id: "x", name: "tt-1", worktree: "w", main: "m", project: "TT", task: .Some("TT-1"), branch: .None, ports: [PartPort { part: "web", port: 4310 }, PartPort { part: "api", port: 4311 }], at: 0 }
+    let parts = shop_parts()
+    assert addresses_of(own, parts, .None).url("web") == .Some("http://tt-1.localhost:4310")
+    assert addresses_of(own, parts, .Some("box.net")).url("api") == .Some("http://box.net:4311")
+    parts[0].fixed_port = .Some(3000)
+    assert addresses_of(own, parts, .None).url("web") == .Some("http://localhost:3000")
+    assert addresses_of(own, parts, .None).url("api") == .Some("http://localhost:4311")
+    assert port_names(parts) == ["api"]
+}

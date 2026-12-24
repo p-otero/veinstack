@@ -1,0 +1,344 @@
+/// What nf shows, gives to a program and changes of the variables of a worktree.
+namespace nf.board
+
+/// What is shown in the place of a value.
+priv const COVERED: str = "••••••••"
+
+/// A key as the page sees it: with where its value comes from and never the value.
+@derive(std.Json, Eq, Show)
+pub struct EnvKeyView {
+    pub key: str,
+    /// Covered, or empty when the value is.
+    pub value: str,
+    pub source: EnvSource,
+    /// This worktree has a value of its own. With the source `nf`, nf's covers it.
+    pub changed: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvFileView {
+    pub path: str,
+    pub state: EnvFileState,
+    pub keys: Vec<EnvKeyView>,
+}
+
+/// The address of a part in this worktree.
+@derive(std.Json, Eq, Show)
+pub struct PartAddress {
+    pub part: str,
+    pub kind: nf.contracts.PartKind,
+    pub port: i64,
+    /// For the browser of this machine.
+    pub url: str,
+    /// For a server of this machine, since Windows finds no `.localhost` name.
+    pub server: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvironmentView {
+    pub name: str,
+    pub project: str,
+    pub task: Option<str>,
+    pub branch: Option<str>,
+    pub worktree: str,
+    /// It is the main checkout, whose files are the common ones.
+    pub main: bool,
+    pub addresses: Vec<PartAddress>,
+    pub files: Vec<EnvFileView>,
+    pub missing: Vec<MissingKey>,
+    /// When its files last changed: an app started before keeps the values it had.
+    pub changedAt: i64,
+}
+
+pub fn part_addresses(environment: Environment, parts: Vec<Part>, phone: Option<str>) -> Vec<PartAddress> {
+    let addresses = addresses_of(environment, parts, phone)
+    let out: Vec<PartAddress> = []
+    for part in parts {
+        if addresses.port(part.name) is .Some(port) {
+            out.push(PartAddress { part: part.name.clone(), kind: part.kind, port, url: "http://${addresses.host}:$port${part.path}", server: "http://127.0.0.1:$port" })
+        }
+    }
+    out
+}
+
+pub fn environment_view(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv) -> EnvironmentView needs { std.sys.Fs } {
+    let files: Vec<EnvFileView> = []
+    for file in settled.files {
+        if file.values.is_empty() && !file.is_there || file.values.is_empty() && file.state is .Written && !exists(child_path(setup.place.worktree, file.path)) { continue }
+        files.push(EnvFileView {
+            path: file.path.clone(),
+            state: file.state,
+            keys: [EnvKeyView { key: one.key.clone(), value: if one.value.is_empty() { "" } else { COVERED }, source: one.source, changed: one.changed } for one in file.values],
+        })
+    }
+    EnvironmentView {
+        name: environment.name.clone(),
+        project: environment.project.clone(),
+        task: environment.task.clone(),
+        branch: setup.place.branch.clone(),
+        worktree: setup.place.worktree.clone(),
+        main: setup.is_main(),
+        addresses: part_addresses(environment, setup.parts, .None),
+        files,
+        missing: settled.missing.clone(),
+        changedAt: environment_changed_at(home, environment.id),
+    }
+}
+
+/// The files a program in development reads, the ones that win last.
+priv const READ_FILES: [str; 4] = [".env", ".env.local", ".env.development", ".env.development.local"]
+
+priv fn put_pair(mut out: Vec<EnvPair>, key: str, value: str) {
+    for one in mut out {
+        if one.key == key {
+            one.value = value.clone()
+            return
+        }
+    }
+    out.push(EnvPair { key: key.clone(), value: value.clone() })
+}
+
+priv fn file_at(files: Vec<SettledFile>, path: str) -> Option<SettledFile> {
+    for file in files {
+        if file.path == path { return .Some(file.clone()) }
+    }
+    .None
+}
+
+/// What a program that runs in `folder` receives from nf. What it finds by itself in its files is left
+/// out unless `all` asks for it: a command of the terminal may read no file at all.
+pub fn process_values(setup: EnvSetup, environment: Environment, settled: SettledEnv, folder: str, phone: Option<str>, all: bool) -> Vec<EnvPair> fails { nf.contracts.NfError } {
+    let out: Vec<EnvPair> = []
+    let places: Vec<str> = ["."]
+    if folder != "." { places.push(folder.clone()) }
+    for place in places {
+        for name in READ_FILES {
+            if file_at(settled.files, if place == "." { name.clone() } else { "$place/$name" }) is .Some(file) {
+                for one in file.values {
+                    if all || !file.is_there || one.source is .Nf || file.state is .NotIgnored && one.source is .Common { put_pair(mut out, one.key, one.value) } else { out = [pair.clone() for pair in out if pair.key != one.key] }
+                }
+            }
+        }
+    }
+    for one in asked_values(setup, template_words(setup, environment, phone))? {
+        if one.folder == "." || one.folder == folder { put_pair(mut out, one.pair.key, one.pair.value) }
+    }
+    out
+}
+
+/// Whether the app has an address of nf in a variable, and so has to start again to be used from
+/// somewhere with other addresses.
+pub fn uses_addresses(settled: SettledEnv, setup: EnvSetup) -> bool {
+    for file in settled.files {
+        for one in file.values {
+            if one.source is .Nf && one.value.contains("://") { return true }
+        }
+    }
+    for pair in setup.env { if names_an_address(pair.value) { return true } }
+    for part in setup.parts {
+        if names_an_address(part.command) { return true }
+        for pair in part.env { if names_an_address(pair.value) { return true } }
+    }
+    false
+}
+
+priv fn names_an_address(template: str) -> bool { template.contains("{url:") || template.contains("{host}") }
+
+priv fn names_a_secret(key: str) -> bool {
+    let upper = std.text.ascii_upper_str(key)
+    for word in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASSPHRASE", "PRIVATE", "CREDENTIAL", "KEY", "DSN", "AUTH", "COOKIE", "SALT"] {
+        if upper.contains(word) { return true }
+    }
+    false
+}
+
+/// The password of an address like `postgres://me:this@host/db`, or its whole text when there is none.
+priv fn password_of(value: str) -> Option<str> {
+    let scheme: Option<u64> = std.text.find_sub_in(value, 0, value.len(), "://")
+    let .Some(start) = scheme else { return .None }
+    let at: Option<u64> = std.text.find_sub_in(value, start + 3, value.len(), "@")
+    let .Some(end) = at else { return .None }
+    let colon: Option<u64> = std.text.find_sub_in(value, start + 3, end, ":")
+    if colon is .Some(from) { .Some("${value[from + 1..end]}") } else { .None }
+}
+
+/// Values the log of an app must not repeat. Short ones stay: hiding `1` would hide the log.
+pub fn secret_values(settled: SettledEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in settled.files {
+        for one in file.values {
+            if password_of(one.value) is .Some(password) && password.len() >= 6 && !out.contains(password) { out.push(password) }
+            if names_a_secret(one.key) && one.value.len() >= 8 && !out.contains(one.value) { out.push(one.value.clone()) }
+        }
+    }
+    out
+}
+
+/// Which worktrees a change is for.
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum EnvScope {
+    @std.Json(rename: "worktree") Worktree,
+    @std.Json(rename: "all") All,
+}
+
+impl nf.contracts.Literal for EnvScope {
+    fn all() -> Vec<Self> { [.Worktree, .All] }
+    fn text(x: Self) -> str { match x { .Worktree => "worktree", .All => "all" } }
+}
+
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum EnvAction {
+    @std.Json(rename: "set") Set,
+    @std.Json(rename: "remove") Remove,
+    /// Back to the common value.
+    @std.Json(rename: "reset") Reset,
+}
+
+impl nf.contracts.Literal for EnvAction {
+    fn all() -> Vec<Self> { [.Set, .Remove, .Reset] }
+    fn text(x: Self) -> str { match x { .Set => "set", .Remove => "remove", .Reset => "reset" } }
+}
+
+@derive(std.Json, Eq)
+pub struct EnvChange {
+    pub file: str,
+    pub key: str,
+    pub scope: EnvScope,
+    pub action: EnvAction,
+    /// Only to set it.
+    pub value: Option<str>,
+}
+
+@derive(std.Json, Eq)
+pub struct EnvChanges {
+    pub changes: Vec<EnvChange>,
+}
+
+pub fn EnvChanges.shape() -> nf.contracts.Shape {
+    .Fields([nf.contracts.required("changes", .List([.Fields([
+        nf.contracts.required("file", .Text),
+        nf.contracts.required("key", .Text),
+        nf.contracts.required("scope", nf.contracts.literals<EnvScope>()),
+        nf.contracts.required("action", nf.contracts.literals<EnvAction>()),
+        nf.contracts.optional("value", or_null(.Text)),
+    ])]))])
+}
+
+/// What a change of the common values needs besides the worktree it was asked from.
+pub struct SharedPlace {
+    /// The other worktrees of the project that are on this machine.
+    pub others: Vec<EnvSetup> = [],
+    /// Files of the main checkout that git ignores there.
+    pub writable: Vec<str> = [],
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvSaved {
+    /// Worktrees whose files could not follow; they do the next time nf looks at them.
+    pub behind: Vec<str>,
+}
+
+priv fn plan_of(setup: EnvSetup, path: str) -> Option<EnvFilePlan> {
+    for plan in setup.files {
+        if plan.path == path { return .Some(plan.clone()) }
+    }
+    .None
+}
+
+/// Whether the project's settings decide the key in that folder.
+priv fn is_asked(setup: EnvSetup, folder: str, key: str) -> bool {
+    for pair in setup.env { if pair.key == key { return true } }
+    for part in setup.parts {
+        if part.folder != folder { continue }
+        for pair in part.env { if pair.key == key { return true } }
+    }
+    false
+}
+
+/// Refuses what cannot be done before anything is written.
+priv fn check_change(setup: EnvSetup, shared: SharedPlace, change: EnvChange) fails { nf.contracts.NfError } {
+    if !is_env_key(change.key) { fail no("invalid_key", "a variable is named with letters, digits and _") }
+    let .Some(plan) = plan_of(setup, change.file) else { fail no("unknown_file", "nf does not manage that file in this worktree") }
+    if plan.tracked { fail no("tracked_file", "${change.file} is in git, so its values change in the branch; to give this worktree another value use the .env.local beside it") }
+    if !plan.ignored { fail no("not_ignored", "git does not ignore ${change.file}, so nf does not write it; add it to .gitignore first") }
+    if change.scope is .All && !shared.writable.contains(change.file) { fail no("not_ignored", "in the main checkout git does not ignore ${change.file}, so nf does not write it") }
+    if change.action is .Set {
+        let .Some(value) = change.value else { fail no("no_value", "say the value of ${change.key}") }
+        if is_asked(setup, folder_of(change.file), change.key) { fail no("set_by_nf", "the project's nf configuration gives ${change.key} its value; change it there") }
+        let _ = written_value(change.key, value, .None)?
+    }
+    if change.action is .Reset && change.scope is .All { fail no("invalid_change", "only a worktree goes back to the common value") }
+}
+
+priv fn settled_or_named(home: str, setup: EnvSetup, list: Vec<Environment>, mut behind: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(environment) = find_environment(list, environment_id(setup.place.worktree)) else { return }
+    let done: Result<SettledEnv, nf.contracts.NfError> = try settle_locked(home, setup, environment)
+    if done is .Err(_) && !behind.contains(environment.name) { behind.push(environment.name.clone()) }
+}
+
+/// The file itself when the path is a link, so that writing it does not replace the link.
+priv fn real_file(path: str) -> str needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(path)
+    real ?? path.clone()
+}
+
+priv fn change_common(setup: EnvSetup, change: EnvChange) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let path = child_path(setup.place.main, change.file)
+    let before = read_file(path)
+    if before is .None && exists(path) { fail no("io", "${change.file} of the main checkout cannot be read") }
+    let text = before.clone() ?? ""
+    let after = if change.action is .Set { with_env_value(text, change.key, change.value ?? "")? } else { without_env_key(text, change.key) }
+    if before != .Some(after.clone()) { replace_file(if before is .Some(_) { real_file(path) } else { path }, after)? }
+}
+
+/// With the lock held. What people wrote by hand in any worktree is noted before the common files
+/// change: afterwards an old common value would look like a change of theirs.
+priv fn change_locked(home: str, setup: EnvSetup, environment: Environment, shared: SharedPlace, changes: Vec<EnvChange>) -> EnvSaved needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    let list = read_environments(home)?
+    let behind: Vec<str> = []
+    let is_main = setup.is_main()
+    let common = false
+    for change in changes { if change.scope is .All || is_main { common = true } }
+    if !is_main { let _ = settle_locked(home, setup, environment)? }
+    if common { for other in shared.others { settled_or_named(home, other, list, mut behind) } }
+    let record = read_env_record(home, environment.id)?
+    for change in changes {
+        if change.scope is .All || is_main { change_common(setup, change)? }
+        if is_main { continue }
+        let file = file_record(record, change.file)
+        forget_own(mut file, change.key)
+        if change.scope is .Worktree {
+            match change.action {
+                .Set => put_own(mut file, change.key, change.value ?? ""),
+                .Remove => file.unset.push(change.key.clone()),
+                .Reset => (),
+            }
+        }
+        keep_file(mut record, file)
+    }
+    if !is_main {
+        write_env_record(home, environment.id, record)?
+        let _ = settle_locked(home, setup, environment)?
+    }
+    if common { for other in shared.others { settled_or_named(home, other, list, mut behind) } }
+    EnvSaved { behind }
+}
+
+/// Changes values for one worktree or for all, which is changing the files of the main checkout.
+pub fn change_environment(home: str, setup: EnvSetup, environment: Environment, shared: SharedPlace, changes: Vec<EnvChange>) -> EnvSaved needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { nf.contracts.NfError } {
+    for change in changes { check_change(setup, shared, change)? }
+    try { std.sys.Fs.with_lock(environments_lock(home)?, .Exclusive, { => change_locked(home, setup, environment, shared, changes)? })? } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+/// One value, for the person who asks for it at this machine.
+pub fn reveal_value(settled: SettledEnv, path: str, key: str) -> str fails { nf.contracts.NfError } {
+    if file_at(settled.files, path) is .Some(file) {
+        for one in file.values {
+            if one.key == key { return one.value.clone() }
+        }
+    }
+    fail no("unknown_key", "$path has no $key in this worktree")
+}
