@@ -1,0 +1,149 @@
+/// Making and deleting the databases that are nf's.
+namespace nf.board
+
+/// The same words for whoever cannot reach the server, at the start or half way.
+priv fn fault_error(address: DatabaseAddress, fault: Fault) -> nf.contracts.NfError {
+    let place = address.place()
+    match fault.code {
+        "unreachable" => no("database_unreachable", "nf cannot reach the Postgres at $place; start it and try again (${fault.message})"),
+        "auth" | "28P01" | "28000" => no("database_refused", "the Postgres at $place does not let '${address.user}' in: ${fault.message}"),
+        "tls" => no("database_unreachable", "the Postgres at $place does not speak in a way nf trusts: ${fault.message}"),
+        "3D000" => no("no_database", "there is no database '${address.name}' at $place yet"),
+        "42501" => no("database_not_allowed", "'${address.user}' may not do that at $place: ${fault.message}"),
+        _ => no("database_failed", "the Postgres at $place said: ${fault.message}"),
+    }
+}
+
+/// Where the databases in files that are nf's live, outside every repository.
+priv fn databases_dir(home: str, environment: str) -> str { child_path(child_path(environments_dir(home), "databases"), environment) }
+
+priv fn new_staging() -> str needs { std.sys.Random } fails { nf.contracts.NfError } { "veinstack_${new_token()?[0..24]}" }
+
+/// Makes the database that was noted, and answers what it did in words for the log. What was left half
+/// made is made again; the shared one is only read.
+priv fn make_database(home: str, made: MadeDatabase, address: DatabaseAddress, env: Vec<EnvEntry>) -> Vec<str> needs { DatabaseServers } fails { nf.contracts.NfError } {
+    if made.engine is .Sqlite { return make_file(home, made)? }
+    try { make_on_server(home, made, address, env)? } catch {
+        Fault { code, message } => fail fault_error(address, Fault { code: code.clone(), message: message.clone() }),
+        nf.contracts.NfError { code, message } => fail no(code, message),
+    }
+}
+
+priv fn make_file(home: str, made: MadeDatabase) -> Vec<str> needs { nf.sqlite.Sys, std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    try { std.sys.Fs.make_dir_all(databases_dir(home, made.environment))? } catch { e => fail io_failed(e) }
+    remove_file_database(made.name)?
+    if made.kind is .Copy {
+        if !exists(made.base) { fail no("no_database", "there is no database at ${made.base} yet") }
+        copy_file_database(made.base, made.name)?
+    } else {
+        write_file(made.name, "")?
+    }
+    note_database(home, .Made(MadeDatabase { ready: true, ..made.clone() }))?
+    [if made.kind is .Copy { "copied ${made.base} to ${made.name}" } else { "made ${made.name}, empty" }]
+}
+
+priv fn make_on_server(home: str, made: MadeDatabase, address: DatabaseAddress, env: Vec<EnvEntry>) -> Vec<str> needs { DatabaseServers } fails { Fault, nf.contracts.NfError } {
+    let said: Vec<str> = []
+    // Only what is whole has its own name.
+    if made.oid is .Some(_) && name_now(address, made)? == .Some(made.name.clone()) {
+        note_database(home, .Made(MadeDatabase { ready: true, ..made.clone() }))?
+        return ["${made.name} was already there"]
+    }
+    if oid_of(address, made.staging)? is .Some(_) { drop_made(address, made)? }
+    if made.kind is .Copy {
+        let copied: Result<(), Fault> = try copy_inside(address, made.staging)
+        if copied is .Err(e) {
+            if e.code != IN_USE && e.code != NOT_ALLOWED { fail e.clone() }
+            said.push(if e.code == IN_USE { "somebody is using ${address.name}; nf copies it without disturbing them, which takes longer" } else { "the server does not let ${address.user} copy ${address.name} in one go; nf takes the longer way" })
+            create_like(address, made.staging)?
+            copy_with_programs(address, made.staging, look_at_server(address)?.version, databases_dir(home, made.environment), env)?
+        }
+    } else {
+        create_like(address, made.staging)?
+    }
+    let whole = made.clone()
+    whole.oid = oid_of(address, made.staging)?
+    note_database(home, .Made(whole.clone()))?
+    rename_database(address, made.staging, made.name)?
+    whole.ready = true
+    note_database(home, .Made(whole))?
+    said.push(if made.kind is .Copy { "copied ${address.name} to ${made.name} at ${address.place()}" } else { "made ${made.name}, empty, at ${address.place()}" })
+    said
+}
+
+/// The common value of a variable, from the main checkout, with its address. It is the only place the
+/// password is ever read from again.
+priv struct CommonAddress {
+    text: str,
+    address: DatabaseAddress,
+}
+
+priv fn common_address(main: str, file: str, variable: str) -> Option<CommonAddress> needs { std.sys.Fs } {
+    let pairs = pairs_of(read_file(child_path(main, file)) ?? return .None)
+    let text = expanded(pair_value(pairs, variable) ?? return .None, pairs)
+    .Some(CommonAddress { address: parse_address(text) ?? return .None, text })
+}
+
+/// Deletes a database nf made and forgets it. One it cannot be sure of stays, and stays noted.
+priv fn delete_made(home: str, made: MadeDatabase) needs { DatabaseServers } fails { nf.contracts.NfError } {
+    if made.engine is .Sqlite {
+        let folder = databases_dir(home, made.environment)
+        if child_path(folder, file_name(made.name)) != made.name { fail no("not_ours", "${made.name} is not where nf keeps its databases; nf does not delete it") }
+        remove_file_database(made.name)?
+        remove_file_database("${made.name}.partial")?
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(folder)
+    } else {
+        let there = common_address(made.main, made.file, made.variable)
+        let .Some(CommonAddress { address, .. }) = there else { fail no("database_unreachable", "${made.variable} is no longer in ${made.file} of the main checkout, and nf needs it to delete ${made.name}") }
+        if !(address.engine is .Postgres) || !same_server(made.host, made.port, address) { fail no("database_unreachable", "${made.variable} now names another server, and ${made.name} is at ${made.host}:${made.port}") }
+        remove_file(child_path(databases_dir(home, made.environment), "copy.dump"))?
+        try { drop_made(address, made)? } catch { e => fail fault_error(address, e) }
+    }
+    note_database(home, .Dropped { environment: made.environment.clone(), staging: made.staging.clone() })?
+}
+
+priv fn file_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// A database whose worktree is no longer there, while the repository it came from is.
+priv fn is_left(made: MadeDatabase) -> bool needs { std.sys.Fs } { !exists(made.worktree) && exists(made.main) }
+
+/// The databases whose worktree was removed.
+pub fn left_databases(home: str) -> Vec<LeftDatabase> needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    [LeftDatabase { name: made.name.clone(), engine: made.engine, place: if made.engine is .Sqlite { "" } else { "${made.host}:${made.port}" }, worktree: made.worktree.clone() } for made in read_notes(home)?.made if is_left(made)]
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LeftDatabase {
+    pub name: str,
+    pub engine: Engine,
+    /// The server it is in, empty for a file.
+    pub place: str,
+    pub worktree: str,
+}
+
+/// Deletes the databases nf made for worktrees that were removed, and says so in nf's log and to whoever
+/// asks. One that cannot be deleted now is tried again the next time.
+pub fn tidy_databases(home: str) -> Vec<str> needs { DatabaseServers } {
+    let said: Vec<str> = []
+    let read: Result<DatabaseNotes, nf.contracts.NfError> = try read_notes(home)
+    let .Ok(notes) = read else { return said }
+    for made in notes.made {
+        if !is_left(made) { continue }
+        let done: Result<(), nf.contracts.NfError> = try delete_made(home, made)
+        said.push(if done is .Err(e) { "the database ${made.name} of ${made.label}, a worktree that was removed, is still there: ${e.message}" } else { "deleted the database ${made.name} of ${made.label}, a worktree that was removed" })
+    }
+    for one in notes.chosen {
+        if made_for(notes, one.environment) is .None && !has_environment(home, one.environment) { let _ = try note_database(home, .Forgotten { environment: one.environment.clone() }) }
+    }
+    for line in said { log_line(home, line) }
+    said
+}
+
+/// Whether the environment is still noted, or cannot be known.
+priv fn has_environment(home: str, id: str) -> bool needs { std.sys.Fs } {
+    let list: Result<Vec<Environment>, nf.contracts.NfError> = try read_environments(home)
+    if list is .Ok(found) { find_environment(found, id) is .Some(_) } else { true }
+}

@@ -1,0 +1,186 @@
+/// The address of a database as a project writes it in a variable. It holds a password: it is never
+/// shown, and what is said of it are its parts.
+namespace nf.board
+
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum Engine {
+    @std.Json(rename: "postgres") Postgres,
+    @std.Json(rename: "sqlite") Sqlite,
+    /// Known only to say that nf does not copy it yet.
+    @std.Json(rename: "mysql") Mysql,
+}
+
+impl nf.contracts.Literal for Engine {
+    fn all() -> Vec<Self> { [.Postgres, .Sqlite, .Mysql] }
+    fn text(x: Self) -> str { match x { .Postgres => "postgres", .Sqlite => "sqlite", .Mysql => "mysql" } }
+}
+
+pub fn Engine.title(engine: Engine) -> str { match engine { .Postgres => "Postgres", .Sqlite => "SQLite", .Mysql => "MySQL" } }
+
+@derive(Eq)
+pub struct DatabaseAddress {
+    pub engine: Engine,
+    /// Empty for a file.
+    pub host: str = "",
+    pub port: i64 = 0,
+    pub user: str = "",
+    pub password: str = "",
+    /// Its name, or the path of its file as it is written.
+    pub name: str,
+    /// What `sslmode` asks for, when the address says it.
+    pub tls: Option<str> = .None,
+    /// The place of the name in the text.
+    from: u64,
+    to: u64,
+}
+
+priv const SQLITE_ENDS: [str; 4] = [".db", ".sqlite", ".sqlite3", ".db3"]
+
+priv fn plain_text(text: str) -> Option<str> {
+    let out = ""
+    let done: Result<(), std.Malformed> = try std.enc.push_percent_decode(mut out, text)
+    if done is .Err(_) || out.contains("\0") { .None } else { .Some(out) }
+}
+
+/// The first of those signs from `at`, or the end of the text.
+priv fn sign_after(text: str, at: u64, signs: str) -> u64 {
+    let raw: [u8] = text
+    let wanted: [u8] = signs
+    let i = at
+    while i < raw.len {
+        for sign in wanted { if raw[i] == sign { return i } }
+        i += 1
+    }
+    i
+}
+
+priv fn query_value(query: str, name: str) -> Option<str> {
+    for piece in query.split("&") {
+        if piece.starts_with("$name=") { return plain_text(piece[name.len() + 1..]) }
+    }
+    .None
+}
+
+priv fn file_address(text: str, from: u64) -> Option<DatabaseAddress> {
+    let to = sign_after(text, from, "?#")
+    if to == from || text[from..to].starts_with(":memory:") { return .None }
+    .Some(DatabaseAddress { engine: .Sqlite, name: plain_text(text[from..to]) ?? return .None, from, to })
+}
+
+/// Where the path of `sqlite:` starts: SQLAlchemy writes three slashes before one that is relative.
+priv fn sqlite_path_start(text: str, at: u64) -> u64 {
+    if text[at..].starts_with("///") { at + 3 } else if text[at..].starts_with("//") { at + 2 } else { at }
+}
+
+priv fn server_address(engine: Engine, text: str, start: u64) -> Option<DatabaseAddress> {
+    let end = sign_after(text, start, "/?#")
+    let who = "${text[start..end]}"
+    let user = ""
+    let password = ""
+    if (try std.text.rfind(who, "@")) is .Ok(at) {
+        let colon = sign_after(who, 0, ":")
+        let split = if colon < at { colon } else { at }
+        user = plain_text(who[0..split]) ?? return .None
+        if split < at { password = plain_text(who[split + 1..at]) ?? return .None }
+        who = "${who[at + 1..]}"
+    }
+    if who.contains(",") { return .None }
+    let host_end = if who.starts_with("[") { sign_after(who, 0, "]") + 1 } else { sign_after(who, 0, ":") }
+    if host_end > who.len() { return .None }
+    let port: i64 = if engine is .Postgres { 5432 } else { 3306 }
+    if host_end < who.len() {
+        let written: Option<i64> = try std.num.parse_i64(who[host_end + 1..])
+        port = written ?? return .None
+        if port < 1 || port > 65_535 { return .None }
+    }
+    let from = if end < text.len() && text.byte(end) == '/' { end + 1 } else { end }
+    let to = sign_after(text, from, "?#")
+    let query_end = sign_after(text, to, "#")
+    let query = if to < query_end { "${text[to + 1..query_end]}" } else { "" }
+    if user.is_empty() { user = query_value(query, "user") ?? "" }
+    if password.is_empty() { password = query_value(query, "password") ?? "" }
+    let host = "${who[0..host_end]}".replace("[", "").replace("]", "")
+    let name = plain_text(text[from..to]) ?? return .None
+    if host.is_empty() || name.is_empty() || name.contains("/") { return .None }
+    .Some(DatabaseAddress { engine, host: std.text.ascii_lower_str(host), port, user, password, name, tls: query_value(query, "sslmode"), from, to })
+}
+
+/// Reads an address, none for a text that is not one or that nf does not follow.
+pub fn parse_address(text: str) -> Option<DatabaseAddress> {
+    let at: u64 = if text.starts_with("jdbc:") { 5 } else { 0 }
+    let colon = sign_after(text, at, ":")
+    let scheme = std.text.ascii_lower_str("${text[at..colon]}")
+    let base = "${scheme[0..sign_after(scheme, 0, "+")]}"
+    if base == "file" { return file_address(text, sqlite_path_start(text, if colon < text.len() { colon + 1 } else { colon })) }
+    if base == "sqlite" || base == "sqlite3" { return file_address(text, sqlite_path_start(text, if colon < text.len() { colon + 1 } else { colon })) }
+    if text[colon..].starts_with("://") {
+        if base == "postgres" || base == "postgresql" || base == "postgis" { return server_address(.Postgres, text, colon + 3) }
+        if base == "mysql" || base == "mysql2" || base == "mariadb" { return server_address(.Mysql, text, colon + 3) }
+        return .None
+    }
+    for end in SQLITE_ENDS { if text.ends_with(end) { return file_address(text, at) } }
+    .None
+}
+
+/// The same address with another database. `name` has nothing that an address would need to escape.
+pub fn DatabaseAddress.with_name(address: DatabaseAddress, text: str, name: str) -> str { "${text[0..address.from]}$name${text[address.to..]}" }
+
+/// How the server is named to a person.
+pub fn DatabaseAddress.place(address: DatabaseAddress) -> str { "${address.host}:${address.port}" }
+
+priv fn is_this_machine(host: str) -> bool { host == "localhost" || host == "::1" || host.starts_with("127.") || host.ends_with(".localhost") }
+
+priv fn same_server(host: str, port: i64, other: DatabaseAddress) -> bool { port == other.port && (host == other.host || is_this_machine(host) && is_this_machine(other.host)) }
+
+priv fn four_numbers(host: str) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    for piece in host.split(".") {
+        let number: Option<i64> = try std.num.parse_i64(piece)
+        let .Some(value) = number else { return .None }
+        if value < 0 || value > 255 { return .None }
+        out.push(value)
+    }
+    if out.len() == 4 { .Some(out) } else { .None }
+}
+
+/// Whether the server is this machine or one of its own network. A name with a dot belongs to the
+/// internet unless it ends as the ones of a home network do.
+pub fn is_near(host: str) -> bool {
+    if is_this_machine(host) || host == "host.docker.internal" { return true }
+    if four_numbers(host) is .Some(n) { return n[0] == 10 || n[0] == 172 && n[1] >= 16 && n[1] <= 31 || n[0] == 192 && n[1] == 168 || n[0] == 169 && n[1] == 254 }
+    if host.contains(":") { return host.starts_with("fe80:") || host.starts_with("fc") || host.starts_with("fd") }
+    !host.contains(".") || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".home")
+}
+
+/// `${NAME}` changed for what the same file says of it, as the tools that read `.env` files do.
+priv fn expanded(value: str, pairs: Vec<EnvPair>) -> str {
+    let out = value.clone()
+    for _round in 0..4 {
+        if !out.contains("$${") { return out }
+        for pair in pairs { out = out.replace("$${${pair.key}}", pair.value) }
+    }
+    out
+}
+
+/// What a name of a database may hold for every tool to take it as it is.
+priv fn name_word(text: str) -> str {
+    let out = ""
+    let raw: [u8] = text
+    for i in 0u64..raw.len {
+        let c = raw[i]
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || std.text.is_ascii_digit(c) { out.push("${std.text.from_utf8_lossy(raw[i..i + 1])}") } else if !out.ends_with("_") { out.push("_") }
+    }
+    out
+}
+
+/// Postgres cuts longer names without a word.
+priv const MAX_DATABASE_NAME: u64 = 63
+
+/// `tidewater_tdw_005`: the name of the shared database and the word of the worktree after it.
+pub fn own_name(base: str, word: str, turn: i64) -> str {
+    let end = if turn > 1 { "_${name_word(word)}_$turn" } else { "_${name_word(word)}" }
+    if end.len() >= MAX_DATABASE_NAME { end = "${end[0..MAX_DATABASE_NAME - 8]}" }
+    let start = name_word(base)
+    if start.len() + end.len() > MAX_DATABASE_NAME { start = "${start[0..MAX_DATABASE_NAME - end.len()]}" }
+    "$start$end"
+}

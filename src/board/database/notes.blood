@@ -1,0 +1,193 @@
+/// `<home>/environments/databases.json`: what was chosen for each worktree and every database nf made. A
+/// database that is not here is not nf's, whatever its name.
+namespace nf.board
+
+/// Where the migrations of a branch are tried.
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum DatabaseChoice {
+    /// One of its own with what the shared one has.
+    @std.Json(rename: "copy") Copy,
+    /// One of its own with nothing but what the migrations and the project's test data put in it.
+    @std.Json(rename: "empty") Empty,
+    @std.Json(rename: "shared") Shared,
+    /// The shared one, without migrating it.
+    @std.Json(rename: "none") Unmigrated,
+}
+
+impl nf.contracts.Literal for DatabaseChoice {
+    fn all() -> Vec<Self> { [.Copy, .Empty, .Shared, .Unmigrated] }
+    fn text(x: Self) -> str { match x { .Copy => "copy", .Empty => "empty", .Shared => "shared", .Unmigrated => "none" } }
+}
+
+pub fn DatabaseChoice.is_own(choice: DatabaseChoice) -> bool { choice is .Copy || choice is .Empty }
+
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum DatabaseStep {
+    @std.Json(rename: "copy") Copy,
+    @std.Json(rename: "create") Create,
+    @std.Json(rename: "migrate") Migrate,
+    @std.Json(rename: "seed") Seed,
+}
+
+impl nf.contracts.Literal for DatabaseStep {
+    fn all() -> Vec<Self> { [.Copy, .Create, .Migrate, .Seed] }
+    fn text(x: Self) -> str { match x { .Copy => "copy", .Create => "create", .Migrate => "migrate", .Seed => "seed" } }
+}
+
+/// Where the last try stopped.
+@derive(std.Json, Eq, Show)
+pub struct DatabaseFailure {
+    pub step: DatabaseStep,
+    pub message: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ChosenDatabase {
+    /// The id of the environment.
+    environment: str,
+    choice: DatabaseChoice,
+    /// The migrations the person had in front of them.
+    covered: Vec<str>,
+    at: i64,
+    /// The ones of the branch that ran since.
+    migrated: Vec<str>,
+    /// Every migration the project had then.
+    whole: Option<str>,
+    migratedAt: Option<i64>,
+    failure: Option<DatabaseFailure>,
+    /// The whole path of the shared one, for one in a file that this worktree uses.
+    path: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct MadeDatabase {
+    environment: str,
+    /// The worktree it is for and the name it has in its addresses.
+    worktree: str,
+    label: str,
+    main: str,
+    engine: Engine,
+    /// `copy` or `empty`.
+    kind: DatabaseChoice,
+    host: str,
+    port: i64,
+    /// The shared one it stands for: its name, or the whole path of its file.
+    base: str,
+    /// Its name, or the whole path of its file.
+    name: str,
+    /// The name it has while it is being made, which nobody could guess.
+    staging: str,
+    /// What tells the server and the database apart from others with the same names.
+    server: str,
+    oid: Option<str>,
+    /// Whole, with its final name.
+    ready: bool,
+    seeded: bool,
+    /// The variable whose common value opens the server, and its file in the main checkout.
+    variable: str,
+    file: str,
+    at: i64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct DatabaseNotes {
+    chosen: Vec<ChosenDatabase> = [],
+    made: Vec<MadeDatabase> = [],
+}
+
+priv fn notes_shape() -> nf.contracts.Shape {
+    .Fields([
+        nf.contracts.required("chosen", .List([.Fields([
+            nf.contracts.required("environment", .Text),
+            nf.contracts.required("choice", nf.contracts.literals<DatabaseChoice>()),
+            nf.contracts.required("covered", .List([.Text])),
+            nf.contracts.required("at", .Int),
+            nf.contracts.required("migrated", .List([.Text])),
+            nf.contracts.required("whole", or_null(.Text)),
+            nf.contracts.required("migratedAt", or_null(.Int)),
+            nf.contracts.required("failure", or_null(.Fields([nf.contracts.required("step", nf.contracts.literals<DatabaseStep>()), nf.contracts.required("message", .Text)]))),
+            nf.contracts.required("path", or_null(.Text)),
+        ])])),
+        nf.contracts.required("made", .List([.Fields([
+            nf.contracts.required("environment", .Text),
+            nf.contracts.required("worktree", .Text),
+            nf.contracts.required("label", .Text),
+            nf.contracts.required("main", .Text),
+            nf.contracts.required("engine", nf.contracts.literals<Engine>()),
+            nf.contracts.required("kind", nf.contracts.literals<DatabaseChoice>()),
+            nf.contracts.required("host", .Text),
+            nf.contracts.required("port", .Int),
+            nf.contracts.required("base", .Text),
+            nf.contracts.required("name", .Text),
+            nf.contracts.required("staging", .Text),
+            nf.contracts.required("server", .Text),
+            nf.contracts.required("oid", or_null(.Text)),
+            nf.contracts.required("ready", .Flag),
+            nf.contracts.required("seeded", .Flag),
+            nf.contracts.required("variable", .Text),
+            nf.contracts.required("file", .Text),
+            nf.contracts.required("at", .Int),
+        ])])),
+    ])
+}
+
+priv fn notes_file(home: str) -> str { child_path(environments_dir(home), "databases.json") }
+
+/// A list that cannot be read is not taken for an empty one: nf would forget the databases it made.
+priv fn read_notes(home: str) -> DatabaseNotes needs { std.sys.Fs } fails { nf.contracts.NfError } {
+    let file = notes_file(home)
+    let .Some(text) = read_file(file) else {
+        if exists(file) { fail no("environments_unreadable", "$file cannot be read; try again") }
+        return DatabaseNotes {}
+    }
+    decode_text<DatabaseNotes>(notes_shape(), text) ?? fail no("environments_unreadable", "$file is damaged; it has the databases nf made")
+}
+
+priv fn choice_of(notes: DatabaseNotes, environment: str) -> Option<ChosenDatabase> {
+    for one in notes.chosen { if one.environment == environment { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn made_for(notes: DatabaseNotes, environment: str) -> Option<MadeDatabase> {
+    for one in notes.made { if one.environment == environment { return .Some(one.clone()) } }
+    .None
+}
+
+/// A change of the notes of one worktree. None takes its note away.
+@derive(Eq)
+priv enum NoteChange {
+    Choice(ChosenDatabase),
+    Made(MadeDatabase),
+    Dropped { environment: str, staging: str },
+    Forgotten { environment: str },
+}
+
+priv fn note_locked(home: str, change: NoteChange) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    let notes = read_notes(home)?
+    match change {
+        .Choice(chosen) => {
+            notes.chosen = [one.clone() for one in notes.chosen if one.environment != chosen.environment]
+            notes.chosen.push(chosen.clone())
+        }
+        .Made(made) => {
+            notes.made = [one.clone() for one in notes.made if one.staging != made.staging]
+            notes.made.push(made.clone())
+        }
+        .Dropped { environment, staging } => notes.made = [one.clone() for one in notes.made if one.environment != environment || one.staging != staging],
+        .Forgotten { environment } => notes.chosen = [one.clone() for one in notes.chosen if one.environment != environment],
+    }
+    replace_file(notes_file(home), nf.contracts.encode(notes))?
+}
+
+priv fn note_database(home: str, change: NoteChange) needs { std.sys.Clock, std.sys.Fs } fails { nf.contracts.NfError } {
+    try { std.sys.Fs.with_lock(databases_lock(home)?, .Exclusive, { => note_locked(home, change)? })? } catch {
+        nf.contracts.NfError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+/// Apart from the lock of the environments, which is held while their variables are read from here.
+priv fn databases_lock(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(environments_dir(home))?
+    child_path(environments_dir(home), "databases.lock")
+}

@@ -1,0 +1,144 @@
+/// The ones against Postgres need a real server: `NF_TEST_POSTGRES` is its address, for a role that may
+/// create databases, and `NF_TEST_POSTGRES_POOR` for one that may not. Without it they say nothing.
+namespace nf.board
+
+bundle Servers = { nf.sqlite.Sys, std.sys.Host }
+
+priv fn test_address(variable: str) -> Option<str> needs { std.sys.Env } { env_value(read_env(), variable) }
+
+/// A main checkout with its `.env`, and the note of a database for one of its worktrees.
+priv struct MakeBench {
+    home: str,
+    made: MadeDatabase,
+    address: DatabaseAddress,
+}
+
+priv fn make_bench(dir: str, text: str, kind: DatabaseChoice, name: str) -> MakeBench needs { DatabaseServers } fails { nf.contracts.NfError, std.sys.IoError } {
+    let (home, main, tree) = (child_path(dir, "home"), child_path(dir, "main"), child_path(dir, "tree"))
+    for folder in [home.clone(), main.clone(), tree.clone()] { std.sys.Fs.make_dir_all(folder)? }
+    write_file(child_path(main, ".env"), "DATABASE_URL=$text\n")?
+    let address = parse_address(text) ?? fail no("bad", "not an address")
+    let identity: Result<ServerLook, Fault> = try look_at_server(address)
+    let made = MadeDatabase { environment: "0123456789abcdef", worktree: tree, label: "tt-1", main, engine: .Postgres, kind, host: address.host.clone(), port: address.port, base: address.name.clone(), name: name.clone(), staging: new_staging()?, server: if identity is .Ok(look) { look.identity.clone() } else { "" }, oid: .None, ready: false, seeded: false, variable: "DATABASE_URL", file: ".env", at: 1 }
+    note_database(home, .Made(made.clone()))?
+    MakeBench { home, made, address }
+}
+
+priv fn noted(bench: MakeBench) -> MadeDatabase needs { std.sys.Fs } fails { nf.contracts.NfError } { made_for(read_notes(bench.home)?, bench.made.environment) ?? fail no("bad", "it is not noted") }
+
+priv fn made_code(done: Result<Vec<str>, nf.contracts.NfError>) -> str { match done { .Ok(_) => "ok", .Err(e) => "${e.code}: ${e.message}" } }
+
+priv fn one_cell(address: DatabaseAddress, database: str, order: str) -> str needs { DatabaseServers } {
+    let said: Result<Vec<Vec<str>>, Fault> = try ask_in(address, database, order)
+    match said { .Ok(rows) => if rows.is_empty() { "nothing" } else { rows[0][0].clone() }, .Err(e) => e.code.clone() }
+}
+
+test "a copy on the server has what the shared one has, and only it is deleted with its worktree" {
+    provide { Servers } {
+        let .Some(text) = test_address("NF_TEST_POSTGRES") else { return }
+        let dir = std.r#test.TempDir.with_prefix("nf-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = make_bench(dir.path(), text, .Copy, "make_copy_tt_1")?
+        let base: str = "make_copy_base"
+        let _ = try ask_server(bench.address, "CREATE DATABASE $base")
+        let _ = ask_in(bench.address, base, "DROP TABLE IF EXISTS berth; CREATE TABLE berth (n int); INSERT INTO berth VALUES (7)")?
+        bench.address.name = base.clone()
+        assert made_code(try make_database(bench.home, bench.made, bench.address, read_env())) == "ok"
+        let made = noted(bench)?
+        assert made.ready && made.oid is .Some(_)
+        assert one_cell(bench.address, made.name, "SELECT n FROM berth") == "7"
+        // Another database that takes the name afterwards is not nf's.
+        assert left_databases(bench.home)?.is_empty()
+        std.sys.Fs.remove(bench.made.worktree)?
+        assert [one.name.clone() for one in left_databases(bench.home)?] == ["make_copy_tt_1"]
+        assert tidy_databases(bench.home) == ["deleted the database make_copy_tt_1 of tt-1, a worktree that was removed"]
+        assert one_cell(bench.address, "postgres", "SELECT count(*) FROM pg_database WHERE datname = 'make_copy_tt_1'") == "0"
+        assert one_cell(bench.address, base, "SELECT n FROM berth") == "7"
+        assert read_notes(bench.home)?.made.is_empty()
+    }
+}
+
+test "a database somebody is in is copied without sending them away" {
+    provide { Servers } {
+        let .Some(text) = test_address("NF_TEST_POSTGRES") else { return }
+        let dir = std.r#test.TempDir.with_prefix("nf-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = make_bench(dir.path(), text, .Copy, "make_used_tt_1")?
+        bench.address.name = "make_used_base"
+        let _ = try ask_server(bench.address, "CREATE DATABASE make_used_base")
+        let _ = ask_in(bench.address, "make_used_base", "DROP TABLE IF EXISTS berth; CREATE TABLE berth (n int); INSERT INTO berth VALUES (9)")?
+        let config = pg.Config { host: bench.address.host.clone(), port: bench.address.port.to_u16(), user: bench.address.user.clone(), password: bench.address.password.clone(), database: "make_used_base", sslmode: .Disable }
+        let somebody = pg.connect(config)?
+        let without = made_code(try make_database(bench.home, bench.made, bench.address, []))
+        let with = made_code(try make_database(bench.home, noted(bench) ?? bench.made, bench.address, read_env()))
+        let still: Result<Vec<pg.QueryResult>, pg.Error> = try somebody.simple_query("SELECT 1")
+        somebody.close()
+        assert still is .Ok(_)
+        assert without.starts_with("no_copy_tools")
+        assert with == "ok"
+        assert one_cell(bench.address, "make_used_tt_1", "SELECT n FROM berth") == "9"
+        assert !exists(child_path(databases_dir(bench.home, bench.made.environment), "copy.dump"))
+        delete_made(bench.home, noted(bench)?)?
+    }
+}
+
+test "what cannot be done says why and never with the password" {
+    provide { Servers } {
+        let dir = std.r#test.TempDir.with_prefix("nf-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let off = make_bench(dir.path(), "postgres://me:private-word@127.0.0.1:9/shop", .Empty, "shop_tt_1")?
+        let said = made_code(try make_database(off.home, off.made, off.address, []))
+        assert said.starts_with("database_unreachable: nf cannot reach the Postgres at 127.0.0.1:9") && !said.contains("private-word")
+        // With the server off the note stays, and the next time tries again.
+        std.sys.Fs.remove(off.made.worktree)?
+        assert tidy_databases(off.home)[0].contains("is still there")
+        assert read_notes(off.home)?.made.len() == 1
+        let .Some(poor) = test_address("NF_TEST_POSTGRES_POOR") else { return }
+        let bench = make_bench(child_path(dir.path(), "poor"), poor, .Empty, "shop_tt_1")?
+        assert made_code(try make_database(bench.home, bench.made, bench.address, [])).starts_with("database_not_allowed")
+    }
+}
+
+test "a database with the same name that nf did not make is never deleted" {
+    provide { Servers } {
+        let .Some(text) = test_address("NF_TEST_POSTGRES") else { return }
+        let dir = std.r#test.TempDir.with_prefix("nf-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = make_bench(dir.path(), text, .Empty, "make_foreign_tt_1")?
+        let _ = try ask_server(bench.address, "DROP DATABASE make_foreign_tt_1")
+        assert made_code(try make_database(bench.home, bench.made, bench.address, read_env())) == "ok"
+        let _ = ask_server(bench.address, "DROP DATABASE make_foreign_tt_1")?
+        let _ = ask_server(bench.address, "CREATE DATABASE make_foreign_tt_1")?
+        delete_made(bench.home, noted(bench)?)?
+        assert one_cell(bench.address, "postgres", "SELECT count(*) FROM pg_database WHERE datname = 'make_foreign_tt_1'") == "1"
+        let _ = ask_server(bench.address, "DROP DATABASE make_foreign_tt_1")?
+    }
+}
+
+test "a file is copied whole while somebody writes in it, and only nf's copy is deleted" {
+    provide { Servers } {
+        let dir = std.r#test.TempDir.with_prefix("nf-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = child_path(dir.path(), "dev.db")
+        let own = child_path(databases_dir(dir.path(), "0123456789abcdef"), "dev_tt_1.db")
+        let made = MadeDatabase { environment: "0123456789abcdef", worktree: child_path(dir.path(), "tree"), label: "tt-1", main: dir.path().clone(), engine: .Sqlite, kind: .Copy, host: "", port: 0, base: base.clone(), name: own.clone(), staging: "s1", server: "", oid: .None, ready: false, seeded: false, variable: "DATABASE_URL", file: ".env", at: 1 }
+        note_database(dir.path(), .Made(made.clone()))?
+        provide { nf.sqlite.Open(base, nf.sqlite.Options {}) } {
+            sql.exec_script("CREATE TABLE berth (n INTEGER); INSERT INTO berth VALUES (1)")?
+            let open = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(open), .Exec, "INSERT INTO berth VALUES (2)", [], 0)?
+            let _ = make_file(dir.path(), made)?
+            sql.Db.commit(open)?
+        }
+        let rows: i64 = 0
+        provide { nf.sqlite.Open(own, nf.sqlite.Options { read_only: true, journal_wal: false }) } { rows = sql.scalar("SELECT COUNT(*) FROM berth", [])? }
+        assert rows == 1
+        assert !exists("$own.partial")
+        assert tidy_databases(dir.path())[0].starts_with("deleted the database")
+        assert !exists(own) && exists(base)
+        // A note that points somewhere else deletes nothing.
+        let wrong = MadeDatabase { name: base.clone(), staging: "s2", ..made }
+        let refused: Result<(), nf.contracts.NfError> = try delete_made(dir.path(), wrong)
+        assert refused is .Err(_) && exists(base)
+    }
+}
