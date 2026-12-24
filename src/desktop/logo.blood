@@ -1,0 +1,75 @@
+/// The logo of the page and of the window's icons, each at the size in pixels where it is shown.
+namespace nf.desktop
+
+pub shareable extern service Icons {
+    priv fn module(name: u64) -> u64 = "GetModuleHandleW";
+    priv fn load(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    priv fn give(window: u64, message: u32, w: u64, l: u64) -> u64 = "SendMessageW";
+    priv fn drop(icon: u64) -> i32 = "DestroyIcon";
+    priv fn dpi(window: u64) -> u32 = "GetDpiForWindow";
+    priv fn metric(which: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi";
+}
+
+/// `src/pack/pack.py` puts the icon in the program under this number.
+priv const ICON: u64 = 1u64
+priv const IMAGE_ICON: u32 = 1u32
+priv const SET_ICON: u32 = 0x80u32
+priv const SMALL_WIDTH: i32 = 49
+
+/// The taskbar takes the large icon and draws it at 24 points, half as much again as the small one. Of the usual
+/// 32 it would make a blurred copy.
+fn taskbar_side(small: i32) -> i32 { small * 3 / 2 }
+
+/// Gives the window its icons at its own scale. One that was not packed has none.
+priv fn give_icons(window: u64) needs { Icons } {
+    if window == 0u64 { return }
+    let small = Icons.metric(SMALL_WIDTH, Icons.dpi(window))
+    for (which, side) in [(1u64, taskbar_side(small)), (0u64, small)] {
+        let icon = Icons.load(Icons.module(0u64), ICON, IMAGE_ICON, side, side, 0u32)
+        if icon == 0u64 { return }
+        let old = Icons.give(window, SET_ICON, which, icon)
+        if old != 0u64 { let _ = Icons.drop(old) }
+    }
+}
+
+/// The logo is drawn at 32 points; these are its pixels at each scale of Windows.
+priv const LOGOS: [i32; 7] = [32, 40, 48, 56, 64, 80, 96]
+
+fn logo_pixels(scale: f32) -> i32 {
+    let wanted = (nf.page.LOGO * scale).round().to_i32()
+    for side in LOGOS { if side >= wanted { return side } }
+    LOGOS[6]
+}
+
+@derive(Copy)
+struct Logo {
+    image: ui.ImageId = ui.ImageId.none()
+    pixels: i32 = 0
+}
+
+/// Puts the window's own image in place of the page's logo.
+fn Logo.resolve<Msg>(own: Logo, mut v: ui.View<Msg>) {
+    for i in 0u64..v.decl.images.len() {
+        if v.decl.images[i].image.raw == nf.page.drawing.LOGO { v.decl.images[i].image = own.image }
+    }
+}
+
+/// The program's own file, or the repository's.
+priv fn logo_file(pixels: i32) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    let program = (try std.sys.Process.self_path()).ok() ?? ""
+    if nf.packed.open(program) is .Some(pack) {
+        if pack.find("page/icons/logo-$pixels.png") is .Some(file) { return try pack.read(file) }
+    }
+    (try std.sys.Fs.read("src/assets/logo/logo-$pixels.png")).ok()
+}
+
+/// Loads the logo when the window is new or has another scale, and says whether it is so.
+fn Logo.follow(mut l: Logo, scale: f32, mut own: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let pixels = logo_pixels(scale)
+    if pixels == l.pixels { return false }
+    l.pixels = pixels
+    if logo_file(pixels) is .Some(file) {
+        if decoded(file.view_of()) is .Some(ready) { l.image = own.replace_image(l.image, ready.pixels.view_of(), ready.w.to_u64(), ready.h.to_u64()) }
+    }
+    true
+}

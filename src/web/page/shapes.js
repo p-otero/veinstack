@@ -97,12 +97,14 @@ const images = (frame, pictures) => {
   for (let i = 0; i < frame.imageCount; i++) {
     const d = view(frame.images, STRIDE.image, i)
     const [x, y, w, h, cx, cy, cw, ch, u0, v0, u1, v1] = Array.from({ length: 12 }, (_, at) => d.getFloat32(at * 4, true))
-    const picture = pictures.get(d.getUint32(56, true)), flags = d.getUint32(60, true)
+    const scale = Math.min(devicePixelRatio || 1, 3), wide = Math.round(w * scale)
+    const picture = pictures.get(d.getUint32(56, true), wide), flags = d.getUint32(60, true)
     if (!picture) continue
     const drawn = shape(frame, flags & INDEXED_CLIP ? flags >>> 16 : NO_CLIP, flags, ink => {
       ink.globalAlpha = Math.min(1, Math.max(0, decodeHalf(d.getUint16(54, true))))
       ink.imageSmoothingQuality = 'high'
-      ink.drawImage(picture, u0 * picture.width, v0 * picture.height, (u1 - u0) * picture.width, (v1 - v0) * picture.height, x, y, w, h)
+      const at = picture.width === wide ? v => Math.round(v * scale) / scale : v => v
+      ink.drawImage(picture, u0 * picture.width, v0 * picture.height, (u1 - u0) * picture.width, (v1 - v0) * picture.height, at(x), at(y), w, h)
     })
     if (!(flags & INDEXED_CLIP)) drawn.bounds = [cx, cy, cw, ch]
     out.push(drawn)

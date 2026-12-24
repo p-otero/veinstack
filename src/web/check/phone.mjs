@@ -75,7 +75,7 @@ try {
 
   const page = await ask("GET", "/", phone())
   assert(page.status === 200 && page.text.includes("apple-touch-icon"), "the page on the phone", page.status)
-  for (const [path, type] of [["/manifest.json", "application/json"], ["/icons/nf-full-180.png", "image/png"], ["/icons/nf-512.png", "image/png"]]) {
+  for (const [path, type] of [["/manifest.json", "application/json"], ["/icons/logo-full-180.png", "image/png"], ["/icons/logo-512.png", "image/png"]]) {
     const file = await ask("GET", path, phone())
     assert(file.status === 200 && file.type.startsWith(type), path, [file.status, file.type])
   }

@@ -1,5 +1,17 @@
+import { LOGOS } from './logo.js'
+
+/** `nf.page.drawing.LOGO`. */
+const LOGO = 0x20000000
+
+/** The logo at each size it has. A browser that cannot read one shows the page without it. */
+const readLogos = () => Promise.all(LOGOS.map(async ([side, file]) => {
+  const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(file), own => own.charCodeAt(0))], { type: 'image/png' })).catch(() => null)
+  return { side, bitmap }
+}))
+
 /** The decoded files of the pictures the page draws, each kept while the task it was drawn in is in view. */
-export const pictureShelf = () => {
+export const pictureShelf = async () => {
+  const logos = (await readLogos()).filter(({ bitmap }) => bitmap)
   const kept = new Map()
   let drawn = new Set(), task = ''
   return {
@@ -13,8 +25,9 @@ export const pictureShelf = () => {
         own.bitmap = bitmap
       }
     },
-    /** The picture of a frame that is being painted. */
-    get(id) {
+    /** The picture of a frame that is being painted, `wide` pixels wide on the screen. */
+    get(id, wide) {
+      if (id === LOGO) return (logos.find(({ side }) => side >= wide) ?? logos.at(-1))?.bitmap
       drawn.add(id)
       return kept.get(id)?.bitmap
     },
