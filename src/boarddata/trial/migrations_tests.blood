@@ -83,3 +83,41 @@ test "names come from the folder or the file, and what the tools keep beside the
     let files: Vec<TouchedFile> = [TouchedFile { path: "db/m/0002_b/migration.sql", added: true }, TouchedFile { path: "db/m/0001_a.up.sql", added: true }, TouchedFile { path: "db/m/0001_a.down.sql", added: false }, TouchedFile { path: "db/m/meta/_journal.json", added: false }, TouchedFile { path: "db/m/__init__.py", added: true }]
     assert ["${one.name} ${one.added} ${one.paths.len()}" for one in grouped(files, places)] == ["0001_a false 2", "0002_b true 1"]
 }
+
+test "whoever reviews a task sees its migrations and whether the agent said so, with the worktree or without it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nf.sqlite.Sys, nf.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("nf-migrations")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let root = at_path(home, "repo")
+        let tree = at_path(home, "tree")
+        std.sys.Fs.make_dir_all(root)?
+        provide { nf.sources.Git.Direct(nf.sources.read_only_env()) } {
+            say(root, ["init", "-q", "-b", "main"])?
+            committed(root, [["prisma/schema.prisma", "url = env(\"DATABASE_URL\")"], ["prisma/migrations/0001_first/migration.sql", "one"]])?
+            let base = git(root, ["rev-parse", "HEAD"])?
+            say(root, ["worktree", "add", "-q", "-b", "feat/task", tree.clone()])?
+            committed(tree, [["prisma/migrations/0002_layers/migration.sql", "two"]])?
+            let head = git(tree, ["rev-parse", "HEAD"])?
+            provide { nf.sqlite.Open(":memory:", nf.store.connection()), nf.store.Records.Live("m") } {
+                provide { nf.store.Migrated(nf.store.Options { home: "unused" }) } {
+                    let project = new_project(root)?
+                    let task = new_task(project, "A task", false)?
+                    assert task_migrations(home, task)?.migrations.is_empty()
+                    let attempt = nf.store.start_attempt(project, task, nf.store.StartAttemptInput { kind: "implementation", mechanism: "direct", provider: .Some("codex"), model: .Some("model-x"), reason: .Some("test"), base_commit: .Some(nf.domain.js_trim(base)) })?
+                    let _ = nf.store.update_attempt(project, attempt.key, nf.store.AttemptPatch { worktree: .Some(.Some(tree.clone())), branch: .Some(.Some("feat/task")), add_commits: [nf.domain.js_trim(head)] })?
+                    let first = task_migrations(home, task)?
+                    assert [one.name.clone() for one in first.migrations] == ["0002_layers"] && first.marked is .None && first.tool == .Some("Prisma")
+                    let _ = nf.store.add_report(project, attempt.key, "result", "RESULT: SUCCEEDED")?
+                    assert task_migrations(home, task)?.marked == .Some(false)
+                    let _ = nf.store.add_report(project, attempt.key, "result", "RESULT: SUCCEEDED\n\nMIGRATIONS: 0002_layers")?
+                    assert task_migrations(home, task)?.marked == .Some(true)
+                    assert migrations_at(home, "T", tree)? == ["0002_layers"]
+                    say(root, ["worktree", "remove", "--force", tree.clone()])?
+                    let gone = task_migrations(home, task)?
+                    assert ["${one.name} ${one.changed}" for one in gone.migrations] == ["0002_layers false"]
+                }
+            }
+        }
+    }
+}

@@ -23,6 +23,8 @@ Implement here. Never register subagents; `nf sync` finds them.
 2. Report from the checkout that holds the work, a summary on stdin and one `--check` per passing
    item. It records the commits; act on any `note:`.
    `nf attempt report <attempt> --kind result --check "1=cmd: <command>" --check "2=<evidence>"`
+   With new or changed database migrations add `--migrations "<names>"`, and never run them against
+   the database other worktrees use.
 3. `nf task deliver <task> --pass all` finishes the attempt. Follow its `next:` lines.
    A repair: `--check` every item again. A review: a separate attempt, run by a different
    thread with the nf-review skill and finished with its `--verdict`, or ask the user.
