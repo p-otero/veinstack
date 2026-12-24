@@ -9,6 +9,7 @@ import { onPaper } from './print.js'
 import { shapes } from './shapes.js'
 import { textLayer } from './text.js'
 import { touches } from './touch.js'
+import { visitor } from './visitor.js'
 import { localZone } from './zone.js'
 
 const RELAY = '\uE800'
@@ -267,6 +268,7 @@ export async function openWindow(bytes, width, height, reduced) {
   blood.system_dark(handle, dark.matches)
   blood.touch_page(handle, finger.matches)
   withText(JSON.stringify(localZone()), (ptr, len) => blood.zone_page(handle, ptr, len))
+  withText(JSON.stringify(visitor()), (ptr, len) => blood.visitor_page(handle, ptr, len))
   choose(kept())
   place.visit()
   window.addEventListener('popstate', () => {
