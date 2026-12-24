@@ -65,14 +65,15 @@ priv fn blocks(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>) -
             .Starting => for own in [Block.Steps, .Said, .Actions] { out.push(own) },
             .Running | .Outdated | .Restart => for own in [Block.Actions, .Address, .More] { out.push(own) },
             .Failed | .Ended => { out.push(.Actions); if s.trial.how { out.push(.Orders) }; out.push(.Said) }
-            .Changed => for own in [Block.Changed, .Orders, .Actions] { out.push(own) },
+            .Changed => { out.push(.Changed); if k.here { out.push(.Orders) }; out.push(.Actions) }
             .Accept => for own in [Block.Orders, .Actions] { out.push(own) },
             .Elsewhere => if has_pictures(task) { out.push(.Pictures) },
             .Idle | .Missing => for own in [Block.Actions, .Facts] { out.push(own) },
             .Nothing => out.push(.Actions),
         }
-        if !(k.stage is .Nothing) && !(k.stage is .Elsewhere) { out.push(.Link) }
+        if k.stage is .Idle || k.stage is .Missing { out.push(.Link) }
         if task is .Some(_) { out.push(.Checks) }
+        if k.stage is .Running || k.stage is .Outdated { out.push(.Link) }
         return [own for own in out if tall(s, k, task, own) > 0.0]
     }
     out.push(.Head)
@@ -187,10 +188,13 @@ priv fn words(s: nf.page.State, k: Look, now_ms: i64) -> (nf.page.trial_words.Ma
         .Running => (.Done, "Running$on_pc", since),
         .Outdated => (.Later, "Running with older values", outdated_note(view)),
         .Restart => (.Later, "Running for your PC", "$since It uses addresses that only your PC knows."),
-        .Failed => (.Failed, "It did not start", nf.page.trial.why(view)),
+        .Failed => (.Failed, "It did not start", if k.here || !decided_here(s) { nf.page.trial.why(view) } else { "${nf.page.trial.why(view)} Change it on your PC, or reject the task." }),
         .Ended => (.Failed, "It ended by itself", nf.page.trial.why(view)),
     }
 }
+
+/// Whether the page waits for a decision about the task.
+priv fn decided_here(s: nf.page.State) -> bool { s.trial.owner != "" && nf.page.detail_bar.decides(s) }
 
 priv fn has_run(view: nf.page.trial_words.View) -> bool { if view.run is .Some(run) { run.state.runs() } else { false } }
 
@@ -267,12 +271,15 @@ priv fn action_row(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, t: nf
 
 /// The address that the app opens at from here.
 priv fn address(s: nf.page.State, k: Look) -> str {
-    if s.trial.view is .Some(view) && view.run is .Some(run) { if k.here { run.url.clone() ?? "" } else { run.sharedUrl.clone() ?? "" } } else { "" }
+    if s.trial.view is .Some(view) && view.run is .Some(run) { nf.page.trial_words.address((if k.here { run.url.clone() } else { run.sharedUrl.clone() }) ?? "") } else { "" }
 }
 
 priv fn address_note(s: nf.page.State, k: Look) -> str {
     if k.here { return "" }
-    if k.stage is .Restart { return "If the app is open on your PC, open it again there from NF." }
+    if k.stage is .Restart {
+        let again = "If the app is open on your PC, open it again there from NF."
+        return if s.trial.view is .Some(view) && view.run is .Some(run) && nf.page.trial_words.start_took(run) is .Some(took) { "It takes about $took. $again" } else { again }
+    }
     if s.trial.view is .Some(view) && view.run is .Some(run) && run.shareProblem is .Some(why) && run.sharedUrl is .None { return nf.page.env_words.sentence(why) }
     if address(s, k) == "" { "Opening it lets anyone in your Tailscale network use it while it runs." } else { "Anyone in your Tailscale network can open it while it runs." }
 }
@@ -353,7 +360,7 @@ priv fn pictures(s: nf.page.State, k: Look, task: Option<nf.contracts.TaskView>,
 priv fn checks_of(k: Look, task: Option<nf.contracts.TaskView>, t: nf.page.theme.Theme) -> (nf.page.detail_sheet.Sheet, f32) {
     let out = nf.page.detail_sheet.Sheet {}
     let .Some(own) = task else { return (move out, 0.0) }
-    let h = nf.page.trial_parts.checks(mut out, own, nf.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: k.w }, t)
+    let h = nf.page.trial_parts.checks(mut out, own, nf.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: k.w }, t, false)
     (move out, h)
 }
 
@@ -417,7 +424,7 @@ priv fn column(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: Look, own: Bloc
         .Parts => nf.page.trial_parts.parts(mut v, s, k, t),
         .Facts => nf.page.trial_parts.facts(mut v, s, k, t),
         .Steps => nf.page.trial_parts.steps(mut v, s, k, t),
-        .Said => nf.page.trial_parts.said(mut v, said_lines(s, k), k.w, t),
+        .Said => nf.page.trial_parts.said(mut v, said_lines(s, k), k.w, k.stage is .Failed, t),
         .Changed => nf.page.trial_parts.changed(mut v, s, k, t),
         .Orders => nf.page.trial_parts.orders(mut v, s, k, t),
         .Values => nf.page.trial_env.draw(mut v, s, k, t),
@@ -440,7 +447,7 @@ pub fn draw(mut v: ui.View<nf.page.Msg>, s: nf.page.State, task: Option<nf.contr
     let here = if s.trial.view is .Some(own) { own.mayAccept } else { false }
     let k = Look { w: at.w - 2.0 * pad, compact, here, stage, side: s.trial.shown(stage, compact), log: LEAST_LOG }
     let list = blocks(s, k, task)
-    let gap = if compact { sp.section } else { sp.group }
+    let gap = sp.group
     let inner = 2.0 * pad + (list.len().to_f32() - 1.0) * gap
     for own in list { inner += tall(s, k, task, own) }
     if inner < at.h && list.contains(Block.Log) { k.log += at.h - inner; inner = at.h }
