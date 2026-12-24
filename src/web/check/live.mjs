@@ -1,7 +1,9 @@
 // node src/web/check/live.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against an invented server.
+import { spawnSync } from "node:child_process"
 import { crc32, deflateSync } from "node:zlib"
 import { boardServer } from "./board-server.mjs"
 import { sleep, until } from "./browser.mjs"
+import { inventProject } from "./invented-project.mjs"
 import { assert, box, control, hit, press, runCases, same, seen } from "./person.mjs"
 
 const folder = process.argv[2]
@@ -50,6 +52,7 @@ const bands = (width, height) => {
 /** The task's page: what has its name on it, by view. */
 const VIEWS = { review: /^(Review of|Criteria of|What proves it)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
 const reaches = (page, wanted, ms = 2000) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), ms).catch(async (error) => { throw Error(`${error.message}, it is ${await page.evaluate("location.search")}`) })
+const fitsFingers = async (page) => same(await page.evaluate("[...document.querySelectorAll('button[aria-label]')].map(own => [own.ariaLabel, own.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && box.height < 44).map(([name, box]) => [name, box.height])"), [], "what is small for a finger")
 const tap = async (page, name) => {
   await until(`"${name}" to be there`, () => control(page, name), 3000)
   const { x, y } = await control(page, name)
@@ -61,6 +64,15 @@ const tap = async (page, name) => {
 /** Waits for the page of the task `id`, or for no task with an empty one. */
 const inTask = (page, id) => until(id ? `the page of ${id}` : "no task", async () => ((await control(page, "Back to")) !== null) === (id !== "") && (!id || (await control(page, `${id} `)) !== null), 2500)
 const PHONE = { width: 390, height: 844, scale: 2, touch: true }
+/** Opens the page as a phone does, by the name of another machine. */
+const fromPhone = (open, server, agent, more = {}) => open({ ...PHONE, ...more, at: `http://board-pc.localhost:${server.port}/`, before: `Object.defineProperty(navigator, 'userAgent', { value: '${agent}' });${more.before ?? ""}` })
+const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) Safari/604.1", ANDROID = "Mozilla/5.0 (Linux; Android 16) Chrome/140.0 Mobile Safari/537.36"
+/** What a camera reads in a picture of the page, or null without an ffmpeg that has quirc. */
+const readCode = (picture) => {
+  const { status, stderr } = spawnSync("ffmpeg", ["-hide_banner", "-i", "-", "-vf", "quirc", "-f", "null", "-"], { input: picture, encoding: "utf8" })
+  if (status !== 0) return null
+  return /with payload: (\S+)/.exec(stderr)?.[1] ?? ""
+}
 
 /** Gives a task a branch with three changed files, in two folders. */
 const branched = (server, id) => {
@@ -83,7 +95,7 @@ const CASES = {
     same([first.path, first.headers.accept, first.headers["x-nf-board-token"]], ["/api/board?project=TDW", "application/json", undefined], "the read")
     server.task("TDW-005").title = "Quay map"
     await shows(page, "Quay map")
-    const [a, b] = server.heard.map((own) => own.at)
+    const [a, b] = server.heard.filter((own) => own.path.startsWith("/api/board")).map((own) => own.at)
     assert(b - a > 4900 && b - a < 6500, "the time between two reads", b - a)
     await hide(page, true)
     const before = reads(server)
@@ -327,13 +339,133 @@ const CASES = {
     await page.key("Escape", { vk: 27 })
     await inTask(page, "")
   },
+  "the way in from the phone is turned on, read by a camera, copied and turned off": async (open, server, shot) => {
+    const url = "http://harbour-pc.example.ts.net:5151/"
+    let state = "off", trouble = { code: "tailscale_signed_out", message: "sign in" }
+    const say = () => [200, { state, url: state === "on" ? url : null, port: 5151, trouble }]
+    const slowly = (next) => async () => { await sleep(700); state = next; return say() }
+    Object.assign(server.rules, { "/api/phone": say, "/api/phone/on": slowly("on"), "/api/phone/off": slowly("off") })
+    const page = await open()
+    await hit(page, "Phone access")
+    await shows(page, "Tailscale is signed out", 2000)
+    trouble = null
+    await hit(page, "Check again")
+    await until("the keyboard on what comes next", async () => (await holder(page)) === "Turn on", 2000)
+    await shot(page, "web-access-off")
+    await page.key("Enter", { vk: 13, text: "\r" })
+    await shows(page, "Opening an address for this PC", 600)
+    await shot(page, "web-access-starting")
+    await shows(page, "harbour-pc.example.ts.net:5151", 2000)
+    await until("the keyboard on Done", async () => (await holder(page)) === "Done", 1000)
+    await shot(page, "web-access-on")
+    const read = readCode(await page.shot())
+    if (read === null) console.log("     no ffmpeg with quirc: nobody read the code")
+    else same(read, url, "what a camera reads")
+    await page.media({ "prefers-color-scheme": "dark" })
+    await page.settle(300)
+    await shot(page, "web-access-on-dark")
+    if (read !== null) same(readCode(await page.shot()), url, "what a camera reads in the dark")
+    await hit(page, "Copy address")
+    same(await page.evaluate("navigator.clipboard.readText()"), url, "the address")
+    await page.key("Escape", { vk: 27 })
+    await page.settle(300)
+    same(await holder(page), "Phone access, on", "the button says that it is on")
+    await hit(page, "Phone access, on")
+    await hit(page, "Turn off")
+    await until("it to be off", async () => (await holder(page)) === "Turn on", 2000)
+    same(posts(server).map((own) => own.path), ["/api/phone/on", "/api/phone/off"], "what it asked for")
+  },
+  "a phone is told once how to keep the board, and is not offered to turn its own way in off": async (open, server, shot) => {
+    server.rules["/api/phone"] = () => [403, { error: "only there", code: "only_here" }]
+    for (const [agent, name, words] of [[IPHONE, "iphone", "Leave Open as Web App on"], [ANDROID, "android", "In Chrome, open the menu"]]) {
+      const page = await fromPhone(open, server, agent)
+      await shows(page, words)
+      assert(!(await control(page, "Phone access")), "the phone has no such button")
+      await fitsFingers(page)
+      await shot(page, `phone-board-${name}`)
+      await page.media({ "prefers-color-scheme": "dark" })
+      await page.settle(300)
+      await shot(page, `phone-board-${name}-dark`)
+      await tap(page, "Not now")
+      const again = await fromPhone(open, server, agent, { context: page.context })
+      await shows(again, "Harbour map")
+      assert(!(await seen(again, words)), "it does not come back by itself")
+    }
+    const kept = await fromPhone(open, server, IPHONE, { before: "Object.defineProperty(navigator, 'standalone', { value: true })" })
+    await shows(kept, "Harbour map")
+    assert(!(await seen(kept, "Keep it on your home screen")), "nor where it is already an app")
+  },
+  "a phone keeps the last board while the PC is silent, and says what to look at when it has none": async (open, server, shot) => {
+    server.rules["/api/phone"] = () => [403, { error: "only there", code: "only_here" }]
+    const page = await fromPhone(open, server, IPHONE, { before: "Object.defineProperty(navigator, 'standalone', { value: true })" })
+    await shows(page, "Harbour map")
+    await server.stop()
+    await shows(page, "Your PC is not answering", 12000)
+    assert((await seen(page, "Harbour map")) && (await seen(page, "This is how it was at ")), "the board stays, with its time")
+    await fitsFingers(page)
+    await shot(page, "phone-board-offline")
+    await page.media({ "prefers-color-scheme": "dark" })
+    await page.settle(300)
+    await shot(page, "phone-board-offline-dark")
+    await page.media({ "prefers-color-scheme": "light" })
+    await tap(page, "Project: Tidewater")
+    await tap(page, "Lumen Notes")
+    await shows(page, "Is the PC on and awake?")
+    await fitsFingers(page)
+    await shot(page, "phone-away")
+    await page.media({ "prefers-color-scheme": "dark" })
+    await page.settle(300)
+    await shot(page, "phone-away-dark")
+    await server.start()
+    await tap(page, "Try again")
+    await until("the board to be back", async () => !(await seen(page, "Your PC is not answering")) && (await seen(page, "Tasks")), 4000)
+  },
+  "a phone has one status at a time, its filters in a sheet and its decisions in the cards": async (open, server, shot) => {
+    const page = await open(PHONE)
+    await shows(page, "Harbour map")
+    assert(!(await seen(page, "Hold a berth")), "a task of another status is out of view")
+    await shot(page, "phone-board-review")
+    await fitsFingers(page)
+    await tap(page, "Blocked, ")
+    await shows(page, "Sign in with a harbour card", 2000)
+    await shot(page, "phone-board-blocked")
+    await tap(page, "Filters")
+    await shows(page, "Where the code is", 2000)
+    await fitsFingers(page)
+    await shot(page, "phone-board-filters")
+    await tap(page, "Profile: ")
+    await tap(page, "bounded")
+    await until("the sheet to stay with it", () => control(page, "Profile: bounded"), 2000)
+    await tap(page, "Show ")
+    await until("the sheet to go", async () => !(await seen(page, "Where the code is")), 2000)
+    assert(await control(page, "Filters, 1 on"), "the button says that something filters")
+    await tap(page, "Filters")
+    await tap(page, "Clear filters")
+    await tap(page, "Show 14 tasks")
+    await tap(page, "Review, ")
+    await tap(page, "Approve TDW-005")
+    await until("the approval", () => posts(server).length === 1, 3000)
+    await until("the card to go to Done", () => control(page, "Review, 1"), 3000)
+    await tap(page, "Done, ")
+    await shows(page, "Harbour map", 2000)
+    await page.evaluate("[...document.querySelectorAll('.area')].find(area => area.scrollHeight > area.clientHeight).scrollTop = 90")
+    await page.settle(300)
+    const from = await box(page, "Harbour map")
+    await tap(page, "Open TDW-005")
+    await inTask(page, "TDW-005")
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW")
+    await until("the board", () => seen(page, "Harbour map"), 2000)
+    same(Math.round((await box(page, "Harbour map")).y), Math.round(from.y), "where the card is after going back")
+  },
   "a phone goes to a criterion, a file and back": async (open, server, shot) => {
     branched(server, "TDW-006")
     const page = await open(PHONE)
+    const fits = () => fitsFingers(page)
+    await tap(page, "Working, ")
     await shows(page, "Hold a berth")
     await tap(page, "Open TDW-006")
     await inTask(page, "TDW-006")
-    const fits = async () => same(await page.evaluate("[...document.querySelectorAll('button[aria-label]')].map(own => [own.ariaLabel, own.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && box.height < 44).map(([name, box]) => [name, box.height])"), [], "what is small for a finger")
     await fits()
     await shot(page, "phone-review")
     await tap(page, "The harbour master can end it early")
@@ -561,6 +693,127 @@ const CASES = {
     await press(page, "Refresh")
     await until("the failure to go", async () => !(await seen(page, "The telemetry sync failed")) && !(await seen(page, "the sync is broken")), 3000)
     same(posts(server).map((own) => [own.path, own.body ?? ""]), [["/api/sync", ""], ["/api/sync", ""]], "the requests")
+  },
+  "the environments of a project have their tabs in the address, and a port changes hands": async (open, server, shot) => {
+    const project = inventProject(server)
+    const page = await open()
+    await shows(page, "Harbour map")
+    await hit(page, "Environments")
+    await reaches(page, "?project=TDW&view=environments")
+    await shows(page, "http://fix-tide-table.localhost:4360")
+    await shot(page, "worktrees")
+    await hit(page, "Give port 3000 to TDW-005")
+    await shows(page, "TDW-006 restarts on a port of its own", 1000)
+    same(await holder(page), "Cancel", "the keyboard is in the question")
+    await page.key("Escape", { vk: 27 })
+    same(await holder(page), "Give port 3000 to TDW-005", "and back where it was")
+    await hit(page, "Give port 3000 to TDW-005")
+    await hit(page, "Give it to TDW-005")
+    await until("the port of TDW-005", () => control(page, "Take port 3000 from TDW-005"), 3000)
+    same(project.holder, "t5", "who has the port")
+    await hit(page, "Take port 3000 from TDW-005")
+    await hit(page, "Take it")
+    await until("a port of nobody", async () => project.holder === null && !(await control(page, "Take port 3000")), 3000)
+    await hit(page, "Shared .env")
+    await reaches(page, "?project=TDW&view=environments&tab=shared")
+    await hit(page, "How it starts")
+    await reaches(page, "?project=TDW&view=environments&tab=start")
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW&view=environments&tab=shared")
+    await shows(page, "DATABASE_URL", 1000)
+    await page.evaluate("location.reload()")
+    await sleep(500)
+    await shows(page, "DATABASE_URL")
+    await hit(page, "Worktrees")
+    await hit(page, "Open TDW-005")
+    await inTask(page, "TDW-005")
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW&view=environments")
+  },
+  "an app starts once its commands are accepted, and stops": async (open, server, shot) => {
+    const project = inventProject(server)
+    project.accepted = false
+    const page = await open({ query: "?project=TDW&view=environments" })
+    await hit(page, "Start fix/tide-table")
+    await shows(page, "apps/api · dev: bun --watch", 3000)
+    await shot(page, "commands")
+    assert(!project.accepted, "nothing runs before it is accepted")
+    await hit(page, "Accept and start")
+    await until("its app", () => control(page, "Open the app of fix/tide-table"), 9000)
+    await hit(page, "Stop fix/tide-table")
+    await until("the app to stop", () => control(page, "Start fix/tide-table"), 3000)
+  },
+  "how the app starts is corrected with the mouse and the keyboard": async (open, server, shot) => {
+    const project = inventProject(server)
+    const page = await open({ query: "?project=TDW&view=environments&tab=start" })
+    await hit(page, "Edit api")
+    await hit(page, "Its port goes in")
+    await hit(page, "A variable you name")
+    await shows(page, "Variable", 1000)
+    await hit(page, "Save")
+    await shows(page, "A variable has only letters", 1000)
+    await say(page, "API_PORT")
+    await page.key("Enter", { vk: 13, text: "\r" })
+    await shows(page, "The variable API_PORT", 3000)
+    same(project.settings.parts.find((own) => own.name === "api"), { name: "api", portEnv: "API_PORT" }, "only what changes is written")
+    await hit(page, "Move web up")
+    await until("the new order", () => project.settings.order?.join() === "web,api", 3000)
+    same(await holder(page), "Move web down", "the keyboard goes with the part")
+    await page.key("Enter", { vk: 13, text: "\r" })
+    await until("the old order", () => project.settings.order?.join() === "api,web", 3000)
+    await hit(page, "Edit api")
+    await hit(page, "Use what NF found")
+    await shows(page, "The variable PORT", 3000)
+    await hit(page, "Add a step")
+    await say(page, "bun run seed")
+    await shot(page, "step")
+    await hit(page, "Add it")
+    await until("the step", () => project.settings.prepare?.some((own) => own.command === "bun run seed"), 3000)
+    await shows(page, "bun run seed", 3000)
+  },
+  "a project where nothing was found is written by hand": async (open, server, shot) => {
+    const project = inventProject(server, { parts: [], install: null, settings: {} })
+    const page = await open({ query: "?project=TDW&view=environments&tab=start" })
+    await shows(page, "NF found no app to start here")
+    await shot(page, "nothing")
+    await hit(page, "Add a part")
+    await say(page, "site")
+    await tab(page)
+    await say(page, "web")
+    await tab(page)
+    await say(page, "npm start")
+    await page.key("Enter", { vk: 13, text: "\r" })
+    await until("the part", () => control(page, "Edit site"), 3000)
+    same(project.settings.parts, [{ name: "site", kind: "web", folder: "web", command: "npm start" }], "what is written")
+  },
+  "a key of the shared .env reaches every worktree": async (open, server, shot) => {
+    const project = inventProject(server)
+    const page = await open({ query: "?project=TDW&view=environments&tab=shared" })
+    await shows(page, "VITE_API_URL")
+    await hit(page, "Add a key")
+    await shot(page, "key")
+    await say(page, "PUBLIC_URL")
+    await tab(page)
+    await say(page, "{url:web}")
+    await hit(page, "Add it")
+    await shows(page, "PUBLIC_URL", 3000)
+    assert(project.shared[0].keys.some((own) => own.key === "PUBLIC_URL"), "it is in the first file")
+    same(project.changes, [{ file: "apps/web/.env", key: "PUBLIC_URL", scope: "all", action: "set", value: "{url:web}" }], "for all of them")
+  },
+  "a phone sees the environments and changes nothing": async (open, server, shot) => {
+    inventProject(server, { phone: true })
+    const page = await open({ ...PHONE, query: "?project=TDW&view=environments" })
+    await shows(page, "Running since")
+    const buttons = async () => (await page.evaluate("[...document.querySelectorAll('button[aria-label]')].map(own => own.ariaLabel)")).filter((name) => /^(Give|Take|Start|Stop|Edit|Add|Move|Show)\b/.test(name))
+    same(await buttons(), [], "what changes something")
+    await shot(page, "worktrees-phone")
+    await tap(page, "Shared .env")
+    await shows(page, "DATABASE_URL", 3000)
+    same(await buttons(), [], "nor in the shared keys")
+    await tap(page, "How it starts")
+    await shows(page, "bun run dev", 3000)
+    same(await buttons(), [], "nor in how it starts")
+    same(await page.evaluate("[...document.querySelectorAll('button[aria-label]')].map(own => [own.ariaLabel, own.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && box.top > 60 && box.height < 44).map(([name]) => name)"), [], "what is small for a finger")
   },
   "a log of 1 MB arrives in parts and never holds the page, which asks for nothing out of view": async (open, server, shot) => {
     const text = (i) => `${String(i).padStart(6, "0")} GET /berths?harbour=north&page=${i} 200 in ${i % 90} ms`

@@ -2,7 +2,7 @@
 namespace nf.page
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Tasks, Inbox, Git, Telemetry }
+pub enum Screen { Tasks, Inbox, Git, Environments, Telemetry }
 
 @derive(Copy, Eq, Show)
 pub enum TasksView { Board, Table, Backlog }
@@ -20,6 +20,8 @@ pub enum Overlay {
     Menu
     /// The dialogs: rejecting a review, approving one, and whatever the screen in view opens.
     Reject, Approve, Screen
+    /// The sheets of the narrow board and of the way in from the phone.
+    Phone
     /// Over a task's page: the other tasks, the parts of its changes and its pictures.
     Switcher, Scope, Viewer
     /// The form of a value of a `.env`, from any screen that shows them.
@@ -102,6 +104,7 @@ pub enum Msg {
     Answered(str, i64, str)
     Inbox(inbox.Msg)
     Git(git.Msg)
+    Environments(project.Msg)
     Telemetry(telemetry.Msg)
     Detail(detail.Msg)
     Phone(phone.Msg)
@@ -155,6 +158,7 @@ pub struct State {
     pub reject: reject.State = reject.State {}
     pub inbox: inbox.State = inbox.State {}
     pub git: git.State = git.State {}
+    pub environments: project.State = project.State {}
     pub telemetry: telemetry.State = telemetry.State {}
     pub detail: detail.State = detail.State {}
     pub phone: phone.State = phone.State {}
@@ -175,11 +179,11 @@ pub fn State.freeze(mut s: State) {
     s.telemetry.live = false
     s.detail.channel = .None
     s.project = .None
-    if s.screen is .Git { s.screen = .Tasks }
+    if !s.offers(s.screen) { s.screen = .Tasks }
 }
 
-/// Whether a screen can be shown: Git asks a server.
-pub fn State.offers(s: State, screen: Screen) -> bool { s.live || !(screen is .Git) }
+/// Whether a screen can be shown: Git and Environments ask a server.
+pub fn State.offers(s: State, screen: Screen) -> bool { s.live || !(screen is .Git || screen is .Environments) }
 
 pub fn State.dark(s: State) -> bool {
     match s.scheme {
@@ -237,7 +241,7 @@ priv fn State.pan_to(mut s: State, x: f32) { s.pieces.scroll(BOARD, scroller.Off
 pub fn lane_name(column: str) -> str { "$BOARD/$column" }
 
 /// Puts the board back at its first column and every column at its first card.
-priv fn State.rewind(mut s: State) {
+fn State.rewind(mut s: State) {
     s.pan_to(0.0)
     for id in model.COLUMNS { s.pieces.scroll(lane_name(id), scroller.Offset {}) }
 }
@@ -266,6 +270,7 @@ priv fn keep(mut s: State, key: str, value: str) { s.asks.push(.Keep { key: "$ke
 
 /// Takes back a kept choice; a name it does not know changes nothing.
 priv fn choose(mut s: State, key: str, value: str) {
+    if key == phone_first.KEY { s.phone.met = value == "met" }
     if key == nf.view.ANSWER_DRAFTS_KEY { inbox.restore(mut s, value) }
     if key == SCHEME_KEY { for (own, name) in SCHEMES { if name == value { s.scheme = own } } }
     if key == DENSITY_KEY { for (own, name) in DENSITIES { if name == value { s.density = own } } }
@@ -285,10 +290,11 @@ priv fn answered(mut s: State, key: str, status: i64, said: str, mut cmds: ui.Cm
     let body = if status == 0 { std.json.encode(Unheard { error: "$said" }) } else { "$said" }
     match key[0u64..split] {
         "git" => git.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
+        "project" => project.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "telemetry" => telemetry.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "diff" => pieces.answered(mut s, rest, status, body),
         "task" => detail.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
-        "phone" => phone.on(mut s, .Answered(status, "$body")),
+        "phone" => phone.on(mut s, .Answered(status, "$body"), mut cmds),
         "env" => env.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "try" => trial.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         _ => {},
@@ -341,6 +347,7 @@ pub fn place_of(s: State, task: str) -> ui.Id {
         }
         .Backlog => view.child("backlog").child(task).child("hit"),
         .Board => {
+            if s.width > 0.0 && s.width < WIDE { return on_shelf(s, board, shown, task) }
             for column in model.columns(board, shown) {
                 if s.is_folded(column.id) { continue }
                 for group in column.groups {
@@ -370,6 +377,7 @@ pub const FOLDED_WIDTH: f32 = 42.0
 /// Whether a person did it: what the page hears by itself leaves a tooltip alone.
 priv fn by_hand(msg: Msg) -> bool {
     if msg is .Detail(own) { return !detail.is_quiet(own) }
+    if msg is .Environments(own) { return !project.is_quiet(own) }
     if msg is .Trial(own) { return !trial.is_quiet(own) }
     if msg is .All(list) {
         for own in list { if by_hand(own) { return true } }
@@ -384,7 +392,8 @@ priv fn moves(msg: Msg) -> bool {
     match msg {
         .Piece(_) | .Focus(_) | .Pan(_) | .Task(_) | .Trial(_) | .Env(_) => true,
         .Detail(own) => detail.is_apart(own),
-        .Answered(key, _, _) => key.starts_with("git:") || key.starts_with("diff:") || key.starts_with("try:") || key.starts_with("env:"),
+        .Environments(_) => true,
+        .Answered(key, _, _) => ["git:", "project:", "diff:", "try:", "env:"].any(|own: str| -> bool { key.starts_with(own) }),
         .All(list) => {
             for own in list { if !moves(own) { return false } }
             true
@@ -414,6 +423,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     s.project = model.prefix_of(board, s.project)
                     s.board = .Some(move board)
                     s.load = .Ready
+                    phone.loaded(mut s, mut cmds)
                     inbox.on(mut s, .Loaded, mut cmds)
                     if detail.loaded(mut s, mut cmds) { detail.leave(mut s, mut cmds) }
                 }
@@ -421,7 +431,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Fail(why) => s.load = .Failed(move why),
-        .Away(since) => s.away_since = since,
+        .Away(since) => { s.away_since = since; s.phone.trying = false }
         .Retry => {
             if s.away_since is .None { s.load = .Waiting }
             s.effects.push(.Reload)
@@ -432,6 +442,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let inside = s.detail.task != ""
             detail.leave(mut s, mut cmds)
             if inside && !came { return }
+            if came && s.screen is .Environments { project.left(mut s) }
             s.screen = screen
             s.pieces.scroll(TASKS, scroller.Offset {})
             s.rewind()
@@ -440,18 +451,20 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             match screen {
                 .Inbox => inbox.on(mut s, .Opened, mut cmds),
                 .Git => git.on(mut s, .Opened, mut cmds),
+                .Environments => project.on(mut s, .Opened, mut cmds),
                 .Telemetry => telemetry.on(mut s, .Opened, mut cmds),
                 .Tasks => {},
             }
         }
-        .Project(project) => {
+        .Project(prefix) => {
             if !s.live { return }
             detail.leave(mut s, mut cmds)
-            s.project = move project
+            s.project = move prefix
             s.rewind()
             if !(s.overlay is .None) { close(mut s, mut cmds) }
             inbox.on(mut s, .Scoped, mut cmds)
             if s.screen is .Git { git.on(mut s, .Opened, mut cmds) }
+            if s.screen is .Environments { project.on(mut s, .Opened, mut cmds) }
         }
         .Rail => s.rail = !s.rail,
         .Typed(text) => {
@@ -533,8 +546,9 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
         .Inbox(own) => inbox.on(mut s, move own, mut cmds),
         .Git(own) => git.on(mut s, move own, mut cmds),
+        .Environments(own) => project.on(mut s, move own, mut cmds),
         .Telemetry(own) => telemetry.on(mut s, move own, mut cmds),
-        .Phone(own) => phone.on(mut s, move own),
+        .Phone(own) => phone.on(mut s, move own, mut cmds),
         .Env(own) => env.on(mut s, move own, mut cmds),
         .Trial(own) => trial.on(mut s, move own, mut cmds),
         .Detail(own) => detail.on(mut s, move own, mut cmds),
@@ -551,10 +565,11 @@ pub struct Command {
     pub current: bool
 }
 
-priv const VIEWS: [(Screen, str, str, str); 4] = [
+priv const VIEWS: [(Screen, str, str, str); 5] = [
     (.Tasks, "Tasks", icon.KANBAN, "board table backlog"),
     (.Inbox, "Inbox", icon.INBOX, "questions answers"),
     (.Git, "Git", icon.GIT_BRANCH, "history commits branches worktrees changes"),
+    (.Environments, "Environments", icon.APP_WINDOW, "worktrees ports env start"),
     (.Telemetry, "Telemetry", icon.CHART, "cost tokens cache"),
 ]
 
@@ -585,6 +600,12 @@ pub fn commands(s: State) -> Vec<Command> {
     }
     let .Some(board) = s.board else { return move out }
     if wanted != "" {
+        if access.offered(s, true) && fits(wanted, "Phone access", "qr code tailscale") {
+            out.push(Command { group: "Go to", label: "Phone access", icon: icon.PHONE, msg: .Phone(.Show(.Access, s.opener)), current: false })
+        }
+        if phone_first.keeps(s) && fits(wanted, "Keep it on your home screen", "icon install app") {
+            out.push(Command { group: "Go to", label: "Keep it on your home screen", icon: icon.ADD_BOX, msg: .Phone(.Show(.Keep, s.opener)), current: false })
+        }
         let most = out.len() + MOST_TASKS
         for task in board.tasks {
             if out.len() == most { break }

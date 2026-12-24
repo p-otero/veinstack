@@ -1,0 +1,231 @@
+/// Tasks in a narrow window: one status at a time with the count of each in view, and cards as wide as the screen.
+namespace nf.page
+
+priv const STATUS: f32 = 56.0
+/// What the statuses leave of their track around them.
+priv const TRACK: f32 = 2.0
+
+/// The picked column measured. `tops` is where each card starts, and where the last one ends.
+priv struct Shelf {
+    columns: Vec<model.Column>
+    picked: u64
+    items: Vec<Item>
+    plans: Vec<phone_card.Plan>
+    names: Vec<str>
+    tops: Vec<f32>
+    h: f32
+}
+
+priv fn shelf_of(s: State, board: model.BoardData, shown: Vec<u64>, sp: theme.Space, room: f32) -> Shelf {
+    let columns = model.columns(board, shown)
+    let picked = s.phone.column_in(columns)
+    let items: Vec<Item> = []
+    let plans: Vec<phone_card.Plan> = []
+    let names: Vec<str> = []
+    let tops: Vec<f32> = []
+    let top: f32 = 0.0
+    for i in 0..columns[picked].groups.len() {
+        if columns[picked].groups[i].title != "" {
+            items.push(Item { group: i, task: .None, top, h: theme.TEXT.line })
+            top += theme.TEXT.line + sp.items
+        }
+        for at in columns[picked].groups[i].tasks {
+            let plan = phone_card.plan(s, board, at, room, sp)
+            items.push(Item { group: i, task: .Some(at), top, h: plan.h })
+            tops.push(top)
+            names.push("${board.tasks[at].id}")
+            top += plan.h + sp.items
+            plans.push(move plan)
+        }
+    }
+    tops.push(top)
+    Shelf { columns: move columns, picked, items: move items, plans: move plans, names: move names, tops: move tops, h: (top - sp.items).max(0.0) }
+}
+
+/// Where the card of a task is, when the column in view has it.
+fn on_shelf(s: State, board: model.BoardData, shown: Vec<u64>, task: str) -> ui.Id {
+    let columns = model.columns(board, shown)
+    for group in columns[s.phone.column_in(columns)].groups {
+        for at in group.tasks { if board.tasks[at].id == task { return tasks_id().child("cards").child(task).child("hit") } }
+    }
+    ui.Id.none()
+}
+
+priv fn statuses_height() -> f32 { STATUS + 2.0 * TRACK }
+
+/// The five statuses with their counts: the board at a glance, and the way from one column to another.
+priv fn statuses(mut v: ui.View<Msg>, own: Shelf, t: theme.Theme, room: f32) {
+    let track = theme.over(t.page, t.muted, 0.6)
+    let h = statuses_height()
+    let style = v.style(ui.Style { bg: .Some(track), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h), pad: ui.Insets.all(TRACK) })
+    v.row("statuses", ui.Box { w: .Fixed(room), h: .Fixed(h), style }) { mut v =>
+        v.describe(0u8, "Status")
+        for i in 0..own.columns.len() { status(mut v, own.columns, i, own.picked, t, track, (room - 2.0 * TRACK) / own.columns.len().to_f32()) }
+    }
+}
+
+/// Left and Right open the next one, as the tabs of the page do.
+priv fn status(mut v: ui.View<Msg>, list: Vec<model.Column>, at: u64, picked: u64, t: theme.Theme, track: ui.Color, w: f32) {
+    let round = (t.shape.surface_at(statuses_height()) - TRACK).max(0.0)
+    let on = at == picked
+    // Painted in the track's own colour, its edge would show at some scales.
+    let skin = if on { controls.Skin.primary(t, round) } else { controls.Skin { fill: ui.Color { a: 0.0, ..track }, ..controls.Skin.ghost(t, track, round) } }
+    let (scope, last) = (v.scope_id(), list.len() - 1u64)
+    let moves = [(ui.KeyIn.Right, if at == last { 0u64 } else { at + 1u64 }), (ui.KeyIn.Left, if at == 0u64 { last } else { at - 1u64 }), (ui.KeyIn.Home, 0u64), (ui.KeyIn.End, last)]
+    let own = list[at].clone()
+    controls.keyed(mut v, own.id, "${own.title}, ${own.count}", w, STATUS, skin, .Phone(.Column("${own.id}")), ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), { mut v =>
+        for (key, to) in moves { v.on_key(key, ui.Mods {}, .All([.Phone(.Column("${list[to].id}")), .Focus(scope.child(list[to].id).child("hit"))])) }
+    }) { mut v => status_face(mut v, own, on, t, w) }
+}
+
+priv fn status_face(mut v: ui.View<Msg>, own: model.Column, on: bool, t: theme.Theme, w: f32) {
+    let kind = t.space.title_small
+    v.col("words", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+        v.row("count", ui.Box { w: .Hug, h: .Fixed(theme.TEXT.line), align: .Center, gap: t.space.inline }) { mut v =>
+            controls.dot(mut v, "dot", 8.0, if on { t.primary_ink } else { t.tint(own.tone).solid })
+            controls.line(mut v, "text", "${own.count}", kind.size, metrics.SEMIBOLD, if on { t.primary_ink } else { t.ink }, kind.line)
+        }
+        controls.clipped(mut v, "title", own.title, theme.SMALL.size, metrics.MEDIUM, if on { t.primary_ink } else { t.quiet }, theme.SMALL.line, w)
+    }
+}
+
+/// The title, the views, the search and the way to the filters.
+priv fn narrow_bar(mut v: ui.View<Msg>, s: State, board: model.BoardData, t: theme.Theme, room: f32) {
+    let sp = t.space
+    v.row("heading", ui.Box { w: .Fill, h: .Fixed(sp.control), align: .Center }) { mut v =>
+        controls.heading(mut v, "title", screen_label(.Tasks), t)
+        v.spacer("rest", .Fill, .Fixed(1.0))
+        controls.segmented(mut v, "view", t, t.page, sp.control + 4.0, (sp.control_pad - 2.0).min(12.0), 1.0, .None, views_of(s))
+    }
+    if !s.live { when_taken(mut v, s, board, t, sp) }
+    v.row("find", ui.Box { w: .Fill, h: .Fixed(sp.control), gap: sp.items }) { mut v =>
+        query(mut v, s, t, sp, room - sp.control - sp.items, sp.entry().size)
+        filters_button(mut v, s, t)
+    }
+}
+
+priv fn filters_button(mut v: ui.View<Msg>, s: State, t: theme.Theme) {
+    let side = t.space.control
+    let count = phone_filters.count(s)
+    let name = if count > 0u64 { "Filters, $count on" } else { "Filters" }
+    v.stack("filter", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        let opener = v.scope_id().child("open").child("hit")
+        controls.icon_button(mut v, "open", name, icon.FILTER, side, t.ink, controls.Skin.outline(t, t.page, t.shape.control_at(side)), .Phone(.Show(.Filters, opener)), 0u8, 20.0)
+        if count > 0u64 { corner_dot(mut v, side, t.primary) }
+    }
+}
+
+/// A mark over the corner of an icon button `side` wide: there is something behind it.
+fn corner_dot(mut v: ui.View<Msg>, side: f32, fill: ui.Color) {
+    v.col("mark", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        controls.gap_h(mut v, "y", (side / 2.0 - 12.0).max(0.0))
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(8.0) }) { mut v =>
+            controls.gap_w(mut v, "x", side / 2.0 + 4.0)
+            controls.dot(mut v, "dot", 8.0, fill)
+        }
+    }
+}
+
+/// Draws the screen in the box `at` of the window.
+priv fn narrow_page(mut v: ui.View<Msg>, s: State, board: model.BoardData, t: theme.Theme, at: ui.Rect) {
+    let room = at.w - 2.0 * t.space.section
+    if s.sized is .Some(own) && own.fits(s, t.space, room) {
+        narrow_sized(mut v, s, board, own, t, at)
+    } else {
+        narrow_sized(mut v, s, board, Sized.of(s, board, t.space, room, true), t, at)
+    }
+}
+
+/// What is under the statuses, measured.
+priv enum Below {
+    Cards
+    Table(tasks_table.Ready)
+    Backlog(tasks_backlog.Ready)
+    /// Nothing at all, or nothing in this column.
+    Nothing(bool)
+}
+
+priv fn narrow_sized(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, t: theme.Theme, at: ui.Rect) {
+    let sp = t.space
+    let inset = sp.section
+    let room = own.room
+    let lists = theme.Space { control: sp.control, control_small: sp.pressed(sp.control_small), ..sp.in_board(room) }
+    let start = inset + 2.0 * (sp.control + inset) + (if s.live { 0.0 } else { LABEL + inset }) + (if own.shelf is .Some(_) { statuses_height() + inset } else { 0.0 })
+    let (below, h): (Below, f32) = if own.shown.is_empty() {
+        (.Nothing(true), nothing_height(sp, s.filters.active()))
+    } else if own.shelf is .Some(shelf) {
+        if shelf.names.is_empty() { (.Nothing(false), empty_column(sp)) } else { (.Cards, shelf.h) }
+    } else if s.tasks_view is .Backlog {
+        let ready = tasks_backlog.ready(s, board, own.shown, lists, room)
+        let h = ready.h
+        (.Backlog(move ready), h)
+    } else {
+        let ready = tasks_table.ready(s, board, own.shown, lists, at.x + inset, at.h - start - inset)
+        let h = ready.table.height(lists, room)
+        (.Table(move ready), h)
+    }
+    let ends = place.Ends { before: last_of_bar(), first: tasks_id().child("toolbar").child("heading").child("view").child("line").index(0u64).child("Board").child("hit") }
+    let whole = place.on_page(v, s, "main", TASKS, at, start + h + inset)
+    let y = at.y + start - (match whole.page { .Some(page) => page.from, .None => 0.0 })
+    let inside = match below { .Table(ready) => ready.table.place(s, whole, lists, room, y), _ => whole }
+    place.page_with(mut v, "main", inside, [], ends) { mut v => narrow_tasks(mut v, s, board, own, below, t, lists, at.w, y, whole, inside) }
+}
+
+priv fn narrow_tasks(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, below: Below, t: theme.Theme, lists: theme.Space, w: f32, y: f32, whole: place.Place, inside: place.Place) {
+    let inset = t.space.section
+    v.col("tasks", ui.Box { w: .Fixed(w), h: .Hug, gap: inset, style: v.style(ui.Style { pad: ui.Insets.all(inset) }) }) { mut v =>
+        v.col("toolbar", ui.Box { w: .Fill, h: .Hug, gap: inset }) { mut v =>
+            let first = t.scrolling(whole.looking(place.FAR, place.AHEAD))
+            narrow_bar(mut v, s, board, first, own.room)
+            if own.shelf is .Some(shelf) { statuses(mut v, shelf, first, own.room) }
+        }
+        let moving = t.scrolling(inside)
+        match below {
+            .Cards => if own.shelf is .Some(shelf) { shelf_cards(mut v, s, board, shelf, moving, own.room, y) },
+            .Table(ready) => tasks_table.draw(mut v, s, board, ready, moving, lists, own.room),
+            .Backlog(ready) => tasks_backlog.draw(mut v, s, board, ready, moving, lists, own.room, 0.0 - y - SPARE, v.height() - y + SPARE),
+            .Nothing(all) => if all { nothing(mut v, moving, t.space, s.filters.active(), own.room) } else {
+                boxed(mut v, "empty", own.room, empty_column(t.space), t.page, t) { mut v => controls.line(mut v, "text", "Nothing here.", theme.TEXT.size, metrics.REGULAR, t.quiet, theme.TEXT.line) }
+            },
+        }
+    }
+}
+
+/// The cards in sight and the ones around the one that has the keyboard, each where it would be among all of them. `y` is
+/// where the first starts in the window.
+priv fn shelf_cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Shelf, t: theme.Theme, room: f32, y: f32) {
+    let sp = t.space
+    let (top, bottom) = (0.0 - y - SPARE, v.height() - y + SPARE)
+    v.col("cards", ui.Box { w: .Fixed(room), h: .Fixed(own.h), gap: sp.items }) { mut v =>
+        v.describe(0u8, own.columns[own.picked].title)
+        let walk = rows.Walk {
+            scope: v.scope_id(), names: own.names.clone(), area: .None, rows: scroller.Rows { tops: own.tops.clone() }, from: scroller.Offset {}
+            page: rows.page(v.height(), own.plans[0].h), band: band(mut v, sp), place: t.place
+        }
+        let owner = tasks_backlog.owner_of(s, v.scope_id(), own.names)
+        let end: f32 = 0.0
+        let at: u64 = 0u64
+        for i in 0..own.items.len() {
+            let item = own.items[i]
+            let card = item.task is .Some(_)
+            let mine = card && owner is .Some(held) && at <= held + 1u64 && held <= at + 1u64
+            let seen = mine || item.top < bottom && item.top + item.h > top
+            if seen || card && s.finds(board) {
+                if item.top > end + 0.01 { controls.gap_h(mut v, "skip$i", item.top - end - sp.items) }
+                if seen && place.full(v) {
+                    prose.draw(mut v, "more", place.TOO_MANY, theme.TEXT, metrics.REGULAR, t.tint(.Warning).solid, room)
+                    return
+                }
+                if !card { shelf_title(mut v, "group$i", own.columns[own.picked].groups[item.group], t, room) }
+                    else if seen { phone_card.draw(mut v, s, board, own.plans[at], room, walk, at, t) }
+                    else { phone_card.away(mut v, "away$i", board.tasks[own.plans[at].task], own.plans[at], room, t) }
+                end = item.top + item.h + sp.items
+            }
+            if card { at += 1u64 }
+        }
+    }
+}
+
+priv fn shelf_title(mut v: ui.View<Msg>, key: str, own: model.Group, t: theme.Theme, room: f32) {
+    controls.clipped(mut v, key, "${own.title} ${own.tasks.len()}", theme.TEXT.size, metrics.MEDIUM, t.quiet, theme.TEXT.line, room)
+}

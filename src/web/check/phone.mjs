@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { fakeTailscale, GUEST_LOGIN, OWNER_LOGIN, statusJson, TAILNET_HOST } from "./fake-tailscale.ts"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
-import { until } from "./browser.mjs"
+import { launch, until } from "./browser.mjs"
 import { assert, same } from "./person.mjs"
 
 const exe = resolve(process.argv[2])
@@ -67,6 +67,36 @@ try {
 
   same((await ask("GET", "/api/phone")).json, { state: "off", url: null, port, trouble: null }, "ready to turn on")
   same((await ask("GET", "/", phone())).status, 403, "the phone before")
+  const browser = await launch("chrome", [`--host-resolver-rules=MAP ${TAILNET_HOST} 127.0.0.1`])
+  try {
+    const page = await browser.open(`http://${local}/`)
+    const has = (name) => page.evaluate(`document.querySelector('[aria-label=${JSON.stringify(name)}]') !== null`)
+    const press = async (name) => {
+      await until(`"${name}"`, () => has(name))
+      const [x, y] = await page.evaluate(`(({ left, top, width, height }) => [left + width / 2, top + height / 2])(document.querySelector('[aria-label=${JSON.stringify(name)}]').getBoundingClientRect())`)
+      await page.click(x, y)
+      await page.settle(200)
+    }
+    await press("Phone access")
+    await press("Turn on")
+    await until("the page to say that it is on", () => has("Copy address"))
+    same(Object.keys(tailscale.serveConfig().Web), [far], "what the page turned on")
+    await page.call("Network.enable")
+    await page.call("Network.setExtraHTTPHeaders", { headers: { "Tailscale-User-Login": OWNER_LOGIN } })
+    await page.call("Page.navigate", { url })
+    await until("the page on the phone", async () => (await page.evaluate("location.host")) === far && (await has("Appearance")))
+    await page.settle(1500)
+    assert(!(await has("Phone access")) && !(await has("Phone access, on")), "the phone is not offered it")
+    await page.call("Network.setExtraHTTPHeaders", { headers: {} })
+    await page.call("Page.navigate", { url: `http://${local}/` })
+    await press("Phone access, on")
+    await press("Turn off")
+    await until("the page to say that it is off", () => has("Turn on"))
+    same(tailscale.serveConfig().Web, {}, "what the page turned off")
+    same(page.errors, [], "errors of the page")
+  } finally { await browser.close() }
+  console.log("ok   the page turns it on and off, and the phone opens it")
+
   same((await press("/api/phone/on")).json, { state: "on", url, port, trouble: null }, "turned on")
   same((await ask("GET", "/api/phone")).json, { state: "on", url, port, trouble: null }, "and it is")
   same(JSON.parse(nf("serve", "--private", "status")).url, url, "the terminal agrees")

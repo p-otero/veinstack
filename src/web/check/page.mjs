@@ -225,16 +225,17 @@ const CASES = {
     assert(await page.evaluate("document.activeElement.tagName === 'INPUT'"), "and after Ctrl+K with words selected")
   },
   "touch": async (open, shot) => {
-    const page = await open({ width: 390, height: 844, scale: 3, touch: true })
+    const page = await open({ width: 390, height: 480, scale: 3, touch: true })
+    await press(page, "To do")
     await page.evaluate("window.path = []; mainArea().addEventListener('scroll', () => path.push([performance.now(), mainArea().scrollTop]))")
     await page.evaluate("window.ends = 0; window.addEventListener('touchend', () => { ends = performance.now() }, { capture: true })")
     const fling = async () => {
       await page.evaluate("path = []; mainArea().scrollTop = 0")
       await page.settle(200)
       const x = 200
-      await page.touch("touchStart", [[x, 600]])
+      await page.touch("touchStart", [[x, 400]])
       for (let i = 1; i <= 8; i++) {
-        await page.touch("touchMove", [[x, 600 - i * 30]])
+        await page.touch("touchMove", [[x, 400 - i * 20]])
         await sleep(12)
       }
       await page.touch("touchEnd", [])
@@ -247,7 +248,7 @@ const CASES = {
     assert(glide && glide[0] > 100, "a finger scrolls", glide)
     assert(glide[1] > glide[0] + 40, "and it goes on after the finger leaves", glide)
     const at = await box(page, "TDW-01")
-    assert(at.top < 844, "the text goes along", at)
+    assert(at.top < 480, "the text goes along", at)
     await page.call("Input.synthesizePinchGesture", { x: 200, y: 400, scaleFactor: 2, relativeSpeed: 800 })
     assert((await page.evaluate("visualViewport.scale")) > 1.5, "a pinch zooms")
     await shot(page, "pinch")
@@ -263,7 +264,7 @@ const CASES = {
     files.close()
   },
   "a finger beside a small control presses it": async (open) => {
-    const page = await open({ width: 390, height: 844, scale: 2, touch: true })
+    const page = await open({ width: 800, height: 844, scale: 2, touch: true })
     const tap = async (x, y) => {
       await page.touch("touchStart", [[x, y]])
       await page.touch("touchEnd", [])
@@ -278,6 +279,8 @@ const CASES = {
     await page.settle(300)
     await tap(menu.x, menu.bottom + 30)
     assert(!(await seen(page, "Dark")), "and one far from it does not")
+    await page.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
+    await page.settle(300)
     const drawer = await control("Open navigation")
     await tap(drawer.x, drawer.y)
     const [row] = await page.evaluate("[...document.querySelectorAll('#access-overlay [aria-label^=Tasks]')].map(own => own.getBoundingClientRect().height)")
@@ -286,7 +289,7 @@ const CASES = {
   "nothing stops a long press": async (open) => {
     const page = await open({ width: 390, height: 844, scale: 2, touch: true })
     await page.evaluate("window.stopped = []; for (const type of ['pointerdown', 'touchstart', 'selectstart', 'contextmenu']) window.addEventListener(type, e => { if (e.defaultPrevented) stopped.push(type) })")
-    const at = await box(page, "Awaiting a decision")
+    const at = await box(page, "1 to check")
     await page.touch("touchStart", [[at.left + 12, at.y]])
     await sleep(900)
     await page.touch("touchEnd", [])
