@@ -3,7 +3,7 @@ const FROM = Date.UTC(2020, 0, 1), YEARS_AHEAD = 2
 
 const offset = at => -new Date(at).getTimezoneOffset()
 
-/** The browser's zone as its changes of offset, which is how `nf.view.Zone` reads a date. */
+/** The browser's zone as its changes of offset, which is how `vstack.view.Zone` reads a date. */
 export const localZone = () => {
   const short = new Intl.DateTimeFormat('en', { timeZoneName: 'short' })
   const label = at => {

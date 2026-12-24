@@ -10,7 +10,7 @@ const SCRIPT = `
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const dir = process.env.NF_FAKE_TAILSCALE_DIR;
+const dir = process.env.VSTACK_FAKE_TAILSCALE_DIR;
 const statePath = join(dir, "state.json");
 const state = JSON.parse(readFileSync(statePath, "utf8"));
 const argv = process.argv.slice(2);
@@ -66,7 +66,7 @@ if (command === "status --json") {
 }
 `;
 
-export const TAILNET_HOST = "nfbox.example-tailnet.ts.net";
+export const TAILNET_HOST = "vstackbox.example-tailnet.ts.net";
 export const OWNER_LOGIN = "owner@example.test";
 export const GUEST_LOGIN = "guest@example.test";
 
@@ -98,7 +98,7 @@ export interface FakeTailscaleState {
 
 export interface FakeTailscale {
   readonly dir: string;
-  /** What `$NF_TAILSCALE_CLI` names. */
+  /** What `$VSTACK_TAILSCALE_CLI` names. */
   readonly command: string;
   readonly env: Record<string, string>;
   set(state: FakeTailscaleState): void;
@@ -107,7 +107,7 @@ export interface FakeTailscale {
 }
 
 export function fakeTailscale(): FakeTailscale {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "nf-fake-tailscale-")));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "vstack-fake-tailscale-")));
   const script = join(dir, "fake-tailscale.mjs");
   writeFileSync(script, SCRIPT, "utf8");
   const command =
@@ -139,7 +139,7 @@ export function fakeTailscale(): FakeTailscale {
   return {
     dir,
     command,
-    env: { NF_TAILSCALE_CLI: command, NF_FAKE_TAILSCALE_DIR: dir },
+    env: { VSTACK_TAILSCALE_CLI: command, VSTACK_FAKE_TAILSCALE_DIR: dir },
     set,
     serveConfig: () => (JSON.parse(readFileSync(statePath, "utf8")) as { serve: unknown }).serve,
     calls: () =>

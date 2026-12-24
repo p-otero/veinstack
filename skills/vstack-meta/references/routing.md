@@ -13,7 +13,7 @@ Escalate bounded or lookup work to reasoning only after concrete uncertainty or 
 
 ## Pick a destination
 
-`nf policy resolve <profile>` (`--env <id>` for a linked environment) prints the first eligible candidate; `nf attempt start` records the same one for the task's profile (`--profile` overrides, `--environment-id` for a linked environment).
+`vstack policy resolve <profile>` (`--env <id>` for a linked environment) prints the first eligible candidate; `vstack attempt start` records the same one for the task's profile (`--profile` overrides, `--environment-id` for a linked environment).
 
 - **Another candidate:** `--exclude provider:model` on resolve, then `--provider`, `--model`, `--options` and a one-line `--reason` on start. Do this when start refuses on `per_route`; on `max_writers` or `max_reviews`, wait. `--override --reason` only for a reason the user would accept.
 - **`probe due` in its output:** read `references/recovery.md`.

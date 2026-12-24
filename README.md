@@ -10,21 +10,21 @@ VeinStack is the Blood version of [NF-Stack](https://github.com/p-otero/nf-stack
 [Vein](https://github.com/p-otero/vein). One Windows program holds the commands that agents run, the window where a
 person reviews their work and the page for a browser or a phone. No Electron, no WebView, no Node.
 
-> **Not released yet.** There is nothing to download. The first version will be 0.1.0, for Windows. Commands, skills and
-> data still go by the name of `nf`.
+> **Not released yet.** There is nothing to download. The first version will be 0.1.0, for Windows.
 
 ## What it does
 
 - **Board**: the tasks of each project by state, with their agent, cost, acceptance and what waits for you.
 - **Task**: the brief, each attempt with its evidence and tokens, screenshots, and approve or reject.
+- **Try it**: starts the app of a task from its worktree, with an address and a `.env` of its own, and shows its log. A
+  branch with database migrations asks first where they run: a copy, an empty database or the shared one.
+- **Environments**: every worktree of a project with its app, the `.env` keys they share and how the app starts.
 - **Changes**: branches, commits and worktrees, with fast diffs that load as you read them.
 - **Inbox**: questions and deliveries of the agents, answered from one place.
 - **Telemetry**: tokens, cost and time by model, project and task.
 - **Browser and phone**: the same interface as a web page. The phone comes in through your own Tailscale and nobody else's.
 - **Local**: the data stays in SQLite on your PC. It reads [T3 Code](https://github.com/pingdotgg/t3code) and Pi, and
   never writes to their files.
-
-In progress: the task on the whole screen, and *Try it*, which starts the app of a task with its own address and `.env`.
 
 ## Structure
 
@@ -52,8 +52,8 @@ Python 3.
 
 ```powershell
 blood pkg fetch
-python src/pack/pack.py dist/veinstack.exe
-dist/veinstack.exe app
+python src/pack/pack.py dist/vstack.exe
+dist/vstack.exe app
 ```
 
 ## License

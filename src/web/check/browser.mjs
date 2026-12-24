@@ -41,7 +41,7 @@ export const serve = async (folder, extra = {}) => {
 export const launch = async (name = "chrome", flags = []) => {
   const exe = PLACES[name].find(existsSync)
   if (!exe) return null
-  const profile = mkdtempSync(join(tmpdir(), "nf-browser-"))
+  const profile = mkdtempSync(join(tmpdir(), "vstack-browser-"))
   spawn(exe, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--force-color-profile=srgb", ...flags, "about:blank"], { stdio: "ignore" })
   const address = await until(`${name} to start`, () => {
     const [port, path] = existsSync(join(profile, "DevToolsActivePort")) ? readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n") : []

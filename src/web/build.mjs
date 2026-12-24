@@ -29,7 +29,7 @@ const FACES = {
   18: '600 {s}px Geist,sans-serif',
   19: '650 {s}px Geist,sans-serif',
   20: '400 {s}px "Geist Mono",monospace',
-  21: '400 {s}px "NF Icons"',`
+  21: '400 {s}px "VeinStack Icons"',`
 
 const BASELINE = `ink.textBaseline = 'alphabetic'
     const key = face * 4096 + size
@@ -91,7 +91,7 @@ const PATCHES = {
 for (const folder of ["fonts", "icons"]) mkdirSync(join(out, folder), { recursive: true })
 if (!process.argv.includes("--keep-wasm")) {
   const blood = process.env.BLOOD ?? "blood"
-  execFileSync(blood, ["build", "nf.web", "--cdylib", "--target", "wasm32-unknown-unknown", "-o", join(out, "surface.wasm")], {
+  execFileSync(blood, ["build", "vstack.web", "--cdylib", "--target", "wasm32-unknown-unknown", "-o", join(out, "surface.wasm")], {
     cwd: root,
     stdio: "inherit",
   })

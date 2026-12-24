@@ -21,7 +21,7 @@ const BROWSER = new Set([...'acfjlnoprtuvwxz0123456789+-='])
 const VERTICAL = new Set(['ArrowUp', 'ArrowDown'])
 const LINE = 40
 const PAGE_BYTES = 65536
-const CHOICES = 'nf-board.'
+const CHOICES = 'vstack-board.'
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 

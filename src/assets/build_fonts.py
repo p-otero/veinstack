@@ -203,13 +203,13 @@ def build_icons():
     fb.setupGlyf(table)
     fb.setupHorizontalMetrics({n: (UPM, table[n].xMin if hasattr(table[n], "xMin") else 0) for n in order})
     fb.setupHorizontalHeader(ascent=UPM, descent=0)
-    fb.setupNameTable({"familyName": "NF Icons", "styleName": "Regular", "psName": "NFIcons-Regular"})
+    fb.setupNameTable({"familyName": "VeinStack Icons", "styleName": "Regular", "psName": "VeinStackIcons-Regular"})
     fb.setupOS2(sTypoAscender=UPM, sTypoDescender=0, sTypoLineGap=0, usWinAscent=UPM, usWinDescent=0, sCapHeight=UPM, sxHeight=UPM // 2, fsSelection=0x80 | 0x40, version=4)
     fb.setupPost()
     fb.font["head"].created = fb.font["head"].modified = 0
-    fb.save(FONTS / "nf-icons.ttf")
+    fb.save(FONTS / "vstack-icons.ttf")
     lines = [f'pub const {n}: str = "\\u{{{0xE000 + i:X}}}"' for i, n in enumerate(glyphs)]
-    (LOOK / "icons.blood").write_text("namespace nf.page.icon\n\n" + "\n".join(lines) + "\n", "utf8", newline="\n")
+    (LOOK / "icons.blood").write_text("namespace vstack.kit.icon\n\n" + "\n".join(lines) + "\n", "utf8", newline="\n")
     return len(glyphs)
 
 
@@ -273,7 +273,7 @@ def build_text():
         body = ",\n    ".join(", ".join(f"{v}{kind}" for v in values[i:i + 24]) for i in range(0, len(values), 24))
         return f"const {name}: [{kind}; {len(values)}] = [\n    {body},\n]\n"
 
-    text = "namespace nf.page.metrics\n\n" + "\n".join([
+    text = "namespace vstack.kit.metrics\n\n" + "\n".join([
         f"const KERN_ROWS: u64 = {len(row_ids)}u64\nconst KERN_COLS: u64 = {len(col_ids)}u64\n",
         array("CHARS", "u32", chars), array("KERN_LEFT", "u8", left), array("KERN_RIGHT", "u8", right),
         array("ADVANCES", "u16", [v for a in advances for v in a]), array("KERNING", "i16", cells),

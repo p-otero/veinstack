@@ -92,7 +92,7 @@ const CASES = {
     const page = await open()
     await shows(page, "Harbour map")
     const [first] = server.heard
-    same([first.path, first.headers.accept, first.headers["x-nf-board-token"]], ["/api/board?project=TDW", "application/json", undefined], "the read")
+    same([first.path, first.headers.accept, first.headers["x-vstack-board-token"]], ["/api/board?project=TDW", "application/json", undefined], "the read")
     server.task("TDW-005").title = "Quay map"
     await shows(page, "Quay map")
     const [a, b] = server.heard.filter((own) => own.path.startsWith("/api/board")).map((own) => own.at)
@@ -118,7 +118,7 @@ const CASES = {
     const [sent, ...more] = posts(server)
     same([sent.path, more.length], ["/api/tasks/TDW-005/accept", 0], "the decision")
     same([sent.headers["content-type"], sent.headers.origin], ["application/json", server.url.slice(0, -1)], "its headers")
-    assert(sent.headers["x-nf-board-token"]?.length > 40, "its token")
+    assert(sent.headers["x-vstack-board-token"]?.length > 40, "its token")
     assert(task.status === "done" && task.updatedAt !== was, "the server took it", task.status)
     await until("the board to be read", async () => reads(server) > before, 1000)
   },
@@ -621,7 +621,7 @@ const CASES = {
     await server.start()
     await press(page, "Approve")
     await until("the decision", () => server.task("TDW-005").status === "done", 4000)
-    const tokens = posts(server).map((own) => own.headers["x-nf-board-token"])
+    const tokens = posts(server).map((own) => own.headers["x-vstack-board-token"])
     same([tokens.length, new Set(tokens).size], [2, 2], "one refusal and one new token")
   },
   "a late answer from before a decision is not shown": async (open, server) => {
@@ -643,7 +643,7 @@ const CASES = {
     }
   },
   "keeps the choices, by the names the React board uses": async (open, server, shot) => {
-    const page = await open({ before: "if (!localStorage.length) { localStorage.setItem('nf-board.color-scheme', 'dark'); localStorage.setItem('nf-board.density', 'compact'); localStorage.setItem('nf-board.theme', 'liquid'); localStorage.setItem('nf-board.reject-drafts', JSON.stringify({ 'TDW-005': 'From the other board' })) }" })
+    const page = await open({ before: "if (!localStorage.length) { localStorage.setItem('vstack-board.color-scheme', 'dark'); localStorage.setItem('vstack-board.density', 'compact'); localStorage.setItem('vstack-board.theme', 'liquid'); localStorage.setItem('vstack-board.reject-drafts', JSON.stringify({ 'TDW-005': 'From the other board' })) }" })
     await shows(page, "Reject")
     same(await page.evaluate("document.documentElement.dataset.scheme"), "dark", "the scheme of the other board")
     await press(page, "Reject")
@@ -651,20 +651,20 @@ const CASES = {
     await shot(page, "choices")
     await say(page, ", and more")
     const kept = () => page.evaluate("Object.fromEntries(Object.entries(localStorage))")
-    await until("the comment to be kept", async () => JSON.parse((await kept())["nf-board.reject-drafts"])["TDW-005"].includes("and more"), 2000)
+    await until("the comment to be kept", async () => JSON.parse((await kept())["vstack-board.reject-drafts"])["TDW-005"].includes("and more"), 2000)
     await press(page, "Cancel")
-    await until("no comment to be kept", async () => (await kept())["nf-board.reject-drafts"] === "{}", 2000)
+    await until("no comment to be kept", async () => (await kept())["vstack-board.reject-drafts"] === "{}", 2000)
     const other = await open({ context: page.context })
-    await other.evaluate("localStorage.setItem('nf-board.color-scheme', 'light')")
+    await other.evaluate("localStorage.setItem('vstack-board.color-scheme', 'light')")
     await until("the choice of another tab", () => page.evaluate("document.documentElement.dataset.scheme === 'light'"), 3000)
-    same((await kept())["nf-board.theme"], "liquid", "a choice this page does not have")
+    same((await kept())["vstack-board.theme"], "liquid", "a choice this page does not have")
   },
   "answers a question, sends its message again and finds it in the history": async (open, server, shot) => {
     const page = await open({ query: "?project=TDW&view=inbox" })
     await shows(page, "Keep the price it was sold at")
     await press(page, "Keep the price it was sold at")
     await shows(page, "1 answer ready", 1000)
-    const kept = () => page.evaluate("localStorage.getItem('nf-board.inbox-drafts')")
+    const kept = () => page.evaluate("localStorage.getItem('vstack-board.inbox-drafts')")
     assert((await kept())?.includes("keep"), "the draft is kept", await kept())
     await press(page, "Send")
     await shows(page, "1 answer saved, not delivered", 3000)
@@ -762,7 +762,7 @@ const CASES = {
     await page.key("Enter", { vk: 13, text: "\r" })
     await until("the old order", () => project.settings.order?.join() === "api,web", 3000)
     await hit(page, "Edit api")
-    await hit(page, "Use what NF found")
+    await hit(page, "Use what VeinStack found")
     await shows(page, "The variable PORT", 3000)
     await hit(page, "Add a step")
     await say(page, "bun run seed")
@@ -774,7 +774,7 @@ const CASES = {
   "a project where nothing was found is written by hand": async (open, server, shot) => {
     const project = inventProject(server, { parts: [], install: null, settings: {} })
     const page = await open({ query: "?project=TDW&view=environments&tab=start" })
-    await shows(page, "NF found no app to start here")
+    await shows(page, "VeinStack found no app to start here")
     await shot(page, "nothing")
     await hit(page, "Add a part")
     await say(page, "site")

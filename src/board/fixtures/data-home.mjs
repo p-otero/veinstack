@@ -1,7 +1,7 @@
 // An invented NF home with everything the board reads: repositories, attempts, usage, T3 state,
 // questions, prices, and a fake `gh` and `t3`.
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -115,7 +115,7 @@ import { appendFileSync } from "node:fs";
 let stdin = "";
 for await (const chunk of process.stdin.setEncoding("utf8")) stdin += chunk;
 const argv = process.argv.slice(2);
-appendFileSync(process.env.NF_FAKE_T3_LOG, JSON.stringify({ argv, stdin }) + "\\n");
+appendFileSync(process.env.VSTACK_FAKE_T3_LOG, JSON.stringify({ argv, stdin }) + "\\n");
 const thread = argv.find((word) => word.startsWith("coord-")) ?? "";
 if (thread === "coord-broken" || stdin.startsWith("BX-012 ")) {
   process.stderr.write("Could not reach the T3 Code server at http://t3.\\n");
@@ -180,7 +180,7 @@ export async function dataHome(dir) {
   const at = "2026-12-01T12:00:00.000Z";
   await boardStore(home, dir, { size: { projects: 3, tasks: 36, attemptsPerTask: 3, reportsPerAttempt: 2, screensPerAttempt: 2, usagePerAttempt: 12, uiEvery: 3, liveEvery: 6 }, t3: state.db, at });
   const box = boxRepository(dir);
-  const env = { ...process.env, NF_OFFLINE: "1", NF_HOME: home, NF_T3_STATE: state.file, NF_PI_SESSIONS: join(dir, "absent-pi"), NF_PRICES: prices, NF_TAILSCALE_CLI: join(dir, "absent-tailscale"), NF_T3_CLI: join(dir, "fake-t3.cmd"), NF_FAKE_T3_LOG: join(dir, "unused-t3.log"), NF_FAKE_GH_DIR: join(dir, "gh"), NF_FAKE_GH_LOG: join(dir, "unused-gh.log"), T3CODE_THREAD_ID: "coord-1", PATH: `${bin};${process.env.PATH ?? process.env.Path}` };
+  const env = { ...process.env, NF_OFFLINE: "1", NF_HOME: home, NF_T3_STATE: state.file, NF_PI_SESSIONS: join(dir, "absent-pi"), NF_PRICES: prices, NF_TAILSCALE_CLI: join(dir, "absent-tailscale"), NF_T3_CLI: join(dir, "fake-t3.cmd"), VSTACK_FAKE_T3_LOG: join(dir, "unused-t3.log"), VSTACK_FAKE_GH_DIR: join(dir, "gh"), VSTACK_FAKE_GH_LOG: join(dir, "unused-gh.log"), T3CODE_THREAD_ID: "coord-1", PATH: `${bin};${process.env.PATH ?? process.env.Path}` };
   delete env.Path;
   delete env.T3CODE_CLI_PATH;
   // Named, the project costs no git process per command.
@@ -267,19 +267,27 @@ export async function dataHome(dir) {
   config("dark");
   // Without a schedule neither server writes on its own, so both boards keep the same tag.
   writeFileSync(join(home, "config.yaml"), "sync:\n  intervalMinutes: 0\n");
-  const policy = readFileSync(join(ROOT, "skills/nf-meta/references/policy.example.yaml"), "utf8");
+  const policy = readFileSync(join(ROOT, "skills/vstack-meta/references/policy.example.yaml"), "utf8");
   writeFileSync(join(home, "policy.yaml"), policy.replace(/^prices: \{\}/m, "prices:\n  glm-x: { input_per_m: 0.6, output_per_m: 2.2 }"));
-  return { dir, source: home, env, box };
+  return { dir, source: home, env: ours(env), box };
 }
+
+/** The settings of NF by the names VeinStack gives them. */
+const ours = (env) => {
+  const kept = Object.entries(env).filter(([name]) => !name.startsWith("NF_"));
+  const given = Object.entries(env).filter(([name]) => name.startsWith("NF_")).map(([name, value]) => [name.replace("NF_", "VSTACK_"), value]);
+  return Object.fromEntries([...kept, ...given]);
+};
 
 /** `source` for one server: its own files, database paths and logs. */
 export function copyHome(data, name) {
   const home = join(data.dir, name);
   cpSync(data.source, home, { recursive: true });
-  const db = new DatabaseSync(join(home, "nf.db"));
+  renameSync(join(home, "nf.db"), join(home, "veinstack.db"));
+  const db = new DatabaseSync(join(home, "veinstack.db"));
   db.prepare("UPDATE attempt_attachments SET path = replace(path, ?, ?)").run(data.source, home);
   db.close();
   const logs = { t3: join(data.dir, `${name}-t3.log`), gh: join(data.dir, `${name}-gh.log`) };
   for (const log of Object.values(logs)) writeFileSync(log, "");
-  return { home, logs, env: { ...data.env, NF_HOME: home, NF_FAKE_T3_LOG: logs.t3, NF_FAKE_GH_LOG: logs.gh, T3CODE_THREAD_ID: "" } };
+  return { home, logs, env: { ...data.env, VSTACK_HOME: home, VSTACK_FAKE_T3_LOG: logs.t3, VSTACK_FAKE_GH_LOG: logs.gh, T3CODE_THREAD_ID: "" } };
 }

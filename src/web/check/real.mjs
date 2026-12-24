@@ -1,5 +1,5 @@
-// node src/web/check/real.mjs FOLDER NF_EXE HOME_FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against `nf serve`,
-// each case with its own copy of the invented home, made in HOME_FOLDER the first time. FOLDER is where `nf serve` reads the Blood page from.
+// node src/web/check/real.mjs FOLDER VSTACK_EXE HOME_FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against `vstack serve`,
+// each case with its own copy of the invented home, made in HOME_FOLDER the first time. FOLDER is where `vstack serve` reads the Blood page from.
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
@@ -11,11 +11,11 @@ import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { until } from "./browser.mjs"
 import { assert, press, runCases, same, seen } from "./person.mjs"
 
-const [, , , nf, folder] = process.argv
+const [, , , vstack, folder] = process.argv
 const dir = resolve(folder), saved = join(dir, "data.json")
 const shows = (page, words, ms = 9000) => until(`"${words}" to show`, () => seen(page, words), ms)
 const rows = (home, sql) => {
-  const db = new DatabaseSync(join(home, "nf.db"), { readOnly: true })
+  const db = new DatabaseSync(join(home, "veinstack.db"), { readOnly: true })
   try { return db.prepare(sql).all() } finally { db.close() }
 }
 
@@ -47,7 +47,7 @@ const CASES = {
     const wasm = await fetch(`${url}surface.wasm`), etag = wasm.headers.get("etag")
     same([wasm.status, wasm.headers.get("content-type"), wasm.headers.get("content-encoding")], [200, "application/wasm", "gzip"], "the program")
     same((await fetch(`${url}surface.wasm`, { headers: { "If-None-Match": etag } })).status, 304, "the program again")
-    for (const path of ["..%2fnf.db", "index.html", "fonts/", "nope.js"]) assert((await fetch(url + path)).status >= 400, path)
+    for (const path of ["..%2fveinstack.db", "index.html", "fonts/", "nope.js"]) assert((await fetch(url + path)).status >= 400, path)
   },
   "approves in the task and tells its coordinator again": async (open, { home, logs }, shot) => {
     const page = await review(open, "BX-012")
@@ -137,7 +137,7 @@ const CASES = {
   },
   "saves the board as one file that opens from the disk": async (open, { home, env }, shot) => {
     const file = join(home, "saved.html")
-    execFileSync(resolve(nf), ["board", "--project", rows(home, "SELECT name FROM projects WHERE prefix = 'BX'")[0].name, "--out", file], { cwd: home, env })
+    execFileSync(resolve(vstack), ["board", "--project", rows(home, "SELECT name FROM projects WHERE prefix = 'BX'")[0].name, "--out", file], { cwd: home, env })
     const page = await open({ at: pathToFileURL(file).href, query: "" })
     await shows(page, "Branch that is gone")
     assert(await page.evaluate("performance.getEntriesByType('resource').every(({ name }) => name.startsWith('data:'))"), "it asks nobody for anything", await page.evaluate("performance.getEntriesByType('resource').map(({ name }) => name.slice(0, 60))"))
@@ -168,8 +168,8 @@ let made = 0
 process.on("exit", () => { stopAll() })
 await runCases(CASES, async () => {
   const own = copyHome(data, `web-${process.pid}-${++made}`), port = await freePort()
-  if (port === 4646) throw Error("4646 is the person's own board")
+  if (port === 4674 || port === 4646) throw Error(`${port} is the port of a person's own board`)
   const env = { ...own.env, USERPROFILE: join(dir, "nobody"), HOME: join(dir, "nobody") }
-  const root = `http://127.0.0.1:${await start(resolve(nf), ["serve", "--port", String(port)], { cwd: own.home, env })}/`
+  const root = `http://127.0.0.1:${await start(resolve(vstack), ["serve", "--port", String(port)], { cwd: own.home, env })}/`
   return { url: root, extra: [{ ...own, env, url: root, root }] }
 })

@@ -1,4 +1,4 @@
-// node src/web/icons.mjs [BROWSER] : draws the icons of the page, NF's mark on its square, with the glyph and the colours of the sidebar.
+// node src/web/icons.mjs [BROWSER] : draws the icons of the page, VeinStack's mark on its square, with the glyph and the colours of the sidebar.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -6,12 +6,12 @@ import { launch } from "./check/browser.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const out = join(here, "icons")
-const glyphs = readFileSync(resolve(here, "../assets/fonts/nf-icons.ttf")).toString("base64")
+const glyphs = readFileSync(resolve(here, "../assets/fonts/vstack-icons.ttf")).toString("base64")
 const LAYERS = "\\uE000", PRIMARY = "#171717", INK = "#fafafa"
 /** The mark of the sidebar: a glyph of 16 on a square of 28 whose corners are 8. */
 const GLYPH = 16 / 28, CORNER = 8 / 28
 /** Those with corners are shown as they are; a system cuts the full ones to its own shape. */
-const ICONS = [["nf-32.png", 32, CORNER], ["nf-192.png", 192, CORNER], ["nf-512.png", 512, CORNER], ["nf-full-180.png", 180, 0], ["nf-full-512.png", 512, 0]]
+const ICONS = [["vstack-32.png", 32, CORNER], ["vstack-192.png", 192, CORNER], ["vstack-512.png", 512, CORNER], ["vstack-full-180.png", 180, 0], ["vstack-full-512.png", 512, 0]]
 
 const browser = await launch(process.argv[2] ?? "chrome")
 const page = await browser.open("about:blank", { ready: "true" })

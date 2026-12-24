@@ -16,7 +16,7 @@ const lines = [];
 for (let i = 0; i < ranges.length; i += 12) lines.push(`    ${ranges.slice(i, i + 12).join(", ")},`);
 writeFileSync(
   "src/view/text/word_table.blood",
-  `namespace nf.view
+  `namespace vstack.view
 
 /// Letters and numbers outside ASCII, in Unicode ${process.versions.unicode}: where each run starts and one past its end.
 priv const WORD_RUNS: [u32; ${ranges.length}] = [

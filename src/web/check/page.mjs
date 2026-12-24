@@ -259,7 +259,7 @@ const CASES = {
     assert(await seen(page, "Snapshot"), "it says when it was made")
     const names = await page.evaluate("[...document.querySelectorAll('#access button')].map(own => own.ariaLabel)")
     same(names.filter((name) => /^(Git|Project|Approve|Reject)/.test(name)), [], "what needs a server")
-    assert(names.some((name) => name.startsWith("Copy nf task accept TDW-005")), "the commands to copy", names)
+    assert(names.some((name) => name.startsWith("Copy vstack task accept TDW-005")), "the commands to copy", names)
     await shot(page, "picture")
     files.close()
   },

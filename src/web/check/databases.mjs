@@ -1,4 +1,4 @@
-// node --no-warnings src/web/check/databases.mjs NF_EXE [--postgres ADDRESS] [--only sqlite|postgres|docker] : where the migrations of a branch run, against the real
+// node --no-warnings src/web/check/databases.mjs VSTACK_EXE [--postgres ADDRESS] [--only sqlite|postgres|docker] : where the migrations of a branch run, against the real
 // program and with an invented harbour, a fake Tailscale and a home and ports of its own. Always with SQLite; with Postgres too when
 // ADDRESS is one of its servers, whose role may create databases, and its programs are on PATH: once with them, and once as if they were
 // only in a container of Docker, which is a fake one. It makes and deletes the database `tidewater`.
@@ -112,26 +112,26 @@ const sqlite = (shop) => {
 }
 
 const walk = async (engineOf, inDocker = false) => {
-  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nf-db-"))), tailscale = fakeTailscale(), port = await freePort()
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-db-"))), tailscale = fakeTailscale(), port = await freePort()
   const home = join(dir, "home"), shop = join(dir, "tidewater"), tree = (key) => join(dir, "wt", key.toLowerCase())
   put(dir, { "home/config.yaml": "serve:\n  autoStart: false\n", "local/.keep": "", "pi/.keep": "", "bin/gh.cmd": "@exit /b 1\r\n" })
   const env = {
-    ...process.env, ...tailscale.env, NF_HOME: home, LOCALAPPDATA: join(dir, "local"), NF_T3_STATE: join(dir, "nobody.sqlite"), NF_PI_SESSIONS: join(dir, "pi"),
-    NF_T3_CLI: join(dir, "bin/gh.cmd"), NF_OFFLINE: "1", NPM_CONFIG_UPDATE_NOTIFIER: "false", PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
+    ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"),
+    VSTACK_T3_CLI: join(dir, "bin/gh.cmd"), VSTACK_OFFLINE: "1", NPM_CONFIG_UPDATE_NOTIFIER: "false", PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
   }
   for (const name of ["PORT", "DATABASE_URL"]) delete env[name]
   if (programs()) env.HARBOUR_PSQL = join(programs(), "psql.exe")
   if (inDocker) {
     const shell = "C:/Program Files/Git/usr/bin/sh.exe"
     buildFakeDocker(join(dir, "bin"))
-    Object.assign(env, { NF_DOCKER_CLI: join(dir, "bin/docker.exe"), NF_FAKE_DOCKER_PORT: new URL(server).port, NF_FAKE_DOCKER_SHELL: shell, NF_FAKE_DOCKER_PATH: `${dirname(shell)}${delimiter}${programs()}` })
+    Object.assign(env, { VSTACK_DOCKER_CLI: join(dir, "bin/docker.exe"), VSTACK_FAKE_DOCKER_PORT: new URL(server).port, VSTACK_FAKE_DOCKER_SHELL: shell, VSTACK_FAKE_DOCKER_PATH: `${dirname(shell)}${delimiter}${programs()}` })
     env.PATH = env.PATH.split(delimiter).filter((folder) => !existsSync(join(folder, "pg_dump.exe"))).join(delimiter)
   }
   const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
-  const nf = (cwd, args, input = "") => spawnSync(exe, args, { cwd, env, encoding: "utf8", input })
+  const vstack = (cwd, args, input = "") => spawnSync(exe, args, { cwd, env, encoding: "utf8", input })
   const told = (cwd, args, input) => {
-    const ran = nf(cwd, [...args, "--json"], input)
-    assert(ran.status === 0, `nf ${args.join(" ")}`, ran.stderr)
+    const ran = vstack(cwd, [...args, "--json"], input)
+    assert(ran.status === 0, `vstack ${args.join(" ")}`, ran.stderr)
     return JSON.parse(ran.stdout)
   }
   const far = `${TAILNET_HOST}:${port}`, said = []
@@ -149,7 +149,7 @@ const walk = async (engineOf, inDocker = false) => {
     sent.on("error", failed).end(body)
   })
   const get = (path, seat = "here") => send(port, "GET", path, seats[seat])
-  const post = (path, body, seat = "here") => send(port, "POST", path, { ...seats[seat], "x-nf-board-token": token, "content-type": "application/json" }, JSON.stringify(body))
+  const post = (path, body, seat = "here") => send(port, "POST", path, { ...seats[seat], "x-vstack-board-token": token, "content-type": "application/json" }, JSON.stringify(body))
   const good = async (asked, what) => {
     const answer = await asked
     assert(answer.status === 200, what, [answer.status, answer.text])
@@ -218,9 +218,9 @@ const walk = async (engineOf, inDocker = false) => {
       told(shop, ["attempt", "start", key, "--kind", "implementation", "--mechanism", "direct", "--provider", "codex", "--model", "some", "--override", "--reason", "a check"])
       told(shop, ["attempt", "update", `${key}-A1`, "--worktree", tree(key), "--branch", branch])
     }
-    const quiet = nf(tree("TDW-003"), ["attempt", "report", "TDW-003-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen"], "The waiting list is there.")
+    const quiet = vstack(tree("TDW-003"), ["attempt", "report", "TDW-003-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen"], "The waiting list is there.")
     assert(quiet.status === 0 && quiet.stderr.includes("0014_waiting"), "whoever reports without saying so is told", quiet.stderr)
-    const loud = nf(tree("TDW-001"), ["attempt", "report", "TDW-001-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen", "--migrations", "0014_berth_layers, 0015_layer_order"], "The map now tells free, taken and closed berths apart. Press a free one to book it.")
+    const loud = vstack(tree("TDW-001"), ["attempt", "report", "TDW-001-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen", "--migrations", "0014_berth_layers, 0015_layer_order"], "The map now tells free, taken and closed berths apart. Press a free one to book it.")
     same([loud.status, loud.stderr.includes("migrations")], [0, false], "and who says so is not")
     for (const key of ["TDW-001", "TDW-003"]) {
       told(shop, ["task", "check", key, "--item", "2", "--result", "pass", "--evidence", "A test"])
@@ -238,7 +238,7 @@ const walk = async (engineOf, inDocker = false) => {
     const first = await view("TDW-001")
     same([first.app.database.migrate.command, first.app.database.seed.command, first.app.accepted], ["npm run db:migrate", "npm run db:seed", false], "the commands to read")
     await refused("TDW-001", {}, "command_not_accepted")
-    const agent = nf(tree("TDW-001"), ["try", "--no-open"])
+    const agent = vstack(tree("TDW-001"), ["try", "--no-open"])
     assert(agent.status !== 0, "nor from a terminal without a person", agent.stderr)
 
     same((await view("TDW-002")).app.database, null, "a task without migrations is asked nothing")
@@ -258,7 +258,7 @@ const walk = async (engineOf, inDocker = false) => {
     await hit(page, "Accept")
     await shows(page, "This branch brings 2 migrations")
     await refused("TDW-001", {}, "choose_database")
-    const waiting = nf(tree("TDW-001"), ["try", "--no-open"])
+    const waiting = vstack(tree("TDW-001"), ["try", "--no-open"])
     assert(waiting.status !== 0 && waiting.stderr.includes("0014_berth_layers"), "a terminal without a person does not choose", waiting.stderr)
     same([base.has("layer"), (await view("TDW-001")).state], [false, "idle"], "nothing ran")
     ok("nothing migrates until the person accepts the commands and chooses")
@@ -319,8 +319,8 @@ const walk = async (engineOf, inDocker = false) => {
     // Windows takes a moment to let go of the folder of a program that ended.
     await until("the folder to be free", () => { try { rmSync(tree("TDW-001"), { recursive: true, force: true }); return true } catch { return false } })
     git(shop, "worktree", "prune")
-    const gone = nf(shop, ["try", "status"])
-    same(gone.status, 0, "nf try status")
+    const gone = vstack(shop, ["try", "status"])
+    same(gone.status, 0, "vstack try status")
     if (madeBefore) same([madeBefore.some((name) => name.includes("001")), base.names().some((name) => name.includes("001")), base.names().includes("tidewater")], [true, false, true], "the databases left")
     same(base.has("waiting"), true, "the shared one goes on")
     ok("a removed worktree takes its database with it, and never the shared one")
@@ -338,7 +338,7 @@ const walk = async (engineOf, inDocker = false) => {
   } finally {
     await chrome?.close()
     if (process.exitCode && option("--keep")) console.log(dir)
-    for (const [key] of TASKS) nf(shop, ["try", "stop", key])
+    for (const [key] of TASKS) vstack(shop, ["try", "stop", key])
     await stopAll()
     base.close()
     if (!(process.exitCode && option("--keep"))) {

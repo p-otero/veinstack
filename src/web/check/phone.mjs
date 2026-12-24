@@ -1,4 +1,4 @@
-// node --no-warnings src/web/check/phone.mjs NF_EXE : the way in from the phone against the real program, with a fake Tailscale, a home and
+// node --no-warnings src/web/check/phone.mjs VSTACK_EXE : the way in from the phone against the real program, with a fake Tailscale, a home and
 // a port of its own. A request from the phone is one with the tailnet's name and the login that Tailscale adds.
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -12,11 +12,11 @@ import { launch, until } from "./browser.mjs"
 import { assert, same } from "./person.mjs"
 
 const exe = resolve(process.argv[2])
-const dir = mkdtempSync(join(tmpdir(), "nf-phone-")), tailscale = fakeTailscale()
+const dir = mkdtempSync(join(tmpdir(), "vstack-phone-")), tailscale = fakeTailscale()
 const home = join(dir, "home")
 for (const name of ["home", "local", "pi"]) mkdirSync(join(dir, name))
 const env = {
-  ...process.env, ...tailscale.env, NF_HOME: home, LOCALAPPDATA: join(dir, "local"), NF_T3_STATE: join(dir, "nobody.sqlite"), NF_PI_SESSIONS: join(dir, "pi"),
+  ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"),
 }
 const port = await new Promise((done) => {
   const probe = createServer().listen(0, "127.0.0.1", () => {
@@ -36,12 +36,12 @@ const ask = (method, path, headers = {}) => new Promise((done, failed) => {
   sent.on("error", failed).end()
 })
 const phone = (login = OWNER_LOGIN) => ({ host: far, "tailscale-user-login": login })
-const nf = (...args) => execFileSync(exe, [...args, "--json"], { env, cwd: dir, encoding: "utf8" })
+const vstack = (...args) => execFileSync(exe, [...args, "--json"], { env, cwd: dir, encoding: "utf8" })
 
 try {
   await start(exe, ["serve", "--port", String(port)], { cwd: dir, env })
   const token = /"token":"([^"]+)"/.exec((await ask("GET", "/")).text)[1]
-  const press = (path, headers = {}) => ask("POST", path, { origin: `http://${headers.host ?? local}`, "x-nf-board-token": token, ...headers })
+  const press = (path, headers = {}) => ask("POST", path, { origin: `http://${headers.host ?? local}`, "x-vstack-board-token": token, ...headers })
   const url = `http://${far}/`
   // Only a server in the background writes down its port, which is the one that private access follows.
   mkdirSync(join(home, "serve"), { recursive: true })
@@ -61,7 +61,7 @@ try {
   }
   tailscale.set({ refusal: "not allowed" })
   same((await press("/api/phone/on")).json.trouble.code, "tailscale_failed", "a change that Tailscale refuses")
-  same(JSON.parse(nf("serve", "--private", "status")).private, false, "it stays off")
+  same(JSON.parse(vstack("serve", "--private", "status")).private, false, "it stays off")
   tailscale.set({})
   console.log("ok   each cause has its name, and changes nothing")
 
@@ -99,20 +99,20 @@ try {
 
   same((await press("/api/phone/on")).json, { state: "on", url, port, trouble: null }, "turned on")
   same((await ask("GET", "/api/phone")).json, { state: "on", url, port, trouble: null }, "and it is")
-  same(JSON.parse(nf("serve", "--private", "status")).url, url, "the terminal agrees")
+  same(JSON.parse(vstack("serve", "--private", "status")).url, url, "the terminal agrees")
   same(Object.keys(tailscale.serveConfig().Web), [far], "what Tailscale serves")
   console.log("ok   turns on")
 
   const page = await ask("GET", "/", phone())
   assert(page.status === 200 && page.text.includes("apple-touch-icon"), "the page on the phone", page.status)
-  for (const [path, type] of [["/manifest.json", "application/json"], ["/icons/nf-full-180.png", "image/png"], ["/icons/nf-512.png", "image/png"]]) {
+  for (const [path, type] of [["/manifest.json", "application/json"], ["/icons/vstack-full-180.png", "image/png"], ["/icons/vstack-512.png", "image/png"]]) {
     const file = await ask("GET", path, phone())
     assert(file.status === 200 && file.type.startsWith(type), path, [file.status, file.type])
   }
   same((await ask("GET", "/api/board", phone())).status, 200, "the board on the phone")
   same((await ask("GET", "/", phone(GUEST_LOGIN))).status, 403, "another person of the tailnet")
   for (const own of [await ask("GET", "/api/phone", phone()), await press("/api/phone/off", phone()), await press("/api/phone/on", phone())]) same([own.status, own.json.code], [403, "only_here"], "the phone decides nothing")
-  same((await press("/api/phone/off", { "x-nf-board-token": "another" })).status, 403, "nor does another page of this machine")
+  same((await press("/api/phone/off", { "x-vstack-board-token": "another" })).status, 403, "nor does another page of this machine")
   console.log("ok   the phone comes in, and only reads and reviews")
 
   tailscale.set({ status: statusJson("NeedsLogin"), serve: tailscale.serveConfig() })

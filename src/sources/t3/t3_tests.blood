@@ -1,4 +1,4 @@
-namespace nf.sources
+namespace vstack.sources
 
 priv const T3_TABLES: [str; 8] = [
     "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, deleted_at TEXT, archived_at TEXT)",
@@ -12,9 +12,9 @@ priv const T3_TABLES: [str; 8] = [
 ]
 
 /// A T3 database in `dir` with the rows of `statements`.
-priv fn t3_state(dir: str, statements: Vec<str>) -> str needs { nf.sqlite.Sys } fails { sql.Error } {
+priv fn t3_state(dir: str, statements: Vec<str>) -> str needs { vstack.sqlite.Sys } fails { sql.Error } {
     let file = child(dir, "statev2.sqlite")
-    provide { nf.sqlite.Open(file, nf.sqlite.Options {}) } {
+    provide { vstack.sqlite.Open(file, vstack.sqlite.Options {}) } {
         for statement in T3_TABLES { let _ = sql.exec(statement, [])? }
         for statement in statements { let _ = sql.exec(statement, [])? }
     }
@@ -25,13 +25,13 @@ priv fn no_prices() -> PriceBook {
     PriceBook { date: .None, warnings: [], sources: [], litellm: Map.new(), openrouter: Map.new(), manual: Map.new(), traits: ModelTraits { version: 1, profiles: [], limit: 6, models: [] } }
 }
 
-priv fn refused<T>(read: Result<T, nf.contracts.NfError>) -> str {
+priv fn refused<T>(read: Result<T, vstack.contracts.VstackError>) -> str {
     match read { .Ok(_) => "", .Err(e) => "${e.code}: ${e.message}" }
 }
 
 test "a missing, foreign or incomplete source fails with its own code" {
-    provide { std.sys.Host, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-source")?
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-source")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let missing = child(dir.path(), "none.sqlite")
         assert refused(try read_thread_activity(missing, [])) == "source_missing: source database not found: $missing"
@@ -49,12 +49,12 @@ test "a missing, foreign or incomplete source fails with its own code" {
 }
 
 test "the source is read while another connection writes, and never written" {
-    provide { std.sys.Host, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-live")?
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-live")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = t3_state(dir.path(), ["INSERT INTO projection_projects VALUES ('C:\\work\\a', NULL), ('C:\\work\\b', '2026-01-01')"])?
         let before = std.sys.Fs.read(file)?
-        provide { nf.sqlite.Open(file, nf.sqlite.Options { journal_wal: false }) } {
+        provide { vstack.sqlite.Open(file, vstack.sqlite.Options { journal_wal: false }) } {
             sql.tx_write { tx =>
                 let _ = tx.exec(sql"DELETE FROM projection_projects")?
                 assert t3_workspace_roots(file) == ["C:\\work\\a"]
@@ -62,31 +62,31 @@ test "the source is read while another connection writes, and never written" {
         }
         assert t3_workspace_roots(file) == []
         assert std.sys.Fs.read(file)?.len() == before.len()
-        provide { nf.sqlite.Open(file, open_source()), Snapshot } {
+        provide { vstack.sqlite.Open(file, open_source()), Snapshot } {
             assert (try sql.exec("INSERT INTO projection_projects VALUES ('x', NULL)", [])) is .Err(_)
         }
     }
 }
 
 test "a source locked by its writer is retried before it is reported busy" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-busy")?
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-busy")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = child(dir.path(), "x.sqlite")
         write_file(file, "")?
         let tries: i64 = 0
         let from = std.sys.Clock.now()
-        let read: Result<i64, nf.contracts.NfError> = try read_source(file) {
+        let read: Result<i64, vstack.contracts.VstackError> = try read_source(file) {
             tries += 1
-            if tries < 3 { .Err(nf.contracts.NfError { code: SOURCE_BUSY, message: "database is locked" }) } else { .Ok(7i64) }
+            if tries < 3 { .Err(vstack.contracts.VstackError { code: SOURCE_BUSY, message: "database is locked" }) } else { .Ok(7i64) }
         }
         assert read == .Ok(7i64)
         assert tries == 3
         assert std.sys.Clock.now() - from >= 300_000_000
         tries = 0
-        let never: Result<i64, nf.contracts.NfError> = try read_source(file) {
+        let never: Result<i64, vstack.contracts.VstackError> = try read_source(file) {
             tries += 1
-            .Err(nf.contracts.NfError { code: SOURCE_BUSY, message: "database is locked" })
+            .Err(vstack.contracts.VstackError { code: SOURCE_BUSY, message: "database is locked" })
         }
         assert refused(never) == "store_busy: database is locked"
         assert tries == 4
@@ -94,8 +94,8 @@ test "a source locked by its writer is retried before it is reported busy" {
 }
 
 test "the newest activity and the newest error of a run win" {
-    provide { std.sys.Host, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-activity")?
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-activity")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = t3_state(dir.path(), [
             "INSERT INTO orchestration_v2_projection_threads (thread_id, deleted_at) VALUES ('t1', NULL), ('t2', '2026-01-01T00:00:00Z')",
@@ -115,13 +115,13 @@ test "the newest activity and the newest error of a run win" {
         assert (thread.runs[0].status.clone(), thread.runs[0].last_activity_at.clone()) == ("unknown", .None)
         assert thread.runs[1].last_activity_at == .Some("2026-01-01T11:30:00.000Z")
         assert thread.runs[1].last_activity_source == .Some("message")
-        assert thread.runs[1].failure == .Some(nf.domain.RunError { class: .Some("quota"), message: .Some("limit") })
+        assert thread.runs[1].failure == .Some(vstack.domain.RunError { class: .Some("quota"), message: .Some("limit") })
     }
 }
 
 test "sends and dispatches are found by the request id inside T3's own ids" {
-    provide { std.sys.Host, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-bind")?
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-bind")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let derived = "thread:delegated-task:command%3Ax%3Adelegate-task%3AT-001-A1"
         let file = t3_state(dir.path(), [
@@ -140,8 +140,8 @@ test "sends and dispatches are found by the request id inside T3's own ids" {
 }
 
 test "a landed message is the user's, not older than the notice and exactly its text" {
-    provide { std.sys.Host, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-landed")?
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-landed")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = t3_state(dir.path(), [
             "INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't', 'r1', 'user', '2026-01-01', '', '{\"text\":\"go\"}'), ('m2', 't', 'r2', 'assistant', '2026-01-02', '', '{\"text\":\"go\"}'), ('m3', 't', 'r3', 'user', '2026-01-02', '', '{\"text\":\"go \"}'), ('m4', 't', ' ', 'user', '2026-01-03', '', '{\"text\":\"go\"}')",
@@ -152,11 +152,11 @@ test "a landed message is the user's, not older than the notice and exactly its 
     }
 }
 
-priv fn usage_value(text: str) -> std.json.Value { nf.contracts.parse_json(text) ?? .Null }
+priv fn usage_value(text: str) -> std.json.Value { vstack.contracts.parse_json(text) ?? .Null }
 
 test "uncached input leaves the cache out and never goes below zero" {
     let whole = t3_tokens(usage_value("{\"inputTokens\":1000,\"outputTokens\":100,\"cachedInputTokens\":200,\"cacheCreationTokens\":50,\"reasoningTokens\":10}"))
-    assert whole.tokens == nf.contracts.TokenFields { input_tokens: .Some(750), output_tokens: .Some(100), cache_read_tokens: .Some(200), cache_write_tokens: .Some(50), reasoning_tokens: .Some(10) }
+    assert whole.tokens == vstack.contracts.TokenFields { input_tokens: .Some(750), output_tokens: .Some(100), cache_read_tokens: .Some(200), cache_write_tokens: .Some(50), reasoning_tokens: .Some(10) }
     let clamped = t3_tokens(usage_value("{\"inputTokens\":100,\"cachedInputTokens\":400}"))
     assert clamped.clamped
     assert clamped.tokens.input_tokens == .Some(0)
@@ -168,8 +168,8 @@ test "uncached input leaves the cache out and never goes below zero" {
 }
 
 test "turns become events, Pi and local commands do not, and other usage stays unpriced" {
-    provide { std.sys.Host, nf.sqlite.Sys } {
-        let dir = std.r#test.TempDir.with_prefix("nf-turns")?
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-turns")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = t3_state(dir.path(), [
             "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('p1', 'a', 'claude', '{\"nativeThreadRef\":{\"nativeId\":\"n1\"}}'), ('p2', 'b', 'Pi', '{\"nativeThreadRef\":{\"nativeId\":\"C:/s/File.jsonl\"}}')",
@@ -195,11 +195,11 @@ test "the board's script stands beside the one NF wrote, and is replaced only by
         let options = BoardScriptOptions { root: dir.path(), command: "ours", port: 5000, prefix: "APP" }
         assert init_board_script(options)?.changed
         assert !init_board_script(options)?.changed
-        let document = nf.contracts.parse_json(read_file(file)?) ?? .Null
+        let document = vstack.contracts.parse_json(read_file(file)?) ?? .Null
         let commands: Vec<str> = []
         if document.get_view("scripts") is .Some(scripts) {
             for i in 0..scripts.len() {
-                if scripts.at_view(i) is .Some(script) { commands.push(nf.domain.text_field(script, "command") ?? "") }
+                if scripts.at_view(i) is .Some(script) { commands.push(vstack.domain.text_field(script, "command") ?? "") }
             }
         }
         assert commands == ["theirs", "ours"]

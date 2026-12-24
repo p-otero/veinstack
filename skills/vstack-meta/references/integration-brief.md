@@ -8,7 +8,7 @@ Copy this template into the integrator's brief. The integrator merges the source
 
 ## Inputs
 
-- Source attempts: <attempt ID -> branch, head SHA, review verdict or the `nf review decide` skip>
+- Source attempts: <attempt ID -> branch, head SHA, review verdict or the `vstack review decide` skip>
 - Source branches: <branch -> what it carries, and its dependencies>
 - Target branch: <branch, base SHA, worktree path>
 

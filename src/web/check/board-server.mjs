@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 import { TYPES } from "./browser.mjs"
 
 const FIXTURE = fileURLToPath(new URL("../../page/fixtures/board.json", import.meta.url))
-const MARKER = "<!-- nf-board-data -->"
+const MARKER = "<!-- vstack-board-data -->"
 
 const revisionOf = (task) => ({
   attempt: task.attempts.at(-1)?.id ?? null,
@@ -21,7 +21,7 @@ const bodyOf = async (request) => {
 }
 
 /**
- * An `nf serve` with an invented board and the guards of the real one, on a port of its own. `rules` answers a path
+ * A `vstack serve` with an invented board and the guards of the real one, on a port of its own. `rules` answers a path
  * before it does: a function that returns nothing, or `[status, body]`, and may wait. `files` holds the pictures of the attachments.
  */
 export const boardServer = async (folder, { port = 0, home = "invented" } = {}) => {
@@ -65,7 +65,7 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
   }
   const write = async (request, path, call) => {
     const mine = [`http://127.0.0.1:${port}`, `http://localhost:${port}`]
-    if (request.headers["x-nf-board-token"] !== token || !mine.includes(request.headers.origin) || request.headers.origin !== `http://${request.headers.host}`) return [403, { error: "review actions come from this board's own page" }]
+    if (request.headers["x-vstack-board-token"] !== token || !mine.includes(request.headers.origin) || request.headers.origin !== `http://${request.headers.host}`) return [403, { error: "review actions come from this board's own page" }]
     const text = (call.body = await bodyOf(request))
     if (path === "/api/sync") {
       board.sync.lastRunAt = new Date().toISOString()
@@ -78,11 +78,11 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
     if (path === "/api/answers") return answers(body)
     const [, message] = /^\/api\/messages\/([\w-]+)\/retry$/.exec(path) ?? []
     if (message) return retry(message)
-    return id ? decide(id, action, body) : [404, { error: `'${path}' is not an nf serve route` }]
+    return id ? decide(id, action, body) : [404, { error: `'${path}' is not a vstack serve route` }]
   }
   const read = (path, query) => {
     if (path === "/api/phone") return [200, { state: "off", url: null, port, trouble: null }]
-    if (path === "/api/health") return [200, { app: "nf", version: "0.0.0", nfHome: home }]
+    if (path === "/api/health") return [200, { app: "vstack", version: "0.0.0", vstackHome: home }]
     if (path === "/api/questions") {
       const words = (query.get("search") ?? "").toLowerCase()
       return [200, { questions: board.inbox.questions.filter((own) => own.state !== "waiting" && own.title.toLowerCase().includes(words)) }]
@@ -117,7 +117,7 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
     }
     if (files[path]) return say(200, "image/png", files[path])
     const bytes = folder && file(path)
-    return bytes ? say(200, TYPES[extname(path)] ?? "application/octet-stream", bytes) : say(404, "application/json", JSON.stringify({ error: `'${path}' is not an nf serve route` }))
+    return bytes ? say(200, TYPES[extname(path)] ?? "application/octet-stream", bytes) : say(404, "application/json", JSON.stringify({ error: `'${path}' is not a vstack serve route` }))
   }
 
   const renew = () => { token = randomBytes(32).toString("base64url") }

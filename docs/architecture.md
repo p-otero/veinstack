@@ -1,19 +1,19 @@
 # Arquitectura de VeinStack
 
-VeinStack es el nombre de la app (P). Las órdenes, las skills y los datos siguen llamándose `nf` por ahora.
+VeinStack es el nombre de la app (P). La orden es `vstack` y las skills, `vstack-*`.
 
-Un solo `nf.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pablo el 2026-12-24 va marcado con (P).
+Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pablo el 2026-12-24 va marcado con (P).
 
 ```text
  Agentes en T3 Code        Persona en el PC          Navegador: T3 Code, otras apps, móvil
         │                         │                               │
-   órdenes `nf`            ventana `nf app`              página web (la misma, en WebAssembly)
+   órdenes `vstack`        ventana `vstack app`          página web (la misma, en WebAssembly)
         │                         │                               │
-        │                         │                     servidor `nf serve`, solo en 127.0.0.1
+        │                         │                     servidor `vstack serve`, solo en 127.0.0.1
         │                         │                               │   └─ Tailscale, solo para el dueño
         └────────────┬────────────┴───────────────────────────────┘
                      │
-        reglas de tareas, intentos y revisiones (`nf.work`)
+        reglas de tareas, intentos y revisiones (`vstack.work`)
                      │
      SQLite en `~/.veinstack`  ·   git (en el proceso o `git.exe`)   ·   lectura de T3 Code, Pi y GitHub
 ```
@@ -22,14 +22,14 @@ Un solo `nf.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pablo 
 
 | Cara | Para qué | Proceso |
 |---|---|---|
-| Órdenes `nf` | Los agentes y la terminal | Uno por orden, unos 10 ms |
-| Ventana `nf app` | Revisar en el PC. Es la principal (P) | Lee la base sin servidor |
-| Web | Cualquier navegador integrado, T3 Code incluido, y el móvil. Completa, no recortada (P) | La sirve `nf serve` |
-| Servidor `nf serve` | Lo que necesita la web. Con el acceso desde el móvil encendido, sigue aunque se cierre la ventana | Uno por carpeta de datos, en segundo plano |
+| Órdenes `vstack` | Los agentes y la terminal | Uno por orden, unos 10 ms |
+| Ventana `vstack app` | Revisar en el PC. Es la principal (P) | Lee la base sin servidor |
+| Web | Cualquier navegador integrado, T3 Code incluido, y el móvil. Completa, no recortada (P) | La sirve `vstack serve` |
+| Servidor `vstack serve` | Lo que necesita la web. Con el acceso desde el móvil encendido, sigue aunque se cierre la ventana | Uno por carpeta de datos, en segundo plano |
 
-- **Una sola interfaz.** `nf.page` y `nf.view` valen para la ventana y para la web. Una función nueva sale en las dos,
-  salvo lo que solo tiene sentido en una, como la barra de título.
-- **La ventana no transmite nada.** Encender el acceso desde el móvil arranca el `nf serve` en segundo plano que ya
+- **Una sola interfaz.** `vstack.page` y `vstack.view` valen para la ventana y para la web. Una función nueva sale en
+  las dos, salvo lo que solo tiene sentido en una, como la barra de título.
+- **La ventana no transmite nada.** Encender el acceso desde el móvil arranca el `vstack serve` en segundo plano que ya
   existe. Quien no lo use no paga su memoria.
 - **Los datos se quedan en el PC.** No hay nube propia: si el PC está apagado o suspendido, el móvil no entra.
 
@@ -51,13 +51,13 @@ Los avisos al teléfono los da T3 Code. Los propios pedirían HTTPS, y el certif
 
 | App | En el PC | En el móvil |
 |---|---|---|
-| Web | NF arranca la rama en su worktree y abre el navegador | La misma, por Tailscale, en un puerto propio |
-| De escritorio | NF la compila y la abre en su ventana | Capturas y vídeo del agente, o escritorio remoto. NF no transmite ventanas (P) |
+| Web | VeinStack arranca la rama en su worktree y abre el navegador | La misma, por Tailscale, en un puerto propio |
+| De escritorio | VeinStack la compila y la abre en su ventana | Capturas y vídeo del agente, o escritorio remoto. VeinStack no transmite ventanas (P) |
 
-NF guarda qué arrancó, enseña sus registros y lo para. Una app web no puede leer ni usar la dirección de NF: va en
-otro puerto y sin su token.
+VeinStack guarda qué arrancó, enseña sus registros y lo para. Una app web no puede leer ni usar la dirección de
+VeinStack: va en otro puerto y sin su token.
 
-NF da a cada worktree su dirección y su `.env` sin que dos se pisen, y sin obligar a usar nf-ports (P). Cómo:
+VeinStack da a cada worktree su dirección y su `.env` sin que dos se pisen, y sin obligar a usar nf-ports (P). Cómo:
 [environments.md](environments.md).
 
 ## La tarea
@@ -83,7 +83,7 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
   - `trial_database` pregunta dónde corren las migraciones de la rama. El aviso de Review sale de
     `GET /api/tasks/<TAREA>/migrations`, que se pide al abrir la tarea.
 
-### Lo que el diseño pide y NF no sabe
+### Lo que el diseño pide y VeinStack no sabe
 
 | En el diseño | Falta |
 |---|---|
@@ -100,12 +100,12 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 
 ## Los componentes
 
-Los que no saben nada de NF (botones, campos, diálogos, tablas, desplazamiento, visor de registros, visor de cambios,
-tema) van en un paquete propio que solo depende de `pkg/ui`. Así se podrán sacar a una biblioteca, quizá como segundo
-lenguaje de Eskais UI (P). De momento solo quedan listos: ni biblioteca, ni repositorio, ni publicación.
-El paquete es [`src/kit`](../src/kit/README.md), que dice qué hay y qué falta por mover.
+Los que no saben nada de VeinStack (botones, campos, diálogos, tablas, desplazamiento, visor de registros, visor de
+cambios, tema) van en un paquete propio que solo depende de `pkg/ui`. Así se podrán sacar a una biblioteca, quizá como
+segundo lenguaje de Eskais UI (P). De momento solo quedan listos: ni biblioteca, ni repositorio, ni publicación. El
+paquete es [`src/kit`](../src/kit/README.md), que dice qué hay y qué falta por mover.
 
-- No nombran tareas, intentos ni ningún tipo de `nf.*`; reciben texto y datos, y valen para cualquier mensaje.
+- No nombran tareas, intentos ni ningún tipo de `vstack.*`; reciben texto y datos, y valen para cualquier mensaje.
 - Se llaman como en Eskais UI cuando son lo mismo, y toman de su tema los colores, las esquinas y la densidad.
 - Cada uno lleva sus pruebas y no trae textos fijos: los pone quien lo usa.
 
@@ -118,8 +118,9 @@ heredado de la versión en TypeScript.
   sus líneas, los primeros 256 KB de parches y una marca por fichero que cambia cuando cambia su contenido.
 - `/api/git/patch` da los parches de los ficheros que se le nombran: hasta 64, y hasta 1 MB. Un fichero que no cabe se
   sigue pidiendo desde `at`, donde dijo `next`.
-- `nf.page.diff` anota la caja en la que se dibujó; tras cada fotograma, `Feed.turn` pide lo que está a dos pantallas
-  por delante y una por detrás, con dos peticiones a la vez como mucho. Lo que falla se queda en su sitio con «Retry».
+- `vstack.page.diff` anota la caja en la que se dibujó; tras cada fotograma, `Feed.turn` pide lo que está a dos
+  pantallas por delante y una por detrás, con dos peticiones a la vez como mucho. Lo que falla se queda en su sitio con
+  «Retry».
 - Un fichero sin cargar ocupa lo que dicen sus líneas. Al llegar, la vista se queda donde estaba.
 - Desde 60.000 filas se sueltan los ficheros más lejanos, hasta dejar 40.000.
 - Los ficheros sin seguimiento se siguen cortando en 2.000, con su aviso.

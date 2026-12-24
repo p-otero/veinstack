@@ -1,6 +1,6 @@
-namespace nf.sources
+namespace vstack.sources
 
-priv fn invalid_proposal(source: str, issues: Vec<str>) -> nf.contracts.NfError { invalid_file("invalid_proposal", "proposal $source", issues) }
+priv fn invalid_proposal(source: str, issues: Vec<str>) -> vstack.contracts.VstackError { invalid_file("invalid_proposal", "proposal $source", issues) }
 
 pub struct ApplyInput {
     pub home: str,
@@ -18,37 +18,37 @@ pub struct ApplyResult {
     pub backup: Option<str>,
     pub profiles: Vec<str>,
     pub disabled: Vec<str>,
-    pub policy: nf.contracts.Policy,
+    pub policy: vstack.contracts.Policy,
 }
 
-priv fn read_proposal(text: str, source: str) -> PolicyProposal fails { nf.contracts.NfError } {
-    let .Some(json) = nf.contracts.parse_json(text) else { fail invalid_proposal(source, ["not valid JSON"]) }
-    try { nf.contracts.decode_value(PolicyProposal.shape(), json)? } catch { e => fail invalid_proposal(source, [e.line("")]) }
+priv fn read_proposal(text: str, source: str) -> PolicyProposal fails { vstack.contracts.VstackError } {
+    let .Some(json) = vstack.contracts.parse_json(text) else { fail invalid_proposal(source, ["not valid JSON"]) }
+    try { vstack.contracts.decode_value(PolicyProposal.shape(), json)? } catch { e => fail invalid_proposal(source, [e.line("")]) }
 }
 
 /// The policy file as it is now, or none when there is none.
-priv fn current_text(file: str) -> Option<str> needs { std.sys.Fs } fails { nf.contracts.NfError } {
+priv fn current_text(file: str) -> Option<str> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     if !path_exists(file) { return .None }
-    let text = try { read_file(file)? } catch { e => fail nf_error("policy_unreadable", read_failure(e, file)) }
+    let text = try { read_file(file)? } catch { e => fail vstack_error("policy_unreadable", read_failure(e, file)) }
     .Some(text)
 }
 
 /// A proposal keeps every `remove` entry in its slot, so a pinned candidate has the same place in it as
 /// in the policy.
-priv fn check_pinned(file: str, policy: nf.contracts.Policy, proposal: PolicyProposal) fails { nf.contracts.NfError } {
+priv fn check_pinned(file: str, policy: vstack.contracts.Policy, proposal: PolicyProposal) fails { vstack.contracts.VstackError } {
     for (name, profile) in policy.profiles.entries() {
         let kept: Vec<ProposalCandidate> = if (proposal.profiles.find { it => it.name == name }) is .Some(target) { target.candidates.clone() } else { [] }
         for index in 0..profile.candidates.len() {
             let candidate = profile.candidates[index]
             if candidate.pinned != .Some(true) { continue }
             if index < kept.len() && candidate_data(kept[index].route()) == candidate_data(candidate) { continue }
-            fail nf_error("pinned_conflict", "proposal would change the pinned candidate $name[$index] (${key_of(candidate)}) in $file; unpin it or edit the policy by hand")
+            fail vstack_error("pinned_conflict", "proposal would change the pinned candidate $name[$index] (${key_of(candidate)}) in $file; unpin it or edit the policy by hand")
         }
     }
 }
 
 /// The disabled routes of the policy, then the new ones of the proposal.
-priv fn merged_disabled(current: Option<nf.contracts.Policy>, added: Vec<str>) -> Vec<str> {
+priv fn merged_disabled(current: Option<vstack.contracts.Policy>, added: Vec<str>) -> Vec<str> {
     let merged: Vec<str> = if current is .Some(policy) { policy.disabled.clone() } else { [] }
     for key in added {
         if !merged.contains(key) { merged.push(key.clone()) }
@@ -58,7 +58,7 @@ priv fn merged_disabled(current: Option<nf.contracts.Policy>, added: Vec<str>) -
 
 /// `text` with the lists of `lists` and `disabled` changed in place; everything else stays as written.
 /// New profiles go first, while the comments after the last one still stand where they were written.
-priv fn edited(text: str, lists: Vec<(str, Vec<nf.contracts.PolicyCandidate>)>, disabled: Option<Vec<str>>) -> str fails { Unfollowed } {
+priv fn edited(text: str, lists: Vec<(str, Vec<vstack.contracts.PolicyCandidate>)>, disabled: Option<Vec<str>>) -> str fails { Unfollowed } {
     let out = text.clone()
     for (name, candidates) in lists {
         if !has_profile(text, name)? { out = set_candidates(out, name, candidates)? }
@@ -87,10 +87,10 @@ priv fn with_field(object: std.json.Value, name: str, value: std.json.Value) -> 
     out.finish()
 }
 
-priv fn as_value<T: std.Json>(x: T) -> std.json.Value { nf.contracts.parse_json(nf.contracts.encode(x)) ?? .Null }
+priv fn as_value<T: std.Json>(x: T) -> std.json.Value { vstack.contracts.parse_json(vstack.contracts.encode(x)) ?? .Null }
 
 /// What the edited text must say: the old document with only those lists changed.
-priv fn intended(document: std.json.Value, lists: Vec<(str, Vec<nf.contracts.PolicyCandidate>)>, disabled: Option<Vec<str>>) -> std.json.Value {
+priv fn intended(document: std.json.Value, lists: Vec<(str, Vec<vstack.contracts.PolicyCandidate>)>, disabled: Option<Vec<str>>) -> std.json.Value {
     let empty = std.json.object().finish()
     let profiles = (document.get_view("profiles") ?? empty).to_owned()
     for (name, candidates) in lists {
@@ -104,7 +104,7 @@ priv fn intended(document: std.json.Value, lists: Vec<(str, Vec<nf.contracts.Pol
 
 /// A timestamped copy name that never overwrites an earlier backup of the same second.
 priv fn backup_path(file: str, now: std.time.Timestamp) -> str needs { std.sys.Fs } {
-    let base = "$file.bak-${nf.store.utc_stamp(now)}"
+    let base = "$file.bak-${vstack.store.utc_stamp(now)}"
     let name = base.clone()
     let attempt: i64 = 2
     while path_exists(name) {
@@ -114,23 +114,23 @@ priv fn backup_path(file: str, now: std.time.Timestamp) -> str needs { std.sys.F
     name
 }
 
-/// Writes a proposal to `$NF_HOME/policy.yaml`: only with an unchanged file (content hash), never
+/// Writes a proposal to `$VSTACK_HOME/policy.yaml`: only with an unchanged file (content hash), never
 /// touching pinned candidates, and keeping comments and unknown keys because the text is edited in place.
-pub fn apply_policy(input: ApplyInput) -> ApplyResult needs { std.sys.Fs } fails { nf.contracts.NfError } {
+pub fn apply_policy(input: ApplyInput) -> ApplyResult needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     let proposal = read_proposal(input.text, input.source)?
     let file = policy_file(input.home)
     if resolve_path(file) != resolve_path(proposal.policy_file) {
-        fail nf_error("foreign_proposal", "proposal ${input.source} targets ${proposal.policy_file}, not $file")
+        fail vstack_error("foreign_proposal", "proposal ${input.source} targets ${proposal.policy_file}, not $file")
     }
     let before = current_text(file)?
     let hash: Option<str> = if before is .Some(text) { .Some(content_hash(text)) } else { .None }
-    if hash != proposal.policy_hash { fail nf_error("policy_stale", "$file changed since the proposal was made; run 'nf policy propose' again") }
-    let current: Option<nf.contracts.Policy> = if before is .Some(text) { .Some(parse_policy(text, file)?) } else { .None }
+    if hash != proposal.policy_hash { fail vstack_error("policy_stale", "$file changed since the proposal was made; run 'vstack policy propose' again") }
+    let current: Option<vstack.contracts.Policy> = if before is .Some(text) { .Some(parse_policy(text, file)?) } else { .None }
     if current is .Some(policy) { check_pinned(file, policy, proposal)? }
     let base = if before is .Some(text) { text.clone() } else { read_policy_template(input.template)? }
     let document = try { parse_yaml(base)? } catch { e => fail invalid_proposal(file, ["yaml: ${e.reason}"]) }
 
-    let lists: Vec<(str, Vec<nf.contracts.PolicyCandidate>)> = []
+    let lists: Vec<(str, Vec<vstack.contracts.PolicyCandidate>)> = []
     let changed: Vec<str> = []
     for profile in proposal.profiles {
         if profile.action is .Unchanged { continue }
@@ -138,11 +138,11 @@ pub fn apply_policy(input: ApplyInput) -> ApplyResult needs { std.sys.Fs } fails
         changed.push(profile.name.clone())
     }
     for key in proposal.disabled_add {
-        if nf.contracts.parse_route_ref(key) is .None { fail invalid_proposal(input.source, ["disabled_add: expected provider:model, got '$key'"]) }
+        if vstack.contracts.parse_route_ref(key) is .None { fail invalid_proposal(input.source, ["disabled_add: expected provider:model, got '$key'"]) }
     }
     let disabled: Option<Vec<str>> = if proposal.disabled_add.len() > 0 { .Some(merged_disabled(current, proposal.disabled_add)) } else { .None }
     let plain = if base.starts_with("\u{feff}") { base[3..].clone() } else { base }
-    let unwritable = nf_error("policy_not_editable", "$file cannot be edited in place; write its profiles as plain YAML lists and run 'nf policy propose' again")
+    let unwritable = vstack_error("policy_not_editable", "$file cannot be edited in place; write its profiles as plain YAML lists and run 'vstack policy propose' again")
     let text = try { edited(plain, lists, disabled)? } catch { _ => fail unwritable }
     let policy = parse_policy(text, file)?
     let reread: Option<std.json.Value> = try parse_yaml(text)
@@ -152,6 +152,6 @@ pub fn apply_policy(input: ApplyInput) -> ApplyResult needs { std.sys.Fs } fails
     try {
         if backup is .Some(copy) { copy_file(file, copy)? }
         replace_file(file, text)?
-    } catch { e => fail nf_error("store_failed", replace_failure(e, file)) }
+    } catch { e => fail vstack_error("store_failed", replace_failure(e, file)) }
     ApplyResult { file, backup, profiles: changed, disabled: proposal.disabled_add.clone(), policy }
 }

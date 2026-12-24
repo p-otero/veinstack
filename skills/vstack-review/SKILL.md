@@ -1,9 +1,9 @@
 ---
-name: nf-review
-description: Independently review a task result or integrated change against its brief, observable acceptance and high-impact risks. Use when nf-meta or the user requests an independent review.
+name: vstack-review
+description: Independently review a task result or integrated change against its brief, observable acceptance and high-impact risks. Use when vstack-meta or the user requests an independent review.
 ---
 
-# NF Review
+# VeinStack Review
 
 Review behavior and risk, not style. Host and project instructions take precedence. Inspect code and evidence independently of the author's summary, read-only.
 

@@ -1,12 +1,12 @@
-namespace nf.work
+namespace vstack.work
 
 pub struct AttemptLivenessOptions {
     /// T3 Code's `statev2.sqlite`; read-only, never written or copied.
     pub t3_state: str,
     /// Minutes of silence that make a running run stalled.
-    pub stall_minutes: i64 = nf.contracts.DEFAULT_STALL_MINUTES,
+    pub stall_minutes: i64 = vstack.contracts.DEFAULT_STALL_MINUTES,
     /// Minutes a live attempt may wait for its T3 thread before its dispatch counts as lost.
-    pub dispatch_timeout_minutes: i64 = nf.contracts.DEFAULT_DISPATCH_TIMEOUT_MINUTES,
+    pub dispatch_timeout_minutes: i64 = vstack.contracts.DEFAULT_DISPATCH_TIMEOUT_MINUTES,
     /// Record `missing` as `unknown`, `finished_failed` and `stale_dispatch` as `failed`. Never
     /// touches tasks.
     pub apply: bool = false,
@@ -17,32 +17,32 @@ pub struct AttemptLivenessOptions {
 }
 
 /// What a judgement needs to read T3's state.
-pub bundle T3State = { std.sys.Fs, std.sys.Clock, nf.sqlite.Sys }
+pub bundle T3State = { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys }
 
 priv struct JudgedAttempt {
-    attempt: nf.contracts.Attempt,
-    view: nf.contracts.AttemptLivenessView,
+    attempt: vstack.contracts.Attempt,
+    view: vstack.contracts.AttemptLivenessView,
     /// The thread T3 created for the dispatch, when the attempt has no thread id of its own.
     bound_thread: Option<str>,
 }
 
 /// What `apply` would do for this entry, or does when applied: a gone thread is `unknown`, a lost
 /// dispatch or a failed run is `failed`, and a dispatch whose thread still runs is `active`.
-priv fn change_of(entry: JudgedAttempt) -> Option<nf.contracts.AttemptLivenessChange> {
+priv fn change_of(entry: JudgedAttempt) -> Option<vstack.contracts.AttemptLivenessChange> {
     let from = entry.view.status
     let .Some(liveness) = entry.view.liveness else { return .None }
-    let to: nf.contracts.AttemptStatus = match liveness {
+    let to: vstack.contracts.AttemptStatus = match liveness {
         .Missing => if from is .Unknown { return .None } else { .Unknown },
         .StaleDispatch | .FinishedFailed => .Failed,
         .Running | .Stalled | .WaitingInput => if entry.bound_thread is .Some(_) && from is .Dispatching { .Active } else { return .None },
         .FinishedOk => return .None,
     }
-    .Some(nf.contracts.AttemptLivenessChange { attempt: entry.view.attempt.clone(), from, to, liveness })
+    .Some(vstack.contracts.AttemptLivenessChange { attempt: entry.view.attempt.clone(), from, to, liveness })
 }
 
 /// What T3 says about the attempts under judgement.
 priv struct T3Judgement {
-    threads: Map<str, nf.domain.ThreadActivity>,
+    threads: Map<str, vstack.domain.ThreadActivity>,
     warnings: Vec<str>,
     available: bool,
     /// By attempt key: the thread T3 created for it.
@@ -57,7 +57,7 @@ priv fn push_new(mut list: Vec<str>, mut seen: Set<str>, text: str) {
 
 /// Reads T3 for `live`. `held_threads` are threads that attempts outside `live` hold, which no
 /// dispatch here can be.
-priv fn read_t3_judgement(live: Vec<nf.contracts.Attempt>, t3_state: str, held_threads: Vec<str>) -> T3Judgement needs { T3State } fails { nf.contracts.NfError } {
+priv fn read_t3_judgement(live: Vec<vstack.contracts.Attempt>, t3_state: str, held_threads: Vec<str>) -> T3Judgement needs { T3State } fails { vstack.contracts.VstackError } {
     let ids: Vec<str> = []
     let known: Set<str> = Set.new()
     let dispatches: Vec<Dispatch> = []
@@ -77,14 +77,14 @@ priv fn read_t3_judgement(live: Vec<nf.contracts.Attempt>, t3_state: str, held_t
     if dispatches.len() > 0 {
         let wanted: Vec<str> = []
         for dispatch in dispatches { wanted.push(dispatch.client_request_id.clone()) }
-        let read = nf.sources.read_delegations(t3_state, nf.sources.DelegationQuery { client_request_ids: wanted, parent_thread_ids: parents })?
+        let read = vstack.sources.read_delegations(t3_state, vstack.sources.DelegationQuery { client_request_ids: wanted, parent_thread_ids: parents })?
         let claimed = known.clone()
         for thread in held_threads { let _ = claimed.insert(thread.clone()) }
         judgement.bound = delegated_bindings(dispatches, read.threads, read.delegated, claimed)
         if !read.subagent_projection { judgement.warnings.push("T3 subagent projection is missing; a dispatched attempt cannot bind to its delegated thread") }
     }
     if sends.len() > 0 {
-        let sent = nf.sources.read_sent_runs(t3_state, sends)?
+        let sent = vstack.sources.read_sent_runs(t3_state, sends)?
         for attempt in live {
             let .Some(request) = attempt.client_request_id.clone() else { continue }
             let .Some(send) = sent.lookup(request) else { continue }
@@ -101,7 +101,7 @@ priv fn read_t3_judgement(live: Vec<nf.contracts.Attempt>, t3_state: str, held_t
         if judgement.bound.lookup(attempt.key) is .Some(id) { push_new(mut ids, mut known, id) }
     }
     if ids.len() > 0 {
-        let activity = nf.sources.read_thread_activity(t3_state, ids)?
+        let activity = vstack.sources.read_thread_activity(t3_state, ids)?
         let warnings = activity.warnings.clone()
         for warning in judgement.warnings { warnings.push(warning.clone()) }
         judgement.threads = activity.threads.clone()
@@ -116,27 +116,27 @@ priv struct Judged {
     warnings: Vec<str>,
 }
 
-priv fn judge(attempt: nf.contracts.Attempt, read: T3Judgement, options: AttemptLivenessOptions, now: i64) -> JudgedAttempt {
+priv fn judge(attempt: vstack.contracts.Attempt, read: T3Judgement, options: AttemptLivenessOptions, now: i64) -> JudgedAttempt {
     let thread = if attempt.thread_id is .Some(_) { attempt.thread_id.clone() } else { read.bound.lookup(attempt.key) }
-    let facts = nf.domain.AttemptActivity {
+    let facts = vstack.domain.AttemptActivity {
         started_at: attempt.started_at.clone(),
         reuse: attempt.mechanism is .ThreadSendReuse,
         run_id: read.runs.lookup(attempt.key),
         thread_id: thread.clone(),
     }
-    let verdict: Option<nf.domain.LivenessVerdict> = .None
-    if thread is .None && nf.domain.dispatch_is_stale(attempt.started_at, now, options.dispatch_timeout_minutes) {
-        verdict = .Some(nf.domain.stale_dispatch_verdict(attempt.started_at, now, options.dispatch_timeout_minutes))
+    let verdict: Option<vstack.domain.LivenessVerdict> = .None
+    if thread is .None && vstack.domain.dispatch_is_stale(attempt.started_at, now, options.dispatch_timeout_minutes) {
+        verdict = .Some(vstack.domain.stale_dispatch_verdict(attempt.started_at, now, options.dispatch_timeout_minutes))
     } else if read.available {
         verdict = .Some(if thread is .Some(id) {
-            nf.domain.classify_thread(read.threads.lookup(id), facts, now, options.stall_minutes)
+            vstack.domain.classify_thread(read.threads.lookup(id), facts, now, options.stall_minutes)
         } else if dispatch_of(attempt) is .Some(dispatch) {
-            nf.domain.pending_thread_verdict(dispatch.client_request_id, attempt.started_at, now)
+            vstack.domain.pending_thread_verdict(dispatch.client_request_id, attempt.started_at, now)
         } else {
-            nf.domain.classify_thread(.None, facts, now, options.stall_minutes)
+            vstack.domain.classify_thread(.None, facts, now, options.stall_minutes)
         })
     }
-    let view = nf.contracts.AttemptLivenessView {
+    let view = vstack.contracts.AttemptLivenessView {
         attempt: attempt.key.clone(), task: attempt.task_key.clone(), status: attempt.status, liveness: .None, thread_id: thread.clone(),
         run_id: .None, run_status: .None, run_requested_at: .None, last_activity_at: .None, waiting_input: .None, failure: .None,
         evidence: "the T3 state database could not be read", reason: "T3's state database could not be read", applied_status: .None,
@@ -156,7 +156,7 @@ priv fn judge(attempt: nf.contracts.Attempt, read: T3Judgement, options: Attempt
 }
 
 /// Judges `live` from T3's projections, with the thread behind each attempt that recorded none.
-priv fn judge_attempts(live: Vec<nf.contracts.Attempt>, options: AttemptLivenessOptions, held_threads: Vec<str>) -> Judged needs { T3State } fails { nf.contracts.NfError } {
+priv fn judge_attempts(live: Vec<vstack.contracts.Attempt>, options: AttemptLivenessOptions, held_threads: Vec<str>) -> Judged needs { T3State } fails { vstack.contracts.VstackError } {
     let now = options.now_ms ?? now_ms()
     let read = try { read_t3_judgement(live, options.t3_state, held_threads)? } catch {
         e => {
@@ -173,7 +173,7 @@ priv fn judge_attempts(live: Vec<nf.contracts.Attempt>, options: AttemptLiveness
 @derive(Eq, Show)
 pub struct ThreadBinding {
     pub thread_id: str,
-    pub status: Option<nf.contracts.AttemptStatus> = .None,
+    pub status: Option<vstack.contracts.AttemptStatus> = .None,
 }
 
 priv fn binding_of(entry: JudgedAttempt) -> Option<ThreadBinding> {
@@ -185,11 +185,11 @@ priv fn binding_of(entry: JudgedAttempt) -> Option<ThreadBinding> {
 /// The binding `attempt_liveness` would apply to one `delegate_task` attempt without a thread, finished
 /// or not, unless another attempt already holds that thread; none when it has one, T3 names none or T3
 /// cannot be read. It reads, never writes.
-pub fn delegated_thread_binding(project_id: str, attempt: nf.contracts.Attempt, t3_state: str) -> Option<ThreadBinding> needs { sql.Db, nf.sqlite.Info, T3State } fails { nf.contracts.NfError } {
+pub fn delegated_thread_binding(project_id: str, attempt: vstack.contracts.Attempt, t3_state: str) -> Option<ThreadBinding> needs { sql.Db, vstack.sqlite.Info, T3State } fails { vstack.contracts.VstackError } {
     if dispatch_of(attempt) is .None { return .None }
-    let candidates = nf.store.live_attempts(project_id)?
+    let candidates = vstack.store.live_attempts(project_id)?
     if index_of(attempt, candidates) is .None { candidates.push(attempt.clone()) }
-    let judged = judge_attempts(candidates, AttemptLivenessOptions { t3_state: t3_state.clone(), best_effort: true }, nf.store.attempt_threads(project_id)?)?
+    let judged = judge_attempts(candidates, AttemptLivenessOptions { t3_state: t3_state.clone(), best_effort: true }, vstack.store.attempt_threads(project_id)?)?
     for entry in judged.entries {
         if entry.attempt.key == attempt.key { return binding_of(entry) }
     }
@@ -197,17 +197,17 @@ pub fn delegated_thread_binding(project_id: str, attempt: nf.contracts.Attempt, 
 }
 
 /// Records what `apply` does for one entry; none when nothing about its status changed.
-priv fn apply_to(project_id: str, entry: JudgedAttempt) -> Option<nf.contracts.AttemptLivenessChange> needs { nf.store.Store } fails { nf.contracts.NfError } {
+priv fn apply_to(project_id: str, entry: JudgedAttempt) -> Option<vstack.contracts.AttemptLivenessChange> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     let key = entry.view.attempt.clone()
     if binding_of(entry) is .Some(binding) {
-        let patch = nf.store.AttemptPatch { thread_id: .Some(.Some(binding.thread_id.clone())) }
+        let patch = vstack.store.AttemptPatch { thread_id: .Some(.Some(binding.thread_id.clone())) }
         if binding.status is .Some(status) { patch.status = .Some(status.text()) }
-        let _ = nf.store.update_attempt(project_id, key, patch)?
+        let _ = vstack.store.update_attempt(project_id, key, patch)?
     }
     let change = change_of(entry) ?? return .None
     match change.to {
         .Unknown => {
-            let updated = nf.store.update_attempt(project_id, key, nf.store.AttemptPatch { status: .Some("unknown") })?
+            let updated = vstack.store.update_attempt(project_id, key, vstack.store.AttemptPatch { status: .Some("unknown") })?
             if updated.status == entry.view.status { return .None }
         },
         .Failed => {
@@ -218,7 +218,7 @@ priv fn apply_to(project_id: str, entry: JudgedAttempt) -> Option<nf.contracts.A
                 class = failure.class.clone()
                 if failure.message is .Some(message) { detail = message.clone() }
             }
-            let _ = nf.store.finish_attempt(project_id, key, nf.store.FinishAttemptInput { status: "failed", failure_class: .Some(class), failure_detail: .Some(detail) })?
+            let _ = vstack.store.finish_attempt(project_id, key, vstack.store.FinishAttemptInput { status: "failed", failure_class: .Some(class), failure_detail: .Some(detail) })?
         },
         _ => (),
     }
@@ -229,11 +229,11 @@ priv fn apply_to(project_id: str, entry: JudgedAttempt) -> Option<nf.contracts.A
 /// thread as `unknown`, a finished failure as `failed`, or a dispatch that never got a thread within
 /// the dispatch timeout as `failed`/`dispatch_lost`; an attempt with no thread id binds to the thread
 /// T3 created for it. Never a success and never the task's status.
-pub fn attempt_liveness(project_id: str, options: AttemptLivenessOptions) -> nf.contracts.AttemptLivenessReport needs { nf.store.Store, T3State } fails { nf.contracts.NfError } {
-    let project = nf.store.get_project(project_id)?
-    let judged = judge_attempts(nf.store.live_attempts(project_id)?, options, [])?
-    let views: Vec<nf.contracts.AttemptLivenessView> = []
-    let changes: Vec<nf.contracts.AttemptLivenessChange> = []
+pub fn attempt_liveness(project_id: str, options: AttemptLivenessOptions) -> vstack.contracts.AttemptLivenessReport needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let project = vstack.store.get_project(project_id)?
+    let judged = judge_attempts(vstack.store.live_attempts(project_id)?, options, [])?
+    let views: Vec<vstack.contracts.AttemptLivenessView> = []
+    let changes: Vec<vstack.contracts.AttemptLivenessChange> = []
     for entry in judged.entries {
         let view = entry.view.clone()
         let change = if options.apply { apply_to(project_id, entry)? } else { change_of(entry) }
@@ -243,8 +243,8 @@ pub fn attempt_liveness(project_id: str, options: AttemptLivenessOptions) -> nf.
         }
         views.push(view)
     }
-    nf.contracts.AttemptLivenessReport {
-        project: nf.contracts.ProjectRef { id: project.id.clone(), name: project.name.clone() },
+    vstack.contracts.AttemptLivenessReport {
+        project: vstack.contracts.ProjectRef { id: project.id.clone(), name: project.name.clone() },
         applied: options.apply,
         stall_minutes: options.stall_minutes,
         dispatch_timeout_minutes: options.dispatch_timeout_minutes,

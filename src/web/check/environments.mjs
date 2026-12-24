@@ -1,4 +1,4 @@
-// node --no-warnings src/web/check/environments.mjs NF_EXE : the environment of each worktree against the real program, with an invented
+// node --no-warnings src/web/check/environments.mjs VSTACK_EXE : the environment of each worktree against the real program, with an invented
 // shop (a page in Vite and an API in Node), a fake Tailscale and gh, and a home and ports of its own. It installs Vite from npm.
 import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -11,7 +11,7 @@ import { launch, sleep, until } from "./browser.mjs"
 import { assert, control, helpers, hit, option, press, same, seen } from "./person.mjs"
 
 const exe = resolve(process.argv[2]), port = Number(option("--port") ?? 4893)
-const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nf-env-"))), tailscale = fakeTailscale()
+const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-env-"))), tailscale = fakeTailscale()
 const home = join(dir, "home"), shop = join(dir, "shop"), one = join(dir, "wt/one"), two = join(dir, "wt/two"), desk = join(dir, "desk")
 const put = (root, files) => {
   for (const [name, text] of Object.entries(files)) {
@@ -21,18 +21,18 @@ const put = (root, files) => {
 }
 put(dir, { "home/config.yaml": "serve:\n  autoStart: false\n", "local/.keep": "", "pi/.keep": "", "bin/gh.cmd": "@exit /b 1\r\n" })
 const env = {
-  ...process.env, ...tailscale.env, NF_HOME: home, LOCALAPPDATA: join(dir, "local"), NF_T3_STATE: join(dir, "nobody.sqlite"), NF_PI_SESSIONS: join(dir, "pi"),
-  NF_T3_CLI: join(dir, "bin/gh.cmd"), NF_OFFLINE: "1", npm_config_cache: join(process.env.LOCALAPPDATA, "npm-cache"), PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
+  ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"),
+  VSTACK_T3_CLI: join(dir, "bin/gh.cmd"), VSTACK_OFFLINE: "1", npm_config_cache: join(process.env.LOCALAPPDATA, "npm-cache"), PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
 }
 delete env.PORT
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", ...args], { cwd, env, encoding: "utf8" })
-const nf = (cwd, ...args) => {
+const vstack = (cwd, ...args) => {
   const ran = spawnSync(exe, args, { cwd, env, encoding: "utf8" })
   return { code: ran.status, out: ran.stdout, err: ran.stderr }
 }
 const told = (cwd, ...args) => {
-  const ran = nf(cwd, ...args, "--json")
-  assert(ran.code === 0, `nf ${args.join(" ")}`, ran.err)
+  const ran = vstack(cwd, ...args, "--json")
+  assert(ran.code === 0, `vstack ${args.join(" ")}`, ran.err)
   return JSON.parse(ran.out)
 }
 const send = (to, method, path, headers, body) => new Promise((done, failed) => {
@@ -55,7 +55,7 @@ const get = async (path, seat = "here") => {
   return answer
 }
 const post = async (path, body, seat = "here") => {
-  const answer = await send(port, "POST", path, { ...seats[seat], "x-nf-board-token": token, "content-type": "application/json" }, JSON.stringify(body))
+  const answer = await send(port, "POST", path, { ...seats[seat], "x-vstack-board-token": token, "content-type": "application/json" }, JSON.stringify(body))
   if (!path.endsWith("/reveal")) said.push(answer.text)
   return answer
 }
@@ -131,12 +131,12 @@ try {
   const text = readFileSync(join(one, "apps/api/.env"), "utf8")
   same(text, COMMON.replace("http://localhost:5173", `http://sh-001.localhost:${webOne}`).replace("3001", apiOne), "the common file with its own addresses")
   same(git(one, "status", "--porcelain"), "", "git sees nothing new")
-  const human = nf(one, "env")
-  assert(human.out.includes("SHOP_SECRET") && !human.out.includes("common-secret-value"), "nf env shows no value", human.out)
-  const passed = nf(join(one, "apps/api/src"), "run", "--", "node", "-p", "process.env.SHOP_SECRET + ' ' + process.env.PORT + ' {url:web}'")
-  same([passed.code, passed.out.trim()], [0, `common-secret-value ${apiOne} http://sh-001.localhost:${webOne}`], "nf run gives them")
-  same([nf(one, "run", "--", "exit 7").code, nf(one, "run", "--", "node", "-e", "process.exit(3)").code, nf(one, "run").code], [7, 3, 2], "its exit code")
-  console.log("ok   nf env and nf run")
+  const human = vstack(one, "env")
+  assert(human.out.includes("SHOP_SECRET") && !human.out.includes("common-secret-value"), "vstack env shows no value", human.out)
+  const passed = vstack(join(one, "apps/api/src"), "run", "--", "node", "-p", "process.env.SHOP_SECRET + ' ' + process.env.PORT + ' {url:web}'")
+  same([passed.code, passed.out.trim()], [0, `common-secret-value ${apiOne} http://sh-001.localhost:${webOne}`], "vstack run gives them")
+  same([vstack(one, "run", "--", "exit 7").code, vstack(one, "run", "--", "node", "-e", "process.exit(3)").code, vstack(one, "run").code], [7, 3, 2], "its exit code")
+  console.log("ok   vstack env and vstack run")
 
   await start(exe, ["serve", "--port", String(port)], { cwd: dir, env })
   token = /"token":"([^"]+)"/.exec((await send(port, "GET", "/", seats.here)).text)[1]
@@ -217,7 +217,9 @@ try {
     await hit(page, "Stop")
     await shows(page, "Try this branch")
     same(await isOpen(portOf(runOne.url)), false, "it stopped")
+    const stopped = (await good(get("/api/tasks/SH-001/try"), "the app")).run.run
     await hit(page, "Start the app")
+    await until("another start", async () => (await good(get("/api/tasks/SH-001/try"), "the app")).run.run !== stopped)
     await settled("SH-001")
     await shows(page, "Running")
     same(page.errors, [], "errors of the page")
@@ -368,7 +370,7 @@ try {
   await chrome?.close()
   if (process.exitCode && option("--keep")) console.log(dir)
   for (const run of (() => { try { return told(dir, "try", "status").runs } catch { return [] } })()) {
-    if (["preparing", "starting", "ready"].includes(run.state) && /^[A-Z]/.test(run.task)) nf(dir, "try", "stop", run.task)
+    if (["preparing", "starting", "ready"].includes(run.state) && /^[A-Z]/.test(run.task)) vstack(dir, "try", "stop", run.task)
   }
   await stopAll()
   if (!(process.exitCode && option("--keep"))) {

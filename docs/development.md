@@ -7,9 +7,9 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 
 | Command | What it does |
 |---|---|
-| `blood check nf` and `blood check nf.desktop` | Types, without running anything |
-| `blood test --dev --all-reaching nf` | The tests of the commands, the server and the interface |
-| `blood test --dev --all-reaching nf.desktop` | Those of the window |
+| `blood check vstack` and `blood check vstack.desktop` | Types, without running anything |
+| `blood test --dev` | The tests of the commands, the server and the interface |
+| `blood test --dev --all-reaching vstack.desktop` | Those of the window |
 | `blood lint` | Advice; nothing refused may remain |
 | `python src/pack/pack.py OUT.exe` | The program with its page, fonts and skills. `--quick` skips the slow optimizations |
 | `node src/web/build.mjs FOLDER` | Only the page |
@@ -23,19 +23,21 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node src/web/check/real.mjs FOLDER EXE HOME` | The page against the real program. `NF_STACK` names a checkout of nf-stack, which writes the invented data |
 | `node src/samples/run.mjs FOLDER web` | The samples of drawings, diffs and logs |
 
-Tests set a temporary `NF_HOME` and `LOCALAPPDATA`, and a port. Without a port, `nf serve` takes 4646, where the real
-board may be.
+Tests set a temporary `VSTACK_HOME` and `LOCALAPPDATA`, and a port. Without a port, `vstack serve` takes 4674, where the
+real board may be.
 
-Without `NF_HOME` the data is in `~/.veinstack`, and the first command copies `~/.nf` there. A test that wants that sets
-`USERPROFILE` to a temporary folder.
+Without `VSTACK_HOME` the data is in `~/.veinstack`, and the first command copies `~/.nf` there. A test that wants that
+sets `USERPROFILE` to a temporary folder.
 
 ## Rules of the code
 
-- A refused operation fails with `nf.contracts.NfError { code, message }`. SQL stays in `nf.store`, with bound values.
+- A refused operation fails with `vstack.contracts.VstackError { code, message }`. SQL stays in `vstack.store`, with
+  bound values.
 - Ask for the smallest service (`std.sys.Fs`, `std.sys.Clock`), not `std.sys.Host`. Only `main` and tests provide them.
-- `nf.page` and `nf.view` never touch the system: they run in the window and in the browser.
+- `vstack.page` and `vstack.view` never touch the system: they run in the window and in the browser.
 - What grows with the data is drawn only while it is in view.
-- `nf.git` gives the same bytes as git. When it does not know, git answers. `NF_GIT=installed` sends everything to git.
+- `vstack.git` gives the same bytes as git. When it does not know, git answers. `VSTACK_GIT=installed` sends everything
+  to git.
 
 ## Traps of Blood 0.0.22
 
@@ -51,6 +53,6 @@ Without `NF_HOME` the data is in `~/.veinstack`, and the first command copies `~
 
 ## One program
 
-`pack.py` puts the page, the fonts, the skills, the model traits and the notices after the end of the `.exe`, packed with
-gzip; `nf.packed` reads them. Windows takes fonts only from files, so the window leaves them in
+`pack.py` puts the page, the fonts, the skills, the model traits and the notices after the end of the `.exe`, packed
+with gzip; `vstack.packed` reads them. Windows takes fonts only from files, so the window leaves them in
 `%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.

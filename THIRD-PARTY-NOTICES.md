@@ -6,9 +6,9 @@ VeinStack itself is MIT licensed (see [LICENSE](LICENSE)). The program redistrib
   its own third-party notices and the Unicode license are in [`src/assets/notices`](src/assets/notices).
 - Geist and Geist Mono, OFL-1.1, Copyright 2024 The Geist Project Authors
   (https://github.com/vercel/geist-font).
-- `nf-icons.ttf`, drawn from Lucide's icons, ISC, Copyright (c) 2026 Lucide Icons and Contributors, and from the marks
-  of providers in [T3 Code](https://github.com/pingdotgg/t3code) and
-  [LobeHub Icons](https://github.com/lobehub/lobe-icons), both MIT. The marks belong to their owners.
+- `vstack-icons.ttf`, drawn from Lucide's icons, ISC, Copyright (c) 2026 Lucide Icons and Contributors, and from the
+  marks of providers in [T3 Code](https://github.com/pingdotgg/t3code) and [LobeHub
+  Icons](https://github.com/lobehub/lobe-icons), both MIT. The marks belong to their owners.
 
 The program carries this file, and leaves it with the notices of Blood in `%LOCALAPPDATA%\VeinStack\files`. SQLite is
 not in the program: it uses the one Windows ships.

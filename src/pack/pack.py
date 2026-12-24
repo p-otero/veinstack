@@ -25,7 +25,7 @@ BLOOD = os.environ.get("BLOOD", "blood")
 MANIFEST = 24
 # Only the window uses them, or some commands: a program that waits for all of them starts slower.
 LATE = "d3d12 dxgi DWrite dcomp dwmapi COMCTL32 IMM32 ole32 OLEAUT32 USER32 SHELL32 winsqlite3 icu WS2_32 ADVAPI32".split()
-# Opened with the mouse, nf is a window: Windows must not make a console for it.
+# Opened with the mouse, vstack is a window: Windows must not make a console for it.
 NO_CONSOLE = b'<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>'
 
 
@@ -50,12 +50,12 @@ def build_page(folder, out):
 def build_program(folder, out, quick):
     slow = [] if quick else ["--opt", "s", "--lto", "full"]
     link = " ".join([*(f"/DELAYLOAD:{name}.dll" for name in LATE), "/OPT:REF", "/OPT:ICF"])
-    run(sources(folder), BLOOD, "build", "nf.main", "--release", *slow, "-o", out, _LINK_=link)
+    run(sources(folder), BLOOD, "build", "vstack.main", "--release", *slow, "-o", out, _LINK_=link)
 
 
 def carried(page):
     files = {f"page/{path.relative_to(page).as_posix()}": path for path in page.rglob("*") if path.is_file() and path.name != "board.json"}
-    for folder in sorted((ROOT / "skills").glob("nf-*")):
+    for folder in sorted((ROOT / "skills").glob("vstack-*")):
         files |= {f"files/skills/{path.relative_to(ROOT / 'skills').as_posix()}": path for path in folder.rglob("*") if path.is_file()}
     notices = ROOT / "src/assets/notices"
     files |= {f"files/notices/{path.relative_to(notices).as_posix()}": path for path in notices.rglob("*") if path.is_file()}
@@ -78,7 +78,7 @@ def packed(files):
     bodies = b"".join(bodies)
     identity = hashlib.sha256("\n".join(lines).encode()).hexdigest()[:12]
     table = "\n".join([identity, *lines]).encode()
-    return bodies + table + b"NF-FILES" + b"%08d%08d" % (len(table), len(bodies))
+    return bodies + table + b"VS-FILES" + b"%08d%08d" % (len(table), len(bodies))
 
 
 def set_manifest(program):
@@ -109,9 +109,9 @@ def main():
     given = options.parse_args()
     out = given.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="nf-", ignore_cleanup_errors=True) as name:
+    with tempfile.TemporaryDirectory(prefix="vstack-", ignore_cleanup_errors=True) as name:
         folder = Path(name)
-        program, page = folder / "nf.exe", given.page or folder / "page"
+        program, page = folder / "vstack.exe", given.page or folder / "page"
         with ThreadPoolExecutor() as pool:
             works = []
             for part in ("a", "b"):

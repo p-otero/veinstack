@@ -52,7 +52,7 @@ export const boardServer = () => {
   }
   const write = (method, path, body) => call(base + path, {
     method,
-    headers: { Accept: 'application/json', 'X-NF-Board-Token': token, ...(body && { 'Content-Type': 'application/json' }) },
+    headers: { Accept: 'application/json', 'X-VStack-Board-Token': token, ...(body && { 'Content-Type': 'application/json' }) },
     ...(body && { body }),
   })
   const get = (path, etag) => {

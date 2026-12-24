@@ -6,16 +6,16 @@ viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/b
 
 ## Qué cumple
 
-- NF da a cada tarea o worktree su dirección, y dos a la vez no se pisan (P).
-- No obliga a instalar nf-ports ni nada en el proyecto (P). NF no ejecuta nf-ports ni portless.
+- VeinStack da a cada tarea o worktree su dirección, y dos a la vez no se pisan (P).
+- No obliga a instalar nf-ports ni nada en el proyecto (P). VeinStack no ejecuta nf-ports ni portless.
 - Gestiona los `.env`: los mismos para todos los worktrees, o editados en uno (P).
 - Una tarea es una app y, normalmente, un worktree (P). La app puede tener partes, como web y API, que arrancan y paran
   juntas.
 
 ## La pieza central: el entorno
 
-Un **entorno** es un worktree con lo que necesita para funcionar. NF lo prepara la primera vez que alguien lo mira, lo
-usa (`nf env`, `nf run`) o arranca su app, y lo conserva mientras exista el worktree.
+Un **entorno** es un worktree con lo que necesita para funcionar. VeinStack lo prepara la primera vez que alguien lo
+mira, lo usa (`vstack env`, `vstack run`) o arranca su app, y lo conserva mientras exista el worktree.
 
 | Parte | Qué es | Dónde se guarda |
 |---|---|---|
@@ -25,8 +25,8 @@ usa (`nf env`, `nf run`) o arranca su app, y lo conserva mientras exista el work
 | Cómo arranca | Partes, orden y preparación | Detectado en la rama; se corrige en `~/.veinstack/projects/<PREFIJO>.yaml` |
 | La app en marcha | Estado y registros | `~/.veinstack/try/<TAREA>/` |
 
-Cuando la carpeta de un worktree desaparece, NF libera su nombre, sus puertos y sus cambios la siguiente vez que mira. Si
-falta también el checkout principal (un disco sin conectar), no toca nada.
+Cuando la carpeta de un worktree desaparece, VeinStack libera su nombre, sus puertos y sus cambios la siguiente vez que
+mira. Si falta también el checkout principal (un disco sin conectar), no toca nada.
 
 ## Direcciones: un nombre por tarea, sin proxy
 
@@ -50,13 +50,13 @@ guiones, con 48 caracteres como mucho.
 - La primera tarea de un worktree le da el nombre; otra que venga después no lo cambia.
 - Si dos coinciden, el primero se lo queda y el segundo añade su proyecto (`main-tdw`) y, si hace falta, un número.
 
-**Los puertos** van en bloques de diez por worktree, de 4310 a 9999, saltando los de NF, los que Chrome no abre y los de
-programas conocidos. Se reservan con un bloqueo, así que dos a la vez no reciben el mismo. No cambian entre arranques; solo
-si otro programa ocupa uno al arrancar, NF da otro a esa parte y rehace el `.env`.
+**Los puertos** van en bloques de diez por worktree, de 4310 a 9999, saltando los de VeinStack, los que Chrome no abre y
+los de programas conocidos. Se reservan con un bloqueo, así que dos a la vez no reciben el mismo. No cambian entre
+arranques; solo si otro programa ocupa uno al arrancar, VeinStack da otro a esa parte y rehace el `.env`.
 
 **Cómo recibe cada parte su puerto:** la variable `PORT`, o la que diga `portEnv`; el argumento de su herramienta si no
-hace caso de la variable, como Vite; o `{port}` escrito en la orden. NF comprueba que escucha ahí. Si a los 30 segundos
-escucha en otro, la app falla con `wrong_port` y dice en cuál.
+hace caso de la variable, como Vite; o `{port}` escrito en la orden. VeinStack comprueba que escucha ahí. Si a los 30
+segundos escucha en otro, la app falla con `wrong_port` y dice en cuál.
 
 **Puerto fijo.** Un acceso con Google o similar exige una dirección registrada. Con `port: 3000` en una parte, lo tiene
 el worktree que elija la persona y se abre en `http://localhost:3000`; los demás usan el suyo (P). Es de todo el PC: un
@@ -67,25 +67,25 @@ solo worktree cada vez, también entre proyectos. Toda su app pasa a `localhost`
 Cuatro capas; cada una pisa a la anterior:
 
 1. Lo que trae la rama en git.
-2. **Comunes:** los `.env` del checkout principal, que se editan desde NF (P). No hay un almacén nuevo.
+2. **Comunes:** los `.env` del checkout principal, que se editan desde VeinStack (P). No hay un almacén nuevo.
 3. **De este worktree:** solo las claves que cambian.
-4. **De NF:** puertos y direcciones.
+4. **De VeinStack:** puertos y direcciones.
 
-- NF escribe el resultado en el worktree, con los nombres de fichero del proyecto y en cada carpeta que los use. Así lo
-  usan también los tests y el agente.
+- VeinStack escribe el resultado en el worktree, con los nombres de fichero del proyecto y en cada carpeta que los use.
+  Así lo usan también los tests y el agente.
 - Solo escribe si git ignora ese fichero. Si no, da los valores a los programas que arranca y lo dice (`not_ignored`).
 - Nunca pisa un fichero que no escribió: compara, y las diferencias pasan a ser cambios de ese worktree. La pantalla las
   enseña hasta que la persona dice que las ha visto.
-- Al editar se elige **solo este worktree** o **todos**. «Todos» cambia el checkout principal, conserva comentarios, orden
-  y formato, y rehace los demás. Los worktrees con la app en marcha quedan marcados: hay que reiniciar para que lo reciba,
-  y NF no reinicia solo (P).
-- **Clave que falta:** está en `.env.example` y nadie le ha dado valor. NF la pide antes de arrancar. Se guarda solo en ese
-  worktree, salvo que se elija «todos» (P).
+- Al editar se elige **solo este worktree** o **todos**. «Todos» cambia el checkout principal, conserva comentarios,
+  orden y formato, y rehace los demás. Los worktrees con la app en marcha quedan marcados: hay que reiniciar para que lo
+  reciba, y VeinStack no reinicia solo (P).
+- **Clave que falta:** está en `.env.example` y nadie le ha dado valor. VeinStack la pide antes de arrancar. Se guarda
+  solo en ese worktree, salvo que se elija «todos» (P).
 - Las escrituras son atómicas.
 
-**Lo que pone NF.** Si un valor del proyecto lleva la dirección local de una parte (`http://localhost:3001`), NF la
-cambia por la de ese worktree. No toca la de otro programa, como una base de datos. `try.keep` nombra las claves que debe
-dejar como están. También hay plantillas:
+**Lo que pone VeinStack.** Si un valor del proyecto lleva la dirección local de una parte (`http://localhost:3001`),
+VeinStack la cambia por la de ese worktree. No toca la de otro programa, como una base de datos. `try.keep` nombra las
+claves que debe dejar como están. También hay plantillas:
 
 | Plantilla | Qué pone |
 |---|---|
@@ -96,24 +96,24 @@ dejar como están. También hay plantillas:
 | `{task}` | `tdw_005`, que vale como nombre de base de datos |
 | `{branch}` | La rama, tal cual |
 
-Una plantilla para «todos» se guarda en la configuración del proyecto (`try`), porque en el `.env` del checkout principal
-sería un texto sin sentido para quien no use NF.
+Una plantilla para «todos» se guarda en la configuración del proyecto (`try`), porque en el `.env` del checkout
+principal sería un texto sin sentido para quien no use VeinStack.
 
 **Los valores no salen:** ni en errores, ni en el tablero, ni en el móvil, que solo recibe nombres. En el PC llegan
-tapados, y se piden de uno en uno. NF los tapa también en los registros de la app, salvo los muy cortos.
+tapados, y se piden de uno en uno. VeinStack los tapa también en los registros de la app, salvo los muy cortos.
 
 ## La app y sus partes
 
-NF busca en la rama, por este orden: los scripts con vista previa de `t3.json`, los espacios de trabajo y el
-`package.json`. Con varias partes en los espacios de trabajo, mandan ellas. La API arranca antes que la web. Un script que
-lanza nf-ports o portless no cuenta. De `nfp.json` solo lee sus correcciones.
+VeinStack busca en la rama, por este orden: los scripts con vista previa de `t3.json`, los espacios de trabajo y el
+`package.json`. Con varias partes en los espacios de trabajo, mandan ellas. La API arranca antes que la web. Un script
+que lanza nf-ports o portless no cuenta. De `nfp.json` solo lee sus correcciones.
 
 Lo que no acierte se corrige desde la pantalla del proyecto, que solo toca el bloque `try` del fichero:
 
 ```yaml
 try:
   name: Tienda
-  install: true                   # false: NF no instala los paquetes
+  install: true                   # false: VeinStack no instala los paquetes
   prepare:                        # órdenes antes de cada arranque
     - command: npm run build:shared
       folder: packages/shared
@@ -135,11 +135,12 @@ try:
   database: { seed: npm run db:seed }   # ver «La base de datos y las migraciones»
 ```
 
-**Aviso:** solo la NF en Blood entiende `try`. La NF en TypeScript rechaza las claves que no conoce, así que escribirla
+**Aviso:** solo VeinStack entiende `try`. NF, la versión en TypeScript, rechaza las claves que no conoce, así que escribirla
 mientras se usan las dos rompe la segunda.
 
-**Preparación.** NF instala los paquetes si hay un fichero de versiones en git y faltan o ha cambiado. Uno que no está en
-git no cuenta: lo acaba de crear la propia instalación. Las demás órdenes las escribe la persona y corren en cada arranque.
+**Preparación.** VeinStack instala los paquetes si hay un fichero de versiones en git y faltan o ha cambiado. Uno que no
+está en git no cuenta: lo acaba de crear la propia instalación. Las demás órdenes las escribe la persona y corren en
+cada arranque.
 
 ## La base de datos y las migraciones
 
@@ -158,11 +159,11 @@ Hay una base común para todas las tareas: la que nombran los `.env` comunes. Si
   de nuevo. Cambiar de copia a vacía, o al revés, borra la anterior, y lo dice antes.
 - También se elige desde el móvil, salvo con un servidor de fuera de la red local.
 
-**Qué es una migración de la rama:** un fichero de migración que la rama añade o cambia respecto de aquella en la que acaba,
-esté o no en un commit. NF reconoce Prisma, Drizzle, Knex, Alembic, Flyway y las carpetas `migrations` habituales, en la
-raíz y en cada paquete. De la herramienta saca la variable con la dirección y la orden que migra; un script del proyecto
-que haga lo mismo (`db:migrate`) va antes. Una orden de `prepare` que migra deja de correr en cada arranque y pasa a ser
-esa orden. Lo que no acierte se corrige en `try.database`:
+**Qué es una migración de la rama:** un fichero de migración que la rama añade o cambia respecto de aquella en la que
+acaba, esté o no en un commit. VeinStack reconoce Prisma, Drizzle, Knex, Alembic, Flyway y las carpetas `migrations`
+habituales, en la raíz y en cada paquete. De la herramienta saca la variable con la dirección y la orden que migra; un
+script del proyecto que haga lo mismo (`db:migrate`) va antes. Una orden de `prepare` que migra deja de correr en cada
+arranque y pasa a ser esa orden. Lo que no acierte se corrige en `try.database`:
 
 ```yaml
 try:
@@ -176,8 +177,8 @@ try:
 
 Las dos órdenes se aceptan con las demás de la app. La pantalla del proyecto conserva este bloque, pero no lo edita.
 
-**El agente lo marca** al entregar: `nf attempt report … --migrations "0014_berth_layers"`, o `none`. Quien revisa la tarea
-ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
+**El agente lo marca** al entregar: `vstack attempt report … --migrations "0014_berth_layers"`, o `none`. Quien revisa
+la tarea ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
 
 **Cómo se hace la copia.** En SQLite, con su propia copia de seguridad: sirve aunque alguien esté escribiendo. En Postgres:
 
@@ -185,26 +186,27 @@ ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
 2. Si alguien la usa, `pg_dump` y `pg_restore` de este PC, de una versión igual o posterior a la del servidor.
 3. Si no están, los del contenedor de Docker que publica ese puerto.
 
-NF nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. MySQL se reconoce, pero
-solo con la común o sin migrar.
+VeinStack nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. MySQL se
+reconoce, pero solo con la común o sin migrar.
 
 **Dónde está cada una.** En Postgres, en el mismo servidor y con otro nombre: `tienda_tdw_005`. En SQLite, en
-`~/.veinstack/environments/databases/<id>/`. El worktree recibe su dirección como un valor de NF (`nf`) en todas las
-variables que nombraban la común: si una se quedara atrás, la migración cambiaría la que no es. Si la común es un fichero con
-ruta relativa y se elige la común, recibe la ruta del checkout principal.
+`~/.veinstack/environments/databases/<id>/`. El worktree recibe su dirección como un valor de VeinStack (`vstack`) en
+todas las variables que nombraban la común: si una se quedara atrás, la migración cambiaría la que no es. Si la común es
+un fichero con ruta relativa y se elige la común, recibe la ruta del checkout principal.
 
 **Si algo falla,** la app no arranca (`database_failed`), y la pantalla dice en qué paso: copiar, crear, migrar o datos de
 prueba. «Try again» sigue donde se quedó. La común no se toca, salvo que se eligiera migrarla.
 
 **Límites:**
 
-- NF solo borra las bases que creó: están apuntadas en `~/.veinstack/environments/databases.json`, y en Postgres además se
-  comprueba que sigue siendo la misma y no otra con su nombre. La común nunca se borra ni se vacía.
-- La base propia se borra cuando desaparece su worktree. Se avisa al elegirla; la borra el tablero, que mira cada diez minutos,
-  o `nf try status`, que lo dice. `nf clean` las lista y las borra. Con el servidor apagado, se queda apuntada y se borra otro día.
+- VeinStack solo borra las bases que creó: están apuntadas en `~/.veinstack/environments/databases.json`, y en Postgres
+  además se comprueba que sigue siendo la misma y no otra con su nombre. La común nunca se borra ni se vacía.
+- La base propia se borra cuando desaparece su worktree. Se avisa al elegirla; la borra el tablero, que mira cada diez
+  minutos, o `vstack try status`, que lo dice. `vstack clean` las lista y las borra. Con el servidor apagado, se queda
+  apuntada y se borra otro día.
 - Un servidor de fuera de este PC y de la red local pide escribir su nombre, en el PC. El móvil solo puede arrancar sin
   migrar.
-- Un agente no elige la común ni un servidor de fuera: `nf try --database shared` pide una persona en una terminal.
+- Un agente no elige la común ni un servidor de fuera: `vstack try --database shared` pide una persona en una terminal.
 - La contraseña no sale en errores, registros ni respuestas. No se guarda: se lee del `.env` común cada vez.
 
 ## Quién decide qué se ejecuta
@@ -213,19 +215,21 @@ prueba. «Try again» sigue donde se quedó. La común no se toca, salvo que se 
 
 - La huella lleva las órdenes, sus carpetas y el texto de los scripts de `package.json` a los que llegan, con sus `pre` y
   `post`. Otro puerto u otra variable no vuelven a preguntar.
-- Si una rama cambia algo de eso, NF no arranca y enseña lo nuevo y lo aceptado antes. Se acepta justo lo que se enseñó.
+- Si una rama cambia algo de eso, VeinStack no arranca y enseña lo nuevo y lo aceptado antes. Se acepta justo lo que se
+  enseñó.
 - Una orden con caracteres de control, que podría enseñarse distinta de como es, se rechaza.
 - Lo aceptado se guarda en `~/.veinstack/try/accepted/<PREFIJO>.json`, fuera del repositorio.
-- Se acepta en la ventana, en la web de este PC o respondiendo en una terminal. Un agente que lance `nf try` se queda ahí.
+- Se acepta en la ventana, en la web de este PC o respondiendo en una terminal. Un agente que lance `vstack try` se
+  queda ahí.
 
 **Lo que esto no hace:** el código de la rama se ejecuta, con los permisos del usuario. La huella protege la orden, no
-los ficheros que ejecuta (`build.ps1`, `vite.config.ts`), ni los scripts de otro paquete elegido con `--filter`. NF no
-aísla a los agentes del PC: uno que ya corre como el usuario podría escribir en `~/.veinstack`.
+los ficheros que ejecuta (`build.ps1`, `vite.config.ts`), ni los scripts de otro paquete elegido con `--filter`.
+VeinStack no aísla a los agentes del PC: uno que ya corre como el usuario podría escribir en `~/.veinstack`.
 
 ## Cómo corre
 
 ```text
-nf try / ventana / web ──▶ launch.json ──▶ guardián (`nf` sin consola) ──▶ una orden por parte ──▶ hijos
+vstack try / ventana / web ──▶ launch.json ──▶ guardián (`vstack` sin consola) ──▶ una orden por parte ──▶ hijos
                                                │  Job Object que muere con él
                                                ├─ state.json   estado, un solo escritor
                                                ├─ log-*.txt    registros con tope
@@ -236,8 +240,8 @@ nf try / ventana / web ──▶ launch.json ──▶ guardián (`nf` sin conso
 - **Job Object:** el árbol entero muere al parar, y también si el guardián muere.
 - **PID reutilizado:** el estado guarda el PID del guardián y cuándo nació, y solo se reconoce si coinciden los dos.
 - Los valores pasan al guardián en un fichero que él borra al leerlo.
-- La app no recibe variables `VSTACK_*`, `NF_*` ni las de la sesión de un agente. Recibe un `NF_HOME` propio y vacío: probar una rama
-  de NF no toca la base real.
+- La app no recibe variables `VSTACK_*`, `NF_*` ni las de la sesión de un agente. Recibe un `VSTACK_HOME` propio y
+  vacío: probar una rama de VeinStack no toca la base real.
 - Una app sigue hasta que alguien la para, se cierra o se apaga el PC. No hay parada por falta de uso.
 
 | Estado | Cuándo |
@@ -263,13 +267,14 @@ terminal y ningún otro código.
 Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus registros, se abre y se para.
 
 - La dirección es la del PC en Tailscale, con el mismo puerto: `http://pc.red.ts.net:4311`.
-- NF publica los puertos de todas las partes mientras la app corre y los retira al pararla. Nunca con Funnel. Los ve
-  cualquiera de la red de Tailscale del PC, no solo la persona dueña. Si no pudo quitar uno, lo reintenta al abrir NF.
-- Si la app usa direcciones de NF y corre con las del PC, hay que reiniciarla con las del móvil: responde
-  `restart_for_phone` y la pantalla lo pregunta. Si no usa ninguna, sirve la misma. Arrancada para el móvil, el PC la abre
-  con esa misma dirección.
-- Con Vite, NF añade el nombre del PC a los permitidos. Next.js pide configurarlo en el proyecto, y NF lo dice antes de
-  arrancar (`phoneNote`).
+- VeinStack publica los puertos de todas las partes mientras la app corre y los retira al pararla. Nunca con Funnel. Los
+  ve cualquiera de la red de Tailscale del PC, no solo la persona dueña. Si no pudo quitar uno, lo reintenta al abrir
+  VeinStack.
+- Si la app usa direcciones de VeinStack y corre con las del PC, hay que reiniciarla con las del móvil: responde
+  `restart_for_phone` y la pantalla lo pregunta. Si no usa ninguna, sirve la misma. Arrancada para el móvil, el PC la
+  abre con esa misma dirección.
+- Con Vite, VeinStack añade el nombre del PC a los permitidos. Next.js pide configurarlo en el proyecto, y VeinStack lo
+  dice antes de arrancar (`phoneNote`).
 - Todas las tareas comparten nombre en el móvil y, por tanto, sesión: al probar otra puede pedir entrar de nuevo.
 - Es HTTP: fuera de `localhost` no hay cámara, portapapeles ni cookies `Secure`. HTTPS queda para después.
 
@@ -284,13 +289,13 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 
 | Orden | Qué hace |
 |---|---|
-| `nf try [<tarea>] [--restart] [--no-open]` | Arranca la app y espera a que esté lista. Sin tarea, la del worktree en que se está |
-| `nf try --database copy\|empty\|shared\|none [--fresh]` | Dónde corren las migraciones de la rama. Sin la opción, en una terminal lo pregunta. `--fresh` hace de nuevo la base propia |
-| `nf try status`, `nf try stop`, `nf try logs [--from <cursor>]` | Estado, parar y registros |
-| `nf env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
-| `nf run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
-| `nf attempt report … --migrations "<nombres>"` | El agente dice que su resultado cambia la base, o `none` |
-| `nf clean [--yes]` | Entre otras cosas, las bases de worktrees que ya no existen |
+| `vstack try [<tarea>] [--restart] [--no-open]` | Arranca la app y espera a que esté lista. Sin tarea, la del worktree en que se está |
+| `vstack try --database copy\|empty\|shared\|none [--fresh]` | Dónde corren las migraciones de la rama. Sin la opción, en una terminal lo pregunta. `--fresh` hace de nuevo la base propia |
+| `vstack try status`, `vstack try stop`, `vstack try logs [--from <cursor>]` | Estado, parar y registros |
+| `vstack env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
+| `vstack run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
+| `vstack attempt report … --migrations "<nombres>"` | El agente dice que su resultado cambia la base, o `none` |
+| `vstack clean [--yes]` | Entre otras cosas, las bases de worktrees que ya no existen |
 
 ## La pantalla del proyecto
 
@@ -321,7 +326,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `GET …/env` | `{id, name, addresses, files, missing, …}` |
 | `POST …/env/change` `{changes: [{file, key, scope, action, value?}]}` | `{behind, environment}`. `scope`: `worktree` o `all`. `action`: `set`, `remove` o `reset` (volver al común) |
 | `POST …/env/reveal` `{file, key, shared?}` | `{value}`: un solo valor |
-| `POST …/env/seen` | Ya ha visto lo que NF encontró escrito a mano |
+| `POST …/env/seen` | Ya ha visto lo que VeinStack encontró escrito a mano |
 | `GET /api/environments?project=` | Worktrees del proyecto, con estado, dirección, tarea y quién tiene cada puerto fijo |
 | `GET /api/environments/shared?project=` | Los `.env` comunes y qué worktrees tienen el suyo |
 | `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido y `settings` |
@@ -338,8 +343,8 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
   `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts` y `databaseStep` (`copy`, `create`, `migrate` o `seed`
   mientras se hace).
 - **Fichero de `env`**: `state` es `written`, `git`, `not_ignored` o `main`. Cada clave lleva `source` (`git`, `common`,
-  `worktree`, `nf`), `changed`, `shared`, `template` y, si NF halló el fichero escrito a mano, `found` (`kept`, `same`,
-  `replaced`, `added`).
+  `worktree`, `vstack`), `changed`, `shared`, `template` y, si VeinStack halló el fichero escrito a mano, `found`
+  (`kept`, `same`, `replaced`, `added`).
 
 Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se diga:
 
@@ -356,19 +361,20 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `not_ready`, `no_window`, `cannot_start`, `unsupported` | No se puede abrir o arrancar |
 | `restart_for_phone`, `not_shared`, `still_shared`, `tailscale_*` | Hay que reiniciar para el móvil, o Tailscale no publicó o no retiró |
 | `invalid_key`, `invalid_change`, `no_value`, `unknown_file`, `unknown_key`, `unwritable_value` | El cambio no vale |
-| `tracked_file`, `not_ignored`, `set_by_nf`, `template_only_shared` | Ahí no se escribe, o la clave la decide la configuración del proyecto |
-| `project_config_not_edited`, `invalid_project_config` | NF no pudo cambiar el fichero del proyecto sin romperlo |
+| `tracked_file`, `not_ignored`, `set_by_vstack`, `template_only_shared` | Ahí no se escribe, o la clave la decide la configuración del proyecto |
+| `project_config_not_edited`, `invalid_project_config` | VeinStack no pudo cambiar el fichero del proyecto sin romperlo |
 | `not_from_phone`, `accept_on_computer`, `desktop_from_phone`, `env_on_computer` (403) | Desde el móvil no |
 | `not_found` (404); `io`, `environments_unreadable` (500) | No existe; o fallo del disco |
 
 ## Comprobar
 
-`node --no-warnings src/web/check/environments.mjs <nf.exe>` lo recorre entero con una tienda inventada (Vite y Node),
-Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y parar. Instala Vite desde npm en una carpeta temporal.
+`node --no-warnings src/web/check/environments.mjs <vstack.exe>` lo recorre entero con una tienda inventada (Vite y
+Node), Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y
+parar. Instala Vite desde npm en una carpeta temporal.
 
-`node --no-warnings src/web/check/databases.mjs <nf.exe> [--postgres <dirección>]` recorre las migraciones: marcadas y sin marcar,
-copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con SQLite; con la dirección
-de un Postgres de pruebas, también con él y con un Docker falso.
+`node --no-warnings src/web/check/databases.mjs <vstack.exe> [--postgres <dirección>]` recorre las migraciones: marcadas
+y sin marcar, copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con
+SQLite; con la dirección de un Postgres de pruebas, también con él y con un Docker falso.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 
@@ -383,10 +389,10 @@ Pablo eligió la dirección con puerto. Las dos opciones usan un nombre por tare
 
 | | Con puerto: `http://tdw-005.localhost:4310` | Sin puerto: `http://tdw-005.tienda.localhost` |
 |---|---|---|
-| Qué hace falta | Nada | Un proxy de NF en el puerto 80, encendido mientras haya algo en marcha |
-| Si NF falla o se cierra | La app sigue | La app sigue, pero su dirección no abre |
+| Qué hace falta | Nada | Un proxy de VeinStack en el puerto 80, encendido mientras haya algo en marcha |
+| Si VeinStack falla o se cierra | La app sigue | La app sigue, pero su dirección no abre |
 | Recarga en caliente y subidas | Directas | Pasan por el proxy, que tiene que soportarlas |
-| Puerto ocupado | NF elige otro | Si otro programa tiene el 80, vuelve a hacer falta el puerto |
+| Puerto ocupado | VeinStack elige otro | Si otro programa tiene el 80, vuelve a hacer falta el puerto |
 | Web y API | Mismo nombre: la sesión llega a las dos | Un nombre por parte, o repartir por rutas |
 
 El proxy se puede añadir después sin rehacer lo demás.

@@ -1,5 +1,5 @@
-// node src/kit/qr/dev/qr.mjs [DEV_EXE] : has another program's reader, `quirc` in ffmpeg, read the QR codes that nf.kit makes.
-// DEV_EXE is `blood build nf.kit.qr.dev.main -o DEV_EXE`; without it this builds one. FFMPEG names an ffmpeg that is not on PATH.
+// node src/kit/qr/dev/qr.mjs [DEV_EXE] : has another program's reader, `quirc` in ffmpeg, read the QR codes that vstack.kit makes.
+// DEV_EXE is `blood build vstack.kit.qr.dev.main -o DEV_EXE`; without it this builds one. FFMPEG names an ffmpeg that is not on PATH.
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { crc32, deflateSync } from "node:zlib"
 
 const MARGIN = 4, SIZES = [2, 3, 8]
-const dir = mkdtempSync(join(tmpdir(), "nf-qr-"))
+const dir = mkdtempSync(join(tmpdir(), "vstack-qr-"))
 const chunk = (type, data) => {
   const body = Buffer.concat([Buffer.from(type), data]), out = Buffer.alloc(body.length + 8)
   out.writeUInt32BE(data.length, 0)
@@ -35,7 +35,7 @@ const read = (file) => {
 
 try {
   const exe = process.argv[2] ? resolve(process.argv[2]) : join(dir, "dev.exe")
-  if (!process.argv[2]) execFileSync(process.env.BLOOD ?? "blood", ["build", "nf.kit.qr.dev.main", "-o", exe], { cwd: resolve(dirname(fileURLToPath(import.meta.url)), "../../../.."), stdio: "ignore" })
+  if (!process.argv[2]) execFileSync(process.env.BLOOD ?? "blood", ["build", "vstack.kit.qr.dev.main", "-o", exe], { cwd: resolve(dirname(fileURLToPath(import.meta.url)), "../../../.."), stdio: "ignore" })
   const address = "http://board-pc.demo-net.ts.net:8443/?project=TDW&view=inbox&n="
   // One for each version, and as full as they get.
   const texts = ["http://a.ts.net", "http://board-pc.demo-net.ts.net", "https://board-pc.demo-net.ts.net:8443/", ...[14, 26, 42, 62, 84, 106, 122, 152, 180, 213].map((length) => address.padEnd(length, "0123456789").slice(0, length))]

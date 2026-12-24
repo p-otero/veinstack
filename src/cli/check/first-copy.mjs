@@ -43,8 +43,8 @@ const check = (name, ok, found = "") => {
 
 const environment = (user, more = {}) => {
   const env = {};
-  for (const [name, value] of Object.entries(process.env)) if (!/^(NF_|T3|CLAUDE|CODEX)/i.test(name)) env[name] = value;
-  return { ...env, USERPROFILE: user, HOME: user, LOCALAPPDATA: join(user, "local"), NF_T3_STATE: join(user, "no.sqlite"), NF_PI_SESSIONS: join(user, "no-pi"), NF_OFFLINE: "1", ...more };
+  for (const [name, value] of Object.entries(process.env)) if (!/^(NF_|VSTACK_|T3|CLAUDE|CODEX)/i.test(name)) env[name] = value;
+  return { ...env, USERPROFILE: user, HOME: user, LOCALAPPDATA: join(user, "local"), VSTACK_T3_STATE: join(user, "no.sqlite"), VSTACK_PI_SESSIONS: join(user, "no-pi"), VSTACK_OFFLINE: "1", ...more };
 };
 
 /** A user folder with an NF that has a database, attachments and a log. */
@@ -52,7 +52,7 @@ const newUser = (name) => {
   const user = join(root, name);
   const [made, nf] = [join(user, "made"), join(user, ".nf")];
   for (const dir of [made, join(nf, "serve"), join(nf, "artifacts", "app", "APP-001", "APP-001-A1")]) mkdirSync(dir, { recursive: true });
-  spawnSync(program, ["route", "list"], { env: environment(user, { NF_HOME: made }), cwd: user });
+  spawnSync(program, ["route", "list"], { env: environment(user, { VSTACK_HOME: made }), cwd: user });
   renameSync(join(made, readdirSync(made).find((file) => file.endsWith(".db"))), join(nf, "nf.db"));
   rmSync(made, { recursive: true });
   writeFileSync(join(nf, "config.yaml"), "serve:\n  autoStart: false\n");
