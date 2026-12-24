@@ -2,7 +2,7 @@
 import { crc32, deflateSync } from "node:zlib"
 import { boardServer } from "./board-server.mjs"
 import { sleep, until } from "./browser.mjs"
-import { assert, box, press, runCases, same, seen } from "./person.mjs"
+import { assert, box, control, hit, press, runCases, same, seen } from "./person.mjs"
 
 const folder = process.argv[2]
 const reads = (server) => server.count("GET", "/api/board")
@@ -50,13 +50,6 @@ const bands = (width, height) => {
 /** The task's page: what has its name on it, by view. */
 const VIEWS = { review: /^(Review of|Criteria of|What proves it)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
 const reaches = (page, wanted, ms = 2000) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), ms).catch(async (error) => { throw Error(`${error.message}, it is ${await page.evaluate("location.search")}`) })
-const control = (page, name) => page.evaluate(`(() => { const own = document.querySelector('[aria-label^=${JSON.stringify(name)}]')?.getBoundingClientRect(); return own ? { x: own.left + own.width / 2, y: own.top + own.height / 2, w: own.width, h: own.height } : null })()`)
-const hit = async (page, name) => {
-  await until(`"${name}" to be there`, () => control(page, name), 3000)
-  const { x, y } = await control(page, name)
-  await page.click(x, y)
-  await page.settle(250)
-}
 const tap = async (page, name) => {
   await until(`"${name}" to be there`, () => control(page, name), 3000)
   const { x, y } = await control(page, name)

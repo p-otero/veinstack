@@ -1,7 +1,7 @@
 // How the checks act as a person on the page, and how they run.
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
-import { launch } from "./browser.mjs"
+import { launch, until } from "./browser.mjs"
 
 export const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined)
 const shots = option("--shots"), only = option("--only") ?? "", browserName = option("--browser") ?? "chrome"
@@ -10,7 +10,8 @@ if (shots) mkdirSync(shots, { recursive: true })
 export const assert = (good, what, seen) => { if (!good) throw Error(`${what}${seen === undefined ? "" : `: ${JSON.stringify(seen)}`}`) }
 export const same = (seen, wanted, what) => assert(JSON.stringify(seen) === JSON.stringify(wanted), `${what}, wanted ${JSON.stringify(wanted)}`, seen)
 
-const helpers = `
+/** What every page needs before it loads, for [[box]]. */
+export const helpers = `
   const wordsOf = () => [...document.querySelectorAll('.words span:not(.control):not(.shield)')]
   const boxOf = (start, nth = 0) => {
     const node = wordsOf().filter(node => node.textContent.startsWith(start))[nth]
@@ -32,6 +33,13 @@ export const press = async (page, start, nth) => {
   const at = await box(page, start, nth)
   await page.click(at.x, at.y)
   await page.settle(150)
+}
+/** Where the control called `name` is, or null. */
+export const control = (page, name) => page.evaluate(`(() => { const own = document.querySelector('[aria-label^=${JSON.stringify(name)}]')?.getBoundingClientRect(); return own ? { x: own.left + own.width / 2, y: own.top + own.height / 2, w: own.width, h: own.height } : null })()`)
+export const hit = async (page, name, ms = 3000) => {
+  const { x, y } = await until(`"${name}" to be there`, () => control(page, name), ms)
+  await page.click(x, y)
+  await page.settle(250)
 }
 
 /** Tries `cases` three at a time in one browser; `site` gives each one its page and what else it needs. */
