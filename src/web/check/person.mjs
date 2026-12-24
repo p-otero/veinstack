@@ -10,7 +10,7 @@ if (shots) mkdirSync(shots, { recursive: true })
 export const assert = (good, what, seen) => { if (!good) throw Error(`${what}${seen === undefined ? "" : `: ${JSON.stringify(seen)}`}`) }
 export const same = (seen, wanted, what) => assert(JSON.stringify(seen) === JSON.stringify(wanted), `${what}, wanted ${JSON.stringify(wanted)}`, seen)
 
-const helpers = `
+export const helpers = `
   const wordsOf = () => [...document.querySelectorAll('.words span:not(.control):not(.shield)')]
   const boxOf = (start, nth = 0) => {
     const node = wordsOf().filter(node => node.textContent.startsWith(start))[nth]
