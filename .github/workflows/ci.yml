@@ -19,48 +19,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.19"
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_SHA256: "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
 
 jobs:
-  # Blood 0.0.19 has no prebuilt Windows release archive yet, so emit the Windows
-  # LLVM IR on Linux once and cache it per Blood version.
-  blood-ir:
-    name: Emit Blood Windows IR
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    steps:
-      - name: Check cached Windows IR
-        id: ir-cache
-        uses: actions/cache@v6
-        with:
-          path: ir-win
-          key: blood-ir-win-${{ env.BLOOD_VERSION }}
-
-      - name: Emit Windows IR from Linux Blood
-        if: steps.ir-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o blood.tar.gz
-          mkdir -p blood-linux
-          tar -xzf blood.tar.gz -C blood-linux
-          chmod +x blood-linux/blood
-          export PATH="$PWD/blood-linux:$PATH"
-          git clone --depth 1 --branch "v${BLOOD_VERSION}" https://github.com/anomalyco/blood.git blood-src
-          cd blood-src
-          blood load .
-          blood build blood.drive.main --emit ir --target x86_64-pc-windows-msvc -o "$GITHUB_WORKSPACE/ir-win"
-
-      - name: Upload Windows IR
-        uses: actions/upload-artifact@v7
-        with:
-          name: blood-ir-win-${{ env.BLOOD_VERSION }}
-          path: ir-win
-          retention-days: 1
-
   windows:
     name: Windows quality gates
-    needs: blood-ir
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -73,44 +37,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Restore cached Blood Windows toolchain
-        id: blood-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: C:\blood-win
-          key: blood-win-x64-${{ env.BLOOD_VERSION }}
-
-      - name: Download Windows IR
-        if: steps.blood-cache.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: blood-ir-win-${{ env.BLOOD_VERSION }}
-          path: C:\ir-win
-
-      - name: Bootstrap Blood on Windows (once per Blood version)
-        if: steps.blood-cache.outputs.cache-hit != 'true'
+      - name: Install Blood
         run: |
           $ErrorActionPreference = "Stop"
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-
-          cmd /c "call `"$vcvars`" && powershell -NoProfile -ExecutionPolicy Bypass -File C:\ir-win\bootstrap.ps1"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false --depth 1 --branch "v$env:BLOOD_VERSION" https://github.com/anomalyco/blood.git C:\blood-src
-          New-Item -ItemType Directory -Force C:\blood-win | Out-Null
-          cmd /c "call `"$vcvars`" && cd /d C:\blood-src && C:\ir-win\blood0.exe load . && C:\ir-win\blood0.exe build blood.drive.main -o C:\blood-win\blood.exe && C:\blood-win\blood.exe build --std-store C:\blood-win\std-store"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # Saved right away, so a failure in a later step does not throw the bootstrap away.
-      - name: Save Blood Windows toolchain
-        if: steps.blood-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: C:\blood-win
-          key: blood-win-x64-${{ env.BLOOD_VERSION }}
+          $ProgressPreference = "SilentlyContinue"
+          $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
+          Invoke-WebRequest -UseBasicParsing "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "blood.zip is not the published one" }
+          Expand-Archive $zip C:\blood
+          (Get-ChildItem C:\blood -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Configure Visual Studio & Blood environment
         run: |
@@ -134,8 +69,6 @@ jobs:
               }
             }
           }
-          "C:\blood-win" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "BLOOD_STD_STORE=C:\blood-win\std-store" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Fetch Blood packages
         run: blood pkg fetch

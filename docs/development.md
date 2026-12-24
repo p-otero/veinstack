@@ -35,7 +35,7 @@ Without `NF_HOME` the data is in `~/.veinstack`, and the first command copies `~
 - What grows with the data is drawn only while it is in view.
 - `nf.git` gives the same bytes as git. When it does not know, git answers. `NF_GIT=installed` sends everything to git.
 
-## Traps of Blood 0.0.19
+## Traps of Blood 0.0.22
 
 - `blood check` does not see a broken test file nor a package that nothing reaches; `lint` and `test` do.
 - A closure cannot be kept in a `let`, and three levels of nested closures are refused: name the inner part as a `fn`.

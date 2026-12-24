@@ -2,7 +2,7 @@
 
 VeinStack itself is MIT licensed (see [LICENSE](LICENSE)). The program redistributes the third-party work below.
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.19 and its packages, MIT, Copyright (c) 2026 Anomaly. Its license,
+- [Blood](https://github.com/anomalyco/blood) 0.0.22 and its packages, MIT, Copyright (c) 2026 Anomaly. Its license,
   its own third-party notices and the Unicode license are in [`src/assets/notices`](src/assets/notices).
 - Geist and Geist Mono, OFL-1.1, Copyright 2024 The Geist Project Authors
   (https://github.com/vercel/geist-font).
