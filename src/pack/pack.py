@@ -1,8 +1,8 @@
-"""Builds nf as one Windows program that carries its page, fonts, skills and model traits.
+"""Builds VeinStack as one Windows program that carries its page, fonts, skills and model traits.
 
-  python blood/pack/pack.py OUT.exe                 builds the program and the page
-  python blood/pack/pack.py OUT.exe --page FOLDER --program BUILT.exe   takes what is built already
-  python blood/pack/pack.py OUT.exe --quick         without the slow optimizations
+  python src/pack/pack.py OUT.exe                 builds the program and the page
+  python src/pack/pack.py OUT.exe --page FOLDER --program BUILT.exe   takes what is built already
+  python src/pack/pack.py OUT.exe --quick         without the slow optimizations
 
 BLOOD names the compiler, `blood` on PATH without it.
 """
@@ -31,7 +31,7 @@ NO_CONSOLE = b'<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/
 
 def sources(folder):
     """Blood cannot build from a long path on Windows, nor twice at once in one folder."""
-    shutil.copytree(ROOT / "blood", folder / "blood")
+    shutil.copytree(ROOT / "src", folder / "src")
     for name in ("workspace.blood", "package.lock"):
         shutil.copy(ROOT / name, folder)
     return folder
@@ -44,7 +44,7 @@ def run(folder, *command, **environment):
 
 
 def build_page(folder, out):
-    run(sources(folder), "node", "blood/web/build.mjs", out, BLOOD=BLOOD)
+    run(sources(folder), "node", "src/web/build.mjs", out, BLOOD=BLOOD)
 
 
 def build_program(folder, out, quick):
@@ -57,16 +57,16 @@ def carried(page):
     files = {f"page/{path.relative_to(page).as_posix()}": path for path in page.rglob("*") if path.is_file() and path.name != "board.json"}
     for folder in sorted((ROOT / "skills").glob("nf-*")):
         files |= {f"files/skills/{path.relative_to(ROOT / 'skills').as_posix()}": path for path in folder.rglob("*") if path.is_file()}
-    notices = ROOT / "blood/assets/notices"
+    notices = ROOT / "src/assets/notices"
     files |= {f"files/notices/{path.relative_to(notices).as_posix()}": path for path in notices.rglob("*") if path.is_file()}
-    files["files/model-traits.yaml"] = ROOT / "packages/core/src/policy/model-traits.yaml"
+    files["files/model-traits.yaml"] = ROOT / "src/assets/model-traits.yaml"
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
         files[f"files/{name}"] = ROOT / name
     return files
 
 
 def packed(files):
-    """As `blood/packed/packed.blood` reads them."""
+    """As `src/packed/packed.blood` reads them."""
     bodies, lines = [], []
     for name in sorted(files):
         if " " in name:

@@ -7,7 +7,11 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { ROOT } from "./servers.mjs";
 
-const from = (path) => import(pathToFileURL(join(ROOT, path)).href);
+/** The home is written by the TypeScript NF: `NF_STACK` is a checkout of p-otero/nf-stack with its packages installed. */
+const from = (path) => {
+  if (!process.env.NF_STACK) throw new Error("NF_STACK must name a checkout of p-otero/nf-stack");
+  return import(pathToFileURL(join(process.env.NF_STACK, path)).href);
+};
 const CSC = join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe");
 const WHO = { GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.test" };
 

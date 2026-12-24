@@ -1,4 +1,4 @@
-// node blood/web/icons.mjs [BROWSER] : draws the icons of the page, NF's mark on its square, with the glyph and the colours of the sidebar.
+// node src/web/icons.mjs [BROWSER] : draws the icons of the page, NF's mark on its square, with the glyph and the colours of the sidebar.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"

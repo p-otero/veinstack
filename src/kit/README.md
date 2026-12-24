@@ -12,7 +12,7 @@ para la web. Están listos para sacarlos algún día a una biblioteca; hoy son u
 | `log` | `log_viewer`: almacén, índice, visor y barra |
 
 `parts/hears.blood` dice qué pide el paquete a quien lo usa: convertir en mensajes suyos los del paquete (`Hears`) y
-guardar cuánto se ha desplazado cada área (`Keeps`). NF lo hace en `blood/page/shell/kit.blood`.
+guardar cuánto se ha desplazado cada área (`Keeps`). NF lo hace en `src/page/shell/kit.blood`.
 
 ## El visor de registros
 
@@ -31,7 +31,7 @@ nf.kit.log_viewer.draw(mut v, "app", log, theme, w, h, Frame { base: theme.page,
 - El nivel es el que da quien escribe. Si no da ninguno, se lee del texto: `ERROR`, `[warn]`, `TypeError:`…
   `reads_levels: false` lo apaga.
 - `highlight` es `.Levels` (solo el nivel, como en Eskais UI), `.Full` (los colores de la terminal) o `.None`.
-- Un ejemplo que funciona: `node blood/samples/run.mjs CARPETA web`, y la muestra `log`.
+- Un ejemplo que funciona: `node src/samples/run.mjs CARPETA web`, y la muestra `log`.
 
 Diferencias con el de Eskais UI: no tiene las acciones para agentes ni el aviso de cada línea nueva, solo el de los
 errores. En `.Full` no hay negrita, cursiva, subrayado ni fondo.
@@ -54,7 +54,7 @@ así que un puente habría duplicado los tipos. Cambiarlos es sustituir estos pr
 
 ## Qué falta por mover
 
-| Pieza (`blood/page/parts`) | Qué estorba |
+| Pieza (`src/page/parts`) | Qué estorba |
 |---|---|
 | `facts`, `tabs`, `rows`, `typing` | Casi nada: el tipo del mensaje |
 | `dialog` | El tipo del mensaje y los textos de cerrar |
@@ -65,5 +65,5 @@ así que un puente habría duplicado los tipos. Cambiarlos es sustituir estos pr
 | `drawing` | Una curva de la historia de git, de `nf.view` |
 | `marks` | Los iconos de estado de una tarea, de `nf.contracts` |
 | `agent`, `grid` | Son de NF: se quedan |
-| `blood/page/diff` (visor de cambios) | El documento y las filas están en `nf.view` |
-| El aro del foco de los botones | Lo pinta `nf.page.ring`, en `blood/page/shell/frame.blood` |
+| `src/page/diff` (visor de cambios) | El documento y las filas están en `nf.view` |
+| El aro del foco de los botones | Lo pinta `nf.page.ring`, en `src/page/shell/frame.blood` |

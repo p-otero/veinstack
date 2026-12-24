@@ -1,4 +1,4 @@
-// node blood/samples/check.mjs FOLDER [--shots FOLDER] : the page `run.mjs FOLDER web` built, in a browser.
+// node src/samples/check.mjs FOLDER [--shots FOLDER] : the page `run.mjs FOLDER web` built, in a browser.
 import { mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { launch, serve, until } from "../web/check/browser.mjs"

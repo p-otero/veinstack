@@ -131,7 +131,7 @@ def lucide_shapes(name):
 
 
 def logos():
-    source = (HERE.parents[1] / "packages/board/src/components/nf/provider-logo.tsx").read_text("utf8")
+    source = (HERE / "provider-logo.tsx").read_text("utf8")
     block = source[source.index("const LOGOS"): source.index("} as const satisfies")]
     out = {}
     for key in ["claudeAgent", "openai", "pi", "opencode", "deepseek", "zai"]:

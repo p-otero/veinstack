@@ -1,4 +1,4 @@
-// node --no-warnings blood/web/check/phone.mjs NF_EXE : the way in from the phone against the real program, with a fake Tailscale, a home and
+// node --no-warnings src/web/check/phone.mjs NF_EXE : the way in from the phone against the real program, with a fake Tailscale, a home and
 // a port of its own. A request from the phone is one with the tailnet's name and the login that Tailscale adds.
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -6,7 +6,7 @@ import { request } from "node:http"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { fakeTailscale, GUEST_LOGIN, OWNER_LOGIN, statusJson, TAILNET_HOST } from "../../../packages/cli/test/fake-tailscale.ts"
+import { fakeTailscale, GUEST_LOGIN, OWNER_LOGIN, statusJson, TAILNET_HOST } from "./fake-tailscale.ts"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { until } from "./browser.mjs"
 import { assert, same } from "./person.mjs"

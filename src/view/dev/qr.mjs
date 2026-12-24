@@ -1,4 +1,4 @@
-// node blood/view/dev/qr.mjs [DEV_EXE] : has another program's reader, `quirc` in ffmpeg, read the QR codes that nf.view makes.
+// node src/view/dev/qr.mjs [DEV_EXE] : has another program's reader, `quirc` in ffmpeg, read the QR codes that nf.view makes.
 // DEV_EXE is `blood build nf.view.dev.main -o DEV_EXE`; without it this builds one. FFMPEG names an ffmpeg that is not on PATH.
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"

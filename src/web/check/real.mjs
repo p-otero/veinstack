@@ -1,4 +1,4 @@
-// node blood/web/check/real.mjs FOLDER NF_EXE HOME_FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against `nf serve`,
+// node src/web/check/real.mjs FOLDER NF_EXE HOME_FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against `nf serve`,
 // each case with its own copy of the invented home, made in HOME_FOLDER the first time. FOLDER is where `nf serve` reads the Blood page from.
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"

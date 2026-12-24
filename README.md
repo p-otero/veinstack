@@ -1,0 +1,61 @@
+<h1 align="center">VeinStack</h1>
+
+<p align="center">
+  A task board for coding agents, written in pure <a href="https://github.com/anomalyco/blood">Blood</a>: what each one must do, what it did, what it cost and the evidence that it works.
+</p>
+
+---
+
+VeinStack is the Blood version of [NF-Stack](https://github.com/p-otero/nf-stack) and the sibling of
+[Vein](https://github.com/p-otero/vein). One Windows program holds the commands that agents run, the window where a
+person reviews their work and the page for a browser or a phone. No Electron, no WebView, no Node.
+
+> **Not released yet.** There is nothing to download. The first version will be 0.1.0, for Windows. Commands, skills and
+> data still go by the name of `nf`.
+
+## What it does
+
+- **Board**: the tasks of each project by state, with their agent, cost, acceptance and what waits for you.
+- **Task**: the brief, each attempt with its evidence and tokens, screenshots, and approve or reject.
+- **Changes**: branches, commits and worktrees, with fast diffs that load as you read them.
+- **Inbox**: questions and deliveries of the agents, answered from one place.
+- **Telemetry**: tokens, cost and time by model, project and task.
+- **Browser and phone**: the same interface as a web page. The phone comes in through your own Tailscale and nobody else's.
+- **Local**: the data stays in SQLite on your PC. It reads [T3 Code](https://github.com/pingdotgg/t3code) and Pi, and
+  never writes to their files.
+
+In progress: the task on the whole screen, and *Try it*, which starts the app of a task with its own address and `.env`.
+
+## Structure
+
+Every package lives in `src`. Dependencies go one way, from the bottom of this table to the top.
+
+| Package | Holds |
+|---|---|
+| `contracts`, `domain` | Types and JSON shared by all, and rules without disk, database or processes |
+| `sqlite`, `store` | SQLite through the one Windows ships, migrations and all the SQL |
+| `diff`, `git`, `sources` | Diffs, git read in the process, T3 Code, Pi, prices and configuration |
+| `work`, `usage` | Attempts, review and delivery; consumption, statistics and policy |
+| `boarddata`, `board` | What the board shows, its HTTP server and the way in from the phone |
+| `kit` | Components that know nothing of the rest: theme, controls, log viewer |
+| `view`, `page` | The interface, first without a screen and then drawn with `pkg/ui`, for the window and the browser |
+| `desktop`, `web`, `words` | The window, the page in WebAssembly and its selectable text |
+| `cli`, `pack`, `packed` | The commands, and how everything travels in one `.exe` |
+
+More in [architecture](docs/architecture.md), [environments per task](docs/environments.md) (both in Spanish) and
+[development](docs/development.md).
+
+## Build
+
+It needs a Windows x86-64 build of Blood 0.0.19, LLVM with `lld-link`, the Visual Studio Build Tools for C++, Node 24 and
+Python 3.
+
+```powershell
+blood pkg fetch
+python src/pack/pack.py dist/veinstack.exe
+dist/veinstack.exe app
+```
+
+## License
+
+[MIT](LICENSE). Fonts, icons and the packages of Blood keep theirs: [third-party notices](THIRD-PARTY-NOTICES.md).

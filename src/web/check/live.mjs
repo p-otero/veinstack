@@ -1,4 +1,4 @@
-// node blood/web/check/live.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against an invented server.
+// node src/web/check/live.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against an invented server.
 import { crc32, deflateSync } from "node:zlib"
 import { boardServer } from "./board-server.mjs"
 import { sleep, until } from "./browser.mjs"
@@ -298,7 +298,7 @@ const CASES = {
         colour: [...document.querySelectorAll('meta[name="theme-color"]')].map(own => own.content),
       }
     })()`)
-    same([found.capable, found.title, found.fit, found.touch, found.display, found.short], ["yes", "NF", true, 180, "standalone", "NF"], "what the phone reads")
+    same([found.capable, found.title, found.fit, found.touch, found.display, found.short], ["yes", "VeinStack", true, 180, "standalone", "VeinStack"], "what the phone reads")
     assert(found.icons.length > 2 && found.icons.every((good) => good), "icons of the size they say", found.icons)
     assert(found.colour.length > 0, "the colour around the page", found.colour)
   },

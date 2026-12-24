@@ -101,7 +101,7 @@ Try it en la PWA → NF arranca la app en el PC → publica sus puertos en Tails
 
 ## Lo que ya sirve del motor actual
 
-En la rama `feat/blood-try-it-engine`: el proceso que vigila la app, parar el árbol entero, registros, órdenes aceptadas,
+En la rama `feat/blood-try-it-engine` de nf-stack: el proceso que vigila la app, parar el árbol entero, registros, órdenes aceptadas,
 apps de escritorio y `t3.json`. Cambia: las partes de la app sin nf-ports, puertos fijos y nombres. Sobra: ejecutar
 `nfp up` y su proxy.
 
@@ -125,10 +125,18 @@ Comprobado en Chrome y en este PC: el puerto 80 se abre sin administrador, y las
 Una común para todas las tareas, y una propia en la que toque migraciones (P): se cambia `DATABASE_URL` solo en su
 worktree.
 
+Migrar la base común puede romper las demás tareas, que siguen con el código anterior. Por eso (P):
+
+- El agente marca al entregar que su tarea trae migraciones, y quien la revisa lo ve. NF lo avisa también si la rama
+  cambia ficheros de migración y nadie lo marcó.
+- Al arrancar una tarea así, la persona elige: migrar una base propia, migrar la común o arrancar sin migrar. Ninguna
+  migración corre sin esa elección.
+
 ## Orden
 
 1. Nombres, puertos y `.env` por worktree, con `nf env` y `nf run`.
 2. La app con sus partes sobre el motor que ya hay, y la detección.
-3. Pantallas: «Try it» y las del entorno. Las 27 están aprobadas (P); viven en la rama
-   `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`.
+3. Pantallas: «Try it» y las del entorno. Las 27 están aprobadas (P); están en la rama
+   `feat/task-environment-screens-design` de nf-stack, en `docs/blood-port/screens.md`. Falta dibujar la elección de
+   migraciones.
 4. Móvil.

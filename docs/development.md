@@ -1,0 +1,49 @@
+# Development
+
+## Build and test
+
+Blood builds from a short path and once at a time per folder. If yours is long, make a junction to it
+(`mklink /J C:\v C:\long\path`) and work from there.
+
+| Command | What it does |
+|---|---|
+| `blood check nf` and `blood check nf.desktop` | Types, without running anything |
+| `blood test --dev --all-reaching nf` | The tests of the commands, the server and the interface |
+| `blood test --dev --all-reaching nf.desktop` | Those of the window |
+| `blood lint` | Advice; nothing refused may remain |
+| `python src/pack/pack.py OUT.exe` | The program with its page, fonts and skills. `--quick` skips the slow optimizations |
+| `node src/web/build.mjs FOLDER` | Only the page |
+| `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
+| `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying |
+| `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
+| `node src/web/check/real.mjs FOLDER EXE HOME` | The page against the real program. `NF_STACK` names a checkout of nf-stack, which writes the invented data |
+| `node src/samples/run.mjs FOLDER web` | The samples of drawings, diffs and logs |
+
+Tests set a temporary `NF_HOME` and `LOCALAPPDATA`, and a port. Without a port, `nf serve` takes 4646, where the real
+board may be.
+
+## Rules of the code
+
+- A refused operation fails with `nf.contracts.NfError { code, message }`. SQL stays in `nf.store`, with bound values.
+- Ask for the smallest service (`std.sys.Fs`, `std.sys.Clock`), not `std.sys.Host`. Only `main` and tests provide them.
+- `nf.page` and `nf.view` never touch the system: they run in the window and in the browser.
+- What grows with the data is drawn only while it is in view.
+- `nf.git` gives the same bytes as git. When it does not know, git answers. `NF_GIT=installed` sends everything to git.
+
+## Traps of Blood 0.0.19
+
+- `blood check` does not see a broken test file nor a package that nothing reaches; `lint` and `test` do.
+- A closure cannot be kept in a `let`, and three levels of nested closures are refused: name the inner part as a `fn`.
+- A parameter with a default before a final closure keeps the closure.
+- `blocks_input` is `true` by default in an `overlay`.
+- In a row, paint the rectangles before the text; otherwise the browser copies the whole window.
+- `v.key` is a shortcut of the whole window; `v.on_key` belongs to the node just declared.
+- `v.canvas_static` takes 256 strokes and 128 triangles.
+- Tests that read files need `test_caps: [.Fs]`.
+- `step_with` does not draw again when the state changed outside `dispatch`.
+
+## One program
+
+`pack.py` puts the page, the fonts, the skills, the model traits and the notices after the end of the `.exe`, packed with
+gzip; `nf.packed` reads them. Windows takes fonts only from files, so the window leaves them in
+`%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.

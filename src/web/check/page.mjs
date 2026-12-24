@@ -1,4 +1,4 @@
-// node blood/web/check/page.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : tries the built page as a person would.
+// node src/web/check/page.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : tries the built page as a person would.
 import { boardServer } from "./board-server.mjs"
 import { serve, sleep } from "./browser.mjs"
 import { assert, box, option, press, runCases, same, seen } from "./person.mjs"

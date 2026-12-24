@@ -4,8 +4,6 @@ import { connect } from "node:net";
 import { join, resolve } from "node:path";
 
 export const ROOT = resolve(import.meta.dirname, "../../..");
-/** The TypeScript nf: the one of this checkout, or the launcher of an installed package in `NF_TS_LAUNCHER`. */
-export const BIN = process.env.NF_TS_LAUNCHER ?? join(ROOT, "packages/cli/bin/nf.js");
 
 const children = [];
 /** Starts a server on a port of its own and answers the port. */
