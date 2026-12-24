@@ -1,0 +1,359 @@
+// node --no-warnings src/web/check/databases.mjs NF_EXE [--postgres ADDRESS] [--only sqlite|postgres|docker] : where the migrations of a branch run, against the real
+// program and with an invented harbour, a fake Tailscale and a home and ports of its own. Always with SQLite; with Postgres too when
+// ADDRESS is one of its servers, whose role may create databases, and its programs are on PATH: once with them, and once as if they were
+// only in a container of Docker, which is a fake one. It makes and deletes the database `tidewater`.
+import { execFileSync, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { request } from "node:http"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { delimiter, dirname, join, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "./fake-tailscale.ts"
+import { buildFakeDocker } from "../../board/fixtures/data-home.mjs"
+import { start, stopAll } from "../../board/fixtures/servers.mjs"
+import { launch, sleep, until } from "./browser.mjs"
+import { assert, helpers, hit, option, same, seen } from "./person.mjs"
+
+const exe = resolve(process.argv[2]), shots = option("--shots"), server = option("--postgres")
+if (shots) mkdirSync(shots, { recursive: true })
+
+/** One module that asks either engine, so that the app and its migrations are the same with both. */
+const DB = `import { execFileSync, spawn } from "node:child_process"
+const url = process.env.DATABASE_URL
+const file = url.startsWith("file:") ? url.slice(5) : null
+const { DatabaseSync } = file ? await import("node:sqlite") : {}
+export const name = file ?? new URL(url).pathname.slice(1)
+export const ask = (sql) => {
+  if (!file) return execFileSync(process.env.HARBOUR_PSQL, ["-X", "-A", "-t", "-q", "-1", "-v", "ON_ERROR_STOP=1", "-d", url, "-c", sql], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).split(/\\r?\\n/).filter(Boolean)
+  const db = new DatabaseSync(file)
+  try { return /^select/i.test(sql) ? db.prepare(sql).all().map((row) => Object.values(row).join("|")) : db.exec(sql) ?? [] } finally { db.close() }
+}
+/** As a real app, it stays connected while it runs. */
+export const stay = () => file ? new DatabaseSync(file) : spawn(process.env.HARBOUR_PSQL, ["-X", "-q", "-d", url], { stdio: ["pipe", "ignore", "ignore"] })
+`
+const MIGRATE = `import { readdirSync, readFileSync } from "node:fs"
+import { ask } from "./db.mjs"
+ask("CREATE TABLE IF NOT EXISTS migrated (name text)")
+const done = ask("SELECT name FROM migrated")
+for (const name of readdirSync("drizzle").filter((name) => name.endsWith(".sql")).sort()) {
+  if (done.includes(name)) continue
+  console.log("applying " + name)
+  try { ask(readFileSync("drizzle/" + name, "utf8")) } catch (error) {
+    if (error.code?.startsWith("ERR_")) console.error(error.message)
+    process.exit(1)
+  }
+  ask("INSERT INTO migrated VALUES ('" + name + "')")
+}
+`
+const SEED = `import { ask } from "./db.mjs"
+ask("INSERT INTO berth (name) VALUES ('T1'), ('T2')")
+console.log("2 berths for tests")
+`
+const APP = `import { createServer } from "node:http"
+import { ask, name, stay } from "./db.mjs"
+const held = stay()
+createServer((request, response) => {
+  response.setHeader("content-type", "application/json")
+  const count = (what) => { try { return Number(ask("SELECT count(" + what + ") FROM berth")[0]) } catch { return null } }
+  response.end(JSON.stringify({ name, berths: count("*"), layers: count("layer") }))
+}).listen(process.env.PORT, "127.0.0.1", () => console.log("Harbour ready"))
+`
+const HARBOUR = {
+  ".gitignore": "node_modules\n.env\n*.db\n*.db-*\n",
+  "package.json": JSON.stringify({ name: "tidewater", private: true, type: "module", scripts: { dev: "node app.mjs", "db:migrate": "node --env-file-if-exists=.env migrate.mjs", "db:seed": "node --env-file-if-exists=.env seed.mjs" } }),
+  "drizzle.config.ts": "export default { out: './drizzle', dbCredentials: { url: process.env.DATABASE_URL } }\n",
+  "drizzle/0013_berths.sql": "CREATE TABLE berth (name text)",
+  "db.mjs": DB, "migrate.mjs": MIGRATE, "seed.mjs": SEED, "app.mjs": APP,
+}
+const LAYERS = { "drizzle/0014_berth_layers.sql": "ALTER TABLE berth ADD COLUMN layer text", "drizzle/0015_layer_order.sql": "UPDATE berth SET layer = 'pontoon'" }
+const TASKS = [
+  ["TDW-001", "Harbour map with berth layers", "The map tells free, taken and closed berths apart. Press a free one to book it.", "feat/harbour-map-layers", LAYERS],
+  ["TDW-002", "Hold a berth for late arrivals", "Whoever arrives late keeps the berth until midnight.", "feat/late-arrivals", { "late.txt": "late\n" }],
+  ["TDW-003", "Waiting list for full weekends", "Whoever finds no berth joins a list and gets a message when one is free.", "feat/waiting-list", { "drizzle/0014_waiting.sql": "ALTER TABLE berth ADD COLUMN waiting int" }],
+]
+
+const put = (root, files) => {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, name)), { recursive: true })
+    writeFileSync(join(root, name), text)
+  }
+}
+const freePort = () => new Promise((done) => {
+  const probe = createServer().listen(0, "127.0.0.1", () => {
+    const { port } = probe.address()
+    probe.close(() => done(port))
+  })
+})
+
+/** The shared database of an engine and how to look at any other of it. */
+const programs = () => process.env.PATH.split(delimiter).find((folder) => existsSync(join(folder, "pg_dump.exe")))
+const postgres = () => {
+  const own = new URL(server)
+  const at = (name) => { const url = new URL(own); url.pathname = `/${name}`; return url.href }
+  const ask = (name, sql) => execFileSync("psql", ["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-d", at(name), "-c", sql], { encoding: "utf8" }).trim()
+  const names = () => ask(own.pathname.slice(1), "SELECT datname FROM pg_database WHERE datname LIKE 'tidewater%' ORDER BY 1").split(/\r?\n/).filter(Boolean)
+  assert(names().length === 0, "a database of this check is there already, and it deletes none it did not make", names())
+  const drop = () => { for (const name of names()) ask(own.pathname.slice(1), `DROP DATABASE "${name}" WITH (FORCE)`) }
+  return {
+    engine: "Postgres", secret: decodeURIComponent(own.password), shared: "tidewater", url: at("tidewater"), names, close: drop,
+    make: () => { ask(own.pathname.slice(1), "CREATE DATABASE tidewater"); ask("tidewater", "CREATE TABLE berth (name text); INSERT INTO berth VALUES ('A1'), ('A2'), ('A3'); CREATE TABLE migrated (name text); INSERT INTO migrated VALUES ('0013_berths.sql')") },
+    has: (column) => ask("tidewater", `SELECT count(*) FROM information_schema.columns WHERE table_name = 'berth' AND column_name = '${column}'`) === "1",
+  }
+}
+const sqlite = (shop) => {
+  const file = join(shop, "harbour.db")
+  const open = (sql) => { const db = new DatabaseSync(file); try { return sql(db) } finally { db.close() } }
+  return {
+    engine: "SQLite", secret: null, shared: "harbour.db", url: "file:./harbour.db", names: () => null, close: () => {},
+    make: () => open((db) => db.exec("CREATE TABLE berth (name text); INSERT INTO berth VALUES ('A1'), ('A2'), ('A3'); CREATE TABLE migrated (name text); INSERT INTO migrated VALUES ('0013_berths.sql')")),
+    has: (column) => open((db) => db.prepare("PRAGMA table_info(berth)").all().some((own) => own.name === column)),
+  }
+}
+
+const walk = async (engineOf, inDocker = false) => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nf-db-"))), tailscale = fakeTailscale(), port = await freePort()
+  const home = join(dir, "home"), shop = join(dir, "tidewater"), tree = (key) => join(dir, "wt", key.toLowerCase())
+  put(dir, { "home/config.yaml": "serve:\n  autoStart: false\n", "local/.keep": "", "pi/.keep": "", "bin/gh.cmd": "@exit /b 1\r\n" })
+  const env = {
+    ...process.env, ...tailscale.env, NF_HOME: home, LOCALAPPDATA: join(dir, "local"), NF_T3_STATE: join(dir, "nobody.sqlite"), NF_PI_SESSIONS: join(dir, "pi"),
+    NF_T3_CLI: join(dir, "bin/gh.cmd"), NF_OFFLINE: "1", NPM_CONFIG_UPDATE_NOTIFIER: "false", PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
+  }
+  for (const name of ["PORT", "DATABASE_URL"]) delete env[name]
+  if (programs()) env.HARBOUR_PSQL = join(programs(), "psql.exe")
+  if (inDocker) {
+    const shell = "C:/Program Files/Git/usr/bin/sh.exe"
+    buildFakeDocker(join(dir, "bin"))
+    Object.assign(env, { NF_DOCKER_CLI: join(dir, "bin/docker.exe"), NF_FAKE_DOCKER_PORT: new URL(server).port, NF_FAKE_DOCKER_SHELL: shell, NF_FAKE_DOCKER_PATH: `${dirname(shell)}${delimiter}${programs()}` })
+    env.PATH = env.PATH.split(delimiter).filter((folder) => !existsSync(join(folder, "pg_dump.exe"))).join(delimiter)
+  }
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", ...args], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
+  const nf = (cwd, args, input = "") => spawnSync(exe, args, { cwd, env, encoding: "utf8", input })
+  const told = (cwd, args, input) => {
+    const ran = nf(cwd, [...args, "--json"], input)
+    assert(ran.status === 0, `nf ${args.join(" ")}`, ran.stderr)
+    return JSON.parse(ran.stdout)
+  }
+  const far = `${TAILNET_HOST}:${port}`, said = []
+  const seats = { here: { host: `localhost:${port}`, origin: `http://localhost:${port}` }, phone: { host: far, origin: `http://${far}`, "tailscale-user-login": OWNER_LOGIN } }
+  let token = ""
+  const send = (to, method, path, headers, body) => new Promise((done, failed) => {
+    const sent = request({ host: "127.0.0.1", port: to, method, path, headers }, (response) => {
+      const chunks = []
+      response.on("data", (chunk) => chunks.push(chunk)).on("end", () => {
+        const text = Buffer.concat(chunks).toString()
+        said.push(text)
+        done({ status: response.statusCode, text, json: /json/.test(response.headers["content-type"]) ? JSON.parse(text) : null })
+      })
+    })
+    sent.on("error", failed).end(body)
+  })
+  const get = (path, seat = "here") => send(port, "GET", path, seats[seat])
+  const post = (path, body, seat = "here") => send(port, "POST", path, { ...seats[seat], "x-nf-board-token": token, "content-type": "application/json" }, JSON.stringify(body))
+  const good = async (asked, what) => {
+    const answer = await asked
+    assert(answer.status === 200, what, [answer.status, answer.text])
+    return answer.json
+  }
+  const view = (key) => good(get(`/api/tasks/${key}/try`), "the app")
+  const starts = (key, body, seat) => good(post(`/api/tasks/${key}/try/start`, body, seat), `a start of ${key}`)
+  const refused = async (key, body, code, seat) => same((await post(`/api/tasks/${key}/try/start`, body, seat)).json?.code, code, `${key} with ${JSON.stringify(body)}`)
+  const stop = (key) => good(post(`/api/tasks/${key}/try/stop`, {}), "a stop")
+  const answer = async (key, choice, more = {}) => ({ database: { choice, seen: (await view(key)).app.database.seen, fresh: false, far: null, ...more } })
+  const settled = (key, state = "ready") => until(`${key} to be ${state}`, async () => {
+    const { run } = await view(key)
+    assert(!run || run.state === state || !["ready", "failed", "ended", "stopped"].includes(run.state), `${key} ended`, run)
+    return run?.state === state && run
+  }, 60_000)
+  const app = async (key) => {
+    const { url } = await settled(key), at = new URL(url)
+    return (await send(Number(at.port), "GET", "/", { host: at.host })).json
+  }
+  const logOf = async (key) => (await good(get(`/api/tasks/${key}/try/log?from=0`), "the log")).lines.map((line) => line.text)
+
+  let chrome = null, page = null
+  const base = engineOf(shop), engine = inDocker ? `${base.engine} in Docker` : base.engine
+  const ok = (what) => console.log(`ok   ${engine}: ${what}`)
+  const wide = { width: 1440, height: 900, scale: 1 }, narrow = { width: 390, height: 844, scale: 2, touch: true }
+  /** The page of a task in both sizes; a picture of each, light and dark, with `--shots`. */
+  const pages = []
+  const visit = async (key, tab = "try") => {
+    for (const { page } of pages.splice(0)) await page.close()
+    for (const [size, options] of [["desk", wide], ["phone", narrow]]) {
+      pages.push({ size, page: await chrome.open(`http://localhost:${port}/?project=TDW&task=${key}&tab=${tab}`, { ...options, before: helpers }) })
+    }
+    return pages[0].page
+  }
+  const shows = (page, words, ms = 9000) => until(`"${words}" to show`, () => seen(page, words), ms)
+  const picture = async (name, words) => {
+    for (const { size, page } of pages) {
+      await shows(page, words)
+      if (!shots || base.engine !== "Postgres" || inDocker) continue
+      for (const look of ["light", "dark"]) {
+        await page.media({ "prefers-color-scheme": look })
+        await page.settle(250)
+        await page.shot(join(shots, `${size}-${name}-${look}.png`))
+      }
+      await page.media({})
+    }
+  }
+  /** On both pages, so that the pictures say the same. */
+  const pick = async (name) => { for (const { page } of pages) await hit(page, name) }
+
+  try {
+    put(shop, HARBOUR)
+    git(shop, "init", "-q", "-b", "main")
+    git(shop, "add", "-A")
+    git(shop, "commit", "-qm", "A harbour")
+    base.make()
+    put(shop, { ".env": `DATABASE_URL=${base.url}\n` })
+    told(shop, ["init", "--name", "Tidewater", "--prefix", "TDW"])
+    put(home, { "projects/TDW.yaml": "try:\n  parts:\n    - name: web\n      kind: web\n      folder: .\n      command: node --env-file-if-exists=.env app.mjs\n" })
+    for (const [key, title, goal, branch, files] of TASKS) {
+      git(shop, "worktree", "add", "-q", "-b", branch, tree(key))
+      put(tree(key), files)
+      git(tree(key), "add", "-A")
+      git(tree(key), "commit", "-qm", title)
+      told(shop, ["task", "add", "--title", title, "--goal", goal, "--ui", "--acceptance", "Berths are easy to press on a phone", "--acceptance", "The legend follows the zoom level", "--authorization", "{}"])
+      told(shop, ["attempt", "start", key, "--kind", "implementation", "--mechanism", "direct", "--provider", "codex", "--model", "some", "--override", "--reason", "a check"])
+      told(shop, ["attempt", "update", `${key}-A1`, "--worktree", tree(key), "--branch", branch])
+    }
+    const quiet = nf(tree("TDW-003"), ["attempt", "report", "TDW-003-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen"], "The waiting list is there.")
+    assert(quiet.status === 0 && quiet.stderr.includes("0014_waiting"), "whoever reports without saying so is told", quiet.stderr)
+    const loud = nf(tree("TDW-001"), ["attempt", "report", "TDW-001-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen", "--migrations", "0014_berth_layers, 0015_layer_order"], "The map now tells free, taken and closed berths apart. Press a free one to book it.")
+    same([loud.status, loud.stderr.includes("migrations")], [0, false], "and who says so is not")
+    for (const key of ["TDW-001", "TDW-003"]) {
+      told(shop, ["task", "check", key, "--item", "2", "--result", "pass", "--evidence", "A test"])
+      told(shop, ["attempt", "finish", `${key}-A1`, "--status", "succeeded", "--override", "--reason", "somebody has to look at it"])
+    }
+
+    await start(exe, ["serve", "--port", String(port)], { cwd: dir, env })
+    token = /"token":"([^"]+)"/.exec((await get("/")).text)[1]
+    const brought = async (key) => { const own = await good(get(`/api/tasks/${key}/migrations`), "its migrations"); return [own.tool, own.migrations.map((one) => one.name), own.marked] }
+    same(await brought("TDW-001"), ["Drizzle", ["0014_berth_layers", "0015_layer_order"], true], "the review of one that says so")
+    same(await brought("TDW-003"), ["Drizzle", ["0014_waiting"], false], "of one that does not")
+    same((await brought("TDW-002"))[1], [], "and of one without migrations")
+    ok("the review knows what each branch brings, and whether the agent said so")
+
+    const first = await view("TDW-001")
+    same([first.app.database.migrate.command, first.app.database.seed.command, first.app.accepted], ["npm run db:migrate", "npm run db:seed", false], "the commands to read")
+    await refused("TDW-001", {}, "command_not_accepted")
+    const agent = nf(tree("TDW-001"), ["try", "--no-open"])
+    assert(agent.status !== 0, "nor from a terminal without a person", agent.stderr)
+
+    same((await view("TDW-002")).app.database, null, "a task without migrations is asked nothing")
+    await starts("TDW-002", { accept: (await view("TDW-002")).app.fingerprint })
+    const plain = await app("TDW-002")
+    if (base.engine === "Postgres") same(plain, { name: "tidewater", berths: 3, layers: null }, "it uses the shared one")
+    ok("a task without migrations starts on the shared one as before")
+
+    chrome = await launch("chrome")
+    if (!chrome) throw Error("this check needs Chrome")
+    await visit("TDW-001", "review")
+    await picture("review-marked", "Brings 2 database migrations")
+    await visit("TDW-003", "review")
+    await picture("review-unmarked", "Changes 1 migration file")
+    page = await visit("TDW-001")
+    await picture("try-accept", "npm run db:migrate")
+    await hit(page, "Accept")
+    await shows(page, "This branch brings 2 migrations")
+    await refused("TDW-001", {}, "choose_database")
+    const waiting = nf(tree("TDW-001"), ["try", "--no-open"])
+    assert(waiting.status !== 0 && waiting.stderr.includes("0014_berth_layers"), "a terminal without a person does not choose", waiting.stderr)
+    same([base.has("layer"), (await view("TDW-001")).state], [false, "idle"], "nothing ran")
+    ok("nothing migrates until the person accepts the commands and chooses")
+    page = await visit("TDW-001")
+    await picture("try-copy", "A copy of the shared one")
+    await pick("An empty one")
+    await picture("try-empty", "An empty one")
+    await pick("The shared one")
+    await picture("try-shared", "TDW-002 is running on the shared one now")
+    await pick("A copy of the shared one")
+    await hit(page, "Migrate and start")
+    const copied = await app("TDW-001")
+    same([copied.berths, copied.layers, copied.name === base.shared], [3, 3, false], "its copy has the data and the change")
+    same([base.has("layer"), (await app("TDW-002")).layers], [false, null], "the shared one has not, though somebody was in it")
+    await shows(page, "Running")
+    await picture("try-running", "Running")
+    assert((await logOf("TDW-001")).some((line) => line.includes("applying 0014_berth_layers")), "the log says what ran", await logOf("TDW-001"))
+    ok("a copy of the shared one, with somebody in it, leaves the shared one as it was")
+
+    const [again, both] = [await answer("TDW-003", "empty"), await answer("TDW-001", "copy", { fresh: true })]
+    await stop("TDW-001")
+    await Promise.all([starts("TDW-003", again), starts("TDW-001", both)])
+    const [empty, remade] = await Promise.all([app("TDW-003"), app("TDW-001")])
+    same([empty.berths, remade.berths, empty.name === remade.name], [2, 3, false], "each one its own")
+    ok("two tasks at once, one empty with test data and one made again")
+
+    await stop("TDW-001")
+    page = await visit("TDW-001")
+    await picture("try-migrated", "2 migrations ran")
+    put(tree("TDW-001"), { "drizzle/0016_broken.sql": "ALTER TABLE nowhere ADD COLUMN x int" })
+    await refused("TDW-001", {}, "choose_database")
+    page = await visit("TDW-001")
+    await picture("try-again", "This branch brings 3 migrations")
+    await hit(page, "Migrate and start")
+    const broken = await settled("TDW-001", "failed")
+    same([broken.reason.code, (await view("TDW-001")).app.database.chosen.failure.step, base.has("layer")], ["database_failed", "migrate", false], "it says where it failed")
+    await picture("try-failed", "The migrations failed")
+    put(tree("TDW-001"), { "drizzle/0016_broken.sql": "ALTER TABLE berth ADD COLUMN x int" })
+    const seenNow = (await view("TDW-001")).app.database
+    await starts("TDW-001", seenNow.pending ? await answer("TDW-001", "copy") : {})
+    same((await app("TDW-001")).berths, 3, "trying again goes on with its copy")
+    ok("one more migration asks again; one that fails says so, and trying again goes on")
+
+    mkdirSync(join(home, "serve"), { recursive: true })
+    writeFileSync(join(home, "serve/server.json"), JSON.stringify({ port, pid: 0, version: "0.0.0" }))
+    await good(post("/api/phone/on", {}), "the way in from the phone")
+    await stop("TDW-003")
+    await starts("TDW-003", await answer("TDW-003", "shared"), "phone")
+    same([(await app("TDW-003")).berths, base.has("waiting"), base.has("layer")], [3, true, false], "the shared one, from the phone")
+    await stop("TDW-003")
+    await starts("TDW-003", await answer("TDW-003", "none"))
+    same((await app("TDW-003")).berths, 3, "without migrating")
+    ok("the shared one is migrated only when the person says so, also from the phone")
+
+    same(page.errors, [], "errors of the page")
+    await stop("TDW-001")
+    const madeBefore = base.names()
+    // Windows takes a moment to let go of the folder of a program that ended.
+    await until("the folder to be free", () => { try { rmSync(tree("TDW-001"), { recursive: true, force: true }); return true } catch { return false } })
+    git(shop, "worktree", "prune")
+    const gone = nf(shop, ["try", "status"])
+    same(gone.status, 0, "nf try status")
+    if (madeBefore) same([madeBefore.some((name) => name.includes("001")), base.names().some((name) => name.includes("001")), base.names().includes("tidewater")], [true, false, true], "the databases left")
+    same(base.has("waiting"), true, "the shared one goes on")
+    ok("a removed worktree takes its database with it, and never the shared one")
+
+    if (base.secret) {
+      assert(!said.some((text) => text.includes(base.secret)), "the password is in an answer", said.find((text) => text.includes(base.secret))?.slice(0, 300))
+      const files = readdirSync(home, { recursive: true }).map((name) => join(home, name)).filter((name) => statSync(name).isFile())
+      same(files.filter((name) => !name.replaceAll("\\", "/").includes("/environments/") && readFileSync(name).includes(base.secret)), [], "the password in the logs or the store")
+      ok("its password is in no answer and no log")
+    }
+  } catch (error) {
+    console.log(`FAIL ${engine}: ${error.stack.split("\n").slice(0, 6).join("\n")}`)
+    if (shots) for (const { size, page } of pages) await page.shot(join(shots, `fail-${size}.png`)).catch(() => {})
+    process.exitCode = 1
+  } finally {
+    await chrome?.close()
+    if (process.exitCode && option("--keep")) console.log(dir)
+    for (const [key] of TASKS) nf(shop, ["try", "stop", key])
+    await stopAll()
+    base.close()
+    if (!(process.exitCode && option("--keep"))) {
+      for (const folder of [dir, tailscale.dir]) {
+        for (let i = 0; i < 40 && existsSync(folder); i++) {
+          try { rmSync(folder, { recursive: true, force: true }) } catch { await sleep(250) }
+        }
+        if (existsSync(folder)) console.log(`left: ${folder}`)
+      }
+    }
+  }
+}
+
+const only = option("--only")
+if (!only || only === "sqlite") await walk(sqlite)
+if (server && (!only || only === "postgres")) await walk(postgres)
+if (server && (!only || only === "docker")) await walk(postgres, true)
+if (!server) console.log("--   Postgres: no --postgres ADDRESS, so only SQLite was tried")

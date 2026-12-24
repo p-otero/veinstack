@@ -20,6 +20,7 @@ priv const TAILNET_LOOK_NS: u64 = 3_000_000_000
 priv const VITE_HOSTS: str = "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"
 /// What the log calls the commands that run before the app.
 priv const PREPARE_NAME: str = "prepare"
+priv const DATABASE_NAME: str = "database"
 
 /// What the keeper sees of a part in one look.
 @derive(Copy, Eq, Show)
@@ -483,38 +484,139 @@ priv fn note_installed(home: str, task: str, folder: str, print: str) needs { st
     let _ = try replace_file(trial_file(home, task, .Installed), nf.contracts.encode(InstalledList { installed: list }))
 }
 
+/// Runs one command to its end, everything it says in the log.
+priv fn run_step(record: Record, mut log: LogWriter, launch: Launch, step: LaunchStep, name: str, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> StepEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let voice = Voice { part: .Some(name.clone()) }
+    log.take(mut voice, "> ${step.command}\n", false, now_ms())
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, child_path(launch.worktree, step.folder), env, passed)
+    let code: i64 = 0
+    match move started {
+        .Err(e) => return .Unstarted { why: "$e" },
+        .Ok(child) => {
+            let one = Running { part: LaunchPart { name: name.clone(), kind: .Api, folder: step.folder.clone(), command: step.command.clone(), port: .None, path: "/", ready: .None, vite: false }, child: move child, voice: move voice }
+            loop {
+                if !one.pump(mut log, PUMP_NS) { pause_ms(20) }
+                log.settle(mut one.voice, .Some(now_ms()))
+                one.look(now_ms())
+                if one.exit is .Some(_) || record.is_stopped() { break }
+            }
+            one.drain(mut log, now_ms() + DRAIN_OUTPUT_MS)
+            one.child.abort()
+            code = one.exit ?? 0
+        }
+    }
+    if record.is_stopped() { .Stopped } else { .Code { code } }
+}
+
+priv enum StepEnd {
+    Stopped,
+    Unstarted { why: str },
+    Code { code: i64 },
+}
+
 /// Runs what the project asks for before its app; none when all went well.
-priv fn prepare_app(mut record: Record, mut log: LogWriter, launch: Launch, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn prepare_app(record: Record, mut log: LogWriter, launch: Launch, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     for step in launch.prepare {
         let print = lock_print(launch, step)
         if print is .Some(found) && is_installed(read_installed(record.home, record.task), launch, step, found) {
             note_installed(record.home, record.task, step.folder, found)
             continue
         }
-        let voice = Voice { part: .Some(PREPARE_NAME) }
-        log.take(mut voice, "> ${step.command}\n", false, now_ms())
-        let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, child_path(launch.worktree, step.folder), env, passed)
-        let code: i64 = 0
-        match move started {
-            .Err(e) => return .Some(failed("prepare_failed", "'${step.command}' could not be started: $e")),
-            .Ok(child) => {
-                let one = Running { part: LaunchPart { name: PREPARE_NAME, kind: .Api, folder: step.folder.clone(), command: step.command.clone(), port: .None, path: "/", ready: .None, vite: false }, child: move child, voice: move voice }
-                loop {
-                    if !one.pump(mut log, PUMP_NS) { pause_ms(20) }
-                    log.settle(mut one.voice, .Some(now_ms()))
-                    one.look(now_ms())
-                    if one.exit is .Some(_) || record.is_stopped() { break }
-                }
-                one.drain(mut log, now_ms() + DRAIN_OUTPUT_MS)
-                one.child.abort()
-                code = one.exit ?? 0
-            }
+        match run_step(record, mut log, launch, step, PREPARE_NAME, env, passed) {
+            .Stopped => return .Some(.Stopped),
+            .Unstarted { why } => return .Some(failed("prepare_failed", "'${step.command}' could not be started: $why")),
+            .Code { code } => if code != 0 { return .Some(failed("prepare_failed", "'${step.command}', which prepares the app, ended with code $code; its log says why")) },
         }
-        if record.is_stopped() { return .Some(.Stopped) }
-        if code != 0 { return .Some(failed("prepare_failed", "'${step.command}', which prepares the app, ended with code $code; its log says why")) }
         if print is .Some(found) { note_installed(record.home, record.task, step.folder, found) }
     }
     .None
+}
+
+/// Notes where the work on the database stopped. The next start goes on from there.
+priv fn database_stopped(home: str, chosen: ChosenDatabase, step: DatabaseStep, message: str) -> TrialEnd needs { std.sys.Clock, std.sys.Fs } {
+    let _ = try note_database(home, .Choice(ChosenDatabase { failure: .Some(DatabaseFailure { step, message: message.clone() }), ..chosen.clone() }))
+    failed("database_failed", message)
+}
+
+/// Runs a command of the database; none when it went well.
+priv fn run_database_step(record: Record, mut log: LogWriter, launch: Launch, step: LaunchStep, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<StepEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let end = run_step(record, mut log, launch, step, DATABASE_NAME, env, passed)
+    if end is .Code { code: 0 } { .None } else { .Some(end) }
+}
+
+priv fn step_message(end: StepEnd, step: LaunchStep, after: str) -> str {
+    match end {
+        .Code { code } => "'${step.command}' ended with code $code; $after",
+        .Unstarted { why } => "'${step.command}' could not be started: $why",
+        .Stopped => "'${step.command}' was stopped half way; $after",
+    }
+}
+
+priv fn Record.doing(mut record: Record, step: DatabaseStep) needs { std.sys.Clock, std.sys.Fs } {
+    record.kept.databaseStep = .Some(step)
+    record.pending = true
+    record.save()
+}
+
+/// Leaves the database as the person chose before the app starts; none when all went well. What is done
+/// for the same migrations is not done again.
+priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch, wanted: LaunchDatabase, values: LaunchValues, env: Vec<EnvEntry>) -> Option<TrialEnd> needs { DatabaseServers } {
+    let home = record.home.clone()
+    let read: Result<DatabaseNotes, nf.contracts.NfError> = try read_notes(home)
+    let notes = match read { .Ok(found) => found.clone(), .Err(e) => return .Some(failed("database_failed", e.message)) }
+    let .Some(chosen) = choice_of(notes, launch.environment) else { return .Some(failed("database_failed", "nf lost what was chosen for the database of this worktree; choose again")) }
+    chosen.failure = .None
+    let own = made_for(notes, launch.environment)
+    let is_own = chosen.choice.is_own()
+    if is_own && own is .Some(made) && !made.ready {
+        let step: DatabaseStep = if made.kind is .Copy { .Copy } else { .Create }
+        record.doing(step)
+        let .Some(address) = parse_address(values.shared ?? "") else { return .Some(database_stopped(home, chosen, step, "nf no longer finds the address of the shared database in ${wanted.variable}")) }
+        let done: Result<Vec<str>, nf.contracts.NfError> = try make_database(home, made, address, env)
+        match done {
+            .Err(e) => return .Some(database_stopped(home, chosen, step, e.message)),
+            .Ok(said) => {
+                let voice = Voice { part: .Some(DATABASE_NAME) }
+                for line in said { log.take(mut voice, "$line\n", false, now_ms()) }
+                log.settle(mut voice, .None)
+            }
+        }
+        chosen.migrated = []
+        chosen.whole = .None
+    }
+    let passed = app_environment(env, record.task, values.database)
+    let known = true
+    for mark in wanted.marks { if !chosen.migrated.contains(mark) { known = false } }
+    let pending = if is_own { chosen.whole != .Some(wanted.whole.clone()) } else { !known }
+    if wanted.migrate is .Some(step) && pending && !(chosen.choice is .Unmigrated) {
+        record.doing(.Migrate)
+        if run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
+            let after = if is_own { "its log says why. The shared database was not touched" } else { "its log says why. The shared database may have some of the changes" }
+            let stopped = database_stopped(home, chosen, .Migrate, step_message(end, step, after))
+            return .Some(if end is .Stopped { TrialEnd.Stopped } else { stopped })
+        }
+        chosen.migrated = wanted.marks.clone()
+        chosen.whole = .Some(wanted.whole.clone())
+        chosen.migratedAt = .Some(now_ms())
+        let _ = try note_database(home, .Choice(chosen.clone()))
+    }
+    if chosen.choice is .Empty && wanted.seed is .Some(step) && own is .Some(made) && !made.seeded {
+        record.doing(.Seed)
+        if run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
+            let stopped = database_stopped(home, chosen, .Seed, step_message(end, step, "its log says why. The database may have part of its test data"))
+            return .Some(if end is .Stopped { TrialEnd.Stopped } else { stopped })
+        }
+        note_seeded(home, launch.environment)
+    }
+    let _ = try note_database(home, .Choice(chosen))
+    record.kept.databaseStep = .None
+    .None
+}
+
+/// With the note as it is now: making the database has changed it since.
+priv fn note_seeded(home: str, environment: str) needs { std.sys.Clock, std.sys.Fs } {
+    let read: Result<DatabaseNotes, nf.contracts.NfError> = try read_notes(home)
+    if read is .Ok(notes) && made_for(notes, environment) is .Some(made) { let _ = try note_database(home, .Made(MadeDatabase { seeded: true, ..made.clone() })) }
 }
 
 /// Starts every part in the order of the app.
@@ -525,7 +627,7 @@ priv fn start_parts(launch: Launch, values: LaunchValues, task: str, env: Vec<En
         match move started {
             .Err(e) => return .Some(part_failed(part, "cannot_start", "the command of '${part.name}' could not be started: $e")),
             .Ok(child) => {
-                let name: Option<str> = if launch.parts.len() > 1 { .Some(part.name.clone()) } else { .None }
+                let name: Option<str> = if launch.parts.len() > 1 || !launch.prepare.is_empty() || launch.database is .Some(_) { .Some(part.name.clone()) } else { .None }
                 running.push(Running { part: part.clone(), child: move child, voice: Voice { part: name } })
             }
         }
@@ -547,11 +649,13 @@ priv fn name_for_phone(launch: Launch, env: Vec<EnvEntry>) -> Option<str> needs 
 }
 
 /// With the app's processes in their job: everything between the first command and the last one.
-priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, env: Vec<EnvEntry>, job: u64) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, env: Vec<EnvEntry>, job: u64) -> TrialEnd needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
     let (home, task) = (record.home.clone(), record.task.clone())
     let own = record.kept.keeper.pid
     let log = LogWriter { dir: trial_dir(home, task), secrets: values.secrets.clone() }
-    if prepare_app(mut record, mut log, launch, env, app_environment(env, task, values.prepare)) is .Some(end) {
+    let early = prepare_app(record, mut log, launch, env, app_environment(env, task, values.prepare))
+    if early is .None && launch.database is .Some(wanted) { early = prepare_database(mut record, mut log, launch, wanted, values, env) }
+    if early is .Some(end) {
         let _ = take_down(job, own, [])
         return end.clone()
     }
@@ -592,12 +696,12 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
 }
 
 /// The whole life of a keeper: it answers when the app is over and nothing of it is left.
-pub fn keep_app(home: str, task: str, env: Vec<EnvEntry>) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+pub fn keep_app(home: str, task: str, env: Vec<EnvEntry>) needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
     if !is_trial_key(task) { return }
     let .Some(launch) = read_launch(home, task) else { return }
     if read_kept(home, task, launch.run) is .Some(_) { return }
     let .Some(own) = born_now(own_pid()) else { return }
-    let first: TrialState = if launch.prepare.is_empty() { .Starting } else { .Preparing }
+    let first: TrialState = if launch.prepare.is_empty() && launch.database is .None { .Starting } else { .Preparing }
     let record = Record { home: home.clone(), task: task.clone(), kept: Kept { run: launch.run.clone(), state: first, keeper: own, parts: [KeptPart { name: part.name.clone(), state: .Starting } for part in launch.parts] } }
     record.save()
     let .Some(values) = take_values(home, task) else { return record.finish(failed("cannot_start", "the variables of this start are not on disk; start the app again")) }

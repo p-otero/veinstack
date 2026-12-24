@@ -30,14 +30,28 @@ priv fn try_view_reply(ask: Ask, task: str, seat: Seat) -> Reply needs { BoardSo
 priv struct StartBody {
     accept: Option<str> = .None,
     restart: Option<bool> = .None,
+    database: Option<DatabaseBody> = .None,
 }
 
-priv fn start_shape() -> nf.contracts.Shape { .Fields([nf.contracts.optional("accept", text_or_null()), nf.contracts.optional("restart", or_null(.Flag))]) }
+@derive(std.Json)
+priv struct DatabaseBody {
+    choice: DatabaseChoice,
+    seen: str,
+    fresh: Option<bool> = .None,
+    far: Option<str> = .None,
+}
+
+priv fn start_shape() -> nf.contracts.Shape {
+    let database = nf.contracts.Shape.Fields([nf.contracts.required("choice", nf.contracts.literals<DatabaseChoice>()), nf.contracts.required("seen", .Text), nf.contracts.optional("fresh", or_null(.Flag)), nf.contracts.optional("far", text_or_null())])
+    .Fields([nf.contracts.optional("accept", text_or_null()), nf.contracts.optional("restart", or_null(.Flag)), nf.contracts.optional("database", or_null(database))])
+}
 
 priv fn start_reply(ask: Ask, task: str, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
-    let .Some(body) = decode_text<StartBody>(start_shape(), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with accept and restart") }
+    let .Some(body) = decode_text<StartBody>(start_shape(), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with accept, restart and database") }
     let plan = BoardSource.trial_plan(task)?
-    Trials.start(plan, StartAsk { accept: body.accept.clone(), restart: body.restart ?? false, seat })?
+    let database: Option<DatabaseAsk> = .None
+    if body.database is .Some(asked) { database = .Some(DatabaseAsk { choice: asked.choice, seen: asked.seen.clone(), fresh: asked.fresh ?? false, far: asked.far.clone() }) }
+    Trials.start(plan, StartAsk { accept: body.accept.clone(), restart: body.restart ?? false, seat, database })?
     reply_json(ask, 200, Trials.view(plan, seat))
 }
 
@@ -62,11 +76,15 @@ priv struct RunsReport {
     runs: Vec<TrialRun>,
 }
 
-/// `/api/try`, `/api/tasks/<KEY>/try` and its log; none for any other path.
+/// `/api/try`, `/api/tasks/<KEY>/try` and its log, and `/api/tasks/<KEY>/migrations`; none for any other path.
 priv fn try_read_reply(ask: Ask, site: Site, target: Target) -> Option<Reply> needs { BoardSource, PrivateAccess, Trials } {
     if target.path == TRY_API { return .Some(reply_json(ask, 200, RunsReport { runs: Trials.runs() })) }
     let parts: Vec<str> = [part.clone() for part in target.path.split("/")]
     let .Some(task) = trial_key(parts) else { return .None }
+    if parts[4] == "migrations" && parts.len() == 5 {
+        let found: Result<TaskMigrations, SourceError> = try BoardSource.task_migrations(task)
+        return .Some(match found { .Ok(known) => reply_json(ask, 200, known), .Err(e) => source_failure(ask, e) })
+    }
     if parts[4] != "try" { return .None }
     if parts.len() == 5 {
         let view: Result<Reply, SourceError> = try try_view_reply(ask, task, seat_of(ask, site))

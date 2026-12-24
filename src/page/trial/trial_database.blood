@@ -1,0 +1,253 @@
+/// Where the migrations of a branch run: the question before the first start, and what was answered after it.
+namespace nf.page.trial_database
+
+priv const REGULAR: u8 = nf.page.metrics.REGULAR
+priv const MEDIUM: u8 = nf.page.metrics.MEDIUM
+priv const TEXT: nf.page.theme.Type = nf.page.theme.TEXT
+priv const SMALL: nf.page.theme.Type = nf.page.theme.SMALL
+/// The options are no wider: they are read, not compared.
+priv const OPTIONS: f32 = 560.0
+priv const ROW: f32 = 40.0
+/// A row with a second line.
+priv const TALL: f32 = 60.0
+priv const SERVER: str = "Server"
+pub const KEEP: str = "Go on with what it has"
+pub const AGAIN: str = "Make it again"
+
+priv fn known(s: nf.page.State) -> Option<nf.page.trial_words.Database> {
+    if s.trial.view is .Some(view) && view.app is .Some(app) { app.database.clone() } else { .None }
+}
+
+/// Whether the app needs an answer before it starts.
+pub fn waits(s: nf.page.State) -> bool { if known(s) is .Some(own) { own.pending } else { false } }
+
+/// What the task keeps its answer for.
+priv fn owner(s: nf.page.State) -> str { if s.trial.owner == "" { "worktree" } else { "task" } }
+
+priv fn width(k: nf.page.trial_page.Look) -> f32 { if k.compact { k.w } else { k.w.min(OPTIONS) } }
+
+/// Why it cannot be picked here; a phone decides nothing about a database outside this network.
+priv fn closed(own: nf.page.trial_words.Database, option: nf.page.trial_words.Way, k: nf.page.trial_page.Look) -> str {
+    if option.problem is .Some(why) { return nf.page.env_words.sentence(why) }
+    if own.far is .Some(host) && !k.here && !(option.choice is .Unmigrated) { "It is at $host, outside your network. Choose it on your PC." } else { "" }
+}
+
+/// The one that is picked: by the person, or the first that touches nothing of the others.
+pub fn picked(s: nf.page.State, k: nf.page.trial_page.Look) -> Option<nf.page.trial_words.Where> {
+    let .Some(own) = known(s) else { return .None }
+    let before: Option<nf.page.trial_words.Where> = if own.chosen is .Some(chosen) { .Some(chosen.choice) } else { .None }
+    for wanted in [s.trial.choice, before, .Some(nf.page.trial_words.Where.Copy), .Some(.Empty), .Some(.Unmigrated)] {
+        for option in own.options { if wanted == .Some(option.choice) && closed(own, option, k) == "" { return wanted } }
+    }
+    .None
+}
+
+/// Whether the database the worktree has already is the one that is picked.
+priv fn goes_on(own: nf.page.trial_words.Database, choice: nf.page.trial_words.Where) -> bool { own.ownReady && choice.is_own() && own.chosen is .Some(chosen) && chosen.choice == choice }
+
+priv fn option_words(own: nf.page.trial_words.Database, choice: nf.page.trial_words.Where) -> (str, str) {
+    let shared = own.shared ?? "the shared one"
+    let name = own.own ?? "a new one"
+    let only = "Only this worktree uses it."
+    match choice {
+        .Copy => ("A copy of the shared one", if goes_on(own, choice) { "It is there already, in $name. $only" } else { "Creates $name with what $shared has now, and migrates it. $only" }),
+        .Empty => {
+            let filled = if own.seed is .Some(seed) { "Then ${seed.command} puts the test data in it." } else { "It starts with no data but what the migrations put in it." }
+            ("An empty one", if goes_on(own, choice) { "It is there already, in $name. $only" } else { "Creates $name and migrates it. $only $filled" })
+        }
+        .Shared => {
+            let count = own.users.len()
+            let who = if count == 0u64 { "" } else { ", which ${if count == 1u64 { "1 more worktree uses" } else { "$count more worktrees use" }}" }
+            ("The shared one", "Migrates $shared$who. ${if count == 0u64 { "The change stays after this task." } else if count == 1u64 { "Its code does not know the change, and it stays after this task." } else { "Their code does not know the change, and it stays after this task." }}")
+        }
+        .Unmigrated => ("Start without migrating", "Uses the shared one as it is. What needs the change will fail."),
+    }
+}
+
+pub fn choices(own: nf.page.trial_words.Database, k: nf.page.trial_page.Look) -> Vec<(nf.page.trial_words.Where, nf.kit.entry.Choice)> {
+    let out: Vec<(nf.page.trial_words.Where, nf.kit.entry.Choice)> = []
+    for option in own.options {
+        let (title, note) = option_words(own, option.choice)
+        let why = closed(own, option, k)
+        out.push((option.choice, nf.kit.entry.Choice { title, note: if why == "" { note } else { why.clone() }, off: why != "" }))
+    }
+    out
+}
+
+/// What to do with the one it has.
+priv fn again(own: nf.page.trial_words.Database, choice: nf.page.trial_words.Where) -> Vec<nf.kit.entry.Choice> {
+    let name = own.own ?? ""
+    let anew = if choice is .Copy { "copies ${own.shared ?? "the shared one"} again" } else { "starts from nothing" }
+    [nf.kit.entry.Choice { title: KEEP.clone(), note: "Runs only the migrations it lacks." }, nf.kit.entry.Choice { title: AGAIN.clone(), note: "Deletes $name and $anew." }]
+}
+
+priv fn running(own: nf.page.trial_words.Database) -> Vec<str> { [(user.task.clone() ?? user.name.clone()) for user in own.users if user.running] }
+
+/// What to know of the one that is picked before going on.
+priv fn warnings(s: nf.page.State, own: nf.page.trial_words.Database, choice: nf.page.trial_words.Where) -> Vec<nf.page.marks.Callout> {
+    let out: Vec<nf.page.marks.Callout> = []
+    let mark = nf.page.icon.TRIANGLE_ALERT.clone()
+    if choice is .Shared {
+        let names = running(own)
+        let verb = if names.len() == 1u64 { "is" } else { "are" }
+        let title = if names.is_empty() { "VeinStack cannot undo a migration" } else { "${nf.page.trial_words.listed(names)} $verb running on the shared one now" }
+        let text = if names.is_empty() { "It changes ${own.shared ?? "the shared one"} for good." } else { "${if names.len() == 1u64 { "It" } else { "They" }} may fail once the database changes. VeinStack cannot undo a migration." }
+        out.push(nf.page.marks.Callout { tone: .Warning, mark: mark.clone(), title, text, small: true })
+    }
+    if own.ownReady && choice.is_own() && !goes_on(own, choice) {
+        out.push(nf.page.marks.Callout { tone: .Warning, mark: mark.clone(), title: "${own.own ?? "Its database"} is deleted first", text: "What this worktree saved in it goes with it.", small: true })
+    }
+    if own.far is .Some(host) && !(choice is .Unmigrated) {
+        out.push(nf.page.marks.Callout { tone: .Warning, mark: mark.clone(), title: "The shared one is at $host", text: "That is outside this computer and its network. Write its name to go on.", small: true })
+    }
+    out
+}
+
+priv fn server_line(s: nf.page.State, own: nf.page.trial_words.Database) -> nf.kit.entry.Line { nf.kit.entry.Line { name: SERVER.clone(), hint: own.far.clone() ?? "", value: s.trial.server.clone(), code: true } }
+
+priv fn heading(sp: nf.page.theme.Space) -> f32 { TEXT.line + sp.items }
+
+pub fn choose_height(s: nf.page.State, k: nf.page.trial_page.Look, sp: nf.page.theme.Space) -> f32 {
+    let .Some(own) = known(s) else { return 0.0 }
+    let w = width(k)
+    let h = heading(sp)
+    for (_, choice) in choices(own, k) { h += nf.kit.entry.choice_height(choice, w, sp) + sp.items }
+    let .Some(choice) = picked(s, k) else { return h - sp.items }
+    for note in warnings(s, own, choice) { h += nf.page.marks.callout_height(note, w, sp) + sp.items }
+    if goes_on(own, choice) {
+        h += sp.items + heading(sp)
+        for option in again(own, choice) { h += nf.kit.entry.choice_height(option, w, sp) + sp.items }
+    }
+    if own.far is .Some(_) && !(choice is .Unmigrated) { h += nf.kit.entry.line_height(sp) + sp.items }
+    h - sp.items
+}
+
+/// The keyboard enters the options here.
+pub fn option_id(title: str) -> ui.Id { nf.page.trial_page.content_id().child("Choose").child("down").child(title).child("hit") }
+
+pub fn choose(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: nf.page.trial_page.Look, t: nf.page.theme.Theme) {
+    let .Some(own) = known(s) else { return }
+    let sp = t.space
+    let w = width(k)
+    let here = picked(s, k)
+    nf.page.controls.line(mut v, "label", "Database", TEXT.size, MEDIUM, t.quiet, TEXT.line)
+    let list = choices(own, k)
+    for i in 0..list.len() {
+        nf.page.controls.gap_h(mut v, "gap$i", sp.items)
+        nf.kit.entry.choice(mut v, list[i].1, here == .Some(list[i].0), w, t, t.page, nf.page.Msg.Trial(.Choose(list[i].0)))
+    }
+    let .Some(choice) = here else { return }
+    let notes = warnings(s, own, choice)
+    for i in 0..notes.len() {
+        nf.page.controls.gap_h(mut v, "note-gap$i", sp.items)
+        nf.page.marks.callout(mut v, "note$i", notes[i], w, t, t.page, sp)
+    }
+    if goes_on(own, choice) {
+        nf.page.controls.gap_h(mut v, "again-gap", 2.0 * sp.items)
+        nf.page.controls.line(mut v, "again", "The one it has", TEXT.size, MEDIUM, t.quiet, TEXT.line)
+        let ways = again(own, choice)
+        for i in 0..ways.len() {
+            nf.page.controls.gap_h(mut v, "way-gap$i", sp.items)
+            nf.kit.entry.choice(mut v, ways[i], s.trial.fresh == (i == 1u64), w, t, t.page, nf.page.Msg.Trial(.Fresh(i == 1u64)))
+        }
+    }
+    if own.far is .Some(_) && !(choice is .Unmigrated) {
+        nf.page.controls.gap_h(mut v, "server-gap", sp.items)
+        nf.kit.entry.line(mut v, server_line(s, own), w, t, t.page, nf.page.Msg.Trial(.Start), { move text => .Trial(.Server(move text)) }, { mut v => nothing(mut v) })
+    }
+}
+
+priv fn nothing(mut v: ui.View<nf.page.Msg>) { let _ = v }
+
+/// What the button that starts it says.
+pub fn go_words(s: nf.page.State, k: nf.page.trial_page.Look) -> str {
+    match picked(s, k) { .Some(.Shared) => "Migrate the shared one and start", .Some(.Unmigrated) => "Start without migrating", _ => "Migrate and start" }
+}
+
+pub fn kept_words(s: nf.page.State, k: nf.page.trial_page.Look) -> str {
+    let own = picked(s, k) is .Some(choice) && choice.is_own()
+    "This ${owner(s)} keeps your answer. You can change it before any start.${if own { " Its database is deleted with its worktree." } else { "" }}"
+}
+
+/// "0014_berth_layers and 0015_layer_order", or how many there are when nobody would read them all.
+priv fn names(own: nf.page.trial_words.Database) -> str {
+    let list: Vec<str> = [one.name.clone() for one in own.migrations]
+    if list.len() > 4u64 { "From ${list[0]} to ${list[list.len() - 1u64]}" } else { nf.page.trial_words.listed(list) }
+}
+
+pub fn title(s: nf.page.State) -> str {
+    let .Some(own) = known(s) else { return "" }
+    let count = own.migrations.len()
+    let old = true
+    for one in own.migrations { if !one.changed { old = false } }
+    "This branch ${if old { "changes" } else { "brings" }} ${if count == 1u64 { "1 migration" } else { "$count migrations" }}"
+}
+
+pub fn note(s: nf.page.State) -> str {
+    let .Some(own) = known(s) else { return "" }
+    let unsaid = if own.marked == .Some(false) { " The agent did not mention it." } else { "" }
+    "${names(own)}.$unsaid ${if own.pending { "Nothing changes a database until you choose." } else { "Nothing changes until you start it." }}"
+}
+
+/// The body of the start that carries the answer.
+pub fn answer(s: nf.page.State, k: nf.page.trial_page.Look) -> Option<nf.page.trial_words.Answer> {
+    let .Some(own) = known(s) else { return .None }
+    let .Some(choice) = picked(s, k) else { return .None }
+    let far: Option<str> = if own.far is .Some(_) && !(choice is .Unmigrated) { .Some(nf.domain.js_trim(s.trial.server)) } else { .None }
+    .Some(nf.page.trial_words.Answer { choice, seen: own.seen.clone(), fresh: s.trial.fresh && goes_on(own, choice), far })
+}
+
+/// Which one the app uses and how its migrations went.
+priv fn row_words(s: nf.page.State, own: nf.page.trial_words.Database, chosen: nf.page.trial_words.Chosen) -> (str, str, bool) {
+    let shared = own.shared ?? "the shared one"
+    let which = match chosen.choice { .Copy | .Empty => "Its own, ${own.own ?? ""}", .Shared => "The shared one, $shared", .Unmigrated => "$shared, without migrating it" }
+    let count = own.migrations.len()
+    let ran = if count == 1u64 { "1 migration ran" } else { "$count migrations ran" }
+    if chosen.failure is .Some(failure) { return (which, match failure.step { .Copy => "It could not be copied", .Create => "It could not be created", .Migrate => "The migrations failed", .Seed => "The test data failed" }, true) }
+    if chosen.choice is .Unmigrated { return (which, "", false) }
+    let .Some(at) = chosen.migratedAt else { return (which, "Nothing ran yet", false) }
+    (which, "$ran ${nf.view.format_day_clock_ms(at, s.now_ms, s.zone)}", false)
+}
+
+priv fn may_change(k: nf.page.trial_page.Look) -> bool { k.stage is .Idle || k.stage is .Failed || k.stage is .Ended }
+
+priv fn row_height(k: nf.page.trial_page.Look, sp: nf.page.theme.Space) -> f32 { (if k.wide() { ROW } else { TALL }).max(sp.pressed(sp.control_small)) }
+
+pub fn row_shown(s: nf.page.State) -> bool { if known(s) is .Some(own) { own.chosen is .Some(_) && !own.pending } else { false } }
+
+pub fn kept_height(s: nf.page.State, k: nf.page.trial_page.Look, sp: nf.page.theme.Space) -> f32 { if row_shown(s) { nf.kit.lists.height([row_height(k, sp)], 0.0) } else { 0.0 } }
+
+pub fn kept(mut v: ui.View<nf.page.Msg>, s: nf.page.State, k: nf.page.trial_page.Look, t: nf.page.theme.Theme) {
+    let .Some(own) = known(s) else { return }
+    let .Some(chosen) = own.chosen else { return }
+    nf.kit.lists.frame(mut v, "database", k.w, kept_height(s, k, t.space), t, t.page) { mut v =>
+        nf.kit.lists.row(mut v, 0u64, row_height(k, t.space), false, t) { mut v => kept_row(mut v, s, own, chosen, k, t) }
+    }
+}
+
+priv fn kept_row(mut v: ui.View<nf.page.Msg>, s: nf.page.State, own: nf.page.trial_words.Database, chosen: nf.page.trial_words.Chosen, k: nf.page.trial_page.Look, t: nf.page.theme.Theme) {
+    let sp = t.space
+    let (which, when, bad) = row_words(s, own, chosen)
+    let ink = if bad { t.tint(.Destructive).solid } else { t.quiet }
+    let button = if may_change(k) { nf.kit.bars.button_width("Change", "", sp) } else { 0.0 }
+    let room = k.w - 2.0 - nf.kit.lists.LEAD - sp.items - button
+    if k.wide() {
+        let half = ((room - 80.0) / 2.0).floor()
+        nf.kit.lists.cell(mut v, "name", "Database", TEXT, MEDIUM, t.ink, 80.0)
+        nf.kit.lists.cell(mut v, "which", which, TEXT, REGULAR, t.ink, half)
+        nf.kit.lists.cell(mut v, "when", when, TEXT, REGULAR, ink, half)
+    } else {
+        v.col("words", ui.Box { w: .Fixed(room - sp.items), h: .Hug }) { mut v =>
+            nf.page.controls.clipped(mut v, "which", which, TEXT.size, MEDIUM, t.ink, TEXT.line, room - sp.items)
+            nf.page.controls.clipped(mut v, "when", if when == "" { "Database" } else { when }, SMALL.size, REGULAR, ink, SMALL.line, room - sp.items)
+        }
+    }
+    v.spacer("rest", .Fill, .Fixed(1.0))
+    if button > 0.0 {
+        let h = sp.pressed(sp.control_small)
+        let own = nf.page.controls.press(mut v, "change", "Change the database of this ${owner(s)}", button, h, nf.page.controls.Skin.ghost(t, t.stat, t.shape.control_at(h)), nf.page.Msg.Trial(.Choosing(true)), 0u8)
+        nf.page.controls.gap_w(mut v, "lead", sp.control_pad + 1.0)
+        nf.page.controls.line(mut v, "text", "Change", TEXT.size, MEDIUM, t.ink, TEXT.line)
+        own.close(mut v)
+    }
+}

@@ -23,6 +23,7 @@ Implement only the assigned brief. Host and project instructions take precedence
 5. If `nf` is on PATH and the brief names an attempt, commit, then send one report from the assigned worktree with the "Return evidence" block on stdin (or `--file <path>`):
    `nf attempt report <ATTEMPT> --kind result --check "1=cmd: <command>" --check "2=<what you observed>"`
    - One `--check` per acceptance item you verified, by its number, again in a repair; omit failed or unchecked items and name them in the block. Evidence a command verifies starts with `cmd:`.
+   - If the branch adds or changes database migrations, add `--migrations "<names>"`: the reviewer sees it, and the person chooses where they run. Never run them against the database other worktrees use.
    - It records worktree, branch and commits. If a `note:` on stderr says it did not, report again from the right checkout or run the `nf attempt update <ATTEMPT>` command it names (never `--branch` on an integration).
    - Use `--kind checkpoint` only after a milestone costly to redo.
    - Besides these and `attach`/`detach`, run no `nf` command that writes, and never edit the task store or `.nf/tasks.json`. Without `nf`, report in the final message only.
