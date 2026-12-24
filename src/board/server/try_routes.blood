@@ -1,0 +1,87 @@
+/// The app of a task, as the page asks for it.
+namespace nf.board
+
+priv const TRY_API: str = "/api/try"
+
+@derive(Copy, Eq, Show)
+priv enum TryAction { Start, Stop, Open }
+
+priv fn try_action(name: str) -> Option<TryAction> { match name { "start" => .Some(.Start), "stop" => .Some(.Stop), "open" => .Some(.Open), _ => .None } }
+
+/// A request for this machine's own address comes from it; the other one is the owner's, already checked.
+priv fn seat_of(ask: Ask, site: Site) -> Seat needs { PrivateAccess } { if judge_head(ask, site.port) is .Owner { .. } { .Phone } else { .Here } }
+
+priv fn try_status(code: str) -> u16 {
+    match code {
+        "not_found" => 404,
+        "not_from_phone" | "accept_on_computer" | "desktop_from_phone" => 403,
+        "serve_failed" => 500,
+        _ => 409,
+    }
+}
+
+priv fn try_failure(ask: Ask, e: nf.contracts.NfError) -> Reply { reply_coded(ask, try_status(e.code), e.message, e.code) }
+
+priv fn try_view_reply(ask: Ask, task: str, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError } {
+    reply_json(ask, 200, Trials.view(BoardSource.trial_plan(task)?, seat))
+}
+
+@derive(std.Json)
+priv struct StartBody {
+    app: Option<str> = .None,
+    accept: Option<str> = .None,
+}
+
+priv fn start_shape() -> nf.contracts.Shape { .Fields([nf.contracts.optional("app", text_or_null()), nf.contracts.optional("accept", text_or_null())]) }
+
+priv fn start_reply(ask: Ask, task: str, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, nf.contracts.NfError } {
+    let .Some(body) = decode_text<StartBody>(start_shape(), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with app and accept") }
+    Trials.start(BoardSource.trial_plan(task)?, StartAsk { app: body.app.clone(), accept: body.accept.clone(), seat })?
+    try_view_reply(ask, task, seat)?
+}
+
+priv fn try_write_reply(ask: Ask, task: str, action: TryAction, seat: Seat) -> Reply needs { BoardSource, Trials } {
+    try {
+        match action {
+            .Start => start_reply(ask, task, seat)?,
+            .Stop => {
+                Trials.stop(task)?
+                try_view_reply(ask, task, seat)?
+            }
+            .Open => reply_json(ask, 200, Trials.open(task, seat)?),
+        }
+    } catch {
+        nf.contracts.NfError { code, message } => try_failure(ask, no(code, message)),
+        e => match e {
+            .Refused { error } => try_failure(ask, error),
+            .Broken { message } => reply_error(ask, 500, message),
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct RunsReport {
+    runs: Vec<TrialRun>,
+}
+
+/// `/api/try`, `/api/tasks/<KEY>/try` and its log; none for any other path.
+priv fn try_read_reply(ask: Ask, site: Site, target: Target) -> Option<Reply> needs { BoardSource, PrivateAccess, Trials } fails { SourceError } {
+    if target.path == TRY_API { return .Some(reply_json(ask, 200, RunsReport { runs: Trials.runs() })) }
+    let parts = target.path.split("/")
+    if parts.len() < 5 || !target.path.starts_with("/api/tasks/") || !is_task_key(parts[3]) || parts[4] != "try" { return .None }
+    let task = "${parts[3]}"
+    if parts.len() == 5 {
+        let view: Result<Reply, SourceError> = try try_view_reply(ask, task, seat_of(ask, site))
+        return .Some(match move view {
+            .Ok(reply) => move reply,
+            .Err(e) => match e {
+                .Refused { error } => try_failure(ask, error),
+                .Broken { message } => reply_error(ask, 500, message),
+            },
+        })
+    }
+    if parts.len() != 6 || parts[5] != "log" { return .None }
+    let from: Option<u64> = try std.num.parse_u64(target.param("from") ?? "0")
+    let .Some(cursor) = from else { return .Some(reply_error(ask, 400, "from is the number a previous part gave as next")) }
+    .Some(reply_json(ask, 200, Trials.log(task, cursor)))
+}

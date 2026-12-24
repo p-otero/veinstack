@@ -1,0 +1,76 @@
+namespace nf.board
+
+priv const PHONE_HOST: str = "nfbox.example-tailnet.ts.net:5151"
+
+/// The board as its owner's phone reaches it.
+priv layer PrivateAccess.OwnersPhone: PrivateAccess {
+    fn origin(_port: u16) -> Option<str> { .Some("http://$PHONE_HOST") }
+    fn owner() -> Option<str> { .Some("owner@example.test") }
+}
+
+priv fn from_phone(ask: Ask) -> Ask {
+    let headers: Vec<Header> = [header("host", PHONE_HOST), header("tailscale-user-login", "owner@example.test")]
+    for item in ask.headers {
+        if item.name == "host" { continue }
+        headers.push(if item.name == "origin" { header("origin", "http://$PHONE_HOST") } else { item.clone() })
+    }
+    Ask { method: ask.method.clone(), target: ask.target.clone(), headers, body: ask.body.clone() }
+}
+
+/// Says back what it was asked and by whom.
+priv layer Trials.Echo: Trials {
+    fn view(plan: TrialPlan, seat: Seat) -> TrialView {
+        TrialView { task: plan.task.clone(), state: .Idle, worktree: .None, problem: .None, apps: [], run: .None, mayStart: true, mayAccept: seat is .Here }
+    }
+    fn runs() -> Vec<TrialRun> { [] }
+    fn start(plan: TrialPlan, ask: StartAsk) fails { nf.contracts.NfError } {
+        if ask.seat is .Phone { fail no("accept_on_computer", "read it on the computer") }
+        if ask.accept != .Some("print") { fail no("command_not_accepted", "${plan.task} ${ask.app ?? "any"}") }
+    }
+    fn stop(_task: str) fails { nf.contracts.NfError } { () }
+    fn open(_task: str, seat: Seat) -> TrialOpened fails { nf.contracts.NfError } {
+        TrialOpened { kind: .Web, url: .Some(if seat is .Phone { "phone" } else { "here" }), shown: false }
+    }
+    fn log(task: str, from: u64) -> LogPart { LogPart { run: .Some(task.clone()), from, next: from + 1, text: "x", more: false, dropped: false } }
+}
+
+priv fn tried(ask: Ask) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let board = MemoryBoard { plans: [TrialPlan { task: "BX-001", project: "BX", worktree: .None }] }
+    provide { BoardSource.Memory(board), Errands.Direct, PrivateAccess.OwnersPhone, Trials.Echo } {
+        let reply = respond(ask, site("/h"))
+        "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
+    }
+}
+
+test "the page starts, opens, stops and reads the app of a task" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let idle = "200 {\"task\":\"BX-001\",\"state\":\"idle\",\"worktree\":null,\"problem\":null,\"apps\":[],\"run\":null,\"mayStart\":true,\"mayAccept\":true}"
+        assert tried(get("/api/tasks/BX-001/try")) == idle
+        assert tried(post("/api/tasks/BX-001/try/start", "{\"accept\":\"print\"}")) == idle
+        assert tried(post("/api/tasks/BX-001/try/start", "{\"app\":\"Web\",\"accept\":null}")) == "409 {\"error\":\"BX-001 Web\",\"code\":\"command_not_accepted\"}"
+        assert tried(post("/api/tasks/BX-001/try/start", "[]")).starts_with("400 ")
+        assert tried(post("/api/tasks/BX-001/try/stop", "{}")) == idle
+        assert tried(post("/api/tasks/BX-001/try/open", "{}")) == "200 {\"kind\":\"web\",\"url\":\"here\",\"shown\":false}"
+        assert tried(get("/api/tasks/BX-001/try/log?from=7")) == "200 {\"run\":\"BX-001\",\"from\":7,\"next\":8,\"text\":\"x\",\"more\":false,\"dropped\":false}"
+        assert tried(get("/api/tasks/BX-001/try/log?from=x")).starts_with("400 ")
+        assert tried(get("/api/try")) == "200 {\"runs\":[]}"
+        assert tried(get("/api/tasks/BX-009/try")).starts_with("404 ")
+        assert tried(get("/api/tasks/BX-001/try/start")).starts_with("405 ")
+        assert tried(post("/api/tasks/BX-001/try/delete", "{}")).starts_with("405 ")
+    }
+}
+
+test "a request from the phone is told apart, and a page of another origin orders nothing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        assert tried(from_phone(get("/api/tasks/BX-001/try"))).contains("\"mayAccept\":false")
+        assert tried(from_phone(post("/api/tasks/BX-001/try/start", "{\"accept\":\"print\"}"))) == "403 {\"error\":\"read it on the computer\",\"code\":\"accept_on_computer\"}"
+        assert tried(from_phone(post("/api/tasks/BX-001/try/open", "{}"))).contains("\"url\":\"phone\"")
+        assert tried(without(post("/api/tasks/BX-001/try/start", "{\"accept\":\"print\"}"), "x-nf-board-token")).starts_with("403 ")
+        let foreign = without(post("/api/tasks/BX-001/try/start", "{\"accept\":\"print\"}"), "origin")
+        foreign.headers.push(header("origin", "http://localhost:51999"))
+        assert tried(foreign).starts_with("403 ")
+        let guest = from_phone(get("/api/try"))
+        guest.headers[1] = header("tailscale-user-login", "guest@example.test")
+        assert tried(guest).starts_with("403 ")
+    }
+}

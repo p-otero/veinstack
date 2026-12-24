@@ -1,0 +1,110 @@
+/// What a command runs from `package.json` without naming it: part of what the person accepts.
+namespace nf.boarddata
+
+priv const MAX_SCRIPTS: u64 = 40
+
+priv struct PackageScripts {
+    /// The folder inside the worktree, "" for its root.
+    folder: str,
+    scripts: Vec<nf.board.ScriptText>,
+}
+
+priv fn is_package_tool(word: str) -> bool {
+    for tool in ["npm", "pnpm", "yarn", "bun", "npx", "bunx", "npm-run-all", "run-s", "run-p", "concurrently", "turbo", "nx"] {
+        if word == tool || word == "$tool.cmd" || word == "$tool.exe" { return true }
+    }
+    false
+}
+
+/// The words of a command line, without quotes or shell signs.
+priv fn words_of(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let raw: [u8] = command
+    for i in 0u64..raw.len {
+        let c = raw[i]
+        if c <= 32 || c == '"' || c == 39 || c == '&' || c == '|' || c == ';' || c == '(' || c == ')' || c == '=' {
+            if !word.is_empty() { out.push(word) }
+            word = ""
+        } else if std.text.is_char_boundary(command, i) {
+            word.push("${command[i..next_char(raw, i)]}")
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn next_char(raw: [u8], at: u64) -> u64 {
+    let next = at + 1
+    while next < raw.len && raw[next] >= 128 && raw[next] < 192 { next += 1 }
+    next
+}
+
+priv fn read_package(worktree: str, folder: str) -> Option<PackageScripts> needs { std.sys.Fs } {
+    let dir = if folder.is_empty() { worktree.clone() } else { nf.board.child_path(worktree, folder) }
+    let text: Option<str> = try std.sys.Fs.read_text(nf.board.child_path(dir, "package.json"))
+    let .Some(found) = text else { return .None }
+    let .Some(document) = nf.contracts.parse_json(found) else { return .None }
+    let .Some(.Object { keys, values }) = document.get_view("scripts") else { return .None }
+    let scripts: Vec<nf.board.ScriptText> = []
+    for i in 0..keys.len() {
+        if values[i].as_str() is .Some(line) { scripts.push(nf.board.ScriptText { name: keys[i].clone(), text: line }) }
+    }
+    .Some(PackageScripts { folder: folder.clone(), scripts })
+}
+
+/// Whether the word names the script, alone, as `npm:dev`, or by a pattern like `dev:*`.
+priv fn names_script(word: str, name: str) -> bool {
+    let own = if word.starts_with("npm:") { "${word[4..]}" } else { word.clone() }
+    if own.ends_with("*") { return name.starts_with(own[0..own.len() - 1]) }
+    own == name || "pre$own" == name || "post$own" == name
+}
+
+priv fn is_inner_folder(word: str) -> bool {
+    if word.is_empty() || word == "." || word.contains(":") || word.starts_with("/") || word.starts_with("\\") || word.starts_with("-") { return false }
+    for part in word.replace("\\", "/").split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+/// The scripts a command reaches, and the ones those reach: the root's `package.json` and that of
+/// each folder the command names.
+pub fn reached_scripts(worktree: str, command: str) -> Vec<nf.board.ScriptText> needs { std.sys.Fs } {
+    let out: Vec<nf.board.ScriptText> = []
+    let packages: Vec<PackageScripts> = []
+    let folders: Set<str> = Set.new()
+    let taken: Set<str> = Set.new()
+    let pending: Vec<str> = [command.clone()]
+    if read_package(worktree, "") is .Some(root) { packages.push(PackageScripts { folder: "", scripts: root.scripts.clone() }) }
+    let at: u64 = 0
+    while at < pending.len() && out.len() < MAX_SCRIPTS {
+        let words = words_of(pending[at])
+        at += 1
+        let uses_tool = false
+        for word in words {
+            if is_package_tool(word) { uses_tool = true }
+        }
+        if !uses_tool { continue }
+        for word in words {
+            if !is_inner_folder(word) || !folders.insert(word.clone()) { continue }
+            if read_package(worktree, word) is .Some(found) { packages.push(PackageScripts { folder: found.folder.clone(), scripts: found.scripts.clone() }) }
+        }
+        for package in packages {
+            for script in package.scripts {
+                let name = if package.folder.is_empty() { script.name.clone() } else { "${package.folder}: ${script.name}" }
+                if !names_any(words, script.name) || !taken.insert(name.clone()) { continue }
+                pending.push(script.text.clone())
+                out.push(nf.board.ScriptText { name, text: script.text.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn names_any(words: Vec<str>, name: str) -> bool {
+    for word in words {
+        if names_script(word, name) { return true }
+    }
+    false
+}

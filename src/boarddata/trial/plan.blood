@@ -1,0 +1,105 @@
+/// Where the branch of a task is and which apps its project offers to try.
+namespace nf.boarddata
+
+/// The checkout a linked worktree belongs to, from the `.git` file git leaves in it.
+priv fn main_checkout(worktree: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(nf.board.child_path(worktree, ".git"))
+    let .Some(text) = read else { return .None }
+    let line = nf.domain.js_trim(text).replace("\\", "/")
+    if !line.starts_with("gitdir: ") { return .None }
+    let end: Option<u64> = try std.text.rfind(line, "/.git/worktrees/")
+    let .Some(at) = end else { return .None }
+    .Some("${line[8..at]}")
+}
+
+priv struct Address {
+    port: Option<i64>,
+    path: str,
+}
+
+/// Only the port and the path of a preview's address count: nf always opens this machine.
+priv fn address_of(preview_url: str) -> Address {
+    let parsed: Option<std.url.Url> = try std.url.parse(preview_url)
+    let .Some(url) = parsed else { return Address { port: .None, path: "/" } }
+    let path = if url.path.starts_with("/") { url.path.clone() } else { "/" }
+    if url.query is .Some(query) { path = "$path?$query" }
+    Address { port: if url.port is .Some(port) { .Some(port.to_i64()) } else { .None }, path }
+}
+
+priv fn entry_named(entries: Vec<nf.contracts.TryApp>, name: str) -> Option<nf.contracts.TryApp> {
+    for entry in entries {
+        if entry.name == name { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv struct Offer {
+    apps: Vec<nf.board.TrialApp>,
+    problem: Option<str>,
+}
+
+/// A script of `t3.json` with a preview, completed by the entry of its name; then the other entries.
+priv fn offered_apps(worktree: str, main: str, entries: Vec<nf.contracts.TryApp>) -> Offer needs { std.sys.Fs } {
+    let apps: Vec<nf.board.TrialApp> = []
+    let problem: Option<str> = .None
+    let own_file = nf.sources.path_exists(nf.board.child_path(worktree, nf.sources.T3_PROJECT_FILE_NAME))
+    let scripts = nf.sources.preview_scripts(if own_file { worktree } else { main })
+    for script in scripts {
+        let entry = entry_named(entries, script.name) ?? nf.contracts.TryApp { name: script.name.clone() }
+        let address = address_of(script.preview_url)
+        apps.push(app_of(entry, entry.command.clone() ?? script.command.clone(), address, worktree, main))
+    }
+    for entry in entries {
+        let known = false
+        for script in scripts {
+            if script.name == entry.name { known = true }
+        }
+        if known { continue }
+        if entry.command is .Some(command) {
+            apps.push(app_of(entry, command, Address { port: .None, path: "/" }, worktree, main))
+        } else {
+            problem = .Some("'${entry.name}' is listed under 'try' without a command, and t3.json has no script of that name with a previewUrl")
+        }
+    }
+    Offer { apps, problem }
+}
+
+priv fn app_of(entry: nf.contracts.TryApp, command: str, address: Address, worktree: str, main: str) -> nf.board.TrialApp needs { std.sys.Fs } {
+    let kind = entry.kind ?? nf.contracts.TryKind.Web
+    let desktop = kind is .Desktop
+    nf.board.TrialApp {
+        name: entry.name.clone(),
+        kind,
+        command: command.clone(),
+        written_port: if desktop { .None } else { address.port },
+        path: if desktop { "/" } else { entry.url.clone() ?? address.path.clone() },
+        ready: if desktop { .None } else { entry.ready.clone() },
+        scripts: reached_scripts(worktree, command),
+        missing_env: missing_env_files(main, worktree, entry.envFiles.clone() ?? []),
+    }
+}
+
+/// Reads the plan of a task from the store, its worktree and the project's configuration.
+pub fn trial_plan(home: str, key: str) -> nf.board.TrialPlan needs { sql.Db, nf.sqlite.Info, std.sys.Fs } fails { nf.contracts.NfError } {
+    let task = task_by_key(key)?
+    let project = nf.store.get_project(task.project_id)?
+    let from_phone = nf.sources.load_machine_config(home)?.try_from_phone
+    let plan = nf.board.TrialPlan { task: task.key.clone(), project: project.prefix.clone(), worktree: .None, from_phone }
+    let attempt = code_attempt(task)?
+    let recorded: Option<str> = .None
+    if attempt is .Some(found) { recorded = found.worktree.clone() }
+    let .Some(worktree) = recorded else {
+        plan.problem = .Some("${task.key} has no worktree recorded yet")
+        return plan
+    }
+    if !nf.sources.path_exists(worktree) {
+        plan.problem = .Some("the worktree of ${task.key} is not on this machine; it was at $worktree")
+        return plan
+    }
+    let main = main_checkout(worktree) ?? worktree.clone()
+    let offer = offered_apps(worktree, main, nf.sources.load_project_config(home, project.prefix)?.apps)
+    plan.worktree = .Some(worktree.clone())
+    plan.apps = offer.apps.clone()
+    plan.problem = offer.problem.clone()
+    plan
+}

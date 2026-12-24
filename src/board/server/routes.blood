@@ -33,6 +33,7 @@ priv enum Write {
     Answer,
     RetryMessage { id: str },
     RetryNotice { task: str, id: str },
+    Try { task: str, action: TryAction },
 }
 
 @derive(Eq, Show)
@@ -76,6 +77,9 @@ priv fn route_of(path: str) -> Route {
             return .Write(.Decide { task: "${parts[3]}", accept: parts[4] == "accept" })
         }
     }
+    if parts.len() == 6 && path.starts_with("/api/tasks/") && is_task_key(parts[3]) && parts[4] == "try" {
+        if try_action(parts[5]) is .Some(action) { return .Write(.Try { task: "${parts[3]}", action }) }
+    }
     if parts.len() == 5 && path.starts_with("/api/messages/") && is_word(parts[3]) && parts[4] == "retry" {
         return .Write(.RetryMessage { id: "${parts[3]}" })
     }
@@ -91,12 +95,13 @@ priv fn write_name(write: Write) -> str {
         .Answer => "answers",
         .RetryMessage { .. } => "message retries",
         .RetryNotice { .. } => "notice retries",
+        .Try { .. } => "the orders to an app",
     }
 }
 
 priv fn body_limit(write: Write) -> u64 {
     match write {
-        .Decide { .. } | .RetryNotice { .. } => MAX_ACTION_BODY_BYTES,
+        .Decide { .. } | .RetryNotice { .. } | .Try { .. } => MAX_ACTION_BODY_BYTES,
         .Answer | .RetryMessage { .. } => MAX_ANSWERS_BODY_BYTES,
     }
 }
@@ -165,7 +170,7 @@ pub fn respond_to_head(ask: Ask, site: Site, length: Option<u64>) -> Option<Repl
     .None
 }
 
-pub fn respond(ask: Ask, site: Site) -> Reply needs { BoardSource, Errands, PhoneAccess, PrivateAccess, std.sys.Fs } {
+pub fn respond(ask: Ask, site: Site) -> Reply needs { BoardSource, Errands, PhoneAccess, PrivateAccess, Trials, std.sys.Fs } {
     if refusal_of(ask, site.port) is .Some(refusal) { return reply_error(ask, refusal.status, refusal.error) }
     let .Some(target) = read_target(ask.target) else { return invalid_target(ask) }
     let route = route_of(target.path)
@@ -174,7 +179,7 @@ pub fn respond(ask: Ask, site: Site) -> Reply needs { BoardSource, Errands, Phon
         match route {
             .Sync => sync_reply(ask),
             .Phone(call) => reply_json(ask, 200, match call { .Look => PhoneAccess.look(), .On => PhoneAccess.turn_on(), .Off => PhoneAccess.turn_off() }),
-            .Write(write) => if ask.body.len() > body_limit(write) { too_large(ask, body_limit(write)) } else { write_reply(ask, write)? },
+            .Write(write) => if ask.body.len() > body_limit(write) { too_large(ask, body_limit(write)) } else { write_reply(ask, site, write)? },
             .Read => read_reply(ask, site, target)?,
         }
     } catch { e => reply_error(ask, 500, source_text(e)) }
@@ -215,12 +220,13 @@ priv fn action_failure(ask: Ask, e: SourceError) -> Reply {
     }
 }
 
-priv fn write_reply(ask: Ask, write: Write) -> Reply needs { BoardSource, Errands } fails { SourceError } {
+priv fn write_reply(ask: Ask, site: Site, write: Write) -> Reply needs { BoardSource, Errands, PrivateAccess, Trials } fails { SourceError } {
     match write {
         .Decide { task, accept } => decide_reply(ask, task, accept)?,
         .Answer => answers_reply(ask),
         .RetryMessage { id } => try { message_retry_reply(ask, id)? } catch { e => action_failure(ask, e) },
         .RetryNotice { task, id } => notice_retry_reply(ask, task, id)?,
+        .Try { task, action } => try_write_reply(ask, task, action, seat_of(ask, site)),
     }
 }
 
@@ -403,13 +409,14 @@ priv fn message_retry_reply(ask: Ask, id: str) -> Reply needs { BoardSource, Err
     reply_json(ask, 200, MessageRetryReport { message: message_report(BoardSource.message(id)? ?? requeued) })
 }
 
-priv fn read_reply(ask: Ask, site: Site, target: Target) -> Reply needs { BoardSource, std.sys.Fs } fails { SourceError } {
+priv fn read_reply(ask: Ask, site: Site, target: Target) -> Reply needs { BoardSource, PrivateAccess, Trials, std.sys.Fs } fails { SourceError } {
     if target.path == "/" {
         return page_reply(site)
     }
     if target.path == HEALTH_API { return reply_json(ask, 200, site.health) }
     if target.path == BOARD_API { return board_reply(ask, target.param("project"))? }
     if target.path == QUESTIONS_PATH { return questions_reply(ask, target)? }
+    if try_read_reply(ask, site, target)? is .Some(reply) { return move reply }
     if git_reply(ask, target) is .Some(reply) { return move reply }
     if page_file_reply(ask, site, target.path) is .Some(reply) { return move reply }
     if target.path.starts_with("$ARTIFACT_BASE/") {
