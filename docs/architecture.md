@@ -60,16 +60,16 @@ Pulsar una tarjeta del tablero abre la tarea a pantalla completa, con la barra l
 (P). Volver deja el tablero donde estaba. Las tarjetas en revisión conservan `Approve` y `Reject`, para aprobar rápido
 sin abrir la tarea (P). El cambio de tarea enseña solo las del proyecto abierto (P).
 
-La página está en `blood/page/detail`: `detail_page` pone la barra, las pestañas y lo que enseña cada una.
+La página está en `src/page/detail`: `detail_page` pone la barra, las pestañas y lo que enseña cada una.
 
 - La página se dibuja en lugar de la pantalla de debajo, que conserva su estado. Volver no recalcula el tablero:
   mientras hay una tarea abierta, `State.measure` no toca sus medidas.
 - Por debajo de 720 puntos de página enseña una cosa cada vez: la lista de criterios o un criterio, los ficheros o uno.
 - La dirección lleva `task` y `tab`; en estrecho, también `check` o `file`. Al cerrar algo, el navegador vuelve a la
-  entrada de la historia desde la que se abrió, si la recuerda (`blood/web/page/address.js`).
+  entrada de la historia desde la que se abrió, si la recuerda (`src/web/page/address.js`).
 - «Esperan a la persona» son las tareas del proyecto que piden aprobación, tienen una decisión pendiente o una pregunta
   de la bandeja que las bloquea (`detail_queue`).
-- `Try it` irá entre Review y Changes: basta con añadirla a `nf.page.detail.TABS`. No hay botón hasta que haya motor.
+- `Try it` irá entre Review y Changes: basta con añadirla a `nf.page.detail.TABS`. No hay botón hasta que las pantallas usen el motor.
 
 ### Lo que el diseño pide y NF no sabe
 
@@ -82,7 +82,7 @@ La página está en `blood/page/detail`: `detail_page` pone la barra, las pesta�
 | Por qué nadie lo ha probado | El motivo de un criterio sin comprobar |
 | «It works» en un criterio | El veredicto de la persona por criterio |
 | Comentarios en líneas y capturas | Comentarios guardados |
-| Avisos de variables nuevas | El motor de entornos |
+| Avisos de variables nuevas | Unir la página con el motor de entornos, que ya las encuentra |
 | Cambios agrupados y explicados | El grupo de cada fichero y su explicación |
 | `Viewed` al volver otro día | Guardar qué ficheros vio la persona; ahora dura lo que la página |
 

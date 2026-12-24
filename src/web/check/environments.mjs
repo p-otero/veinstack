@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { request } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
-import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "../../../packages/cli/test/fake-tailscale.ts"
+import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "./fake-tailscale.ts"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { launch, sleep, until } from "./browser.mjs"
 import { assert, option, same } from "./person.mjs"
