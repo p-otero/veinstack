@@ -1,0 +1,486 @@
+/// The environments of a project: its worktrees with what runs in each, the values they share and how its app
+/// starts. What the screen remembers and what it asks; `project_page` draws it.
+namespace nf.page.project
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Worktrees, Shared, Start }
+
+/// The tabs in order, with the name each one has in an address.
+pub const TABS: [(Tab, str); 3] = [(.Worktrees, "worktrees"), (.Shared, "shared"), (.Start, "start")]
+
+/// The dialog that is open, whose fields are in the drafts of [[State]].
+@derive(Eq, Show)
+pub enum Dialog {
+    None
+    /// Who gets a fixed port, or none to free it.
+    Port { port: i64, tree: Option<str> }
+    /// The commands of a worktree that nobody has accepted.
+    Accept { tree: str, app: nf.page.project_accept.App }
+    Part
+    Step
+}
+
+/// Something that did not go as asked, over the list.
+@derive(Eq, Show)
+pub struct Notice {
+    pub title: str
+    pub text: str
+    /// The task where it is put right, if any.
+    pub task: str = ""
+}
+
+/// The list of a dialog that is open.
+@derive(Copy, Eq, Show)
+pub enum Pick { Kind, Way }
+
+priv fn unread<T>() -> nf.view.Fetched<T> { nf.view.Fetched { data: .None, error: .None } }
+
+pub struct State {
+    pub tab: Tab = .Worktrees
+    /// The project whose data this is.
+    pub prefix: str = ""
+    pub trees: nf.view.Fetched<nf.page.project_data.Environments> = unread<nf.page.project_data.Environments>()
+    pub setup: nf.view.Fetched<nf.page.project_data.Setup> = unread<nf.page.project_data.Setup>()
+    pub shared: nf.view.Fetched<nf.page.env_words.Shared> = unread<nf.page.env_words.Shared>()
+    /// The keys of the shared files, which is all that a phone gets of them.
+    pub names: nf.view.Fetched<nf.page.env_words.Environment> = unread<nf.page.env_words.Environment>()
+    /// Whoever looks is at a phone: only names, and nothing to change.
+    pub phone: bool = false
+    /// The folder of NF's data.
+    pub home: str = ""
+    pub dialog: Dialog = .None
+    pub part: nf.page.project_data.PartDraft = nf.page.project_data.PartDraft {}
+    pub step: nf.page.project_data.StepDraft = nf.page.project_data.StepDraft {}
+    pub open: Option<Pick> = .None
+    /// The dialog waits for its answer.
+    pub waits: bool = false
+    pub wrong: str = ""
+    pub notice: Option<Notice> = .None
+    /// The worktrees whose app is being asked for something.
+    pub busy: Vec<str> = []
+    /// How the app starts is being read again because the person asked.
+    pub looking: bool = false
+    saving: bool = false
+    /// What it changed to while it was being saved.
+    next: Option<nf.contracts.TrySettings> = .None
+    turn: u64 = 0u64
+    beats: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The person came to this screen, or picked another project in it.
+    Opened
+    Show(Tab)
+    Poll(u64)
+    Retry
+    /// The server's answer to an `Ask.Call` whose key began with `project:`, without that start.
+    Answered(str, i64, str)
+    Start(str)
+    Stop(str)
+    /// Brings to the front the window of an app without an address.
+    Front(str)
+    Dismiss
+    /// Asks before a fixed port changes hands. The node is what opened the question.
+    AskPort { port: i64, tree: Option<str>, opener: ui.Id }
+    /// Opens the form of a part or of a step, or of a new one.
+    EditPart(Option<u64>, ui.Id)
+    EditStep(Option<u64>, ui.Id)
+    Write(nf.page.project_data.Field, str)
+    Kind(nf.contracts.PartKind)
+    Way(nf.page.project_data.Way)
+    Pick(Option<Pick>)
+    /// Does what the dialog asks.
+    Confirm
+    /// Leaves a part or a step as NF finds it, or takes out one that the person added.
+    Undo
+    /// NF does not start a part it finds, or does not run a step.
+    Skip
+    /// Takes back what NF finds: a part by its name, or its steps.
+    Restore(str)
+    RestoreSteps
+    MovePart(u64, bool)
+    MoveStep(u64, bool)
+}
+
+/// The scroll area of the screen.
+pub const PAGE: str = "environments-page"
+
+priv const API: str = "/api/environments"
+/// How often the apps are looked at, and while one is on its way to run.
+priv const POLL_MS: i64 = 5000
+priv const SOON_MS: i64 = 2000
+/// Every so many looks the worktrees are read again: another program may have made one or moved a port.
+priv const WHOLE: u64 = 12u64
+
+/// Whether it came from the host or from the clock, and not from a decision.
+pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Poll(_) }
+
+pub fn State.tree(p: State, id: str) -> Option<nf.page.project_data.Tree> { if p.trees.data is .Some(own) { own.tree(id) } else { .None } }
+
+priv fn call(mut s: nf.page.State, what: str, method: str, path: str, body: str) {
+    s.asks.push(.Call { key: "project:$what:${s.environments.prefix}", method: "$method", path: "$path", body: "$body" })
+}
+
+priv fn read(mut s: nf.page.State, what: str) {
+    let query = "?project=${s.environments.prefix}"
+    call(mut s, what, "GET", match what { "setup" => "$API/app$query", "shared" => "$API/shared$query", _ => "$API$query" }, "")
+}
+
+priv fn read_all(mut s: nf.page.State) {
+    for what in ["trees", "setup", "shared"] { read(mut s, what) }
+    if s.environments.home == "" { call(mut s, "health", "GET", "/api/health", "") }
+}
+
+priv fn arm(s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let soon = if s.environments.trees.data is .Some(own) { own.starts() } else { false }
+    cmds.after(std.time.millis(if soon { SOON_MS } else { POLL_MS }), .Environments(.Poll(s.environments.turn)))
+}
+
+priv fn opened(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let prefix = s.project.clone() ?? ""
+    let old = std.mem.replace(mut s.environments, State {})
+    nf.page.env.clear(mut s)
+    s.pieces.scroll(PAGE, nf.page.scroller.Offset {})
+    let same = old.prefix == prefix
+    s.environments = State { tab: old.tab, prefix, phone: old.phone, home: old.home.clone(), turn: old.turn + 1u64 }
+    if s.environments.prefix == "" { return }
+    if same {
+        s.environments.trees = old.trees
+        s.environments.setup = old.setup
+        s.environments.shared = old.shared
+        s.environments.names = old.names
+    }
+    read_all(mut s)
+    arm(s, mut cmds)
+}
+
+/// The screen went out of view.
+pub fn left(mut s: nf.page.State) {
+    s.environments.turn += 1u64
+    nf.page.env.clear(mut s)
+}
+
+priv fn poll(mut s: nf.page.State, turn: u64, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if turn != s.environments.turn || !(s.screen is .Environments) { return }
+    arm(s, mut cmds)
+    if s.hidden || s.detail.task != "" { return }
+    s.environments.beats += 1u64
+    if s.environments.beats % WHOLE == 0u64 { read(mut s, "trees") } else { call(mut s, "runs", "GET", "/api/try", "") }
+}
+
+@derive(std.Json)
+priv struct Refusal { error: str, code: str = "" }
+
+priv fn refusal(status: i64, body: str) -> Refusal {
+    match (try std.json.decode<Refusal>(body)).ok() {
+        .Some(own) => Refusal { error: nf.page.env_words.sentence(own.error), code: own.code.clone() },
+        .None => Refusal { error: "The server answered $status." },
+    }
+}
+
+priv fn fetched<T: std.Json>(move old: Option<T>, status: i64, body: str) -> nf.view.Fetched<T> {
+    if status != 200 { return nf.view.Fetched { data: old, error: .Some(refusal(status, body).error) } }
+    match (try std.json.decode<T>(body)).ok() {
+        .Some(own) => nf.view.Fetched { data: .Some(move own) },
+        .None => nf.view.Fetched { data: old, error: .Some("The answer is not in a form this page reads.") },
+    }
+}
+
+/// A phone gets no values: the names come from the main checkout, as from any other worktree.
+priv fn read_names(mut s: nf.page.State) {
+    if !s.environments.phone { return }
+    let .Some(all) = s.environments.trees.data else { return }
+    for own in all.worktrees { if own.main { call(mut s, "names", "GET", "/api/worktrees/${own.id}/env", ""); return } }
+}
+
+priv fn forget(mut s: nf.page.State, id: str) { s.environments.busy.retain({ own => own != id }) }
+
+priv fn notice(mut s: nf.page.State, title: str, text: str, tree: str) {
+    let task: str = if s.environments.tree(tree) is .Some(own) { own.task.clone() ?? "" } else { "" }
+    s.asks.push(.Say("$title. $text"))
+    s.environments.notice = .Some(Notice { title: "$title", text: "$text", task })
+}
+
+/// Asks for something of the app of a worktree: `start`, `stop`, `open` or `look`.
+priv fn ask_app(mut s: nf.page.State, what: str, id: str, body: str) {
+    let .Some(own) = s.environments.tree(id) else { return }
+    forget(mut s, id)
+    s.environments.busy.push("$id")
+    s.environments.notice = .None
+    if what == "look" { call(mut s, "look/$id", "GET", "${own.api()}/try", "") } else { call(mut s, "$what/$id", "POST", "${own.api()}/try/$what", body) }
+}
+
+priv fn learn(mut s: nf.page.State, id: str, body: str) {
+    let .Some(told) = (try std.json.decode<nf.page.project_accept.Trial>(body)).ok() else { return }
+    let .Some(all) = s.environments.trees.data.clone() else { return }
+    for own in mut all.worktrees {
+        if own.id != id { continue }
+        own.state = told.state
+        own.run = told.run.clone()
+    }
+    s.environments.trees.data = .Some(all)
+}
+
+priv fn told_of(mut s: nf.page.State, what: str, id: str, status: i64, body: str, mut cmds: ui.Cmds<nf.page.Msg>) {
+    forget(mut s, id)
+    let name: str = if s.environments.tree(id) is .Some(own) { own.label() } else { return }
+    let mine = s.environments.waits && s.environments.dialog is .Accept { tree, .. } && tree == id
+    if status == 200 {
+        if what == "open" { return }
+        if what == "look" { ask_accept(mut s, id, body, mut cmds); return }
+        learn(mut s, id, body)
+        if mine { nf.page.close(mut s, mut cmds) }
+        s.asks.push(.Say(if what == "start" { "$name is starting" } else { "$name stopped" }))
+        return
+    }
+    let why = refusal(status, body)
+    if mine { s.environments.waits = false; s.environments.wrong = move why.error; return }
+    if what == "start" && why.code == "command_not_accepted" { ask_app(mut s, "look", id, ""); return }
+    let title = match what { "stop" => "$name did not stop", "open" => "$name did not open", _ => "$name did not start" }
+    notice(mut s, title, why.error, id)
+}
+
+priv fn open(mut s: nf.page.State, move dialog: Dialog, first: ui.Id, opener: ui.Id, mut cmds: ui.Cmds<nf.page.Msg>) {
+    s.environments.dialog = move dialog
+    s.environments.open = .None
+    s.environments.waits = false
+    s.environments.wrong = ""
+    if s.overlay is .None { s.opener = opener }
+    s.overlay = .Screen
+    s.pieces.first = first
+    s.pieces.scroll(nf.page.dialog.NAME, nf.page.scroller.Offset {})
+    cmds.focus(first)
+}
+
+priv fn ask_accept(mut s: nf.page.State, id: str, body: str, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if !(s.overlay is .None) || !(s.screen is .Environments) { return }
+    let .Some(told) = (try std.json.decode<nf.page.project_accept.Trial>(body)).ok() else { return }
+    let .Some(app) = told.app else { return }
+    open(mut s, .Accept { tree: "$id", app: app.clone() }, nf.page.dialog.button_id(nf.page.project_port.CANCEL), nf.page.project_trees.start_id(s, id), mut cmds)
+}
+
+/// Writes how the app starts. What changes while it is being written goes after it.
+priv fn save(mut s: nf.page.State, move settings: nf.contracts.TrySettings) {
+    if s.environments.saving { s.environments.next = .Some(move settings); return }
+    s.environments.saving = true
+    call(mut s, "save", "POST", "$API/app/save?project=${s.environments.prefix}", "{\"settings\":${std.json.encode(settings)}}")
+}
+
+priv fn saved(mut s: nf.page.State, status: i64, body: str, mut cmds: ui.Cmds<nf.page.Msg>) {
+    s.environments.saving = false
+    let mine = s.environments.waits && s.overlay is .Screen
+    if status != 200 {
+        s.environments.next = .None
+        let why = refusal(status, body).error
+        if mine { s.environments.waits = false; s.environments.wrong = move why; return }
+        notice(mut s, "NF did not save how the app starts", why, "")
+        read(mut s, "setup")
+        return
+    }
+    if s.environments.next.clone() is .Some(next) {
+        s.environments.next = .None
+        save(mut s, move next)
+        return
+    }
+    s.environments.setup = fetched(s.environments.setup.data.clone(), status, body)
+    s.environments.waits = false
+    if mine {
+        nf.page.close(mut s, mut cmds)
+        s.asks.push(.Say("Saved how the app starts"))
+    }
+    read(mut s, "trees")
+}
+
+priv fn port_told(mut s: nf.page.State, status: i64, body: str, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let mine = s.environments.waits && s.environments.dialog is .Port { .. }
+    s.environments.waits = false
+    if status != 200 {
+        let why = refusal(status, body).error
+        if mine && s.overlay is .Screen { s.environments.wrong = move why } else { notice(mut s, "The port did not change hands", why, "") }
+        return
+    }
+    let .Some(told) = (try std.json.decode<nf.page.project_data.PortReport>(body)).ok() else { read(mut s, "trees"); return }
+    s.environments.trees = nf.view.Fetched { data: .Some(told.environments.clone()) }
+    if mine && s.overlay is .Screen { nf.page.close(mut s, mut cmds) }
+    s.asks.push(.Say("The port changed hands"))
+    for own in told.notRestarted {
+        for tree in told.environments.worktrees { if tree.key == own.key { notice(mut s, "${tree.label()} did not restart", nf.page.env_words.sentence(own.message), tree.id) } }
+    }
+}
+
+@derive(std.Json)
+priv struct Health { nfHome: str = "" }
+
+priv fn answered(mut s: nf.page.State, key: str, status: i64, body: str, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let split = key.rfind(":") ?? return
+    if key[split + 1u64..key.len] != s.environments.prefix { return }
+    let what = key[0u64..split]
+    let at = what.find("/") ?? 0u64
+    if at > 0u64 { told_of(mut s, what[0u64..at], what[at + 1u64..what.len], status, body, mut cmds); return }
+    match what {
+        "trees" => {
+            s.environments.trees = fetched(s.environments.trees.data.clone(), status, body)
+            if s.environments.names.data is .None { read_names(mut s) }
+        }
+        "runs" => {
+            let .Some(told) = (try std.json.decode<nf.page.project_data.Runs>(body)).ok() else { return }
+            let .Some(all) = s.environments.trees.data.clone() else { return }
+            let _ = all.learn(told.runs)
+            s.environments.trees.data = .Some(all)
+        }
+        "setup" => {
+            s.environments.looking = false
+            if s.environments.saving { return }
+            s.environments.setup = fetched(s.environments.setup.data.clone(), status, body)
+        }
+        "shared" => {
+            s.environments.phone = status == 403 && refusal(status, body).code == "env_on_computer"
+            if s.environments.phone { read_names(mut s) } else { s.environments.shared = fetched(s.environments.shared.data.clone(), status, body) }
+        }
+        "names" => s.environments.names = fetched(s.environments.names.data.clone(), status, body),
+        "health" => if (try std.json.decode<Health>(body)).ok() is .Some(own) { s.environments.home = own.nfHome.clone() },
+        "port" => port_told(mut s, status, body, mut cmds),
+        "save" => saved(mut s, status, body, mut cmds),
+        _ => {},
+    }
+}
+
+/// The shared files changed: the list has to say it.
+pub fn shared_changed(mut s: nf.page.State) { if s.screen is .Environments && s.environments.prefix != "" { read(mut s, "shared") } }
+
+/// Whether the data of NF is the one that the TypeScript NF also uses.
+pub fn State.is_common(p: State) -> bool { p.home.ends_with("/.nf") || p.home.ends_with("\\.nf") }
+
+priv fn confirm(mut s: nf.page.State, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if s.environments.waits { return }
+    match s.environments.dialog.clone() {
+        .None => {},
+        .Port { port, tree } => {
+            let id: str = if tree is .Some(own) { "\"$own\"" } else { "null" }
+            s.environments.waits = true
+            call(mut s, "port", "POST", "$API/port?project=${s.environments.prefix}", "{\"port\":$port,\"worktree\":$id}")
+        }
+        .Accept { tree, app } => {
+            ask_app(mut s, "start", tree, "{\"accept\":${std.json.encode(app.fingerprint)}}")
+            s.environments.waits = true
+        }
+        .Part => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            if s.environments.part.wrong(setup) is .Some(found) {
+                s.environments.wrong = found.1.clone()
+                cmds.focus(nf.page.project_part.field_id(s.environments.part, s.width, found.0))
+                return
+            }
+            send(mut s, s.environments.part.settings(setup))
+        }
+        .Step => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            if s.environments.step.command == "" {
+                s.environments.wrong = "Write the command to run."
+                cmds.focus(nf.page.project_part.step_field_id(.Command))
+                return
+            }
+            let next = s.environments.step.step()
+            if s.environments.step.at is .Some(at) { if setup.prepare[at].command == next.command && setup.prepare[at].folder == next.folder { nf.page.close(mut s, mut cmds); return } }
+            send(mut s, nf.page.project_data.with_steps(setup, nf.page.project_data.changed_steps(setup, s.environments.step.at, .Some(next))))
+        }
+    }
+}
+
+/// Saves from a dialog, which waits for the answer.
+priv fn send(mut s: nf.page.State, move settings: nf.contracts.TrySettings) {
+    s.environments.wrong = ""
+    s.environments.waits = true
+    save(mut s, move settings)
+}
+
+priv fn undo(mut s: nf.page.State) {
+    let .Some(setup) = s.environments.setup.data.clone() else { return }
+    if s.environments.waits { return }
+    if s.environments.dialog is .Part { send(mut s, nf.page.project_data.without_part(setup, s.environments.part.was)) }
+    if s.environments.dialog is .Step { send(mut s, nf.page.project_data.with_steps(setup, nf.page.project_data.changed_steps(setup, s.environments.step.at, .None))) }
+}
+
+priv fn move_one(mut s: nf.page.State, part: bool, at: u64, down: bool, mut cmds: ui.Cmds<nf.page.Msg>) {
+    let .Some(setup) = s.environments.setup.data.clone() else { return }
+    let count = if part { setup.parts.len() } else { setup.prepare.len() }
+    if at >= count || (if down { at + 1u64 >= count } else { at == 0u64 }) { return }
+    if part { setup.move_part(at, down) } else { setup.move_step(at, down) }
+    s.environments.setup.data = .Some(setup.clone())
+    save(mut s, setup.settings.clone())
+    let to = if down { at + 1u64 } else { at - 1u64 }
+    // At an end of the list only the other arrow is left.
+    let goes = if down { to + 1u64 < count } else { to > 0u64 }
+    cmds.focus(nf.page.project_start.turn_id(part, to, down == goes))
+}
+
+priv fn restore(mut s: nf.page.State, move settings: nf.contracts.TrySettings) {
+    s.environments.notice = .None
+    save(mut s, move settings)
+}
+
+pub fn on(mut s: nf.page.State, move msg: Msg, mut cmds: ui.Cmds<nf.page.Msg>) {
+    if !is_quiet(msg) { s.environments.open = .None }
+    match move msg {
+        .Opened => opened(mut s, mut cmds),
+        .Show(tab) => {
+            if s.environments.tab == tab { return }
+            s.environments.tab = tab
+            s.environments.notice = .None
+            s.pieces.scroll(PAGE, nf.page.scroller.Offset {})
+            nf.page.env.clear(mut s)
+            if s.environments.prefix != "" { read(mut s, match tab { .Worktrees => "trees", .Shared => "shared", .Start => "setup" }) }
+        }
+        .Poll(turn) => poll(mut s, turn, mut cmds),
+        .Retry => {
+            s.environments.looking = true
+            read_all(mut s)
+        }
+        .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
+        .Start(id) => ask_app(mut s, "start", id, "{}"),
+        .Stop(id) => ask_app(mut s, "stop", id, "{}"),
+        .Front(id) => ask_app(mut s, "open", id, "{}"),
+        .Dismiss => { s.environments.notice = .None; cmds.focus(nf.page.project_page.tab_id(s, s.environments.tab)) }
+        .AskPort { port, tree, opener } => {
+            s.environments.notice = .None
+            open(mut s, .Port { port, tree: tree.clone() }, nf.page.dialog.button_id(nf.page.project_port.CANCEL), opener, mut cmds)
+        }
+        .EditPart(at, opener) => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            s.environments.part = if at is .Some(i) { nf.page.project_data.PartDraft.of(setup, setup.parts[i]) } else { nf.page.project_data.PartDraft {} }
+            open(mut s, .Part, nf.page.project_part.field_id(s.environments.part, s.width, .Name), opener, mut cmds)
+        }
+        .EditStep(at, opener) => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            s.environments.step = if at is .Some(i) {
+                nf.page.project_data.StepDraft { at, command: setup.prepare[i].command.clone(), folder: if setup.prepare[i].folder == "." { "" } else { setup.prepare[i].folder.clone() } }
+            } else { nf.page.project_data.StepDraft {} }
+            open(mut s, .Step, nf.page.project_part.step_field_id(.Command), opener, mut cmds)
+        }
+        .Write(field, text) => {
+            s.environments.wrong = ""
+            let step = s.environments.dialog is .Step
+            match field {
+                .Name => s.environments.part.name = text.trim().clone(),
+                .Folder => if step { s.environments.step.folder = move text } else { s.environments.part.folder = move text },
+                .Command => if step { s.environments.step.command = move text } else { s.environments.part.command = move text },
+                .Variable => s.environments.part.variable = text.trim().clone(),
+                .Port => s.environments.part.port = text.trim().clone(),
+            }
+        }
+        .Kind(kind) => { s.environments.wrong = ""; s.environments.part.kind = kind }
+        .Way(way) => { s.environments.wrong = ""; s.environments.part.way = way }
+        .Pick(what) => s.environments.open = what,
+        .Confirm => confirm(mut s, mut cmds),
+        .Undo => undo(mut s),
+        .Skip => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            if s.environments.dialog is .Step { undo(mut s) } else if !s.environments.waits { send(mut s, nf.page.project_data.skip_part(setup, s.environments.part.was)) }
+        }
+        .Restore(name) => if s.environments.setup.data.clone() is .Some(setup) { restore(mut s, nf.page.project_data.unskip(setup, name)) },
+        .RestoreSteps => if s.environments.setup.data.clone() is .Some(setup) { restore(mut s, nf.contracts.TrySettings { install: .None, ..setup.settings.clone() }) },
+        .MovePart(at, down) => move_one(mut s, true, at, down, mut cmds),
+        .MoveStep(at, down) => move_one(mut s, false, at, down, mut cmds),
+    }
+}

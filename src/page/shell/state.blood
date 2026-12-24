@@ -2,7 +2,7 @@
 namespace nf.page
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Tasks, Inbox, Git, Telemetry }
+pub enum Screen { Tasks, Inbox, Git, Environments, Telemetry }
 
 @derive(Copy, Eq, Show)
 pub enum TasksView { Board, Table, Backlog }
@@ -102,6 +102,7 @@ pub enum Msg {
     Answered(str, i64, str)
     Inbox(inbox.Msg)
     Git(git.Msg)
+    Environments(project.Msg)
     Telemetry(telemetry.Msg)
     Detail(detail.Msg)
     Phone(phone.Msg)
@@ -154,6 +155,7 @@ pub struct State {
     pub reject: reject.State = reject.State {}
     pub inbox: inbox.State = inbox.State {}
     pub git: git.State = git.State {}
+    pub environments: project.State = project.State {}
     pub telemetry: telemetry.State = telemetry.State {}
     pub detail: detail.State = detail.State {}
     pub phone: phone.State = phone.State {}
@@ -173,11 +175,11 @@ pub fn State.freeze(mut s: State) {
     s.telemetry.live = false
     s.detail.channel = .None
     s.project = .None
-    if s.screen is .Git { s.screen = .Tasks }
+    if !s.offers(s.screen) { s.screen = .Tasks }
 }
 
-/// Whether a screen can be shown: Git asks a server.
-pub fn State.offers(s: State, screen: Screen) -> bool { s.live || !(screen is .Git) }
+/// Whether a screen can be shown: Git and Environments ask a server.
+pub fn State.offers(s: State, screen: Screen) -> bool { s.live || !(screen is .Git || screen is .Environments) }
 
 pub fn State.dark(s: State) -> bool {
     match s.scheme {
@@ -283,6 +285,7 @@ priv fn answered(mut s: State, key: str, status: i64, said: str, mut cmds: ui.Cm
     let body = if status == 0 { std.json.encode(Unheard { error: "$said" }) } else { "$said" }
     match key[0u64..split] {
         "git" => git.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
+        "project" => project.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "telemetry" => telemetry.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "diff" => pieces.answered(mut s, rest, status, body),
         "task" => detail.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
@@ -367,6 +370,7 @@ pub const FOLDED_WIDTH: f32 = 42.0
 /// Whether a person did it: what the page hears by itself leaves a tooltip alone.
 priv fn by_hand(msg: Msg) -> bool {
     if msg is .Detail(own) { return !detail.is_quiet(own) }
+    if msg is .Environments(own) { return !project.is_quiet(own) }
     if msg is .All(list) {
         for own in list { if by_hand(own) { return true } }
         return false
@@ -380,7 +384,8 @@ priv fn moves(msg: Msg) -> bool {
     match msg {
         .Piece(_) | .Focus(_) | .Pan(_) | .Task(_) => true,
         .Detail(own) => detail.is_apart(own),
-        .Answered(key, _, _) => key.starts_with("git:") || key.starts_with("diff:"),
+        .Environments(_) => true,
+        .Answered(key, _, _) => key.starts_with("git:") || key.starts_with("project:") || key.starts_with("diff:"),
         .All(list) => {
             for own in list { if !moves(own) { return false } }
             true
@@ -428,6 +433,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let inside = s.detail.task != ""
             detail.leave(mut s, mut cmds)
             if inside && !came { return }
+            if came && s.screen is .Environments { project.left(mut s) }
             s.screen = screen
             s.pieces.scroll(TASKS, scroller.Offset {})
             s.rewind()
@@ -436,18 +442,20 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             match screen {
                 .Inbox => inbox.on(mut s, .Opened, mut cmds),
                 .Git => git.on(mut s, .Opened, mut cmds),
+                .Environments => project.on(mut s, .Opened, mut cmds),
                 .Telemetry => telemetry.on(mut s, .Opened, mut cmds),
                 .Tasks => {},
             }
         }
-        .Project(project) => {
+        .Project(prefix) => {
             if !s.live { return }
             detail.leave(mut s, mut cmds)
-            s.project = move project
+            s.project = move prefix
             s.rewind()
             if !(s.overlay is .None) { close(mut s, mut cmds) }
             inbox.on(mut s, .Scoped, mut cmds)
             if s.screen is .Git { git.on(mut s, .Opened, mut cmds) }
+            if s.screen is .Environments { project.on(mut s, .Opened, mut cmds) }
         }
         .Rail => s.rail = !s.rail,
         .Typed(text) => {
@@ -529,6 +537,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
         .Inbox(own) => inbox.on(mut s, move own, mut cmds),
         .Git(own) => git.on(mut s, move own, mut cmds),
+        .Environments(own) => project.on(mut s, move own, mut cmds),
         .Telemetry(own) => telemetry.on(mut s, move own, mut cmds),
         .Phone(own) => phone.on(mut s, move own),
         .Env(own) => env.on(mut s, move own, mut cmds),
@@ -546,10 +555,11 @@ pub struct Command {
     pub current: bool
 }
 
-priv const VIEWS: [(Screen, str, str, str); 4] = [
+priv const VIEWS: [(Screen, str, str, str); 5] = [
     (.Tasks, "Tasks", icon.KANBAN, "board table backlog"),
     (.Inbox, "Inbox", icon.INBOX, "questions answers"),
     (.Git, "Git", icon.GIT_BRANCH, "history commits branches worktrees changes"),
+    (.Environments, "Environments", icon.APP_WINDOW, "worktrees ports env start"),
     (.Telemetry, "Telemetry", icon.CHART, "cost tokens cache"),
 ]
 
