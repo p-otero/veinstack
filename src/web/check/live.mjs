@@ -2,7 +2,7 @@
 import { crc32, deflateSync } from "node:zlib"
 import { boardServer } from "./board-server.mjs"
 import { sleep, until } from "./browser.mjs"
-import { assert, box, press, runCases, same, seen } from "./person.mjs"
+import { assert, box, control, hit, press, runCases, same, seen } from "./person.mjs"
 
 const folder = process.argv[2]
 const reads = (server) => server.count("GET", "/api/board")
@@ -50,13 +50,6 @@ const bands = (width, height) => {
 /** The task's page: what has its name on it, by view. */
 const VIEWS = { review: /^(Review of|Criteria of|What proves it)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
 const reaches = (page, wanted, ms = 2000) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), ms).catch(async (error) => { throw Error(`${error.message}, it is ${await page.evaluate("location.search")}`) })
-const control = (page, name) => page.evaluate(`(() => { const own = document.querySelector('[aria-label^=${JSON.stringify(name)}]')?.getBoundingClientRect(); return own ? { x: own.left + own.width / 2, y: own.top + own.height / 2, w: own.width, h: own.height } : null })()`)
-const hit = async (page, name) => {
-  await until(`"${name}" to be there`, () => control(page, name), 3000)
-  const { x, y } = await control(page, name)
-  await page.click(x, y)
-  await page.settle(250)
-}
 const tap = async (page, name) => {
   await until(`"${name}" to be there`, () => control(page, name), 3000)
   const { x, y } = await control(page, name)
@@ -568,6 +561,56 @@ const CASES = {
     await press(page, "Refresh")
     await until("the failure to go", async () => !(await seen(page, "The telemetry sync failed")) && !(await seen(page, "the sync is broken")), 3000)
     same(posts(server).map((own) => [own.path, own.body ?? ""]), [["/api/sync", ""], ["/api/sync", ""]], "the requests")
+  },
+  "a log of 1 MB arrives in parts and never holds the page, which asks for nothing out of view": async (open, server, shot) => {
+    const text = (i) => `${String(i).padStart(6, "0")} GET /berths?harbour=north&page=${i} 200 in ${i % 90} ms`
+    const lines = [], base = "/api/tasks/TDW-005", now = Date.now()
+    for (let size = 0; size < 1_000_000; size += text(0).length) lines.push({ app: lines.length % 3 ? "web" : "api", stderr: false, text: text(lines.length) })
+    const part = (name) => ({ name, kind: "web", state: "ready", command: "bun run dev", port: 4310, url: "http://tdw-005.localhost:4310/" })
+    const run = { task: "TDW-005", run: "R1", app: "tidewater", kind: "web", state: "ready", worktree: "C:/work/one", url: part("web").url, sharedUrl: null, shareProblem: null, forPhone: false, outdated: false, changedKeys: [], startedAt: now - 9000, readyAt: now, endedAt: null, reason: null, tail: [], parts: [part("web"), part("api")] }
+    const app = { name: "tidewater", kind: "web", fingerprint: "f", accepted: true, acceptedBefore: null, prepare: [], parts: [], missing: [], phoneProblem: null }
+    server.rules[`${base}/try`] = () => [200, { task: "TDW-005", state: "ready", worktree: "C:/work/one", name: "tdw-005", problem: null, app, run, mayStart: true, mayAccept: true }]
+    server.rules["/api/try"] = () => [200, { runs: [run] }]
+    server.rules[`${base}/try/log`] = (_request, url) => {
+      const from = Number(url.searchParams.get("from")), next = Math.min(lines.length, from + 800)
+      return [200, { run: "R1", from, next, lines: lines.slice(from, next), more: next < lines.length, dropped: false }]
+    }
+    const watch = "window.__long = []; new PerformanceObserver(list => { for (const own of list.getEntries()) window.__long.push(Math.round(own.duration)) }).observe({ type: 'longtask', buffered: true })"
+    const page = await open({ query: "?project=TDW&task=TDW-005", before: watch })
+    await shows(page, "Try it")
+    await page.evaluate("new Promise(done => setTimeout(() => { const until = performance.now() + 90; while (performance.now() < until); setTimeout(done, 100) }))")
+    assert(await page.evaluate("Math.max(0, ...window.__long)") >= 90, "a wait is noticed")
+    // A machine four times slower than this one.
+    await page.call("Emulation.setCPUThrottlingRate", { rate: 4 })
+    await page.evaluate("window.__long = []")
+    const began = Date.now()
+    await press(page, "Try it")
+    await shows(page, text(lines.length - 1).slice(0, 6), 20000)
+    const took = Date.now() - began, arriving = await page.evaluate("Math.max(0, ...window.__long)")
+    await shot(page, "try-log")
+    await page.evaluate("window.__long = []")
+    for (let i = 0; i < 20; i++) {
+      lines.push({ app: "web", stderr: false, text: text(lines.length) })
+      await page.wheel(1000, 700, 0, i % 2 ? 900 : -900)
+      await page.settle(60)
+    }
+    const moving = await page.evaluate("Math.max(0, ...window.__long)")
+    console.log(`     ${lines.length} lines in ${took} ms; the page was busy ${arriving} ms at most as they came and ${moving} ms as they moved, with a slow processor`)
+    await page.call("Emulation.setCPUThrottlingRate", { rate: 1 })
+    assert(arriving < 400 && moving < 400, "the page waits for its log", [arriving, moving])
+    const asked = () => server.heard.filter((own) => /\/try/.test(own.path)).length
+    await hide(page, true)
+    await sleep(300)
+    const before = asked()
+    await sleep(3500)
+    same(asked(), before, "nothing while hidden")
+    await hide(page, false)
+    await until("the app as soon as it is seen", () => asked() > before, 1500)
+    await press(page, "Details")
+    await sleep(300)
+    const away = asked()
+    await sleep(3500)
+    same(asked(), away, "nothing from another tab")
   },
   "says the time as it passes, in the person's zone": async (open, server) => {
     const page = await open({ query: "?project=TDW&view=inbox", before: "const start = Date.now(); window.__ahead = 0; const real = Date.now; Date.now = () => real() + window.__ahead" })

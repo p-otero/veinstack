@@ -1,0 +1,165 @@
+/// What the server tells of the `.env` files, as the lists and the sentences of the page.
+namespace nf.page.env_words
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FileState {
+    @std.Json(rename: "written") Written
+    @std.Json(rename: "git") Git
+    @std.Json(rename: "not_ignored") NotIgnored
+    @std.Json(rename: "main") Main
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Source {
+    @std.Json(rename: "git") Git
+    @std.Json(rename: "common") Common
+    @std.Json(rename: "worktree") Worktree
+    @std.Json(rename: "nf") Nf
+}
+
+/// What NF did with a key of a file that was written by hand.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Found {
+    @std.Json(rename: "kept") Kept
+    @std.Json(rename: "same") Same
+    @std.Json(rename: "replaced") Replaced
+    @std.Json(rename: "added") Added
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyAnswer {
+    pub key: str
+    /// Covered, or empty when the value is.
+    pub value: str
+    pub source: Source
+    pub shared: bool
+    pub template: Option<str> = .None
+    pub found: Option<Found> = .None
+    pub was: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileAnswer {
+    pub path: str
+    pub state: FileState
+    pub keys: Vec<KeyAnswer>
+    pub found: bool
+    /// Shared keys that the worktree goes without.
+    pub without: Vec<str>
+}
+
+/// A key that the branch asks for and nobody has.
+@derive(std.Json, Eq, Show)
+pub struct Missing {
+    pub file: str
+    pub key: str
+    pub about: str = ""
+}
+
+/// The answer of `GET <home>/env`.
+@derive(std.Json, Eq, Show)
+pub struct Environment {
+    pub id: str
+    pub name: str
+    pub main: bool
+    pub files: Vec<FileAnswer>
+    pub missing: Vec<Missing>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SharedKeyAnswer {
+    pub key: str
+    pub value: str
+    pub set: bool
+    pub template: Option<str> = .None
+    pub own: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SharedFileAnswer {
+    pub path: str
+    pub state: FileState
+    pub keys: Vec<SharedKeyAnswer>
+}
+
+/// The answer of `GET /api/environments/shared?project=…`.
+@derive(std.Json, Eq, Show)
+pub struct Shared {
+    pub id: str
+    pub files: Vec<SharedFileAnswer>
+}
+
+pub const NOT_IGNORED: str = "Git does not ignore it, so NF does not write it"
+
+priv fn note_of(state: FileState) -> str {
+    match state { .Git => "In git: its values change in the branch", .NotIgnored => NOT_IGNORED, _ => "" }
+}
+
+priv fn is_fixed(state: FileState) -> bool { state is .Git || state is .NotIgnored }
+
+priv fn key_of(own: KeyAnswer) -> nf.page.env.Key {
+    let from: nf.page.env.From = match own.source { .Nf => .Filled, .Worktree => .Here, .Git => .Branch, .Common => .Shared }
+    nf.page.env.Key { name: own.key.clone(), from, template: own.template.clone() ?? "", empty: own.value == "", back: own.source is .Worktree && own.shared }
+}
+
+/// The files of a worktree as [[nf.page.env_list]] draws them, with the keys that lack a value where they would go.
+pub fn files_of(own: Environment) -> Vec<nf.page.env.File> {
+    let out: Vec<nf.page.env.File> = []
+    for file in own.files {
+        let keys: Vec<nf.page.env.Key> = [key_of(one) for one in file.keys]
+        for name in file.without { keys.push(nf.page.env.Key { name: name.clone(), from: .Nobody, back: true }) }
+        out.push(nf.page.env.File { path: file.path.clone(), keys: move keys, note: note_of(file.state), fixed: is_fixed(file.state) })
+    }
+    for one in own.missing {
+        let lacks = nf.page.env.Key { name: one.key.clone(), from: .Nobody }
+        match out.find_index({ file => file.path == one.file }) {
+            .Some(at) => out[at].keys.push(move lacks),
+            .None => out.push(nf.page.env.File { path: one.file.clone(), keys: [move lacks] }),
+        }
+    }
+    out
+}
+
+/// The files that every worktree shares, as [[nf.page.env_list]] draws them.
+pub fn shared_files_of(own: Shared) -> Vec<nf.page.env.File> {
+    [nf.page.env.File {
+        path: file.path.clone(), note: note_of(file.state), fixed: is_fixed(file.state)
+        keys: [nf.page.env.Key {
+            name: one.key.clone(), template: one.template.clone() ?? "", empty: one.set && one.value == "", own: one.own.clone()
+            from: if !one.set { .Nobody } else if one.template is .Some(_) { .Filled } else { .Shared }
+        } for one in file.keys]
+    } for file in own.files]
+}
+
+/// The files that can take a new key.
+pub fn writable(files: Vec<nf.page.env.File>) -> Vec<str> { [file.path.clone() for file in files if !file.fixed] }
+
+pub fn key_count(files: Vec<nf.page.env.File>) -> u64 {
+    let count: u64 = 0u64
+    for file in files { count += file.keys.len() }
+    count
+}
+
+/// The files with only the keys that have `text` in their name.
+pub fn found(files: Vec<nf.page.env.File>, text: str) -> Vec<nf.page.env.File> {
+    let wanted = nf.domain.js_lower(nf.domain.js_trim(text))
+    let out: Vec<nf.page.env.File> = []
+    for file in files {
+        let keys = [own.clone() for own in file.keys if nf.domain.js_lower(own.name).contains(wanted)]
+        if !keys.is_empty() || wanted == "" { out.push(nf.page.env.File { keys: move keys, ..file.clone() }) }
+    }
+    out
+}
+
+/// What the server says, as a sentence.
+pub fn sentence(text: str) -> str {
+    if text == "" { return "" }
+    let first = text.next_grapheme(0u64)
+    let end = if text.ends_with(".") || text.ends_with("?") { "" } else { "." }
+    // A name of a key or a file stays as it is written.
+    let word = text[0u64..text.find(" ") ?? text.len]
+    let named = word.contains("/") || word.contains(".") || word.contains("_")
+    if named { return "$text$end" }
+    let begin = std.text.ascii_upper_str("${text[0u64..first]}")
+    "$begin${text[first..text.len]}$end"
+}
