@@ -317,7 +317,7 @@ const walk = async (engineOf, inDocker = false) => {
     await stop("TDW-001")
     const madeBefore = base.names()
     // Windows takes a moment to let go of the folder of a program that ended.
-    rmSync(tree("TDW-001"), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    await until("the folder to be free", () => { try { rmSync(tree("TDW-001"), { recursive: true, force: true }); return true } catch { return false } })
     git(shop, "worktree", "prune")
     const gone = nf(shop, ["try", "status"])
     same(gone.status, 0, "nf try status")
