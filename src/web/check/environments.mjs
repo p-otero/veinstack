@@ -190,7 +190,8 @@ try {
     same(await Promise.all(pages.map((own) => own.evaluate("document.cookie"))), ["session=hello", "session=second"], "the session of each one")
     console.log("ok   Chrome keeps a session for each worktree")
 
-    await press(page, "Environment")
+    // The first one is "Environments", in the menu.
+    await press(page, "Environment", 1)
     assert(!(await seen(page, "hello")), "no value in view")
     await hit(page, "Edit GREETING")
     await until("its value", async () => (await good(get("/api/tasks/SH-001/env"), "the variables")) && page.evaluate("document.activeElement.value === 'hello'"))
