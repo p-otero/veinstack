@@ -180,10 +180,10 @@ Un backend que migra solo al arrancar, con el usuario y la contraseña aparte:
 ```yaml
 try:
   database:
-    variable: SPRING_DATASOURCE_URL     # vale con `jdbc:`
-    variables: { user: SPRING_DATASOURCE_USERNAME, password: SPRING_DATASOURCE_PASSWORD }
+    variable: API_DATABASE_URL          # vale con `jdbc:`
+    variables: { user: API_DATABASE_USER, password: API_DATABASE_PASSWORD }
     migratesOnStart: api                # la parte que migra; en vez de `migrate`
-    withoutMigrating: { SPRING_FLYWAY_ENABLED: "false" }
+    withoutMigrating: { API_MIGRATE: "off" }
 ```
 
 | Clave | Qué es |
