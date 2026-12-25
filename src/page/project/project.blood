@@ -19,8 +19,10 @@ pub enum Dialog {
     Part
     Step
     Database
-    /// A service that somebody uses.
-    StopService(str)
+    /// The Compose file and which of its services the app needs.
+    Services
+    /// What the person has to know before it is done.
+    Order(vstack.page.project_orders.Order)
 }
 
 /// Something that did not go as asked, over the list.
@@ -47,6 +49,7 @@ pub struct State {
     pub services: vstack.view.Fetched<vstack.page.project_services.Services> = unread<vstack.page.project_services.Services>()
     /// The service whose log is in view.
     pub log: Option<str> = .None
+    pub orders: vstack.page.project_orders.State = vstack.page.project_orders.State {}
     pub shared: vstack.view.Fetched<vstack.page.env_words.Shared> = unread<vstack.page.env_words.Shared>()
     /// The keys of the shared files, which is all that a phone gets of them.
     pub names: vstack.view.Fetched<vstack.page.env_words.Environment> = unread<vstack.page.env_words.Environment>()
@@ -56,6 +59,7 @@ pub struct State {
     pub part: vstack.page.project_data.PartDraft = vstack.page.project_data.PartDraft {}
     pub step: vstack.page.project_data.StepDraft = vstack.page.project_data.StepDraft {}
     pub database: vstack.page.project_database_form.Draft = vstack.page.project_database_form.Draft {}
+    pub draft_services: vstack.page.project_compose.Draft = vstack.page.project_compose.Draft {}
     pub open: Option<Pick> = .None
     /// The dialog waits for its answer.
     pub waits: bool = false
@@ -114,8 +118,10 @@ pub enum Msg {
     WriteDatabase(vstack.page.project_database_form.Field, str)
     /// The database with what was picked in a list of its form.
     Draft(vstack.page.project_database_form.Draft)
-    ServiceLog(Option<str>)
-    StopService(str)
+    EditServices(ui.Id)
+    WriteServices(vstack.page.project_compose.Field, str)
+    /// Something of the services or of the databases of tasks.
+    Service(vstack.page.project_orders.Msg)
     AcceptProposal
     DiscardProposal
 }
@@ -136,22 +142,29 @@ pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Poll(_)
 pub fn State.tree(p: State, id: str) -> Option<vstack.page.project_data.Tree> { if p.trees.data is .Some(own) { own.tree(id) } else { .None } }
 
 /// Reads `path`, or changes something with a `body`.
-priv fn call(mut s: vstack.page.State, what: str, path: str, body: str = "") {
+pub fn call(mut s: vstack.page.State, what: str, path: str, body: str = "") {
     s.asks.push(.Call { key: "project:$what:${s.environments.prefix}", method: if body == "" { "GET" } else { "POST" }, path: "$path", body: "$body" })
 }
 
-priv fn read(mut s: vstack.page.State, what: str) {
+pub fn read(mut s: vstack.page.State, what: str) {
     let query = "?project=${s.environments.prefix}"
     call(mut s, what, match what { "setup" => "$API/app$query", "shared" => "$API/shared$query", "services" => "$API/services$query", _ => "$API$query" })
 }
 
 priv fn read_all(mut s: vstack.page.State) {
-    for what in ["trees", "setup", "shared", "services"] { read(mut s, what) }
+    for what in ["trees", "setup", "shared"] { read(mut s, what) }
+    vstack.page.project_orders.read(mut s)
 }
 
 priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
-    let soon = if s.environments.trees.data is .Some(own) { own.starts() } else { false }
+    let soon = vstack.page.project_orders.is_soon(s) || (if s.environments.trees.data is .Some(own) { own.starts() } else { false })
     cmds.after(std.time.millis(if soon { SOON_MS } else { POLL_MS }), .Environments(.Poll(s.environments.turn)))
+}
+
+/// Something is on its way: the next look is not five seconds from now.
+pub fn look_soon(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.environments.turn += 1u64
+    arm(s, mut cmds)
 }
 
 priv fn opened(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
@@ -166,6 +179,7 @@ priv fn opened(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
         s.environments.trees = old.trees
         s.environments.setup = old.setup
         s.environments.shared = old.shared
+        s.environments.services = old.services
         s.environments.names = old.names
     }
     read_all(mut s)
@@ -183,6 +197,7 @@ priv fn poll(mut s: vstack.page.State, turn: u64, mut cmds: ui.Cmds<vstack.page.
     arm(s, mut cmds)
     if s.hidden || s.detail.task != "" { return }
     s.environments.beats += 1u64
+    vstack.page.project_orders.look(mut s)
     if s.environments.beats % WHOLE == 0u64 {
         read(mut s, "trees")
         // An agent may have proposed how it starts.
@@ -191,16 +206,16 @@ priv fn poll(mut s: vstack.page.State, turn: u64, mut cmds: ui.Cmds<vstack.page.
 }
 
 @derive(std.Json)
-priv struct Refusal { error: str, code: str = "" }
+pub struct Refusal { pub error: str, pub code: str = "" }
 
-priv fn refusal(status: i64, body: str) -> Refusal {
+pub fn refusal(status: i64, body: str) -> Refusal {
     match (try std.json.decode<Refusal>(body)).ok() {
         .Some(own) => Refusal { error: vstack.page.env_words.sentence(own.error), code: own.code.clone() },
         .None => Refusal { error: "The server answered $status." },
     }
 }
 
-priv fn fetched<T: std.Json>(move old: Option<T>, status: i64, body: str) -> vstack.view.Fetched<T> {
+pub fn fetched<T: std.Json>(move old: Option<T>, status: i64, body: str) -> vstack.view.Fetched<T> {
     if status != 200 { return vstack.view.Fetched { data: old, error: .Some(refusal(status, body).error) } }
     match (try std.json.decode<T>(body)).ok() {
         .Some(own) => vstack.view.Fetched { data: .Some(move own) },
@@ -217,7 +232,7 @@ priv fn read_names(mut s: vstack.page.State) {
 
 priv fn forget(mut s: vstack.page.State, id: str) { s.environments.busy.retain({ own => own != id }) }
 
-priv fn notice(mut s: vstack.page.State, title: str, text: str, tree: str) {
+pub fn notice(mut s: vstack.page.State, title: str, text: str, tree: str) {
     let task: str = if s.environments.tree(tree) is .Some(own) { own.task.clone() ?? "" } else { "" }
     s.asks.push(.Say("$title. $text"))
     s.environments.notice = .Some(Notice { title: "$title", text: "$text", task })
@@ -262,7 +277,7 @@ priv fn told_of(mut s: vstack.page.State, what: str, id: str, status: i64, body:
     notice(mut s, title, why.error, id)
 }
 
-priv fn open(mut s: vstack.page.State, move dialog: Dialog, first: ui.Id, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+pub fn open(mut s: vstack.page.State, move dialog: Dialog, first: ui.Id, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
     s.environments.dialog = move dialog
     s.environments.open = .None
     s.environments.waits = false
@@ -382,6 +397,7 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
     let split = key.rfind(":") ?? return
     if key[split + 1u64..key.len] != s.environments.prefix { return }
     let what = key[0u64..split]
+    if vstack.page.project_orders.answered(mut s, what, status, body, mut cmds) { return }
     let at = what.find("/") ?? 0u64
     if at > 0u64 { told_of(mut s, what[0u64..at], what[at + 1u64..what.len], status, body, mut cmds); return }
     match what {
@@ -405,7 +421,6 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
             s.environments.phone = status == 403 && refusal(status, body).code == "env_on_computer"
             if s.environments.phone { read_names(mut s) } else { s.environments.shared = fetched(s.environments.shared.data.clone(), status, body) }
         }
-        "services" => s.environments.services = fetched(s.environments.services.data.clone(), status, body),
         "names" => s.environments.names = fetched(s.environments.names.data.clone(), status, body),
         "port" => port_told(mut s, status, body, mut cmds),
         "save" => saved(mut s, status, body, mut cmds),
@@ -420,7 +435,20 @@ pub fn shared_changed(mut s: vstack.page.State) { if s.screen is .Environments &
 priv fn confirm(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     if s.environments.waits { return }
     match s.environments.dialog.clone() {
-        .None | .StopService(_) => {},
+        .None => {},
+        .Order(order) => {
+            vstack.page.close(mut s, mut cmds)
+            vstack.page.project_orders.send(mut s, order.clone(), mut cmds)
+        }
+        .Services => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            if s.environments.draft_services.file.trim() == "" {
+                s.environments.wrong = "Write the name of its Compose file."
+                cmds.focus(vstack.page.project_compose.field_id(.File))
+                return
+            }
+            send(mut s, s.environments.draft_services.settings(setup))
+        }
         .Port { port, tree } => {
             let id: str = if tree is .Some(own) { "\"$own\"" } else { "null" }
             s.environments.waits = true
@@ -478,6 +506,7 @@ priv fn undo(mut s: vstack.page.State) {
     if s.environments.waits { return }
     if s.environments.dialog is .Part { send(mut s, vstack.page.project_data.without_part(setup, s.environments.part.was)) }
     if s.environments.dialog is .Step { send(mut s, vstack.page.project_data.with_steps(setup, vstack.page.project_data.changed_steps(setup, s.environments.step.at, .None))) }
+    if s.environments.dialog is .Services { send(mut s, vstack.contracts.TrySettings { services: .None, ..setup.settings.clone() }) }
     if s.environments.dialog is .Database { send(mut s, vstack.contracts.TrySettings { database: .None, ..setup.settings.clone() }) }
 }
 
@@ -510,7 +539,9 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             s.environments.notice = .None
             s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
             vstack.page.env.clear(mut s)
-            if s.environments.prefix != "" { read(mut s, match tab { .Worktrees => "trees", .Services => "services", .Shared => "shared", .Start => "setup" }) }
+            if s.environments.prefix == "" { return }
+            match tab { .Worktrees => read(mut s, "trees"), .Services => vstack.page.project_orders.read(mut s), .Shared => read(mut s, "shared"), .Start => read(mut s, "setup") }
+            look_soon(mut s, mut cmds)
         }
         .Poll(turn) => poll(mut s, turn, mut cmds),
         .Retry => {
@@ -569,15 +600,16 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .WriteDatabase(field, text) => { s.environments.wrong = ""; s.environments.database.write(field, move text) }
         .Draft(next) => { s.environments.wrong = ""; s.environments.database = move next }
-        .ServiceLog(name) => {
-            s.environments.log = name.clone()
-            let .Some(all) = s.environments.services.data.clone() else { return }
-            if name is .Some(which) && all.find(which) is .Some(own) {
-                s.pieces.show_log(vstack.page.project_services.LOG, vstack.kit.log_viewer.LogStore {})
-                vstack.page.pieces.add_lines(mut s, vstack.page.project_services.LOG, [vstack.kit.log_viewer.LogInput { text: text.clone(), source: which.clone(), level: "" } for text in own.log], mut cmds)
-            }
+        .EditServices(opener) => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            s.environments.draft_services = vstack.page.project_compose.Draft.of(setup)
+            open(mut s, .Services, vstack.page.project_compose.field_id(.File), opener, mut cmds)
         }
-        .StopService(name) => open(mut s, .StopService(name.clone()), vstack.page.dialog.button_id("Cancel"), ui.Id.none(), mut cmds),
+        .WriteServices(field, text) => {
+            s.environments.wrong = ""
+            match field { .File => s.environments.draft_services.file = move text, .Needs => s.environments.draft_services.needs = move text }
+        }
+        .Service(own) => vstack.page.project_orders.on(mut s, move own, mut cmds),
         .AcceptProposal => settle(mut s, "accept"),
         .DiscardProposal => settle(mut s, "discard"),
     }

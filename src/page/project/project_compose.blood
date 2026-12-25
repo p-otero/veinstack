@@ -1,0 +1,282 @@
+/// The Compose file of a project: what it would do, read before it is accepted, against the one that was, and as how
+/// the project starts says it.
+namespace vstack.page.project_compose
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const SEMIBOLD: u8 = vstack.kit.metrics.SEMIBOLD
+priv const MONO: u8 = vstack.kit.metrics.MONO
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const CODE: vstack.kit.theme.Type = vstack.kit.theme.Type { size: 13.0, line: 20.0 }
+priv const MARK: f32 = 16.0
+
+/// A line of a file: `+`, `-` or a space, and its text.
+@derive(std.Json, Eq, Show)
+pub struct Line { pub sign: str, pub text: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub file: str
+    pub lines: Vec<Line>
+    /// What it could do that the accepted one could not.
+    pub more: Option<str> = .None
+    /// The variables with another value.
+    pub values: Vec<str> = []
+    /// Goes back to accept exactly what was read.
+    pub seen: str
+}
+
+/// A file that the project has and nobody has accepted.
+@derive(std.Json, Eq, Show)
+pub struct Found { pub file: str, pub seen: str, pub card: Card }
+
+/// What the project says of its Compose file, in how it starts.
+@derive(std.Json, Eq, Show)
+pub struct Card {
+    pub file: str
+    /// Nobody has accepted it.
+    pub proposed: bool = false
+    /// It is in the main checkout already.
+    pub there: bool = true
+    pub needs: str
+    pub images: str
+    pub ports: str
+    pub reaches: str
+    pub files: str
+    pub reads: str
+    pub lines: Vec<str> = []
+}
+
+/// A file as it is read before it is accepted, whole: nothing of it is cut.
+pub fn file_height(lines: Vec<Line>, w: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h: f32 = 2.0 + 2.0 * sp.items
+    for own in lines { h += line_height(own, w) }
+    h
+}
+
+priv const SIGN: f32 = 18.0
+/// What is left of the spaces it begins with, and how wide those are: a line that goes on keeps under them.
+priv fn split(own: Line) -> (f32, str) {
+    let at: u64 = 0u64
+    while at < own.text.len && own.text[at..at + 1u64] == " " { at += 1u64 }
+    (at.to_f32() * vstack.kit.metrics.width("0", CODE.size, MONO), own.text[at..own.text.len].clone())
+}
+
+priv fn text_room(own: Line, w: f32) -> f32 { w - 2.0 - 2.0 * vstack.kit.lists.LEAD - (if own.sign == "" { 0.0 } else { SIGN }) - split(own).0 }
+
+priv fn line_height(own: Line, w: f32) -> f32 { vstack.kit.prose.height(split(own).1, CODE, MONO, text_room(own, w)).max(CODE.line) }
+
+pub fn file(mut v: ui.View<vstack.page.Msg>, key: str, lines: Vec<Line>, w: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let h = file_height(lines, w, sp)
+    let style = v.style(ui.Style { bg: .Some(vstack.page.trial_parts.ground(t)), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h).min(14.0), pad: ui.Insets { left: 1.0, right: 1.0, top: sp.items + 1.0, bottom: sp.items + 1.0 }, clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
+        for i in 0..lines.len() {
+            let own = lines[i].clone()
+            let pad = ui.Insets { left: vstack.kit.lists.LEAD, right: vstack.kit.lists.LEAD, top: 0.0, bottom: 0.0 }
+            let look = if own.sign == "+" { v.style(ui.Style { bg: .Some(t.added().line), pad }) } else if own.sign == "-" { v.style(ui.Style { bg: .Some(t.removed().line), pad }) } else { v.style(ui.Style { pad }) }
+            let ink = if own.sign == "+" { t.added().ink } else if own.sign == "-" { t.removed().ink } else { t.quiet }
+            v.row_at("line", i, ui.Box { w: .Fixed(w - 2.0), h: .Fixed(line_height(own, w)), style: look }) { mut v =>
+                if own.sign != "" { v.row("sign", ui.Box { w: .Fixed(SIGN), h: .Fixed(CODE.line) }) { mut v => if own.sign.trim() != "" { vstack.kit.controls.line(mut v, "text", own.sign, CODE.size, MONO, ink, CODE.line) } } }
+                vstack.kit.controls.gap_w(mut v, "indent", split(own).0)
+                vstack.kit.prose.draw(mut v, "text", split(own).1, CODE, MONO, t.ink, text_room(own, w))
+            }
+        }
+    }
+}
+
+/// What waits for the person to read it.
+priv struct Waiting {
+    title: str
+    note: str
+    /// What the button is called; `Accept it` is what it says.
+    accept: str
+    more: Option<str> = .None
+    facts: Vec<vstack.page.project_database.Fact> = []
+    lines: Vec<Line>
+}
+
+priv fn as_waiting(all: vstack.page.project_services.Services) -> Option<Waiting> {
+    if all.change is .Some(own) {
+        let count = own.values.len()
+        let values = if count == 0u64 { "" } else { " ${vstack.page.trial_words.listed(own.values)} ${if count == 1u64 { "has another value" } else { "have other values" }} now." }
+        return .Some(Waiting {
+            title: "${own.file} changed", accept: "Accept the new ${own.file}", more: own.more.clone(), lines: own.lines.clone()
+            note: "VeinStack starts nothing with the new one until you accept it${on_pc(all)}. What runs now goes on with the old one.$values"
+        })
+    }
+    let .Some(own) = all.found else { return .None }
+    let first = all.file is .None && all.is_empty()
+    .Some(Waiting {
+        title: if first { "No services yet" } else { "${own.file} is not accepted yet" }, accept: "Accept ${own.file}", facts: card_facts(own.card, true), lines: as_lines(own.card)
+        note: "${if first { "The project has ${own.file}, which says what the app needs beside it. " } else { "" }}VeinStack starts nothing with it until you accept it${on_pc(all)}."
+    })
+}
+
+priv fn on_pc(all: vstack.page.project_services.Services) -> str { if all.mayAccept { "" } else { " on your PC" } }
+
+priv const ACCEPT: str = "Accept it"
+priv fn is_beside(room: f32) -> bool { room >= 760.0 }
+priv fn words_room(accepts: bool, room: f32, sp: vstack.kit.theme.Space) -> f32 { if accepts && is_beside(room) { room - vstack.kit.bars.button_width(ACCEPT, "", sp) - sp.section } else { room } }
+
+priv fn more(own: Waiting) -> Option<vstack.page.marks.Callout> {
+    let .Some(text) = own.more else { return .None }
+    .Some(vstack.page.marks.Callout { tone: .Warning, mark: vstack.kit.icon.TRIANGLE_ALERT, title: "It can do more than the one you accepted", text: text.clone() })
+}
+
+priv fn waiting_height(own: Waiting, accepts: bool, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h = sp.title.line + 2.0 + vstack.kit.prose.height(own.note, TEXT, REGULAR, words_room(accepts, room, sp))
+    if accepts && !is_beside(room) { h += sp.group + sp.pressed(sp.control) }
+    if more(own) is .Some(note) { h += sp.group + vstack.page.marks.callout_height(note, room, sp) }
+    if !own.facts.is_empty() { h += sp.group + vstack.page.project_database.list_height(own.facts, room, sp) }
+    if !own.lines.is_empty() { h += sp.group + file_height(own.lines, room, sp) }
+    h
+}
+
+/// What the file that waits takes; none when there is none.
+pub fn wait_height(all: vstack.page.project_services.Services, room: f32, sp: vstack.kit.theme.Space) -> Option<f32> { if as_waiting(all) is .Some(own) { .Some(waiting_height(own, all.mayAccept, room, sp)) } else { .None } }
+
+/// The Compose file that waits for the person: a new one whole, or a changed one against the one that was accepted.
+pub fn wait(mut v: ui.View<vstack.page.Msg>, all: vstack.page.project_services.Services, accepting: bool, room: f32, t: vstack.kit.theme.Theme) {
+    let .Some(own) = as_waiting(all) else { return }
+    let sp = t.space
+    let accepts = all.mayAccept
+    let w = words_room(accepts, room, sp)
+    v.col("waiting", ui.Box { w: .Fixed(room), h: .Fixed(waiting_height(own, accepts, room, sp)), gap: sp.group }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed(w), h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(sp.title.line), align: .Center, gap: sp.items }) { mut v =>
+                    vstack.kit.controls.glyph(mut v, "icon", vstack.kit.icon.CIRCLE_DASHED, MARK, t.tint(.Warning).solid)
+                    vstack.kit.controls.clipped(mut v, "text", own.title, sp.title.size, SEMIBOLD, t.ink, sp.title.line, w - MARK - sp.items)
+                }
+                vstack.kit.prose.draw(mut v, "note", own.note, TEXT, REGULAR, t.quiet, w)
+            }
+            if w < room { v.spacer("rest", .Fill, .Fixed(1.0)); accept_button(mut v, own.accept, accepting, t) }
+        }
+        if accepts && w == room { v.row("way", ui.Box { w: .Fixed(room), h: .Fixed(sp.pressed(sp.control)) }) { mut v => accept_button(mut v, own.accept, accepting, t) } }
+        if more(own) is .Some(note) { vstack.page.marks.callout(mut v, "more", note, room, t, t.page, sp) }
+        if !own.facts.is_empty() { vstack.page.project_database.list(mut v, own.facts, room, t) }
+        if !own.lines.is_empty() { file(mut v, "file", own.lines, room, t) }
+    }
+}
+
+/// Nothing is pressed twice while the answer is on its way.
+priv fn accept_button(mut v: ui.View<vstack.page.Msg>, name: str, accepting: bool, t: vstack.kit.theme.Theme) {
+    if accepting { vstack.kit.controls.line(mut v, "waits", "One moment…", TEXT.size, REGULAR, t.quiet, t.space.pressed(t.space.control)); return }
+    vstack.page.project_database.button(mut v, "accept", name, ACCEPT, "", .Primary, .Environments(.Service(.Accept)), t)
+}
+
+/// `whole` says what it would do too, for whoever has to accept it.
+priv fn card_facts(own: Card, whole: bool) -> Vec<vstack.page.project_database.Fact> {
+    let out: Vec<vstack.page.project_database.Fact> = [
+        vstack.page.project_database.Fact { name: "Its file", value: own.file.clone(), code: true, about: if !own.there { "It is not there yet. VeinStack writes it when you accept." } else { "The one of the main checkout. VeinStack asks again if it changes." } }
+        vstack.page.project_database.Fact { name: "The app needs", value: own.needs.clone(), code: true, about: "Try it starts them if they are stopped." }
+    ]
+    if whole {
+        out.push(vstack.page.project_database.Fact { name: "It downloads", value: own.images.clone(), code: true, about: from(own.images) })
+        out.push(vstack.page.project_database.Fact { name: "It opens", value: own.ports.clone(), code: true, about: own.reaches.clone() })
+        out.push(vstack.page.project_database.Fact { name: "Your files", value: own.files.clone(), code: own.files.contains("/"), about: own.reads.clone() })
+    }
+    move out
+}
+
+priv fn as_lines(own: Card) -> Vec<Line> { [Line { sign: "", text: text.clone() } for text in own.lines] }
+
+/// Without a registry before its name, an image is of Docker Hub.
+priv fn from(images: str) -> str {
+    for one in images.split(", ") {
+        let at = one.find("/") ?? continue
+        let host = one[0u64..at]
+        if (host.contains(".") || host.contains(":") || host == "localhost") && host != "docker.io" { return "From where each name says, the first time." }
+    }
+    "From Docker Hub, the first time."
+}
+
+/// It is in the proposal that is being read, which is accepted with it.
+priv fn is_offered(setup: vstack.page.project_data.Setup, own: Card) -> bool { setup.proposal is .Some(_) && own.proposed }
+
+priv fn card_note(own: Card, offered: bool) -> str {
+    let when = "They start before the app, once for every task."
+    if offered { "Proposed. $when" } else if own.proposed { "Nobody has accepted the file. Read it in Services." } else { when }
+}
+
+priv fn title_line(opens: bool, wide: bool, offered: bool, sp: vstack.kit.theme.Space) -> f32 { if opens && (wide || !offered) { sp.pressed(sp.control) } else { sp.title_small.line } }
+
+pub fn card_height(setup: vstack.page.project_data.Setup, own: Card, opens: bool, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let wide = room >= 480.0
+    let offered = is_offered(setup, own)
+    let top = title_line(opens, wide, offered, sp) + (if wide { 0.0 } else { sp.inline + vstack.kit.prose.height(card_note(own, offered), TEXT, REGULAR, room) })
+    top + sp.group + vstack.page.project_database.list_height(card_facts(own, offered), room, sp) + (if offered { sp.group + file_height(as_lines(own), room, sp) } else { 0.0 })
+}
+
+/// What the project says of its services, in how it starts. A proposed file is there whole.
+pub fn card(mut v: ui.View<vstack.page.Msg>, setup: vstack.page.project_data.Setup, own: Card, opens: bool, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let wide = room >= 480.0
+    let offered = is_offered(setup, own)
+    v.col("services", ui.Box { w: .Fixed(room), h: .Fixed(card_height(setup, own, opens, room, sp)), gap: sp.group }) { mut v =>
+        v.col("title", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.inline }) { mut v =>
+            v.row("line", ui.Box { w: .Fixed(room), h: .Fixed(title_line(opens, wide, offered, sp)), align: .Center, gap: sp.items }) { mut v =>
+                vstack.kit.controls.line(mut v, "name", "Its services", sp.title_small.size, SEMIBOLD, t.ink, sp.title_small.line)
+                if wide { vstack.kit.controls.line(mut v, "note", card_note(own, offered), TEXT.size, REGULAR, t.quiet, TEXT.line) }
+                v.spacer("rest", .Fill, .Fixed(1.0))
+                if opens {
+                    let hit = v.scope_id().child("edit").child("hit")
+                    vstack.page.project_database.button(mut v, "edit", "Edit the services", "Edit it", "", .Plain, .Environments(.EditServices(hit)), t)
+                }
+            }
+            if !wide { vstack.kit.prose.draw(mut v, "note", card_note(own, offered), TEXT, REGULAR, t.quiet, room) }
+        }
+        vstack.page.project_database.list(mut v, card_facts(own, offered), room, t)
+        if offered { file(mut v, "file", as_lines(own), room, t) }
+    }
+}
+
+/// What is written of the services.
+@derive(Eq, Show)
+pub struct Draft {
+    pub file: str = ""
+    /// With a comma between one and the next.
+    pub needs: str = ""
+}
+
+pub fn Draft.of(setup: vstack.page.project_data.Setup) -> Draft {
+    let .Some(own) = setup.settings.services else { return Draft {} }
+    Draft { file: own.compose.clone(), needs: std.text.join(own.needs ?? [], ", ") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Field { File, Needs }
+
+priv const FIELDS: [(Field, str, str); 2] = [(.File, "Compose file", "Such as compose.yaml"), (.Needs, "The app needs", "Such as db, redis")]
+priv const NEEDS_NOTE: str = "Try it starts these before the app, and leaves the others as they are. Write a comma between them."
+
+pub fn field_id(field: Field) -> ui.Id {
+    for (own, name, _) in FIELDS { if own == field { return vstack.kit.entry.line_id(vstack.page.dialog.body_id(), name) } }
+    ui.Id.none()
+}
+
+/// What goes to the settings: the text that a proposal brings for the file stays with it.
+pub fn Draft.settings(d: Draft, setup: vstack.page.project_data.Setup) -> vstack.contracts.TrySettings {
+    let needs: Vec<str> = []
+    for name in d.needs.split(",") { if name.trim() != "" { needs.push(name.trim().clone()) } }
+    let text: Option<str> = if setup.settings.services is .Some(old) && old.compose == d.file.trim() { old.composeFile.clone() } else { .None }
+    vstack.contracts.TrySettings { services: .Some(vstack.contracts.TryServices { compose: d.file.trim().clone(), needs: if needs.is_empty() { .None } else { .Some(needs) }, composeFile: text }), ..setup.settings.clone() }
+}
+
+pub fn form(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
+    let own = s.environments.draft_services.clone()
+    let frame = vstack.page.dialog.Frame {
+        title: "Edit the services", about: "They are of the main checkout, and every task uses the same ones."
+        body: 2.0 * vstack.kit.entry.line_height(sp) + 2.0 * sp.group + vstack.kit.prose.height(NEEDS_NOTE, TEXT, REGULAR, room), wrong: s.environments.wrong.clone()
+        buttons: vstack.page.project_part.buttons(s, .Some(("Remove them", .Environments(.Undo))), "Save")
+    }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
+        for (field, name, hint) in FIELDS {
+            let line = vstack.kit.entry.Line { name: name.clone(), hint: hint.clone(), value: match field { .File => own.file.clone(), .Needs => own.needs.clone() }, code: true }
+            vstack.kit.entry.line(mut v, line, room, t, t.dialog, vstack.page.Msg.Environments(.Confirm), { move text => .Environments(.WriteServices(field, move text)) }) { mut v => vstack.kit.controls.gap_w(mut v, "trail", 0.0) }
+        }
+        vstack.kit.prose.draw(mut v, "note", NEEDS_NOTE, TEXT, REGULAR, t.quiet, room)
+    }
+}

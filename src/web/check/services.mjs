@@ -1,4 +1,4 @@
-// node --no-warnings src/web/check/services.mjs VSTACK_EXE [--docker] : the services of a project against the real program, with an invented
+// node --no-warnings src/web/check/services.mjs VSTACK_EXE [--docker] [--only NAME] [--shots FOLDER] : the services of a project against the real program, with an invented
 // harbour, a fake Docker (of Windows, and of WSL), a fake Tailscale and a home and ports of its own. It says who may do what, that nothing
 // of a Compose file starts until the person has read it, and that no value of the project gets out.
 // With --docker, a short walk with the Docker of this computer, which has to have `public.ecr.aws/supabase/mailpit:v1.30.2` already. All it
@@ -13,8 +13,8 @@ import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "./fake-tailscale.ts"
 import { buildFakeDocker } from "../../board/fixtures/data-home.mjs"
 import { change, dockerDaemon, emptyDocker, readDocker } from "../../board/fixtures/fake-docker.mjs"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
-import { sleep, until } from "./browser.mjs"
-import { assert, option, same } from "./person.mjs"
+import { launch, sleep, until } from "./browser.mjs"
+import { assert, control, helpers, hit, option, same, seen } from "./person.mjs"
 
 const exe = resolve(process.argv[2])
 const PASSWORD = "anchor-and-rope-42", SALT = "low-tide-secret-7", LABEL = "vstack-probe-s"
@@ -431,6 +431,95 @@ async function withWsl(ok) {
   } finally { await own.close() }
 }
 
+/** What the person does on the page, in a window and in a narrow one. */
+async function withPage(ok) {
+  const own = await setUp("windows"), ports = { db: await freePort(), cache: await freePort() }, shots = option("--shots")
+  const { shop, docker, view, acts, boxOf, state } = own
+  const chrome = await launch("chrome"), pages = []
+  if (!chrome) throw Error("this check needs Chrome")
+  const open = async (options) => {
+    const page = await chrome.open(`http://localhost:${own.port}/?project=TDW&view=environments&tab=services`, { ...options, before: helpers })
+    pages.push(page)
+    return page
+  }
+  try {
+    put(shop, { "compose.yaml": composeText(ports), ".env": values(ports) })
+    await own.serve()
+    const page = await open({ width: 1440, height: 900 }), narrow = await open({ width: 390, height: 844, scale: 2, touch: true })
+    const shows = (words, ms = 9000) => until(`"${words}" to show`, () => seen(page, words), ms)
+    const gone = (name) => until(`"${name}" to go`, async () => !(await control(page, name)), 9000)
+    const picture = async (name) => { if (shots) for (const [size, one] of [["desk", page], ["narrow", narrow]]) await one.shot(join(shots, `services-${size}-${name}.png`)) }
+
+    await shows("No services yet")
+    await until("the narrow page", () => seen(narrow, "No services yet"), 9000)
+    assert(await seen(page, "harbourdb:1, tides:7") && !(await control(page, "Copy the request")), "it is read there, and no agent is asked for one")
+    await picture("found")
+    await hit(page, "Accept compose.yaml")
+    await hit(page, "Start all the services", 9000)
+    await until("both to run", async () => (await state("db")) === "running" && (await state("cache")) === "running", 15_000)
+    await until("the button to stop them", () => control(page, "Stop all the services"), 9000)
+    await picture("running")
+    ok("a file that the project has is read and accepted on the page, and its services start")
+
+    await hit(page, "Logs of db")
+    await shows("ready for connections")
+    await picture("log")
+    await hit(page, "Back to the services")
+    await hit(page, "Stop cache", 9000)
+    await until("cache to stop", async () => (await state("cache")) === "stopped", 9000)
+    await hit(page, "Start cache", 9000)
+    await until("cache to run", async () => (await state("cache")) === "running", 9000)
+    ok("its log is followed, and a service that nobody uses stops at once")
+
+    // An app starts between what the page knows and what the person orders.
+    own.git(shop, "worktree", "add", "-q", "-b", "feat/map", own.tree)
+    own.told(["task", "add", "--title", "Harbour map", "--goal", "It says which berths are free.", "--acceptance", "Berths are easy to press", "--authorization", "{}"])
+    own.told(["attempt", "start", "TDW-001", "--kind", "implementation", "--mechanism", "direct", "--provider", "codex", "--model", "some", "--override", "--reason", "a check"])
+    own.told(["attempt", "update", "TDW-001-A1", "--worktree", own.tree, "--branch", "feat/map"])
+    const trial = await own.good(own.get("/api/tasks/TDW-001/try"), "the app")
+    await own.good(own.post("/api/tasks/TDW-001/try/start", { accept: trial.app.fingerprint }), "a start of the app")
+    await until("the app", async () => (await own.good(own.get("/api/tasks/TDW-001/try"), "the app")).run?.state === "ready", 30_000)
+    await hit(page, "Stop db", 9000)
+    await shows("Stop db?")
+    await shows("TDW-001 is running and uses it.")
+    await picture("stop")
+    await hit(page, "Cancel")
+    same(await state("db"), "running", "cancelled")
+    await hit(page, "Stop db", 9000)
+    await hit(page, "Stop it", 9000)
+    await until("db to stop", async () => (await state("db")) === "stopped", 9000)
+    await acts("start", ["db"])
+    ok("one in use is stopped only after its question")
+
+    put(shop, { "compose.yaml": composeText(ports).replace("tides:7", "tides:8") })
+    await shows("compose.yaml changed")
+    await picture("changed")
+    await hit(page, "Accept the new compose.yaml")
+    await hit(page, "Update cache", 9000)
+    await hit(page, "Update it", 9000)
+    await until("cache to be made again", () => boxOf("cache").Config.Image === "tides:8", 9000)
+    await gone("Update cache")
+    ok("a changed file is read against the one before, and Update makes the service again")
+
+    put(docker, { off: "" })
+    await shows("Docker is not running")
+    await picture("off")
+    await hit(page, "Start Docker")
+    await until("Docker", async () => (await view()).docker === "running", 5000)
+    await gone("Start Docker")
+    await until("the services again", () => control(page, "Stop db"), 9000)
+    ok("Start Docker turns it on, and the page notices")
+    same([page.errors, narrow.errors], [[], []], "errors of the page")
+    noSecrets(own)
+  } catch (error) {
+    if (shots) for (const one of pages) await one.shot(join(shots, `services-fail-${pages.indexOf(one)}.png`)).catch(() => {})
+    throw error
+  } finally {
+    await chrome.close()
+    await own.close()
+  }
+}
+
 /** The Docker of this computer, only with what this makes: nothing else is looked into, stopped or deleted. */
 async function withDocker(ok) {
   const own = await setUp("real"), mail = await freePort(), name = `${LABEL}-${process.pid}`
@@ -493,7 +582,7 @@ networks:
   }
 }
 
-const walks = process.argv.includes("--docker") ? [["Docker of this computer", withDocker]] : [["Docker", withWindows], ["Docker in WSL", withWsl]]
+const walks = process.argv.includes("--docker") ? [["Docker of this computer", withDocker]] : [["Docker", withWindows], ["Docker in WSL", withWsl], ["the page", withPage]]
 for (const [name, walk] of walks) {
   if (option("--only") && !name.endsWith(option("--only"))) continue
   try { await walk((what) => console.log(`ok   ${name}: ${what}`)) } catch (error) {

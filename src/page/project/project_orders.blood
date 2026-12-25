@@ -1,0 +1,346 @@
+/// What the person orders about the services of a project and the databases of its tasks: what is on its way, what is
+/// asked before, and what the page looks at while its tab is in view.
+namespace vstack.page.project_orders
+
+priv const API: str = "/api/environments"
+/// How many looks Docker has to answer after it was started.
+priv const WAKES: u64 = 40u64
+
+@derive(Copy, Eq, Show)
+pub enum Act { Start, Stop, Restart, Update, Delete }
+
+/// What a service keeps outside its volumes, which goes when it is made again.
+@derive(std.Json, Eq, Show)
+pub struct Loss {
+    pub name: str
+    pub size: str
+}
+
+@derive(Eq, Show)
+pub struct Order {
+    pub act: Act
+    pub names: Vec<str>
+    /// What the database of a task is asked with; empty for services.
+    pub key: str = ""
+    /// It is about all of them.
+    pub every: bool = false
+    /// The apps that use it and what is lost, to say it before.
+    pub users: Vec<str> = []
+    pub loses: Vec<Loss> = []
+    number: u64 = 0u64
+}
+
+pub struct State {
+    /// On its way to the server.
+    pub list: Vec<Order> = []
+    count: u64 = 0u64
+    /// Looks left for a Docker that was asked to start.
+    pub waking: u64 = 0u64
+    /// The file that was read is on its way to be accepted.
+    pub accepting: bool = false
+    /// The services are being read; `old` says that their answer is from before an order.
+    reading: bool = false
+    old: bool = false
+    /// The container whose log is in view, and the number of its next line.
+    run: str = ""
+    next: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// What a button orders, and the button.
+    Press(Order, ui.Id)
+    StartDocker
+    Accept
+    /// The log of a service or of the database of a task, or back to the list.
+    Log(Option<str>)
+}
+
+pub fn single(act: Act, one: vstack.page.project_services.Service) -> Order {
+    let loses: Vec<Loss> = []
+    if act is .Update && one.loses is .Some(size) { loses.push(Loss { name: one.name.clone(), size: size.clone() }) }
+    Order { act, names: [one.name.clone()], key: one.key.clone(), users: if act is .Start { [] } else { one.users.clone() }, loses }
+}
+
+/// Of all the services: those that the order changes.
+pub fn every(act: Act, list: Vec<vstack.page.project_services.Service>) -> Order {
+    let out = Order { act, names: [], every: true }
+    for one in list {
+        let on = one.state is .Running
+        if on == (act is .Start) { continue }
+        out.names.push(one.name.clone())
+        if act is .Start { continue }
+        for user in one.users { if !out.users.contains(user) { out.users.push(user.clone()) } }
+    }
+    move out
+}
+
+priv fn Order.asks(o: Order) -> bool { o.act is .Delete || !o.users.is_empty() || !o.loses.is_empty() }
+
+/// Whether something of it is on its way.
+pub fn is_busy(s: vstack.page.State, one: vstack.page.project_services.Service) -> bool {
+    for own in s.environments.orders.list { if own.key == one.key && own.names.contains(one.name) { return true } }
+    false
+}
+
+/// Whether there is something to look at again soon.
+pub fn is_soon(s: vstack.page.State) -> bool {
+    let own = s.environments
+    if !(own.tab is .Services) { return false }
+    if own.orders.waking > 0u64 || !own.orders.list.is_empty() || own.log is .Some(_) { return true }
+    let .Some(all) = own.services.data else { return false }
+    for list in [all.services.clone(), all.databases.clone()] { for one in list { if one.state is .Starting { return true } } }
+    false
+}
+
+pub fn read(mut s: vstack.page.State) {
+    if s.environments.orders.reading { return }
+    s.environments.orders.reading = true
+    vstack.page.project.read(mut s, "services")
+}
+
+/// Something changed them: what is being read now is from before.
+priv fn read_again(mut s: vstack.page.State) { if s.environments.orders.reading { s.environments.orders.old = true } else { read(mut s) } }
+
+/// The time to look again came.
+pub fn look(mut s: vstack.page.State) {
+    if !(s.environments.tab is .Services) { return }
+    if s.environments.orders.waking > 0u64 {
+        s.environments.orders.waking -= 1u64
+        if s.environments.orders.waking == 0u64 { vstack.page.project.notice(mut s, "Docker does not answer yet", "It may need longer, or somebody to start it by hand. This page looks again by itself.", "") }
+    }
+    read(mut s)
+    follow(mut s)
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Press(order, opener) => {
+            if order.names.is_empty() { return }
+            if order.asks() { ask(mut s, order.clone(), opener, mut cmds) } else { send(mut s, order.clone(), mut cmds) }
+        }
+        .StartDocker => {
+            if s.environments.orders.waking > 0u64 { return }
+            s.environments.notice = .None
+            s.environments.orders.waking = WAKES
+            vstack.page.project.call(mut s, "docker", "$API/docker/start", "{}")
+            vstack.page.project.look_soon(mut s, mut cmds)
+        }
+        .Accept => {
+            if s.environments.orders.accepting { return }
+            let .Some(all) = s.environments.services.data else { return }
+            let .Some(seen) = all.waiting() else { return }
+            s.environments.orders.accepting = true
+            s.environments.notice = .None
+            vstack.page.project.call(mut s, "take", "$API/services/accept?project=${s.environments.prefix}", "{\"seen\":${std.json.encode(seen)}}")
+        }
+        .Log(name) => {
+            s.environments.log = name.clone()
+            begin_log(mut s, "")
+            follow(mut s)
+            vstack.page.project.look_soon(mut s, mut cmds)
+        }
+    }
+}
+
+priv fn ask(mut s: vstack.page.State, move order: Order, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.environments.notice = .None
+    vstack.page.project.open(mut s, .Order(move order), vstack.page.dialog.button_id("Cancel"), opener, mut cmds)
+}
+
+/// The path that a task or a worktree without one is asked by.
+priv fn home_of(key: str) -> str {
+    let raw: [u8] = key
+    let hex = raw.len == 16u64
+    for i in 0u64..raw.len { if !(raw[i] >= '0' && raw[i] <= '9' || raw[i] >= 'a' && raw[i] <= 'f') { hex = false } }
+    if hex { "/api/worktrees/$key" } else { "/api/tasks/$key" }
+}
+
+priv fn word(act: Act) -> str { match act { .Start => "start", .Stop => "stop", .Restart => "restart", .Update => "update", .Delete => "delete" } }
+
+/// What was said before it goes with the order: nobody confirms what they were not told.
+pub fn send(mut s: vstack.page.State, move order: Order, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let action = word(order.act)
+    s.environments.notice = .None
+    s.environments.orders.count += 1u64
+    order.number = s.environments.orders.count
+    let what = "do/${order.number}"
+    if order.key == "" {
+        let more = "${if order.users.is_empty() { "" } else { ",\"confirmed\":true" }}${if order.loses.is_empty() { "" } else { ",\"losing\":true" }}"
+        vstack.page.project.call(mut s, what, "$API/services/do?project=${s.environments.prefix}", "{\"action\":\"$action\",\"names\":${std.json.encode(order.names)}$more}")
+    } else { vstack.page.project.call(mut s, what, "${home_of(order.key)}/database/do", "{\"action\":\"$action\"}") }
+    s.environments.orders.list.push(move order)
+    vstack.page.project.look_soon(mut s, mut cmds)
+}
+
+priv fn name(own: Order) -> str { if own.every { "The services" } else if own.key != "" { "The database of ${own.names[0]}" } else { own.names[0].clone() } }
+
+priv fn done_words(own: Order) -> str {
+    let many = own.every
+    match own.act {
+        .Start => if many { "are running" } else { "is running" },
+        .Stop => "stopped",
+        .Restart => "started again",
+        .Update => if many { "are made again" } else { "is made again" },
+        .Delete => "is deleted",
+    }
+}
+
+priv fn failed_words(act: Act) -> str { match act { .Start => "did not start", .Stop => "did not stop", .Restart => "did not start again", .Update => "could not be made again", .Delete => "was not deleted" } }
+
+@derive(std.Json)
+priv struct Told { error: str, code: str = "", users: Vec<str> = [], loses: Vec<Loss> = [] }
+
+/// The answer to one of these, by the key of its call.
+pub fn answered(mut s: vstack.page.State, what: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) -> bool {
+    if what.starts_with("do/") { ordered(mut s, what[3u64..what.len].clone(), status, body, mut cmds); return true }
+    if what.starts_with("log/") { logged(mut s, what[4u64..what.len].clone(), status, body, mut cmds); return true }
+    match what {
+        "services" => { learned(mut s, status, body); true }
+        "docker" => {
+            if status != 200 {
+                s.environments.orders.waking = 0u64
+                vstack.page.project.notice(mut s, "Docker did not start", vstack.page.project.refusal(status, body).error, "")
+            }
+            true
+        }
+        "take" => { taken(mut s, status, body, mut cmds); true }
+        _ => false,
+    }
+}
+
+priv fn learned(mut s: vstack.page.State, status: i64, body: str) {
+    s.environments.orders.reading = false
+    if s.environments.orders.old { s.environments.orders.old = false; read(mut s); return }
+    s.environments.services = vstack.page.project.fetched(s.environments.services.data.clone(), status, body)
+    let .Some(all) = s.environments.services.data else { return }
+    if all.docker == "running" && s.environments.orders.waking > 0u64 {
+        s.environments.orders.waking = 0u64
+        s.asks.push(.Say("Docker is running"))
+    }
+    if s.environments.log is .Some(open) && all.find(open) is .None { s.environments.log = .None }
+}
+
+/// The services as they are after an order: whatever was being read is from before.
+priv fn replaced(mut s: vstack.page.State, body: str) {
+    s.environments.orders.old = s.environments.orders.reading
+    s.environments.services = vstack.page.project.fetched(s.environments.services.data.clone(), 200, body)
+}
+
+priv fn ordered(mut s: vstack.page.State, number: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let own: Option<Order> = .None
+    let left: Vec<Order> = []
+    for one in s.environments.orders.list { if "${one.number}" == number { own = .Some(one.clone()) } else { left.push(one.clone()) } }
+    let .Some(order) = own else { return }
+    s.environments.orders.list = move left
+    if status == 200 {
+        if order.key == "" { replaced(mut s, body) } else { read_again(mut s) }
+        s.asks.push(.Say("${name(order)} ${done_words(order)}"))
+        return
+    }
+    read_again(mut s)
+    if status == 409 && (try std.json.decode<Told>(body)).ok() is .Some(told) && (told.code == "service_in_use" || told.code == "service_loses_data") && s.overlay is .None && s.screen is .Environments {
+        if !told.users.is_empty() { order.users = told.users.clone() }
+        order.loses = told.loses.clone()
+        ask(mut s, order.clone(), ui.Id.none(), mut cmds)
+        return
+    }
+    vstack.page.project.notice(mut s, "${name(order)} ${failed_words(order.act)}", vstack.page.project.refusal(status, body).error, "")
+}
+
+priv fn taken(mut s: vstack.page.State, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.environments.orders.accepting = false
+    if status != 200 {
+        vstack.page.project.notice(mut s, "VeinStack did not accept the file", vstack.page.project.refusal(status, body).error, "")
+        read_again(mut s)
+        return
+    }
+    replaced(mut s, body)
+    s.asks.push(.Say("Accepted. Its services can start"))
+    // Its button is gone.
+    if s.overlay is .None { cmds.focus(vstack.page.project_page.tab_id(s, .Services)) }
+    vstack.page.project.read(mut s, "setup")
+}
+
+priv fn begin_log(mut s: vstack.page.State, run: str) {
+    s.environments.orders.run = run.clone()
+    s.environments.orders.next = 0u64
+    s.pieces.show_log(vstack.page.project_services.LOG, vstack.kit.log_viewer.LogStore {})
+}
+
+/// Asks for what came after the last line of the log that is in view.
+priv fn follow(mut s: vstack.page.State) {
+    let .Some(name) = s.environments.log.clone() else { return }
+    let .Some(all) = s.environments.services.data else { return }
+    let .Some(one) = all.find(name) else { return }
+    let which = if one.key == "" { name.clone() } else { one.key.clone() }
+    vstack.page.project.call(mut s, "log/$name", "$API/services/log?project=${s.environments.prefix}&name=$which&from=${s.environments.orders.next}")
+}
+
+priv fn logged(mut s: vstack.page.State, name: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if s.environments.log != .Some(name.clone()) || status != 200 { return }
+    let .Some(told) = (try std.json.decode<vstack.page.trial_words.Lines>(body)).ok() else { return }
+    let run = told.run.clone() ?? ""
+    if run != s.environments.orders.run {
+        begin_log(mut s, run)
+        if told.from != 0u64 { follow(mut s); return }
+    }
+    // An answer that came twice, or late.
+    if told.from < s.environments.orders.next || told.next <= s.environments.orders.next { return }
+    s.environments.orders.next = told.next
+    vstack.page.pieces.add_lines(mut s, vstack.page.project_services.LOG, [vstack.kit.log_viewer.LogInput { text: line.text.clone() } for line in told.lines], mut cmds)
+    if told.more { follow(mut s) }
+}
+
+/// What the question says.
+@derive(Eq, Show)
+pub struct Words {
+    pub title: str
+    pub about: str
+    /// Each with its mark.
+    pub hints: Vec<(str, str)>
+    pub button: str
+}
+
+pub fn words(own: Order) -> Words {
+    let verb = match own.act { .Start => "Start", .Stop => "Stop", .Restart => "Restart", .Update => "Update", .Delete => "Delete" }
+    let hints: Vec<(str, str)> = []
+    if own.key != "" {
+        let who = own.names[0].clone()
+        hints.push((vstack.kit.icon.TRIANGLE_ALERT, if own.act is .Delete { "What $who saved in it goes with it." } else { "The app of $who is running and may fail without it." }))
+        return Words { title: "$verb the database of $who?", about: "Only $who uses it.", hints, button: "$verb it" }
+    }
+    if !own.users.is_empty() {
+        let many = own.users.len() != 1u64
+        let them = if own.every { "them" } else { "it" }
+        let until = if own.every { "they start again" } else { "it starts again" }
+        hints.push((vstack.kit.icon.TRIANGLE_ALERT, "${vstack.page.trial_words.listed(own.users)} ${if many { "are" } else { "is" }} running and ${if many { "use" } else { "uses" }} $them. ${if many { "They" } else { "It" }} may fail until $until."))
+    }
+    for one in own.loses { hints.push((vstack.kit.icon.TRIANGLE_ALERT, "${one.name} keeps ${one.size} outside its volumes, and it is lost when it is made again.")) }
+    hints.push((vstack.kit.icon.LAYERS, if own.act is .Update { "What is in its volumes is kept." } else if own.every { "Their data is kept." } else { "Its data is kept." }))
+    Words {
+        title: if own.every { "$verb all the services?" } else { "$verb ${own.names[0]}?" }
+        about: "Every task of this project uses the same ${if own.every { "ones" } else { "one" }}."
+        hints, button: if own.every { "$verb all" } else { "$verb it" }
+    }
+}
+
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, order: Order, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
+    let own = words(order)
+    let body: f32 = 0.0
+    for i in 0..own.hints.len() { body += vstack.page.project_hint.height(own.hints[i].1, room, sp) + (if i > 0u64 { sp.items } else { 0.0 }) }
+    let grave = order.act is .Delete || !order.loses.is_empty()
+    let frame = vstack.page.dialog.Frame {
+        title: own.title.clone(), about: own.about.clone(), body
+        buttons: [vstack.page.dialog.Button { text: "Cancel", look: .Plain, msg: .Close }, vstack.page.dialog.Button { text: own.button.clone(), look: if grave { .Destructive } else { .Primary }, msg: .Environments(.Confirm) }]
+    }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => hints(mut v, own, room, t) }
+}
+
+priv fn hints(mut v: ui.View<vstack.page.Msg>, own: Words, room: f32, t: vstack.kit.theme.Theme) {
+    v.col("hints", ui.Box { w: .Fixed(room), h: .Hug, gap: t.space.items }) { mut v =>
+        for i in 0..own.hints.len() { vstack.page.project_hint.draw(mut v, "hint$i", own.hints[i].0, own.hints[i].1, t.ink, room, t) }
+    }
+}
