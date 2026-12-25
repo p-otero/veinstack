@@ -8,11 +8,11 @@ priv const PAIRED: f32 = 400.0
 
 /// What is written by hand. The names are of variables.
 @derive(Copy, Eq, Show)
-pub enum Field { Variable, Host, Port, Name, User, Password, Without, Command, Folder, Migrations, Seed }
+pub enum Field { Variable, Host, Port, Name, User, Password, Without, Command, Folder, Migrations, Seed, Create, CopyOf, Drop }
 
 /// The lists of the form.
 @derive(Copy, Eq, Show)
-pub enum Pick { Address, Engine, Way, Part }
+pub enum Pick { Address, Engine, Way, Part, Makes }
 
 /// The database as it is being written.
 @derive(Eq, Show)
@@ -24,6 +24,8 @@ pub struct Draft {
     /// The part that migrates it is not told by its command.
     pub on_start: bool = false
     pub part: str = ""
+    /// The databases for tasks are made with commands of the project, and not by VeinStack.
+    pub own_commands: bool = false
     pub texts: Vec<(Field, str)> = []
 }
 
@@ -43,10 +45,10 @@ pub fn Draft.of(setup: vstack.page.project_data.Setup) -> Draft {
     let own = setup.settings.database.clone() ?? vstack.contracts.TryDatabase {}
     let apart = own.variables.clone() ?? vstack.contracts.TryVariables {}
     let first = if setup.parts.is_empty() { "" } else { setup.parts[0].name.clone() }
-    let out = Draft { apart: own.variable is .None && own.variables is .Some(_), engine: own.engine.clone() ?? "postgres", on_start: own.migratesOnStart is .Some(_), part: own.migratesOnStart.clone() ?? first }
+    let out = Draft { apart: own.variable is .None && own.variables is .Some(_), engine: own.engine.clone() ?? "postgres", on_start: own.migratesOnStart is .Some(_), part: own.migratesOnStart.clone() ?? first, own_commands: own.create is .Some(_) || own.copy is .Some(_) || own.drop is .Some(_) }
     for (field, text) in [
         (Field.Variable, own.variable.clone()), (.Host, apart.host.clone()), (.Port, apart.port.clone()), (.Name, apart.name.clone()), (.User, apart.user.clone()), (.Password, apart.password.clone()), (.Command, own.migrate.clone())
-        (.Folder, own.folder.clone()), (.Seed, own.seed.clone())
+        (.Folder, own.folder.clone()), (.Seed, own.seed.clone()), (.Create, own.create.clone()), (.CopyOf, own.copy.clone()), (.Drop, own.drop.clone())
     ] { if text is .Some(told) { out.texts.push((field, told.clone())) } }
     if own.withoutMigrating is .Some(list) { out.texts.push((.Without, pairs(list))) }
     if own.migrations is .Some(list) { out.texts.push((.Migrations, std.text.join(list, ", "))) }
@@ -76,6 +78,15 @@ pub fn Draft.wrong(d: Draft) -> Option<(Field, str)> {
     let names: Vec<Field> = if d.apart { [.Host, .Port, .Name, .User, .Password] } else { [.Variable, .User, .Password] }
     for field in names { if told(d.text(field)) is .Some(name) && !vstack.page.project_data.is_variable(name) { return .Some((field, "Write the name of a variable, never its value. It has only letters, digits and _.")) } }
     if d.on_start && variables(d.text(.Without)) is .None { return .Some((.Without, "Write each one as NAME=value, with commas between them.")) }
+    if d.own_commands { d.wrong_command() } else { .None }
+}
+
+/// What is wrong with the commands that make and delete the databases for tasks.
+priv fn Draft.wrong_command(d: Draft) -> Option<(Field, str)> {
+    if d.apart && d.engine == "postgres" { return .Some((.Create, "VeinStack makes and deletes the databases of Postgres by itself.")) }
+    if told(d.text(.Create)) is .None { return .Some((.Create, "Write the command that makes one, with {database} where its name goes.")) }
+    if told(d.text(.Drop)) is .None { return .Some((.Drop, "Write the command that deletes one, with {database} where its name goes. VeinStack has to delete what it makes.")) }
+    for field in [Field.Create, .CopyOf, .Drop] { if told(d.text(field)) is .Some(command) && !command.contains("{database}") { return .Some((field, "Write {database} where the name of the new one goes. Without it, the command would run on yours.")) } }
     .None
 }
 
@@ -108,6 +119,9 @@ pub fn Draft.settings(d: Draft, setup: vstack.page.project_data.Setup) -> vstack
     let places = listed(d.text(.Migrations))
     own.migrations = if places.is_empty() { .None } else { .Some(move places) }
     own.seed = told(d.text(.Seed))
+    own.create = if d.own_commands { told(d.text(.Create)) } else { .None }
+    own.copy = if d.own_commands { told(d.text(.CopyOf)) } else { .None }
+    own.drop = if d.own_commands { told(d.text(.Drop)) } else { .None }
     vstack.contracts.TrySettings { database: .Some(move own), ..setup.settings.clone() }
 }
 
@@ -124,6 +138,24 @@ priv fn cells(d: Draft) -> Vec<Cell> {
     if d.on_start { out.push(.List(.Part)); out.push(.Line(.Without)) } else { out.push(.Line(.Command)); out.push(.Line(.Folder)) }
     out.push(.Line(.Migrations))
     out.push(.Line(.Seed))
+    out.push(.List(.Makes))
+    if d.own_commands { for field in [Field.Create, .CopyOf, .Drop] { out.push(.Line(field)) } }
+    move out
+}
+
+/// A command with addresses and names is long, so it has the whole line, as what says who runs it.
+priv fn is_whole(own: Cell) -> bool { own == Cell.List(.Makes) || own == Cell.Line(.Create) || own == Cell.Line(.CopyOf) || own == Cell.Line(.Drop) }
+
+/// The form in lines of up to `across` cells.
+priv fn rows_of(list: Vec<Cell>, across: u64) -> Vec<Vec<Cell>> {
+    let out: Vec<Vec<Cell>> = []
+    let line: Vec<Cell> = []
+    for own in list {
+        if is_whole(own) && !line.is_empty() { out.push(line.clone()); line = [] }
+        line.push(own)
+        if is_whole(own) || line.len() == across { out.push(line.clone()); line = [] }
+    }
+    if !line.is_empty() { out.push(line.clone()) }
     move out
 }
 
@@ -133,6 +165,7 @@ pub fn label(field: Field, apart: bool) -> str {
         .User => if apart { "Its user" } else { "Its user, if it is apart" }
         .Password => if apart { "Its password" } else { "Its password, if it is apart" }
         .Without => "To start without migrating", .Command => "Command", .Folder => "Folder of the command", .Migrations => "Its migrations are in", .Seed => "Command for test data"
+        .Create => "Command to make one", .CopyOf => "Command to copy the shared one", .Drop => "Command to delete one"
     }
 }
 
@@ -143,22 +176,29 @@ priv fn hint(field: Field, apart: bool) -> str {
         .User => if apart { "Such as DB_USER" } else { "In the address" }
         .Password => if apart { "Such as DB_PASSWORD" } else { "In the address" }
         .Without => "Such as MIGRATE=off", .Command => "Such as npm run db:migrate", .Folder => "The whole project", .Migrations => "A folder, if you know it", .Seed => "None"
+        .Create => "With {database} where its name goes", .CopyOf => "None: Try it offers no copy", .Drop => "With {database} where its name goes"
     }
 }
 
 priv fn grid_id() -> ui.Id { vstack.page.dialog.body_id().child("form").child("grid") }
 
-/// Where a field takes the keyboard, in a window `window` wide.
-pub fn field_id(d: Draft, window: f32, field: Field) -> ui.Id {
-    let across: u64 = if window == 0.0 || window >= vstack.page.dialog.SHEET { 2u64 } else { 1u64 }
-    let list = cells(d)
-    for i in 0..list.len() { if list[i] == Cell.Line(field) { return vstack.kit.entry.line_id(grid_id().child("line").index(i / across), label(field, d.apart)) } }
-    ui.Id.none()
+/// The line a field is in, in a window `window` wide.
+priv fn line_of(d: Draft, window: f32, field: Field) -> u64 {
+    let rows = rows_of(cells(d), if window == 0.0 || window >= vstack.page.dialog.SHEET { 2u64 } else { 1u64 })
+    for i in 0..rows.len() { if rows[i].contains(Cell.Line(field)) { return i } }
+    0u64
 }
+
+/// Where a field takes the keyboard.
+pub fn field_id(d: Draft, window: f32, field: Field) -> ui.Id { vstack.kit.entry.line_id(grid_id().child("line").index(line_of(d, window, field)), label(field, d.apart)) }
+
+/// How far down the form a field is.
+pub fn field_top(d: Draft, window: f32, field: Field, sp: vstack.kit.theme.Space) -> f32 { line_of(d, window, field).to_f32() * (vstack.kit.entry.line_height(sp) + sp.group) }
 
 /// The first thing to choose, where the keyboard enters.
 pub fn first_id() -> ui.Id { vstack.kit.select.trigger_id(grid_id().child("line").index(0u64), "Its address is in") }
 
+priv const MADE: str = "VeinStack makes them by itself in Postgres and SQLite. With your commands, it writes the name of the new one in {database}, and only deletes the ones it made."
 priv const NAMES: str = "Write names of variables, never a password. VeinStack reads the values from your .env when it needs them, and does not show them."
 
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
@@ -166,9 +206,9 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let sp = t.space
     let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
     let own = s.environments.database.clone()
-    let list = cells(own)
     let across: u64 = if room >= PAIRED { 2u64 } else { 1u64 }
-    let grid = ((list.len() + across - 1u64) / across).to_f32() * (vstack.kit.entry.line_height(sp) + sp.group) - sp.group
+    let rows = rows_of(cells(own), across)
+    let grid = rows.len().to_f32() * (vstack.kit.entry.line_height(sp) + sp.group) - sp.group
     let known = setup.settings.database is .Some(_)
     let buttons: Vec<vstack.page.dialog.Button> = if known { [vstack.page.dialog.Button { text: "Remove it", look: .Plain, msg: .Environments(.Undo) }] } else { [] }
     for own in [
@@ -177,42 +217,42 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     ] { buttons.push(own.clone()) }
     let frame = vstack.page.dialog.Frame {
         title: if known { "Edit the database" } else { "Add the database" }, about: "How the app reaches it and how it changes, the same in every worktree."
-        body: grid + sp.group + vstack.kit.prose.height(NAMES, TEXT, REGULAR, room) + vstack.page.project_part.wrong_height(s, room, sp), buttons
+        body: grid + sp.group + vstack.kit.prose.height(MADE, TEXT, REGULAR, room) + sp.group + vstack.kit.prose.height(NAMES, TEXT, REGULAR, room), wrong: s.environments.wrong.clone(), buttons
     }
     vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
-        form(mut v, s, setup, own, list, across, room, grid, t)
+        form(mut v, s, setup, own, rows, across, room, grid, t)
+        vstack.kit.prose.draw(mut v, "made", MADE, TEXT, REGULAR, t.quiet, room)
         vstack.kit.prose.draw(mut v, "names", NAMES, TEXT, REGULAR, t.quiet, room)
-        vstack.page.project_part.wrong(mut v, s, room, t)
     }
 }
 
-priv fn form(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, setup: vstack.page.project_data.Setup, own: Draft, list: Vec<Cell>, across: u64, room: f32, h: f32, t: vstack.kit.theme.Theme) {
+priv fn form(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, setup: vstack.page.project_data.Setup, own: Draft, rows: Vec<Vec<Cell>>, across: u64, room: f32, h: f32, t: vstack.kit.theme.Theme) {
     let w = if across == 2u64 { (room - t.space.group) / 2.0 } else { room }
     v.stack("form", ui.Box { w: .Fixed(room), h: .Fixed(h) }) { mut v =>
         if s.environments.open is .Some(_) { vstack.page.project_part.outside(mut v) }
         // An open list only goes over what is drawn before it: a press on it would reach the field below.
-        let first = opened(s, list) / across
+        let first = opened(s, rows)
         v.stack("grid", ui.Box { w: .Fixed(room), h: .Fixed(h) }) { mut v =>
-            let rows = (list.len() + across - 1u64) / across
-            for i in 0..rows { if i != first { row(mut v, s, setup, own, list, i, across, room, w, t) } }
-            if first < rows { row(mut v, s, setup, own, list, first, across, room, w, t) }
+            for i in 0..rows.len() { if i != first { row(mut v, s, setup, own, rows[i], i, room, w, t) } }
+            if first < rows.len() { row(mut v, s, setup, own, rows[first], first, room, w, t) }
         }
     }
 }
 
-/// The place of the open list, past the last one when none is.
-priv fn opened(s: vstack.page.State, list: Vec<Cell>) -> u64 {
-    if s.environments.open is .Some(.Database(what)) { for i in 0..list.len() { if list[i] == Cell.List(what) { return i } } }
-    list.len() + 1u64
+/// The line of the open list, past the last one when none is.
+priv fn opened(s: vstack.page.State, rows: Vec<Vec<Cell>>) -> u64 {
+    if s.environments.open is .Some(.Database(what)) { for i in 0..rows.len() { if rows[i].contains(Cell.List(what)) { return i } } }
+    rows.len()
 }
 
-priv fn row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, setup: vstack.page.project_data.Setup, own: Draft, list: Vec<Cell>, i: u64, across: u64, room: f32, w: f32, t: vstack.kit.theme.Theme) {
+priv fn row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, setup: vstack.page.project_data.Setup, own: Draft, cells: Vec<Cell>, i: u64, room: f32, w: f32, t: vstack.kit.theme.Theme) {
     let line_h = vstack.kit.entry.line_height(t.space)
     let y = i.to_f32() * (line_h + t.space.group)
     let style = v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: y, bottom: 0.0 } })
     v.row_at("line", i, ui.Box { w: .Fixed(room), h: .Fixed(y + line_h), gap: t.space.group, style }) { mut v =>
-        for at in i * across..std.num.min((i + 1u64) * across, list.len()) {
-            match list[at] { .Line(field) => line(mut v, field, own, w, t), .List(what) => choice(mut v, s, setup, own, what, w, t) }
+        for one in cells {
+            let wide = if is_whole(one) { room } else { w }
+            match one { .Line(field) => line(mut v, field, own, wide, t), .List(what) => choice(mut v, s, setup, own, what, wide, t) }
         }
     }
 }
@@ -244,6 +284,7 @@ priv fn options(setup: vstack.page.project_data.Setup, own: Draft, what: Pick) -
         .Engine => ("What it is", [(name.clone(), Draft { engine: word.clone(), ..own.clone() }) for (word, name) in engines(own)]),
         .Way => ("It migrates", [("With a command", Draft { on_start: false, ..own.clone() }), ("By itself, when it starts", Draft { on_start: true, ..own.clone() })]),
         .Part => ("Which part does it", [(name.clone(), Draft { part: name.clone(), ..own.clone() }) for name in parts(setup, own)]),
+        .Makes => ("Databases for tasks", [("VeinStack makes them", Draft { own_commands: false, ..own.clone() }), ("Your commands do", Draft { own_commands: true, ..own.clone() })]),
     }
 }
 
