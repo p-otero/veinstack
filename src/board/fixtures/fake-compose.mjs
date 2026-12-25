@@ -170,6 +170,7 @@ async function up(project, files, flags, names, { answer, readDocker }) {
       there = { Id: made.Id };
       process.stderr.write(` Container ${project.name}-${name}-1 Created\n`);
     }
+    if (flags.has("--no-start")) continue;
     await ask("POST", `/containers/${there.Id}/start`);
     started.push([name, there.Id]);
   }

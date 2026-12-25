@@ -1,0 +1,134 @@
+/// What has to be on before the app of a task starts: the services that the project says and the shared database.
+namespace vstack.board
+
+/// The services for the start of an app, in `launch.json`.
+@derive(std.Json, Eq)
+pub struct LaunchServices {
+    plan: ServicesPlan,
+    /// The task has a database of its own, so the shared one stays as it is.
+    own: bool,
+    /// The person chose to start though Docker is off.
+    optional: bool,
+}
+
+priv fn launch_services_shape() -> vstack.contracts.Shape {
+    .Fields([
+        vstack.contracts.required("plan", .Fields([
+            vstack.contracts.required("project", .Text), vstack.contracts.required("main", .Text), vstack.contracts.required("compose", or_null(.Text)), vstack.contracts.required("needs", .List([.Text])),
+            vstack.contracts.required("database", or_null(.Int)), vstack.contracts.required("from_phone", .Flag),
+        ])),
+        vstack.contracts.required("own", .Flag),
+        vstack.contracts.required("optional", .Flag),
+    ])
+}
+
+/// What is off of all that.
+pub struct NeededServices {
+    names: Vec<str> = [],
+    /// The shared database, which stays as it is.
+    except: Option<str> = .None,
+    /// The shared database when no Compose file has it.
+    loose: Option<SeenContainer> = .None,
+}
+
+pub fn NeededServices.all(needed: NeededServices) -> Vec<str> {
+    let out = needed.names.clone()
+    if needed.loose is .Some(one) { out.push(one.name.clone()) }
+    out
+}
+
+pub fn ComposeRead.at_port(read: ComposeRead, port: i64) -> Option<ComposeService> {
+    for one in read.services { for own in one.ports { if own.port == "$port" { return .Some(one.clone()) } } }
+    .None
+}
+
+/// The Compose file by what vstack wrote of it: what was accepted or, without that, what was read last. It asks nobody.
+priv fn known_compose(home: str, plan: ServicesPlan) -> Option<ComposeRead> needs { std.sys.Fs, std.sys.Random } {
+    let record: Option<ServicesRecord> = try read_services_record(home, plan.project)
+    let own = record ?? return .None
+    if accepted_compose(own, plan) is .Some(read) { return .Some(read.clone()) }
+    if own.looked is .Some(last) && plan.compose == .Some(last.read.file.clone()) { .Some(last.read.clone()) } else { .None }
+}
+
+/// The names the app needs, with the shared database unless the task has its own.
+priv fn needed_names(plan: ServicesPlan, shared: Option<str>, own: bool) -> Vec<str> {
+    if plan.compose is .None { return [] }
+    let out = [name.clone() for name in plan.needs if shared != .Some(name.clone())]
+    if shared is .Some(name) && !own { out.push(name.clone()) }
+    out
+}
+
+/// Whether the start has something to ask Docker about.
+pub fn LaunchServices.counts(wanted: LaunchServices) -> bool { wanted.plan.compose is .Some(_) && !wanted.plan.needs.is_empty() || wanted.plan.database is .Some(_) && !wanted.own }
+
+/// What the app needs by what vstack already knew, for when Docker does not answer.
+pub fn LaunchServices.names(wanted: LaunchServices, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random } {
+    let shared: Option<str> = .None
+    if wanted.plan.database is .Some(port) && known_compose(home, wanted.plan) is .Some(read) && read.at_port(port) is .Some(one) { shared = .Some(one.name.clone()) }
+    needed_names(wanted.plan, shared, wanted.own)
+}
+
+/// Looks at what is off, and turns nothing on. A file that nobody has accepted counts by what it says now.
+priv fn off_services(mut line: DockerLine, home: str, env: Vec<EnvEntry>, wanted: LaunchServices) -> NeededServices needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let plan = wanted.plan.clone()
+    let read = accepted_compose(read_services_record(home, plan.project)?, plan)
+    if read is .None && plan.compose is .Some(file) {
+        let seen: Result<Option<ComposeRead>, vstack.contracts.VstackError> = try look_at_compose(home, plan, file, .Some(line.place.clone()), env, .None)
+        match seen {
+            .Ok(found) => read = found.clone(),
+            .Err(e) => if !plan.needs.is_empty() { fail no(e.code, e.message) },
+        }
+    }
+    let all = ServiceContainers { own: [], elsewhere: .None }
+    let shared: Option<str> = .None
+    if read is .Some(own) {
+        all = service_containers(mut line, plan, own)?
+        if plan.database is .Some(port) && own.at_port(port) is .Some(one) { shared = .Some(one.name.clone()) }
+    }
+    let out = NeededServices { except: if wanted.own { shared.clone() } else { .None } }
+    for name in needed_names(plan, shared, wanted.own) { if !(all.of(name) is .Some(one) && one.is_on()) { out.names.push(name.clone()) } }
+    if !wanted.own && shared is .None && loose_database(mut line, home, plan, all)? is .Some(one) && !one.is_on() { out.loose = .Some(one) }
+    out
+}
+
+/// Turns on what is off, from a file that is as the person accepted it, and answers the container of the shared
+/// database when it was one of them.
+priv fn start_needed(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, needed: NeededServices) -> Option<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    if needed.loose is .Some(one) {
+        start_loose(mut line, plan, one)?
+        return .Some(one.id.clone())
+    }
+    if needed.names.is_empty() { return .None }
+    let read = admitted_compose(home, plan, line.place, env)?
+    check_names(read, needed.names)?
+    let _ = start_those(mut line, home, env, plan, read, needed.names, needed.except)?
+    let port = plan.database ?? return .None
+    let shared = read.at_port(port) ?? return .None
+    if !needed.names.contains(shared.name) { return .None }
+    let there = service_containers(mut line, plan, read)?.of(shared.name)
+    if there is .Some(one) { .Some(one.id.clone()) } else { .None }
+}
+
+/// With nobody else touching the services of the project.
+priv fn start_app_services(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, needed: NeededServices) -> Option<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    try { std.sys.Fs.with_lock(services_lock(home, plan.project)?, .Exclusive, { => start_needed(mut line, home, env, plan, needed)? })? } catch {
+        vstack.contracts.VstackError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+/// The service with the shared database of `port` while it has no container yet, so it has no data either.
+priv fn unmade_service(home: str, services: Option<ServicesPlan>, port: i64) -> Option<ComposeService> needs { std.sys.Fs, std.sys.Random } {
+    let plan = services ?? return .None
+    (known_compose(home, plan) ?? return .None).at_port(port)
+}
+
+/// Makes the container of a service that has never run, and leaves it off: a database like it is made from what that
+/// container says.
+priv fn make_unstarted(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, port: i64) -> SeenContainer needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let read = admitted_compose(home, plan, line.place, env)?
+    let service = read.at_port(port) ?? fail no("no_database", "${read.file} no longer has the shared database")
+    let ran = compose_up(line, env, plan, read, ["up", "--no-start", "--no-recreate", "--no-deps", service.name.clone()])?
+    let hidden = hidden_values(compose_values(plan, read.file), "")
+    service_containers(mut line, plan, read)?.of(service.name) ?? fail failed_service(service.name, up_problem(ran.stderr, hidden))
+}

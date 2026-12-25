@@ -15,6 +15,8 @@ pub enum ServiceState {
 @derive(std.Json, Eq, Show)
 pub struct ServiceView {
     pub name: str,
+    /// What its actions are asked with, for the database of a task: the task, or the id of a worktree without one.
+    pub key: str = "",
     /// The title of the task whose database it is.
     pub title: str = "",
     pub about: str,
@@ -132,15 +134,26 @@ priv fn service_address(service: ComposeService, one: Option<SeenContainer>) -> 
     .None
 }
 
-/// The apps of the project that run now, by their tasks or the names of their worktrees.
-priv fn running_apps(home: str, project: str) -> Vec<str> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+/// Whether it is where the database of the card is: the tasks have their own, so nothing is said of sharing it.
+priv fn is_database(plan: ServicesPlan, service: ComposeService) -> bool {
+    let .Some(port) = plan.database else { return false }
+    for one in service.ports { if one.port == "$port" { return true } }
+    false
+}
+
+/// Whether the app of a project goes on with it: what the card says, and the shared database.
+priv fn is_needed(plan: ServicesPlan, service: ComposeService) -> bool { plan.needs.contains(service.name) || is_database(plan, service) }
+
+/// The apps of the project that run now, by their tasks or the names of their worktrees. Of the shared database only
+/// those without one of their own.
+priv fn running_apps(home: str, project: str, database: bool) -> Vec<str> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
     let out: Vec<str> = []
     let listed: Result<Vec<Environment>, vstack.contracts.VstackError> = try read_environments(home)
     let known: Vec<Environment> = if listed is .Ok(all) { all.clone() } else { [] }
     for run in trial_runs(home) {
         if !is_running(run.state) { continue }
         let .Some(launch) = read_launch(home, run.task) else { continue }
-        if launch.project != project { continue }
+        if launch.project != project || database && launch.database is .Some(own) && own.choice.is_own() { continue }
         let name = run.task.clone()
         if is_environment_id(name) && find_environment(known, name) is .Some(place) { name = place.name.clone() }
         out.push(name)
@@ -163,7 +176,7 @@ priv fn busy_services(home: str, project: str) -> Vec<str> needs { WindowsProces
 priv fn about_service(service: ComposeService, plan: ServicesPlan, older: bool) -> str {
     let out = if service.built { "Built here" } else { service.image.clone() }
     if older { out.push(" · Started with the old file") }
-    if !plan.needs.is_empty() && !plan.needs.contains(service.name) { out.push(" · The app starts without it") }
+    if !plan.needs.is_empty() && !is_needed(plan, service) { out.push(" · The app starts without it") }
     out
 }
 
@@ -177,12 +190,11 @@ priv fn lost_bytes(mut line: DockerLine, id: str) -> Option<str> needs { std.sys
 
 /// The services with what Docker says of each. `read` is the file they were accepted from.
 priv fn live_services(mut line: DockerLine, home: str, plan: ServicesPlan, read: ComposeRead, all: ServiceContainers) -> Vec<ServiceView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let apps = running_apps(home, plan.project)
     let busy = busy_services(home, plan.project)
     let out: Vec<ServiceView> = []
     for service in read.services {
         let there = all.of(service.name)
-        let view = ServiceView { name: service.name.clone(), about: "", image: service.image.clone(), state: .Stopped, said: "Not started yet", address: service_address(service, there), needed: plan.needs.contains(service.name) }
+        let view = ServiceView { name: service.name.clone(), about: "", image: service.image.clone(), state: .Stopped, said: "Not started yet", address: service_address(service, there), needed: is_needed(plan, service) }
         if there is .Some(one) {
             let (state, said) = container_state(one)
             view.state = state
@@ -190,7 +202,7 @@ priv fn live_services(mut line: DockerLine, home: str, plan: ServicesPlan, read:
             let hash = one.label(HASH_LABEL)
             view.older = !service.hash.is_empty() && !hash.is_empty() && hash != service.hash
             if one.is_on() && line.memory(one.id)? is .Some(bytes) { view.memory = .Some(short_size(bytes)) }
-            if one.is_on() && view.needed { view.users = apps.clone() }
+            if one.is_on() && view.needed { view.users = running_apps(home, plan.project, is_database(plan, service)) }
             if view.older { view.loses = lost_bytes(mut line, one.id)? }
         }
         if busy.contains(service.name) && !(view.state is .Running) {
@@ -205,7 +217,7 @@ priv fn live_services(mut line: DockerLine, home: str, plan: ServicesPlan, read:
 
 /// With Docker off, or a container of another folder in the way, only the file says something.
 priv fn unknown_services(plan: ServicesPlan, read: ComposeRead, said: str) -> Vec<ServiceView> {
-    [ServiceView { name: one.name.clone(), about: about_service(one, plan, false), image: one.image.clone(), state: .Unknown, said: said.clone(), address: service_address(one, .None), needed: plan.needs.contains(one.name) } for one in read.services]
+    [ServiceView { name: one.name.clone(), about: about_service(one, plan, false), image: one.image.clone(), state: .Unknown, said: said.clone(), address: service_address(one, .None), needed: is_needed(plan, one) } for one in read.services]
 }
 
 /// The database of the card when it is in a container that is not of the Compose file: somebody started it by hand.
@@ -226,22 +238,9 @@ priv fn loose_view(mut line: DockerLine, home: str, plan: ServicesPlan, one: See
     let view = ServiceView { name: one.name.clone(), about: "${one.image} · Not of the Compose file", image: one.image.clone(), state, said, address: .Some("127.0.0.1:${plan.database ?? 0}"), needed: true }
     if one.is_on() {
         if line.memory(one.id)? is .Some(bytes) { view.memory = .Some(short_size(bytes)) }
-        view.users = running_apps(home, plan.project)
+        view.users = running_apps(home, plan.project, true)
     }
     view
-}
-
-/// The databases of its own that the tasks of a project have, as Docker says. Another part of vstack makes them.
-priv fn task_databases(mut _line: DockerLine, _home: str, _project: str) -> Vec<ServiceView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } { [] }
-
-/// The same with Docker off, by what vstack wrote of them.
-priv fn asleep_databases(_home: str, _project: str) -> Vec<ServiceView> needs { std.sys.Fs } { [] }
-
-/// Whether it is where the database of the card is: the tasks have their own, so nothing is said of sharing it.
-priv fn is_database(plan: ServicesPlan, service: ComposeService) -> bool {
-    let .Some(port) = plan.database else { return false }
-    for one in service.ports { if one.port == "$port" { return true } }
-    false
 }
 
 priv fn sharing_hints(plan: ServicesPlan, read: ComposeRead) -> Vec<str> {
@@ -250,15 +249,6 @@ priv fn sharing_hints(plan: ServicesPlan, read: ComposeRead) -> Vec<str> {
 }
 
 priv fn older_hints(services: Vec<ServiceView>) -> Vec<str> { ["${one.name} keeps ${one.loses ?? ""} outside its volumes: Update makes it again without them." for one in services if one.loses is .Some(_)] }
-
-/// The name of the service that has a port of this computer, by the file the person accepted: which one is the
-/// database that the tasks share.
-pub fn service_at(home: str, plan: ServicesPlan, port: i64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    let record: Option<ServicesRecord> = try read_services_record(home, plan.project)
-    let read = accepted_compose(record ?? return .None, plan) ?? return .None
-    for one in read.services { for own in one.ports { if own.port == "$port" { return .Some(one.name.clone()) } } }
-    .None
-}
 
 /// What `GET /api/environments/services` answers.
 pub fn services_view(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, asker: ServiceAsker) -> ServicesView needs { DockerWire, WindowsProcesses, std.sys.Random } fails { vstack.contracts.VstackError } {
@@ -290,7 +280,8 @@ priv fn compare_view(mut out: ServicesView, plan: ServicesPlan, accepted: Option
 
 priv fn fill_view(mut line: DockerLine, mut out: ServicesView, home: str, env: Vec<EnvEntry>, plan: ServicesPlan) needs { DockerWire, WindowsProcesses, std.sys.Random } fails { vstack.contracts.VstackError } {
     out.file = plan.compose.clone()
-    out.databases = task_databases(mut line, home, plan.project)?
+    out.databases = task_databases(mut line, home, plan)?
+    out.deleted = gone_databases(home, plan)
     let accepted = accepted_compose(read_services_record(home, plan.project)?, plan)
     let now: Option<ComposeRead> = .None
     if compose_to_accept(plan) is .Some(file) {
@@ -321,7 +312,8 @@ priv fn fill_view(mut line: DockerLine, mut out: ServicesView, home: str, env: V
 
 priv fn fill_asleep(mut out: ServicesView, home: str, plan: ServicesPlan, said: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
     out.file = plan.compose.clone()
-    out.databases = asleep_databases(home, plan.project)
+    out.databases = asleep_databases(home, plan, said)
+    out.deleted = gone_databases(home, plan)
     let accepted = accepted_compose(read_services_record(home, plan.project)?, plan)
     if plan.compose is .Some(file) {
         let read: Result<Option<ComposeRead>, vstack.contracts.VstackError> = try look_at_compose(home, plan, file, .None, [], .None)

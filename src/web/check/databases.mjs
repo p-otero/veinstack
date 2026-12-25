@@ -180,8 +180,10 @@ const walk = async ({ name, shared: sharedOf, files, card, values, act }) => {
     git(shop, "add", "-A")
     git(shop, "commit", "-qm", "A harbour")
     put(shop, { ".env": values(base) })
-    await base.make()
-    await fill(base, shop, env)
+    if (base.make) {
+      await base.make()
+      await fill(base, shop, env)
+    }
     told(shop, ["init", "--name", "Tidewater", "--prefix", "TDW"])
     put(home, { "projects/TDW.yaml": `try:\n  parts:\n    - name: web\n      kind: web\n      folder: .\n      command: node --env-file-if-exists=.env app.mjs\n${card(base)}` })
     for (const [key, title, goal, branch, more] of TASKS) {
@@ -611,6 +613,94 @@ const remote = async ({ base, home, shop, tree, vstack, denied, ok, post, asAgen
   ok("an empty one is made with the image of the card, its own password and its test data")
 }
 
+/** The app needs what the Compose file of the project says, the shared database too, and nobody has started any of it yet. */
+const beside = async ({ base, shop, home, tree, vstack, ok, get, post, good, view, starts, stop, answer, settled, app, phoneOn, serve, logOf, own, container, removeTree }) => {
+  const cache = await freePort(), SERVICES = "/api/environments/services", [DB, CACHE] = ["tidewater-db-1", "tidewater-cache-1"]
+  const compose = (more = "") => `name: tidewater
+services:
+  db:
+    image: ${FAKE_IMAGE}
+    environment: { DB_USER: tide, DB_PASSWORD: "\${TIDE_WORD}", DB_NAME: tidewater }
+    ports: ["127.0.0.1:${base.port}:7432"]
+    volumes: ["berths:/data"]
+  cache:
+    image: tides:7
+    ports: ["127.0.0.1:${cache}:6379"]
+${more}volumes:
+  berths: {}
+`
+  base.change((state) => { state.images["tides:7"] = {} })
+  put(shop, { "compose.yaml": compose(), ".env": `${invented.harbourValues(base)}TIDE_WORD="${base.secret}"\n` })
+  await serve()
+  await phoneOn()
+  const listed = () => good(get(`${SERVICES}?project=TDW`), "the services")
+  const fails = async (key, body, words, seat) => {
+    await starts(key, body, seat)
+    const { reason } = await settled(key, "failed")
+    assert(reason.code === "service_failed" && reason.message.includes(words), `${key} says ${words}`, reason)
+  }
+
+  const { fingerprint } = (await view("TDW-002")).app
+  await fails("TDW-002", { accept: fingerprint }, "nobody has accepted compose.yaml")
+  await fails("TDW-002", {}, "nobody has accepted compose.yaml", "phone")
+  const last = (await view("TDW-002")).run.run
+  vstack(tree("TDW-002"), ["try", "--no-open"], { more: AGENT })
+  await until("the start of the agent", async () => (await view("TDW-002")).run.run !== last, 10_000)
+  assert((await settled("TDW-002", "failed")).reason.message.includes("nobody has accepted compose.yaml"), "nor for an agent")
+  same(base.all().containers, [], "nothing was made")
+  const before = await listed()
+  await good(post(`${SERVICES}/accept?project=TDW`, { seen: before.found.seen }), "the person accepts it")
+  ok("an app does not start the services of a file that nobody has accepted, whoever asks")
+
+  const seen = (await view("TDW-001")).app.database
+  same([seen.kind, seen.server.state, seen.server.image, seen.options.map((one) => [one.choice, one.problem === null])], ["docker", "stopped", FAKE_IMAGE, [["copy", false], ["empty", true], ["shared", true], ["none", true]]], "what can be chosen")
+  assert(seen.options[0].problem.includes("never been started"), "why not a copy", seen.options[0])
+  await starts("TDW-001", await answer("TDW-001", "empty"))
+  const made = await app("TDW-001"), { run } = await view("TDW-001")
+  same([made.berths, made.layers, run.steps, run.services], [2, true, ["services", "create", "open", "migrate", "seed"], ["cache"]], "an empty one like the one of the file")
+  same([container(CACHE).on, container(DB).on], [true, false], "the shared one stays as it is")
+  assert((await logOf("TDW-001")).includes("starting cache of compose.yaml"), "the log says it", await logOf("TDW-001"))
+  ok("with its own database it starts the services it needs, and not the shared one")
+
+  await starts("TDW-002", {})
+  same([(await app("TDW-002")).berths, (await view("TDW-002")).run.services, container(DB).on], [0, ["db"], true], "the one that uses the shared one starts it")
+  const now = await listed()
+  same(now.databases.map((one) => [one.name, one.key, one.title, one.about, one.state, one.address]), [["TDW-001", "TDW-001", "Harbour map with berth layers", "It started empty", "running", own("TDW-001").at]], "the databases of the tasks")
+  same(now.services.map((one) => [one.name, one.state, one.users.length]), [["db", "running", 1], ["cache", "running", 2]], "and the services")
+  assert((await good(get(`${SERVICES}/log?project=TDW&name=TDW-001&from=0`), "its log")).lines.length > 0, "the log of a database")
+  ok("they are all in the list, with who uses each one")
+
+  await stop("TDW-002")
+  same([container(DB).on, container(CACHE).on], [true, true], "they go on when an app stops")
+  put(shop, { "compose.yaml": compose("  # by hand\n") })
+  await starts("TDW-002", {})
+  await app("TDW-002")
+  await stop("TDW-002")
+  base.stop(CACHE)
+  await fails("TDW-002", {}, "is not what you accepted")
+  same(container(CACHE).on, false, "nothing started")
+  ok("a file that has changed starts nothing, and what is on serves as it is")
+
+  await stop("TDW-001")
+  await until("its container to stop", () => own("TDW-001").state === "stopped", 20_000)
+  base.say("off", "")
+  await fails("TDW-002", {}, "Docker is not running, and the app needs cache and db")
+  await starts("TDW-001", await answer("TDW-001", "none"))
+  await settled("TDW-001")
+  assert((await logOf("TDW-001")).some((line) => line.includes("Docker is not running, so cache and db did not start")), "it says what is missing", await logOf("TDW-001"))
+  await stop("TDW-001")
+  same((await listed()).databases.map((one) => [one.name, one.state]), [["TDW-001", "unknown"]], "nobody knows how it is")
+  base.say("off", null)
+  ok("with Docker off an app that needs them does not start, unless the person starts it without a database")
+
+  await removeTree("TDW-001")
+  same(vstack(shop, ["try", "status"]).status, 0, "vstack try status")
+  const after = await listed()
+  same([after.databases, after.deleted], [[], ["TDW-001 was deleted, and its database with it."]], "what was deleted")
+  same(existsSync(join(home, "environments/services/TDW.busy.json")), false, "nobody is starting anything")
+  ok("a database deleted with its worktree is told for a while")
+}
+
 const COMMAND = { files: invented.harbour, card: invented.harbourCard, values: invented.harbourValues, act: withCommand }
 const ON_START = { files: invented.backend, card: invented.backendCard, values: invented.backendValues, act: onStart }
 const slowFake = async (dir) => { const own = await fakeShared(dir); return { ...own, slow: async (on) => own.say("slow-copy", on ? "3000" : null) } }
@@ -622,6 +712,7 @@ const STORIES = [
   { name: "docker, on start", shared: fakeShared, ...ON_START },
   { name: "limits", shared: fakeShared, ...COMMAND, act: limits },
   { name: "pauses", shared: slowFake, ...COMMAND, act: pauses },
+  { name: "services", shared: async (dir) => ({ ...await fakeShared(dir), make: null }), ...COMMAND, card: (own) => `${invented.harbourCard(own)}  services:\n    compose: compose.yaml\n    needs: [cache]\n`, act: beside },
   { name: "remote", shared: fakeShared, ...COMMAND, card: (own) => invented.harbourCard({ ...own, card: IMAGE_CARD }), act: remote },
 ]
 

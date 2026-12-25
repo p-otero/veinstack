@@ -24,6 +24,8 @@ priv struct SharedSpot {
     docker: DockerState = .Running,
     /// The one it is in, when Docker says so.
     container: Option<SeenContainer> = .None,
+    /// The Compose service it is, while that one has no container.
+    service: Option<ComposeService> = .None,
     /// The port of the server inside it.
     inner: i64 = 0,
     /// Why nothing can be done with it.
@@ -45,6 +47,7 @@ priv fn known_server(home: str, port: i64) -> Option<KnownServer> needs { std.sy
     .None
 }
 
+priv const NEVER_STARTED: str = "the shared database has never been started, so it has no data to copy"
 priv const NO_PORT: str = "the address of the shared database does not say its port, and vstack needs it to know where the database is; write it in the .env files"
 
 /// The port inside the container that leads to `port` of this computer, as its configuration says. A stopped one
@@ -90,13 +93,13 @@ priv fn find_shared(mut line: DockerLine, home: str, port: i64) -> SharedSpot ne
 }
 
 /// What is known of it while Docker does not answer.
-priv fn unseen_shared(home: str, address: DatabaseAddress, e: vstack.contracts.VstackError) -> SharedSpot needs { std.sys.Fs } {
+priv fn unseen_shared(home: str, address: DatabaseAddress, service: Option<ComposeService>, e: vstack.contracts.VstackError) -> SharedSpot needs { std.sys.Fs } {
     let docker = docker_state(e)
     let problem: Option<str> = if e.code == "docker_failed" { .Some(e.message.clone()) } else { .None }
     if !is_this_machine(address.host) { return SharedSpot { kind: .Remote, docker, problem } }
     // Without a Docker, what listens there is installed, unless it was in one the last time.
-    if docker is .Missing && known_server(home, address.port) is .None { return SharedSpot { kind: .Remote, docker, problem } }
-    SharedSpot { kind: .Docker, docker, problem }
+    if docker is .Missing && service is .None && known_server(home, address.port) is .None { return SharedSpot { kind: .Remote, docker, problem } }
+    SharedSpot { kind: .Docker, docker, service: service.clone(), problem }
 }
 
 /// What is known of the shared one, and of a copy of it, when a person or an agent has to choose.
@@ -115,24 +118,31 @@ pub fn SharedLook.waits_ms(look: SharedLook) -> Option<i64> {
 }
 
 /// Asks Docker with a connection of its own.
-priv fn look_at_shared(home: str, environment: str, address: DatabaseAddress, env: Vec<EnvEntry>) -> SharedLook needs { DockerWire, std.sys.Random } {
+priv fn look_at_shared(home: str, environment: str, address: DatabaseAddress, services: Option<ServicesPlan>, env: Vec<EnvEntry>) -> SharedLook needs { DockerWire, std.sys.Random } {
     if address.engine is .Sqlite { return SharedLook { place: SharedSpot { kind: .File } } }
+    let service = if is_this_machine(address.host) { unmade_service(home, services, address.port) } else { Option<ComposeService>.None }
     let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker(home, env)
     match move opened {
-        .Err(e) => SharedLook { place: unseen_shared(home, address, e) },
+        .Err(e) => SharedLook { place: unseen_shared(home, address, service, e) },
         .Ok(line) => {
-            let found: Result<SharedLook, vstack.contracts.VstackError> = try seen_shared(mut line, home, environment, address)
+            let found: Result<SharedLook, vstack.contracts.VstackError> = try seen_shared(mut line, home, environment, address, service)
             line.close()
-            match found { .Ok(look) => look.clone(), .Err(e) => SharedLook { place: unseen_shared(home, address, e) } }
+            match found { .Ok(look) => look.clone(), .Err(e) => SharedLook { place: unseen_shared(home, address, service, e) } }
         }
     }
 }
 
-priv fn seen_shared(mut line: DockerLine, home: str, environment: str, address: DatabaseAddress) -> SharedLook needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+priv fn seen_shared(mut line: DockerLine, home: str, environment: str, address: DatabaseAddress, service: Option<ComposeService>) -> SharedLook needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
     if !is_this_machine(address.host) { return SharedLook { place: SharedSpot { kind: .Remote } } }
     if address.port == 0 { return SharedLook { place: SharedSpot { kind: .Docker, problem: .Some(NO_PORT) } } }
     let place = find_shared(mut line, home, address.port)?
+    if place.kind is .Remote && service is .Some(own) {
+        let inner: i64 = 0
+        for port in own.ports { if port.port == "${address.port}" { inner = port.inner } }
+        return SharedLook { place: SharedSpot { kind: .Docker, docker: .Stopped, service: service.clone(), inner }, no_copy: .Some(NEVER_STARTED) }
+    }
     let .Some(own) = place.container else { return SharedLook { place } }
+    if own.state == "created" { return SharedLook { place, no_copy: .Some(NEVER_STARTED) } }
     let plan: Result<ServerPlan, vstack.contracts.VstackError> = try plan_like(mut line, own.id, place.inner, false)
     match plan {
         .Err(_) => SharedLook { place },

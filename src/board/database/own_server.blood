@@ -58,7 +58,7 @@ priv fn own_address(made: MadeDatabase, server: OwnServer, shared: DatabaseAddre
     out.host = "127.0.0.1"
     out.port = server.port
     out.name = made.name.clone()
-    if server.source is .None {
+    if !server.user.is_empty() {
         out.user = server.user.clone()
         out.password = server.password.clone()
         out.tls = .None
@@ -91,10 +91,28 @@ priv fn server_plan(mut line: DockerLine, made: MadeDatabase, server: OwnServer,
     plan_from_image(mut line, own, made, server)?
 }
 
+/// Whether the shared one is a service that has never had a container, so nothing says yet how to make another like it.
+priv fn OwnServer.is_unsourced(server: OwnServer) -> bool { server.source is .None && server.user.is_empty() }
+
+/// The image of that service when it has to be downloaded.
+priv fn unsourced_image(mut line: DockerLine, home: str, services: Option<ServicesPlan>, made: MadeDatabase, server: OwnServer) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+    if !server.is_unsourced() { return .None }
+    let service = unmade_service(home, services, made.port) ?? return .None
+    if service.built || line.image(service.image)? is .Some(_) { .None } else { .Some(service.image.clone()) }
+}
+
+/// The server with the container it is made like, which is made now when the shared one never had one.
+priv fn sourced_server(mut line: DockerLine, home: str, env: Vec<EnvEntry>, services: Option<ServicesPlan>, made: MadeDatabase, server: OwnServer) -> OwnServer needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    if !server.is_unsourced() { return server.clone() }
+    let plan = services ?? fail no("no_database", "vstack no longer knows how the shared database is made")
+    let one = make_unstarted(mut line, home, env, plan, made.port)?
+    OwnServer { source: .Some(one.id.clone()), image: one.image.clone(), ..server.clone() }
+}
+
 /// Brings the image, saying how far it is. `docker pull` knows the accounts of the person, and Docker itself does not.
-priv fn fetch_image(mut line: DockerLine, plan: ServerPlan, stop: str, env: Vec<EnvEntry>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+priv fn fetch_image(mut line: DockerLine, image: str, name: str, stop: str, env: Vec<EnvEntry>) needs { DockerWire } fails { vstack.contracts.VstackError } {
     let command = std.sys.command(line.place.program)
-    command.args = line.place.words(["pull", "--quiet", plan.image.clone()])
+    command.args = line.place.words(["pull", "--quiet", image.clone()])
     command.env = .Some(env_lines(docker_env(env)))
     let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })
     match move started {
@@ -111,7 +129,7 @@ priv fn fetch_image(mut line: DockerLine, plan: ServerPlan, stop: str, env: Vec<
             }
             child.abort()
             let .Some(number) = code else { fail no(CALLED_OFF, "somebody stopped it") }
-            if number != 0 { fail no("database_failed", "Docker could not download ${plan.name}: ${shortened(first_line(std.text.from_utf8_lossy(said.view_of())), 300)}") }
+            if number != 0 { fail no("database_failed", "Docker could not download $name: ${shortened(first_line(std.text.from_utf8_lossy(said.view_of())), 300)}") }
         }
     }
 }

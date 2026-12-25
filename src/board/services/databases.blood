@@ -1,0 +1,76 @@
+/// The databases of its own that the tasks of a project have in Docker, beside its services: vstack made them, so its
+/// notes say which ones there are.
+namespace vstack.board
+
+/// How long one deleted with its worktree is still told.
+priv const TOLD_MS: i64 = 24 * 60 * 60_000
+
+/// One of them with the name the person knows it by: its task, or its worktree when it has none.
+priv struct TaskDatabase { made: MadeDatabase, server: OwnServer, name: str, key: str }
+
+priv fn noted_databases(home: str, plan: ServicesPlan) -> Vec<TaskDatabase> needs { std.sys.Fs } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    let .Ok(notes) = read else { return [] }
+    let listed: Result<Vec<Environment>, vstack.contracts.VstackError> = try read_environments(home)
+    let known: Vec<Environment> = if listed is .Ok(all) { all.clone() } else { [] }
+    let main = environment_id(plan.main)
+    let out: Vec<TaskDatabase> = []
+    for made in notes.made {
+        let .Some(server) = made.server else { continue }
+        if environment_id(made.main) != main || is_left(made) { continue }
+        let own = TaskDatabase { name: made.label.clone(), key: made.environment.clone(), server: server.clone(), made: made.clone() }
+        if find_environment(known, made.environment) is .Some(place) && place.task is .Some(task) {
+            own.name = task.clone()
+            own.key = task.clone()
+        }
+        out.push(own)
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn TaskDatabase.view(own: TaskDatabase, state: ServiceState, said: str) -> ServiceView {
+    let kind = if own.made.kind is .Copy { "A copy" } else { "It started empty" }
+    ServiceView {
+        name: own.name.clone(), key: own.key.clone(), about: if own.server.bytes is .Some(bytes) { "$kind, ${size_text(bytes)}" } else { kind }, image: own.server.image.clone(), state, said: said.clone(),
+        address: .Some("127.0.0.1:${own.server.port}"),
+    }
+}
+
+/// As Docker says that they are.
+priv fn task_databases(mut line: DockerLine, home: str, plan: ServicesPlan) -> Vec<ServiceView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let noted = noted_databases(home, plan)
+    if noted.is_empty() { return [] }
+    let all = line.containers(["$HOME_LABEL=${environment_id(home)}"])?
+    let out: Vec<ServiceView> = []
+    for own in noted {
+        let there: Option<SeenContainer> = .None
+        for one in all { if one.name == own.server.container { there = .Some(one.clone()) } }
+        if !own.made.ready {
+            out.push(if is_used(home, own.made.environment) { own.view(.Starting, "Being made") } else { own.view(.Stopped, "Not finished") })
+        } else if there is .Some(one) {
+            let (state, said) = container_state(one)
+            let view = own.view(state, said)
+            if one.is_on() && line.memory(one.id)? is .Some(bytes) { view.memory = .Some(short_size(bytes)) }
+            out.push(view)
+        } else { out.push(own.view(.Stopped, "Stopped")) }
+    }
+    out
+}
+
+/// The same while Docker does not answer.
+priv fn asleep_databases(home: str, plan: ServicesPlan, said: str) -> Vec<ServiceView> needs { std.sys.Fs } { [own.view(.Unknown, said) for own in noted_databases(home, plan)] }
+
+/// The container of the one that has that name, of a task or of a worktree.
+priv fn task_container(mut line: DockerLine, home: str, plan: ServicesPlan, name: str) -> Option<SeenContainer> needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for own in noted_databases(home, plan) { if own.key == name || own.name == name { return own_container(mut line, home, own.server.container)? } }
+    .None
+}
+
+/// Those deleted with their worktree a short time ago, in words.
+priv fn gone_databases(home: str, plan: ServicesPlan) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    let .Ok(notes) = read else { return [] }
+    let main = environment_id(plan.main)
+    ["${one.name} was deleted, and its ${if one.bytes is .Some(bytes) { "${size_text(bytes)} " } else { "" }}database with it." for one in notes.gone if environment_id(one.main) == main && one.at > now_ms() - TOLD_MS]
+}
