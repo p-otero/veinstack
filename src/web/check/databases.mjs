@@ -578,9 +578,10 @@ const pauses = async ({ base, home, tree, env, told, vstack, ok, serve, endServe
   again()
 }
 
-/** What moves the shared one while it is copied: another copy. */
-const moves = async ({ base, home, tree, env, told, ok, ownWords, container }) => {
-  const shared = () => container(base.container)
+/** What moves the shared one while it is copied: another copy, a person, or the time that is over. A copy is given for good
+    only when nothing did. */
+const moves = async ({ base, home, tree, env, told, ok, sharedWords, ownWords, own, container }) => {
+  const shared = () => container(base.container), copiers = () => base.all().containers.filter((one) => one.name.endsWith("-copy") && one.on)
   const notes = () => readdirSync(join(home, "environments")).filter((name) => name.startsWith("pause-"))
   const wrong = [], loose = (when) => { const all = base.all().containers, one = all.find((own) => own.name === base.container); if (one.on && !one.paused && all.some((own) => own.name.endsWith("-copy") && own.on)) wrong.push(when) }
   const copy = (key) => {
@@ -596,7 +597,12 @@ const moves = async ({ base, home, tree, env, told, ok, ownWords, container }) =
     while (left > 0) { loose(all.length); await sleep(30) }
     return Promise.all(all)
   }
+  const begun = (what) => until(what, () => copiers().length > 0, 40_000)
   const remove = (...keys) => { for (const key of keys) told(tree(key), ["db", "delete"]) }
+  const lost = ({ code, words }, what) => {
+    same([code === 0, /was not still|took too long/.test(words)], [false, true], `${what}: ${words}`)
+    same([own("TDW-001").state === "running", notes(), copiers()], [false, [], []], `${what}: nothing of it is left`)
+  }
   const berths = (words) => words.filter((word) => word.startsWith("berth ")).length
   await base.slow(true)
 
@@ -610,6 +616,44 @@ const moves = async ({ base, home, tree, env, told, ok, ownWords, container }) =
   remove("TDW-001", "TDW-002")
   ok("two copies at once: one waits for the other, and neither lets the shared one go on under the other")
 
+  let one = copy("TDW-001")
+  await begun("the copy to begin")
+  base.unpause(base.container)
+  lost(await one, "somebody lets the shared one go on")
+  same([shared().on, shared().paused, berths(sharedWords())], [true, false, 3], "it goes on")
+
+  base.pause(base.container)
+  one = copy("TDW-001")
+  await begun("the copy of one that the person has paused")
+  base.unpause(base.container)
+  lost(await one, "the person lets go on the one they had paused")
+  base.pause(base.container)
+  same((await copy("TDW-001")).code, 0, "one that the person has paused is copied")
+  same(shared().paused, true, "and it stays paused")
+  base.unpause(base.container)
+  same(berths(ownWords("TDW-001")), 3, "with its data")
+  remove("TDW-001")
+
+  base.stop(base.container)
+  one = copy("TDW-001")
+  await begun("the copy of one that is off")
+  base.start(base.container)
+  if (base.quick) base.stop(base.container)
+  lost(await one, "somebody starts the shared one")
+  if (base.quick) base.start(base.container)
+  await until("the shared one to answer", async () => { try { return berths(sharedWords()) === 3 } catch { return false } }, 30_000)
+  ok("a copy during which the shared one went on, was started or was let go is not given for good")
+
+  one = copy("TDW-001")
+  await begun("the copy to begin")
+  const [name] = notes().filter((own) => own.endsWith(".json")), file = join(home, "environments", name)
+  put(home, { [`environments/${name}`]: readText(file).replace(/"until":\s*\d+/, '"until":1') })
+  lost(await one, "its time is over")
+  same([shared().on, shared().paused, berths(sharedWords())], [true, false, 3], "and the shared one goes on")
+  await base.slow(false)
+  same((await copy("TDW-001")).code, 0, "the next one is made")
+  remove("TDW-001")
+  ok("one whose time is over is given up, and the next one is made")
 }
 
 /** The shared one on a remote server: an empty one is made from the image of the card. */
