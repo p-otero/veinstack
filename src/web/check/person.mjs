@@ -3,6 +3,9 @@ import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { launch, until } from "./browser.mjs"
 
+// A check acts as the person, also when an agent runs it: VeinStack tells an agent by the variables of its program.
+for (const name of Object.keys(process.env)) if (/^(CLAUDE|CODEX_|AI_AGENT$|T3CODE_THREAD_ID$|T3_ACP_)/.test(name)) delete process.env[name]
+
 export const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined)
 const shots = option("--shots"), only = option("--only") ?? "", browserName = option("--browser") ?? "chrome"
 if (shots) mkdirSync(shots, { recursive: true })

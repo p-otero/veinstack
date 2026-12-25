@@ -30,6 +30,11 @@ const vstack = (cwd, ...args) => {
   const ran = spawnSync(exe, args, { cwd, env, encoding: "utf8" })
   return { code: ran.status, out: ran.stdout, err: ran.stderr }
 }
+/** What an agent asks of the server, from a program of its own. */
+const askedByAgent = (path, body) => {
+  const script = `fetch("http://localhost:${port}${path}", { method: "POST", headers: { origin: "http://localhost:${port}", "x-vstack-board-token": ${JSON.stringify(token)}, "content-type": "application/json" }, body: ${JSON.stringify(JSON.stringify(body))} }).then(async (answer) => console.log(JSON.stringify([answer.status, (await answer.json()).code ?? ""])))`
+  return JSON.parse(execFileSync(process.execPath, ["-e", script], { cwd: dir, env: { ...env, CLAUDECODE: "1" }, encoding: "utf8" }))
+}
 const told = (cwd, ...args) => {
   const ran = vstack(cwd, ...args, "--json")
   assert(ran.code === 0, `vstack ${args.join(" ")}`, ran.err)
@@ -269,6 +274,24 @@ try {
   await settled("SH-002")
   console.log("ok   a fixed port belongs to one worktree at a time")
 
+  const written = readFileSync(join(home, "projects/SH.yaml"), "utf8")
+  const { settings: card } = await good(get("/api/environments/app?project=SH"), "how it starts")
+  const propose = (settings) => spawnSync(exe, ["try", "setup", "--propose", "-", "--json"], { cwd: one, env: { ...env, CLAUDECODE: "1" }, encoding: "utf8", input: JSON.stringify({ try: settings }) })
+  const secret = propose({ database: { variable: "postgres://shop:a-loose-password@localhost/shop" } })
+  assert(secret.status !== 0 && !`${secret.stdout}${secret.stderr}`.includes("a-loose-password"), "a secret is refused, and not repeated", secret.stderr)
+  const proposing = { parts: [...card.parts, { name: "docs", kind: "web", folder: "apps/web", command: "node docs.mjs" }] }
+  same(propose(proposing).status, 0, "an agent proposes")
+  same(readFileSync(join(home, "projects/SH.yaml"), "utf8"), written, "and changes nothing")
+  const waiting = (await good(get("/api/environments/app?project=SH"), "how it starts")).proposal
+  same([waiting.by, waiting.unseen], ["Claude", false], "it waits for the person")
+  for (const what of ["accept", "discard", "correct"]) same(askedByAgent(`/api/environments/proposal/${what}?project=SH`, { seen: waiting.seen, settings: card }), [403, "only_the_person"], `an agent does not ${what} it`)
+  same(askedByAgent("/api/environments/app/save?project=SH", { settings: proposing }), [403, "only_the_person"], "nor writes the card")
+  same((await post("/api/environments/proposal/accept?project=SH", { seen: "another" })).json.code, "proposal_changed", "one that nobody has seen")
+  same(readFileSync(join(home, "projects/SH.yaml"), "utf8"), written, "still nothing has changed")
+  await good(post("/api/environments/proposal/discard?project=SH", { seen: waiting.seen }), "the person discards it")
+  same([readFileSync(join(home, "projects/SH.yaml"), "utf8"), existsSync(join(home, "projects/SH.proposal.json"))], [written, false], "and nothing is left of it")
+  console.log("ok   an agent proposes how it starts, and only the person decides")
+
   chrome = await launch("chrome")
   if (chrome) {
     const page = await chrome.open(`http://localhost:${port}/?project=SH&view=environments`, { width: 1440, height: 900, before: helpers })
@@ -290,6 +313,16 @@ try {
     await press(page, "How it starts")
     await shows("npm install")
     await shows("Changed by you")
+    propose(proposing)
+    await press(page, "Worktrees")
+    await press(page, "How it starts")
+    await shows("Claude proposes how this starts")
+    await shows("node docs.mjs")
+    await hit(page, "Accept the proposal")
+    await until("the card to say so", () => readFileSync(join(home, "projects/SH.yaml"), "utf8").includes("node docs.mjs"), 20_000)
+    await shows("Accepted by you")
+    assert(!(await seen(page, "Claude proposes")), "it does not wait any more")
+    await good(post("/api/environments/app/save?project=SH", { settings: card }), "the card as it was")
     await press(page, "Shared .env")
     await shows("SHOP_SECRET")
     assert(!(await seen(page, "another-secret")), "no value in sight")
@@ -305,6 +338,7 @@ try {
   const served = () => Object.keys(tailscale.serveConfig().Web ?? {}).map(portOfHost).filter((own) => own !== port).sort()
   const names = await good(get("/api/tasks/SH-001/env", "phone"), "the names on the phone")
   same([keyOf(names, "SHOP_SECRET").value, keyOf(names, "CORS_ORIGIN").template], ["••••••••", null], "without values")
+  same((await post("/api/environments/proposal/accept?project=SH", { seen: "x" }, "phone")).json.code, "env_on_computer", "the phone does not accept a proposal")
   for (const [path, body] of [["env/change", { changes: [] }], ["env/reveal", { file: "apps/api/.env", key: "SHOP_SECRET" }]]) same((await post(`/api/tasks/SH-001/${path}`, body, "phone")).json.code, "env_on_computer", path)
   same((await get("/api/environments/shared?project=SH", "phone")).status, 403, "nor the common ones")
   const needs = await post("/api/tasks/SH-001/try/open", {}, "phone")
