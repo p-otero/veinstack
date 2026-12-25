@@ -418,10 +418,17 @@ const limits = async ({ base, home, shop, tree, vstack, told, denied, ok, get, p
   await good(post("/api/environments/agents-copy?project=TDW", { allow: true }), "the person lets agents copy")
   const copied = told(tree("TDW-001"), ["db", "copy"], { more: AGENT })
   same([copied.state, copied.kind, ownWords("TDW-001").length], ["running", "copy", 4], "and then it copies")
-  await good(post("/api/environments/agents-copy?project=TDW", { allow: false }), "the person takes it back")
   told(tree("TDW-001"), ["db", "delete"], { more: AGENT })
+  for (const [name, value, why] of [["slow-size", "7000", "could not measure"], ["more-kb", "20000000", "stops it for"]]) {
+    base.say(name, value)
+    rmSync(join(home, "environments/docker.json"))
+    denied(tree("TDW-001"), ["db", "copy"], why, { more: AGENT })
+    base.say(name, null)
+  }
+  rmSync(join(home, "environments/docker.json"))
+  await good(post("/api/environments/agents-copy?project=TDW", { allow: false }), "the person takes it back")
   denied(tree("TDW-001"), ["db", "copy"], "has not let agents copy", { more: AGENT })
-  ok("an agent copies the shared one only while the person lets it")
+  ok("an agent copies the shared one only while the person lets it, and when it is known that it stops for a moment")
 
   const person = told(tree("TDW-001"), ["db", "copy"])
   same([person.state, person.byAgent, person.at.startsWith("127.0.0.1:")], ["running", false, true], "the person makes a copy")

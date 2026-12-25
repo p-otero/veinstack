@@ -117,6 +117,7 @@ function runLine(one, script) {
     const words = line.trim().split(/\s+/);
     const each = /^for i in (.*)\/\*$/.exec(line.trim());
     if (each) {
+      for (let waited = 0; waited < Number(readText(join(DIR, "slow-size")) || 0) && alive(one.pid ?? process.pid); waited += 50) pause(50);
       for (const path of foldersIn(one, each[1])) {
         const own = folderAt(one, path);
         out += statSync(own).isDirectory() ? `${Math.ceil(sizeOf(own) / 1024) + Number(readText(join(DIR, "more-kb")) || 0)}\t${path}\n` : `file ${path}\n`;
