@@ -504,16 +504,31 @@ No hay versión publicada ni datos que conservar, así que se borra entero y sin
 
 `migrate`, `migratesOnStart`, `withoutMigrating`, `migrations` y `seed` no cambian.
 
-## Por comprobar al construir
+## Comprobado con Docker de verdad
 
-- Que Docker no encuentra por puerto los contenedores parados y hay que mirar su configuración.
-- Que el vigilante quita la pausa al matar a quien copia, siempre con contenedores de prueba.
-- La copia desde una carpeta de Windows, y con MySQL, MariaDB, MongoDB y SQL Server.
-- Que la conexión abierta impide que WSL se apague en un PC con la configuración de fábrica.
-- Que `--no-recreate` respeta un servicio en marcha con el fichero cambiado, y qué hace con los que dependen de él.
-- Qué ajustes de TLS hay que quitar de la dirección de cada motor.
-- «Start Docker» en WSL sin pedir contraseña, y con Docker Desktop.
-- Cuánto tarda la memoria de cada contenedor. Si es lento, se pide aparte y mientras sale `—`.
+Con Docker 29.1.3 y Compose 5.0.0 dentro de WSL, el 25-12-2026, solo con contenedores de prueba:
+
+- **Un contenedor parado no se encuentra por su puerto.** La lista no lo dice; está en su configuración (`PortBindings`).
+- **La copia con alguien escribiendo**, sin nada propio de cada motor. Lo escrito después en una no sale en la otra:
+
+| Motor | Datos | Pausa | Hasta que contesta |
+|---|---|---|---|
+| Postgres 17 | 19 MB | 1,3 s | 4,1 s |
+| MariaDB 11.8 | 91 MB | 1,1 s | 4,4 s |
+| MariaDB 11.8, en una carpeta de Windows | 91 MB | 3,8 s | 4,5 s |
+| MySQL 8.4 | 434 MB | 1,7 s | 3,1 s |
+| MongoDB 8 | 220 MB | 1,3 s | 1,8 s |
+
+- Ninguna de esas imágenes lleva `HEALTHCHECK`: sin él, VeinStack mira si el puerto mantiene abierta la conexión.
+- **`--no-recreate` respeta** un servicio en marcha con el fichero cambiado, también si otro depende de él. Para rehacer uno
+  solo: `up -d --no-deps --wait <servicio>`.
+- **Un servicio hecho con el fichero anterior** se nota comparando `docker compose config --hash '*'`, que no escribe ningún
+  valor, con la etiqueta `com.docker.compose.config-hash` del contenedor.
+- **La memoria de un contenedor** tarda 0,1 s con `one-shot=true` y 1 s sin él.
+- **`wsl -u root` no pide contraseña**, así que «Start Docker» puede encender el servicio.
+
+**Sin comprobar:** encender un Docker apagado de verdad y Docker Desktop, que se prueban con el falso; SQL Server; y que
+la conexión abierta impide que WSL se apague, porque este PC lo tiene desactivado en `.wslconfig`.
 
 ## Quién decide qué se ejecuta
 
