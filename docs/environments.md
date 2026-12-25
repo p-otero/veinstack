@@ -211,7 +211,7 @@ repetirla. Las órdenes se aceptan con las demás de la app.
 4. Aceptar la ficha no acepta sus órdenes: el primer arranque las enseña, como siempre.
 
 **Solo la persona, en el PC.** El servidor rechaza aceptar, corregir, descartar y guardar la ficha si lo pide el móvil
-(`env_on_computer`) o un agente (`only_the_person`). Reconoce al agente por las variables que Claude Code, Codex y T3 Code
+(`env_on_computer`) o un agente (`only_the_person`), y tampoco un agente acepta las órdenes de un arranque. Reconoce al agente por las variables que Claude Code, Codex y T3 Code
 dejan en sus programas: mira qué programa está al otro lado de la conexión. La ventana de VeinStack nunca cuenta como
 agente.
 
@@ -238,8 +238,28 @@ try:
 - Corren en `folder`, en el checkout principal y con sus variables. `{database}` tiene que estar en las tres.
 - El nombre lo hace VeinStack: minúsculas, cifras y `_`, sin nada que venga del título ni de la rama sin limpiar.
 - `drop` solo corre sobre una base que VeinStack creó y apuntó, y solo mientras la orden siga siendo la aceptada.
-- **Todavía no se ven en «How it starts».** Una propuesta que las lleve no se puede aceptar (`proposal_not_shown`) y la
-  pantalla lo dice. Escritas a mano, se leen y se aceptan en la terminal (`accept_in_terminal`).
+- Se leen enteras en «How it starts» y otra vez, con las demás, antes del primer arranque: en «Try it», en Environments
+  o en la terminal. Se escriben en «Edit it», en «Databases for tasks». El móvil las enseña, pero no las acepta ni las cambia.
+- Si una cambia, hay que leerla y aceptarla otra vez antes de que corra nada.
+- La contraseña no va en la orden: se escribe su variable, como `%DB_PASSWORD%`. VeinStack rechaza una orden con la
+  contraseña escrita, porque las órdenes salen en la pantalla y en los registros.
+
+Con MySQL o MariaDB, y cada dato de la dirección en su variable:
+
+```yaml
+try:
+  database:
+    engine: mysql
+    variables: { host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD, name: DB_NAME }
+    migrate: npm run db:migrate
+    create: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "CREATE DATABASE {database}"'
+    copy: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysqldump -h %DB_HOST% -P %DB_PORT% -u %DB_USER% --single-transaction --routines --no-tablespaces --result-file="%TEMP%\{database}.sql" "%DB_NAME%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% {database} < "%TEMP%\{database}.sql"&& del "%TEMP%\{database}.sql"'
+    drop: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "DROP DATABASE {database}"'
+```
+
+- La copia pasa por un fichero, y no por `|`: así, si `mysqldump` falla, la orden falla y no queda una base vacía que parece
+  una copia.
+- `mysqldump` va sin `--databases`: con esa opción la copia lleva dentro el nombre de la común y se escribiría en ella.
 
 ### Cuándo pregunta
 
@@ -262,11 +282,6 @@ try:
 **Lo que no puede evitar:** si la ficha nombra mal la variable, la app no usa la base que VeinStack le da. Con una orden
 que migra no llega a correr nada: comprueba antes que la variable llega (`database_not_connected`). Una parte que migra
 al arrancar y saca la dirección de otro sitio migraría la común.
-
-### Qué falta
-
-Ver y editar en «How it starts» las órdenes para crear, copiar y borrar bases de otro motor. Está dibujado y espera el
-visto bueno de Pablo.
 
 ### Las bases propias
 
@@ -421,7 +436,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `POST …/env/seen` | Ya ha visto lo que VeinStack encontró escrito a mano |
 | `GET /api/environments?project=` | Worktrees del proyecto, con estado, dirección, tarea y quién tiene cada puerto fijo |
 | `GET /api/environments/shared?project=` | Los `.env` comunes y qué worktrees tienen el suyo |
-| `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`, `unseen`) o `null` |
+| `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`) o `null` |
 | `POST /api/environments/app/save?project=` `{settings}` | Guarda el bloque `try` entero |
 | `POST /api/environments/proposal/accept?project=`, `…/discard`, `…/correct` `{seen, settings?}` | Lo mismo que `app`. `seen` es el de `proposal`: si ha cambiado, `proposal_changed` |
 | `POST /api/environments/port?project=` `{port, worktree}` | Da el puerto fijo; `worktree: null` lo suelta. `{restarted, notRestarted, environments}` |
@@ -432,7 +447,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 - **`app.database`**: `null` si no hay que preguntar. Lleva `engine`, `variable`, `onStart` (la parte que migra al arrancar),
   `migrations`, `seen`, `pending` (falta elegir), `marked`, `delivered`, `once` (la común vale para un solo arranque), `shared`, `place`, `far`, `own`, `ownReady`, `options` (`choice` y `problem`, que dice
   por qué no se puede), `users` (`name`, `task`, `running`), `chosen` (`choice`, `at`, `migratedAt`, `failure`), `migrate`,
-  `seed` y `problem`.
+  `seed`, `commands` (`create`, `copy` y `drop` de otro motor, o `null`) y `problem`. Quien pide aceptar tiene que enseñarlas todas.
 - **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated` y `changedKeys` (falta reiniciar),
   `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts` y `databaseStep` (`copy`, `create`, `migrate` o `seed`
   mientras se hace).
@@ -456,9 +471,8 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `restart_for_phone`, `not_shared`, `still_shared`, `tailscale_*` | Hay que reiniciar para el móvil, o Tailscale no publicó o no retiró |
 | `invalid_key`, `invalid_change`, `no_value`, `unknown_file`, `unknown_key`, `unwritable_value` | El cambio no vale |
 | `tracked_file`, `not_ignored`, `set_by_vstack`, `template_only_shared` | Ahí no se escribe, o la clave la decide la configuración del proyecto |
-| `no_proposal`, `proposal_changed`, `proposal_not_shown` | No hay propuesta, es otra que la que se miró, o lleva órdenes que la pantalla no enseña |
+| `no_proposal`, `proposal_changed` | No hay propuesta, o es otra que la que se miró |
 | `invalid_try_proposal` | La propuesta de `vstack try setup --propose` no vale: dice en qué |
-| `accept_in_terminal` | Las órdenes de la base se leen y se aceptan en la terminal |
 | `project_config_not_edited`, `invalid_project_config` | VeinStack no pudo cambiar el fichero del proyecto sin romperlo |
 | `not_from_phone`, `accept_on_computer`, `desktop_from_phone`, `env_on_computer` (403) | Desde el móvil no |
 | `only_the_person` (403) | Lo pide un agente, y es de la persona |
@@ -470,9 +484,10 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 Node), Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y
 parar. Instala Vite desde npm en una carpeta temporal.
 
-`node --no-warnings src/web/check/databases.mjs <vstack.exe> [--postgres <dirección>]` recorre las migraciones: marcadas
+`node --no-warnings src/web/check/databases.mjs <vstack.exe> [--postgres <dirección>] [--mysql <dirección>]` recorre las migraciones: marcadas
 y sin marcar, copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con
-SQLite; con la dirección de un Postgres de pruebas, también con él y con un Docker falso.
+SQLite; con la dirección de un Postgres de pruebas, también con él y con un Docker falso. Con la de un MySQL o MariaDB, y sus programas en el `PATH`, recorre las órdenes
+propias: un agente las propone, la persona las acepta y se crean, copian, migran y borran bases de verdad.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 

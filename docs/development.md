@@ -19,7 +19,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node --no-warnings src/cli/check/first-copy.mjs EXE` | The first copy of NF's data: with another process writing, cut off half way, several at once |
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node --no-warnings src/web/check/environments.mjs EXE` | The environment of each worktree with an invented shop and a fake Tailscale. It installs Vite from npm |
-| `node --no-warnings src/web/check/databases.mjs EXE` | Where the migrations of a branch run, with SQLite. `--postgres ADDRESS` adds a Postgres for tests and a fake Docker |
+| `node --no-warnings src/web/check/databases.mjs EXE` | Where the migrations of a branch run, with SQLite. `--postgres ADDRESS` adds a Postgres for tests and a fake Docker; `--mysql ADDRESS`, a MySQL or MariaDB with commands of the project |
 | `node src/web/check/real.mjs FOLDER EXE HOME` | The page against the real program. `NF_STACK` names a checkout of nf-stack, which writes the invented data |
 | `node src/samples/run.mjs FOLDER web` | The samples of drawings, diffs and logs |
 | [`src/assets/logo`](../src/assets/logo/README.md) | How to draw the logo again in all its sizes |
