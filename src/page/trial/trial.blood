@@ -43,6 +43,8 @@ pub struct State {
     pub fresh: bool = false
     /// The server that is far away, as the person writes it.
     pub server: str = ""
+    /// Looks left for a Docker that was asked to start.
+    pub waking: u64 = 0u64
     /// The commands are shown under an app that failed.
     pub how: bool = false
     /// The last lines of an app that failed, each after its part.
@@ -71,6 +73,7 @@ pub enum Msg {
     Choosing(bool)
     Fresh(bool)
     Server(str)
+    StartDocker
     How
     /// What VeinStack made of the files written by hand has been seen.
     Found
@@ -84,6 +87,9 @@ pub fn is_quiet(msg: Msg) -> bool { msg is .Poll(_) || msg is .Answered(_, _, _)
 /// While something moves, and while nothing does.
 priv const SOON_MS: i64 = 1_000
 priv const LATER_MS: i64 = 3_000
+
+/// How many looks Docker has to answer after it was started.
+priv const WAKES: u64 = 80u64
 
 pub fn stage(s: vstack.page.State) -> vstack.page.trial_words.Stage {
     let .Some(own) = s.trial.view else { return .Nothing }
@@ -153,7 +159,7 @@ priv fn begin(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
 
 priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let own = stage(s)
-    let soon = own is .Starting || s.trial.doing is .Some(_) || own.runs() && wants_log(s)
+    let soon = own is .Starting || s.trial.waking > 0u64 || s.trial.doing is .Some(_) || own.runs() && wants_log(s)
     cmds.after(std.time.millis(if soon { SOON_MS } else { LATER_MS }), .Trial(.Poll(s.trial.turn)))
 }
 
@@ -262,6 +268,7 @@ priv fn take(mut s: vstack.page.State, move view: vstack.page.trial_words.View) 
     s.trial.error = ""
     s.trial.tail = if view.run is .Some(run) { cleaned(run.tail) } else { [] }
     s.trial.view = .Some(move view)
+    if s.trial.waking > 0u64 && !vstack.page.trial_database.waits_for_docker(s) { s.trial.waking = 0u64; s.asks.push(.Say("Docker is running")) }
     let now = stage(s)
     if now != before { s.trial.how = false }
     if !first && s.trial.view is .Some(own) {
@@ -332,6 +339,7 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         "runs" => if good { listed(mut s, body) },
         "log" => if good { logged(mut s, body, mut cmds) },
         "env" => if good { s.trial.env_error = ""; keep_env(mut s, body) } else if s.trial.env is .None { s.trial.env_error = vstack.page.env_words.sentence(refusal(status, body).error) },
+        "docker" => if !good { s.trial.waking = 0u64; s.trial.wrong = "Docker did not start. ${vstack.page.env_words.sentence(refusal(status, body).error)}" },
         "found" => if good { read_env(mut s) } else { s.trial.wrong = vstack.page.env_words.sentence(refusal(status, body).error) },
         "start" | "stop" | "open" => {
             s.trial.doing = .None
@@ -409,7 +417,11 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
     match move msg {
         .Poll(turn) => {
             if turn != s.trial.turn || !s.trial.open || s.hidden { return }
-            ask(mut s, "runs", "GET", "/api/try", "")
+            if s.trial.waking > 0u64 {
+                s.trial.waking -= 1u64
+                if s.trial.waking == 0u64 { s.trial.wrong = "Docker does not answer yet. It may need longer, or somebody to start it by hand." }
+                look(mut s)
+            } else { ask(mut s, "runs", "GET", "/api/try", "") }
             follow(mut s)
             arm(s, mut cmds)
         }
@@ -444,6 +456,13 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .Fresh(on) => s.trial.fresh = on,
         .Server(text) => s.trial.server = move text,
+        .StartDocker => {
+            if s.trial.waking > 0u64 || !s.trial.live { return }
+            s.trial.waking = WAKES
+            s.trial.wrong = ""
+            ask(mut s, "docker", "POST", "/api/environments/docker/start", "{}")
+            begin_again(mut s, mut cmds)
+        }
         .How => s.trial.how = !s.trial.how,
         .Found => { let home = "${s.trial.home}"; ask(mut s, "found", "POST", "$home/env/seen", "{}") }
         .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
