@@ -1,0 +1,48 @@
+namespace vstack.board
+
+priv const COMPUTED: str = r##"{"name":"harbour","services":{
+"db":{"image":"harbourdb:4","environment":{"DB_PASSWORD":"private-word","EMPTY":null},"ports":[{"mode":"ingress","host_ip":"127.0.0.1","target":5432,"published":"5511"}],"volumes":[{"type":"volume","source":"data","target":"/data"},{"type":"volume","source":"far","target":"/far"}]},
+"runner":{"build":{"context":"/mnt/c/harbour"},"privileged":true,"network_mode":"host","cap_add":["SYS_ADMIN"],"ports":[{"target":80,"published":8080},{"target":81,"host_ip":"0.0.0.0","published":"0"}],"secrets":[{"source":"key"}],"depends_on":{"db":{"condition":"service_started"}},
+"volumes":[{"type":"bind","source":"/var/run/docker.sock","target":"/var/run/docker.sock"},{"type":"bind","source":"/mnt/c/harbour/conf","target":"/conf","read_only":true}]}},
+"volumes":{"data":{"name":"harbour_data"},"far":{"driver_opts":{"type":"none","device":"/mnt/d/files","o":"bind"}}},"secrets":{"key":{"file":"/mnt/c/harbour/key.pem"}}}"##
+
+priv fn computed_read(text: str, own: Vec<EnvPair>) -> ComposeRead {
+    let files = ServiceFiles { folder: "C:/harbour", names: ["compose.yaml"], texts: [ServiceText { path: "compose.yaml", text: "x: $${DB_PASSWORD}", told: [] }], values: [], own: own.clone() }
+    compose_read(files, "compose.yaml", vstack.contracts.parse_json(text) ?? .Null, [EnvPair { key: "db", value: "h1" }], "salt")
+}
+
+test "what Compose computes says what each service opens and reaches, and no value" {
+    let read = computed_read(COMPUTED, [EnvPair { key: "DB_PASSWORD", value: "private-word" }, EnvPair { key: "OTHER", value: "x" }])
+    assert read.project == "harbour" && read.takes == ["DB_PASSWORD"] && !vstack.contracts.encode(read).contains("private-word")
+    let db = read.service("db") ?? { assert false; return }
+    assert db.hash == "h1" && db.ports == [ServicePort { ip: "127.0.0.1", port: "5511", inner: 5432 }] && db.folders == ["D:\\files"] && db.volumes == ["/data", "/far"] && db.powers.is_empty()
+    let runner = read.service("runner") ?? { assert false; return }
+    assert runner.image == "harbour-runner" && runner.built && runner.after == ["db"]
+    assert runner.ports == [ServicePort { ip: "", port: "8080", inner: 80 }, ServicePort { ip: "", port: "", inner: 81 }]
+    assert runner.folders == ["/var/run/docker.sock", "C:\\harbour\\conf (only to read)", "C:\\harbour\\key.pem (only to read)"]
+    assert runner.powers == ["privileged", "docker", "network host", "cap SYS_ADMIN"]
+    assert decode_text<ComposeRead>(compose_read_shape(), vstack.contracts.encode(read)) == .Some(read.clone())
+    let other = computed_read(COMPUTED.replace("private-word", "second-word"), [EnvPair { key: "DB_PASSWORD", value: "second-word" }])
+    assert other.seen() != read.seen()
+    let changed: Vec<str> = []
+    for i in 0..read.marks.len() { if read.marks[i] != other.marks[i] { changed.push(read.marks[i].name.clone()) } }
+    assert changed == [".env DB_PASSWORD", "services.db.environment.DB_PASSWORD"]
+}
+
+test "a folder is the same however it is said" {
+    assert windows_path("/mnt/c/a b/c") == "C:\\a b\\c" && windows_path("/mnt/d") == "D:\\" && windows_path("/mntx/c") == "/mntx/c" && windows_path("/home/me") == "/home/me" && windows_path("/mnt/cc/x") == "/mnt/cc/x"
+    assert same_folder("/mnt/c/Work/Shop", "C:\\Work\\Shop\\") && same_folder("C:/Work/Shop", "C:\\Work\\Shop") && !same_folder("/mnt/c/Work/Shop2", "C:\\Work\\Shop")
+}
+
+test "Compose runs in the folder of its file, for the whole of it, and only names a variable when it refuses" {
+    let args = compose_args(["compose.yaml", "compose.override.yaml"], ["config"])
+    let own = DockerPlace { program: "docker.exe" }
+    assert std.text.join(compose_words(own, "C:/a b", args), " ") == "compose -f compose.yaml -f compose.override.yaml --profile * config"
+    let inside = compose_words(DockerPlace { program: "wsl.exe", distro: .Some("Harbour-24") }, "C:/a b", ["config"])
+    assert !is_windows() || inside == ["-d", "Harbour-24", "--cd", "C:\\a b", "--exec", "docker", "compose", "config"]
+    let env = compose_env([EnvEntry { name: "COMPOSE_FILE", value: "x" }, EnvEntry { name: "Path", value: "y" }])
+    assert [one.name.clone() for one in env] == ["Path", "WSL_UTF8"]
+    assert compose_refusal("compose.yaml", "error while interpolating x: required variable DB_PASSWORD is missing a value: private-word").message == "compose.yaml needs a value for DB_PASSWORD, and the .env beside it has none"
+    assert !compose_refusal("compose.yaml", "invalid interpolation format for private-word").message.contains("private-word")
+    assert compose_refusal("compose.yaml", "docker: 'compose' is not a docker command.").code == "docker_missing"
+}

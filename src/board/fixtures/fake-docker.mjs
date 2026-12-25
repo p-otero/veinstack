@@ -347,10 +347,12 @@ async function main([name, ...args]) {
     writeFileSync(join(DIR, "distros"), distros.map(([one, state]) => `${one} ${one === own ? "on" : state}`).join("\n"));
     if (args.includes("-u")) { rmSync(join(DIR, "off"), { force: true }); return 0; }
     if (args.includes("--cd")) process.chdir(args[args.indexOf("--cd") + 1]);
+    process.env.VSTACK_FAKE_WSL = "1";
     if (words[0] !== "docker") return 0;
     args = words.slice(1);
   }
   const command = args.join(" ");
+  if (command === "desktop version") return existsSync(join(DIR, "no-desktop")) ? 1 : 0;
   if (command === "desktop start") { rmSync(join(DIR, "off"), { force: true }); return 0; }
   if (existsSync(join(DIR, "off"))) { process.stderr.write("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"); return 1; }
   if (command === "system dial-stdio") { await dial(); return 0; }
