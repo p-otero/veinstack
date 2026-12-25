@@ -253,8 +253,8 @@ async function withWindows(ok) {
     await refusedAll("compose_changed")
     put(shop, { ".env": values(ports) })
     same((await view()).change, null, "as it was")
-    const wide = composeText(ports, `  gulls:\n    image: tides:7\n    privileged: true\n    ports: ["9${String(ports.cache).slice(-4)}:6379"]\n    volumes: ["./nets:/nets"]\n`).replace("tides:7\n    ports", "tides:8\n    ports")
-    put(shop, { "compose.yaml": wide })
+    const wide = composeText(ports, `  gulls:\n    image: tides:7\n    privileged: true\n    ports: ["9${String(ports.cache).slice(-4)}:6379"]\n    volumes: ["./nets:/nets"]\n`).replace("tides:7\n    ports", "tides:8\n    env_file: [harbour.env]\n    ports")
+    put(shop, { "compose.yaml": wide, "harbour.env": "LANTERN=green\n" })
     const changed = await view()
     assert(changed.change.lines.some((line) => line.sign === "+" && line.text.includes("privileged: true")) && changed.change.lines.some((line) => line.sign === "-" && line.text.includes("tides:7")), "the lines", changed.change)
     for (const what of ["privileged", "other computers", "nets"]) assert(changed.change.more.includes(what), `it can do more: ${what}`, changed.change.more)
@@ -268,6 +268,14 @@ async function withWindows(ok) {
     const updated = await acts("update", ["cache"])
     same([updated.services[1].older, boxOf("cache").Config.Image, boxOf("db") !== undefined], [false, "tides:8", true], "Update makes it again")
     ok("one of the old file is said, and Update makes it again")
+    for (const [name, was, text] of [[".env", values(ports), values(ports, "another-rope-43")], ["harbour.env", "LANTERN=green\n", "LANTERN=red\n"]]) {
+      byHand("DELETE", `/containers/${boxOf("cache").Id}?force=true`)
+      put(docker, { "write-later": JSON.stringify({ file: join(shop, name), text }) })
+      same([(await act("start", ["cache"])).json.code, boxOf("cache")], ["compose_changed", undefined], `${name} changed after it was looked at`)
+      put(shop, { [name]: was })
+      await acts("start", ["cache"])
+    }
+    ok("a value that changes between looking and starting starts nothing")
 
     // An app uses them.
     own.git(shop, "worktree", "add", "-q", "-b", "feat/map", own.tree)

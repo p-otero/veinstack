@@ -1,7 +1,7 @@
 // The `docker compose` of the Docker for tests: `config`, with its `--hash` and its JSON, and `up`. It reads what its tests
 // write of YAML, and gives its containers the labels that a real one does.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
 class Wrong extends Error {}
@@ -191,7 +191,12 @@ export async function compose(args, tools) {
   const [command, ...rest] = args;
   try {
     const project = computed(files);
-    if (command === "config" && rest[0] === "--hash") for (const [name, own] of Object.entries(project.services)) process.stdout.write(`${name} ${hashOf(own)}\n`);
+    if (command === "config" && rest[0] === "--hash") {
+      for (const [name, own] of Object.entries(project.services)) process.stdout.write(`${name} ${hashOf(own)}\n`);
+      // Somebody who changes a file just after it was looked at.
+      const later = join(process.env.VSTACK_FAKE_DOCKER_DIR ?? "", "write-later");
+      if (existsSync(later)) { const { file, text } = JSON.parse(readFileSync(later, "utf8")); rmSync(later); writeFileSync(file, text); }
+    }
     else if (command === "config" && rest.join(" ") === "--format json") process.stdout.write(JSON.stringify(project, null, 2));
     else if (command === "up") return await up(project, files, new Set(rest.filter((one) => one.startsWith("-"))), rest.filter((one, i) => !one.startsWith("-") && rest[i - 1] !== "--wait-timeout"), tools);
     else { process.stderr.write(`unexpected: compose ${command} ${rest.join(" ")}\n`); return 1; }

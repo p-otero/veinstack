@@ -174,21 +174,22 @@ priv fn up_problem(said: str, hidden: Vec<str>) -> str {
 }
 
 /// Asks Compose for something, once it is sure that it is going to read what was looked at.
-priv fn compose_up(line: DockerLine, env: Vec<EnvEntry>, plan: ServicesPlan, read: ComposeRead, args: Vec<str>) -> Ran needs { DockerWire } fails { vstack.contracts.VstackError } {
-    let files = service_files(plan.main, read.file, .None)?
-    // Compose reads the files again: what it reads has to be what was looked at just now.
-    for one in files.texts { for was in read.files { if was.path == one.path && was.lines != one.lines() { fail no("compose_changed", "${one.path} has changed just now; read it again in VeinStack, on the computer") } } }
-    if files.texts.len() != read.files.len() { fail no("compose_changed", "${read.file} has changed just now; read it again in VeinStack, on the computer") }
+priv fn compose_up(line: DockerLine, env: Vec<EnvEntry>, plan: ServicesPlan, admitted: AdmittedCompose, args: Vec<str>) -> Ran needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let file = admitted.read.file.clone()
+    let files = service_files(plan.main, file, .None)?
+    // Compose reads the files again: what it reads has to be what was looked at just now, with every value.
+    if files_key(files, file, admitted.salt) != admitted.key { fail no("compose_changed", "$file, or a value it uses, has changed just now; read it again in VeinStack, on the computer") }
     run_compose(line.place, files.folder, compose_args(files.names, args), env, COMPOSE_UP_NS)
 }
 
 /// Makes and starts services with Compose, which waits for them. The rest of what is on stays as it is.
-priv fn compose_start(mut line: DockerLine, env: Vec<EnvEntry>, plan: ServicesPlan, read: ComposeRead, flags: Vec<str>, names: Vec<str>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+priv fn compose_start(mut line: DockerLine, env: Vec<EnvEntry>, plan: ServicesPlan, admitted: AdmittedCompose, flags: Vec<str>, names: Vec<str>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let read = admitted.read.clone()
     let args: Vec<str> = ["up", "-d"]
     for one in flags { args.push(one.clone()) }
     args.push("--wait")
     for name in names { args.push(name.clone()) }
-    let ran = compose_up(line, env, plan, read, args)?
+    let ran = compose_up(line, env, plan, admitted, args)?
     if ran.exit_code == .Some(0) { return }
     let all = service_containers(mut line, plan, read)?
     let wrong: Option<str> = .None
@@ -216,7 +217,8 @@ priv fn keep_busy(home: str, project: str, names: Vec<str>) needs { WindowsProce
 }
 
 /// Turns on those of `names` that are off, with the ones that go before, and answers which ones it had to.
-priv fn start_those(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, read: ComposeRead, names: Vec<str>, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+priv fn start_those(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, admitted: AdmittedCompose, names: Vec<str>, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let read = admitted.read.clone()
     let all = service_containers(mut line, plan, read)?
     if all.elsewhere is .Some(folder) { fail elsewhere_failure(read.project, folder) }
     let wanted = with_those_before(read, names, except)
@@ -236,7 +238,7 @@ priv fn start_those(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: S
         let flags: Vec<str> = ["--no-recreate"]
         if except is .Some(own) { for name in absent { if read.service(name) is .Some(one) && one.after.contains(own) && !flags.contains("--no-deps") { flags.push("--no-deps") } } }
         // Compose turns on what goes before them too.
-        compose_start(mut line, env, plan, read, flags, absent)?
+        compose_start(mut line, env, plan, admitted, flags, absent)?
     }
     for name in left {
         let .Some(one) = service_containers(mut line, plan, read)?.of(name) else { fail failed_service(name, "Compose said that all is well and made no container for it") }
@@ -284,12 +286,14 @@ priv fn order_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: Se
         let all = if known is .Some(read) { service_containers(mut line, plan, read)? } else { ServiceContainers { own: [], elsewhere: .None } }
         if loose_database(mut line, home, plan, all)? is .Some(one) && one.name == order.names[0] { return order_loose(mut line, home, plan, one, order)? }
     }
-    let read = if order.action is .Stop { known ?? fail no("compose_not_accepted", "nobody has accepted the Compose file of ${plan.project}, so its services are not VeinStack's to stop") } else { admitted_compose(home, plan, line.place, env)? }
+    // Stopping starts nothing, so it does not ask whether the file is still the accepted one.
+    let admitted: Option<AdmittedCompose> = if order.action is .Stop { .None } else { .Some(admitted_compose(home, plan, line.place, env)?) }
+    let read = if admitted is .Some(own) { own.read.clone() } else { known ?? fail no("compose_not_accepted", "nobody has accepted the Compose file of ${plan.project}, so its services are not VeinStack's to stop") }
     check_names(read, order.names)?
-    if order.action is .Start {
+    if order.action is .Start && admitted is .Some(own) {
         let names = if !order.names.is_empty() { order.names.clone() } else if !plan.needs.is_empty() { plan.needs.clone() } else { [one.name.clone() for one in read.services] }
         check_names(read, names)?
-        return ServicesDone { names: start_those(mut line, home, env, plan, read, names, .None)? }
+        return ServicesDone { names: start_those(mut line, home, env, plan, own, names, .None)? }
     }
     let all = service_containers(mut line, plan, read)?
     if all.elsewhere is .Some(folder) { fail elsewhere_failure(read.project, folder) }
@@ -324,12 +328,12 @@ priv fn order_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: Se
                 await_service(mut line, plan, read, names[i])?
             }
         }
-        _ => {
+        _ => if admitted is .Some(own) {
             keep_busy(home, plan.project, names)
             defer clear_busy(home, plan.project)
             for name in names {
-                let built = if read.service(name) is .Some(own) { own.built } else { false }
-                compose_start(mut line, env, plan, read, if built { ["--no-deps", "--build"] } else { ["--no-deps"] }, [name.clone()])?
+                let built = if read.service(name) is .Some(service) { service.built } else { false }
+                compose_start(mut line, env, plan, own, if built { ["--no-deps", "--build"] } else { ["--no-deps"] }, [name.clone()])?
             }
         }
     }
