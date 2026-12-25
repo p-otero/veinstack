@@ -268,6 +268,7 @@ async function withWindows(ok) {
     ok("a file or a value that changes starts nothing until it is read again, and it says what can do more than before")
     const now = await good(accept(changed.change.seen), "the person accepts the new one")
     same(now.services.map((one) => [one.name, one.older]), [["db", false], ["cache", true], ["gulls", false]], "which is of the old file")
+    same(now.services[1].about, "tides:7 · Started with the old file", "with the image that it runs")
     await acts("start", ["cache"])
     same(boxOf("cache").Config.Image, "tides:7", "starting it leaves it as it is")
     const updated = await acts("update", ["cache"])
