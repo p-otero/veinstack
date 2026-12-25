@@ -1,0 +1,343 @@
+/// How the services of a project are, as the page shows them. Looking turns nothing on.
+namespace vstack.board
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ServiceState {
+    @std.Json(rename: "running") Running,
+    @std.Json(rename: "starting") Starting,
+    @std.Json(rename: "stopped") Stopped,
+    @std.Json(rename: "failed") Failed,
+    /// Docker does not answer, so nobody knows.
+    @std.Json(rename: "unknown") Unknown,
+}
+
+/// A service of the project, or the database of a task.
+@derive(std.Json, Eq, Show)
+pub struct ServiceView {
+    pub name: str,
+    /// The title of the task whose database it is.
+    pub title: str = "",
+    pub about: str,
+    pub image: str = "",
+    pub state: ServiceState,
+    pub said: str,
+    pub address: Option<str> = .None,
+    pub memory: Option<str> = .None,
+    /// The app needs it.
+    pub needed: bool = false,
+    /// The apps that run now and use it.
+    pub users: Vec<str> = [],
+    /// It was made from the file as it was before.
+    pub older: bool = false,
+    /// What is lost when it is made again, none when nothing is.
+    pub loses: Option<str> = .None,
+}
+
+/// A Compose file that waits for the person: `seen` goes back to accept exactly what was read.
+@derive(std.Json, Eq, Show)
+pub struct FoundServices { pub file: str, pub seen: str, pub card: ServicesCard }
+
+@derive(std.Json, Eq, Show)
+pub struct ServicesView {
+    /// `running`, `off` or `missing`.
+    pub docker: str,
+    pub file: Option<str> = .None,
+    pub accepted: bool = false,
+    pub services: Vec<ServiceView> = [],
+    pub databases: Vec<ServiceView> = [],
+    pub change: Option<ServicesChange> = .None,
+    pub found: Option<FoundServices> = .None,
+    /// Why the file cannot be read.
+    pub problem: Option<str> = .None,
+    pub hints: Vec<str> = [],
+    /// Databases of tasks deleted a short time ago.
+    pub deleted: Vec<str> = [],
+    /// Whether whoever asks may start and stop, and accept.
+    pub mayStart: bool = true,
+    pub mayAccept: bool = true,
+}
+
+priv const FOLDER_LABEL: str = "com.docker.compose.project.working_dir"
+priv const HASH_LABEL: str = "com.docker.compose.config-hash"
+priv const ONEOFF_LABEL: str = "com.docker.compose.oneoff"
+/// What a container has written outside its volumes is only traces of its program below this.
+priv const TRACES: i64 = 1024 * 1024
+
+priv fn services_folder(plan: ServicesPlan, file: str) -> str { folder_of(absolute_from(plan.main, file).replace("\\", "/")) }
+
+/// The containers of the project, and the other folder that has the same name for its own.
+pub struct ServiceContainers { own: Vec<SeenContainer>, elsewhere: Option<str> }
+
+priv fn service_containers(mut line: DockerLine, plan: ServicesPlan, read: ComposeRead) -> ServiceContainers needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let out = ServiceContainers { own: [], elsewhere: .None }
+    let folder = services_folder(plan, read.file)
+    for one in line.containers(["$PROJECT_LABEL=${read.project}"])? {
+        if std.text.ascii_lower_str(one.label(ONEOFF_LABEL)) == "true" { continue }
+        let place = one.label(FOLDER_LABEL)
+        if same_folder(place, folder) { out.own.push(one.clone()) } else { out.elsewhere = .Some(windows_path(place)) }
+    }
+    out
+}
+
+/// The container of a service, one that is on before one that is not.
+pub fn ServiceContainers.of(all: ServiceContainers, name: str) -> Option<SeenContainer> {
+    let out: Option<SeenContainer> = .None
+    for one in all.own {
+        if one.label(SERVICE_LABEL) != name { continue }
+        if out is .None || one.is_on() { out = .Some(one.clone()) }
+        if one.is_on() { break }
+    }
+    out
+}
+
+priv fn elsewhere_failure(project: str, folder: str) -> vstack.contracts.VstackError { no("services_elsewhere", "the containers named '$project' are of another folder, $folder; VeinStack touches nothing of them. Give this project another 'name' in its Compose file, or stop those") }
+
+/// Its state with the words for the person. Docker says when it ended: `Exited (1) 3 minutes ago`.
+priv fn container_state(one: SeenContainer) -> (ServiceState, str) {
+    match one.state {
+        "running" => if one.status.contains("health: starting") { (.Starting, "Starting") } else if one.status.contains("(unhealthy)") { (.Running, "Running, but it says that it does not work") } else { (.Running, "Running") },
+        "paused" => (.Running, "Paused"),
+        "restarting" => (.Failed, "It stops by itself and starts again"),
+        "created" => (.Stopped, "Not started yet"),
+        "exited" => {
+            let open = one.status.find("(") ?? 0u64
+            let close = one.status.find(")") ?? 0u64
+            let code = if close > open { "${one.status[open + 1..close]}" } else { "" }
+            // 130, 137 and 143: whoever stopped it asked it to end, or ended it.
+            let asked: Vec<str> = ["", "0", "130", "137", "143"]
+            if asked.contains(code) { return (.Stopped, "Stopped") }
+            let when = if close > 0 { vstack.domain.js_trim("${one.status[close + 1..]}") } else { "" }
+            (.Failed, if when.is_empty() { "It stopped by itself" } else { "It stopped by itself, $when" })
+        }
+        _ => (.Failed, "Docker says it is ${one.state}"),
+    }
+}
+
+/// `412 MB`, as the page has room for.
+priv fn short_size(bytes: i64) -> str {
+    let mb = (bytes + 512 * 1024) / (1024 * 1024)
+    if mb < 1024 { return if mb == 0 { "1 MB" } else { "$mb MB" } }
+    let tenths = (mb * 10 + 512) / 1024
+    if tenths % 10 == 0 { "${tenths / 10} GB" } else { "${tenths / 10}.${tenths % 10} GB" }
+}
+
+priv fn port_address(ip: str, port: str) -> str { "${if ip.is_empty() || ip == "0.0.0.0" || ip == "::" { "127.0.0.1" } else { ip }}:$port" }
+
+/// Where a program of this computer finds it, by its file or, when Docker picked the port, by its container.
+priv fn service_address(service: ComposeService, one: Option<SeenContainer>) -> Option<str> {
+    if one is .Some(there) && !there.ports.is_empty() && service.ports.is_empty() == false {
+        for port in there.ports { if port.inner == service.ports[0].inner { return .Some(port_address(port.ip, "${port.port}")) } }
+    }
+    for port in service.ports { if !port.port.is_empty() { return .Some(port_address(port.ip, port.port)) } }
+    .None
+}
+
+/// The apps of the project that run now, by their tasks or the names of their worktrees.
+priv fn running_apps(home: str, project: str) -> Vec<str> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let out: Vec<str> = []
+    let listed: Result<Vec<Environment>, vstack.contracts.VstackError> = try read_environments(home)
+    let known: Vec<Environment> = if listed is .Ok(all) { all.clone() } else { [] }
+    for run in trial_runs(home) {
+        if !is_running(run.state) { continue }
+        let .Some(launch) = read_launch(home, run.task) else { continue }
+        if launch.project != project { continue }
+        let name = run.task.clone()
+        if is_environment_id(name) && find_environment(known, name) is .Some(place) { name = place.name.clone() }
+        out.push(name)
+    }
+    out
+}
+
+/// `<home>/environments/services/<PROJECT>.busy.json`: what a process is starting now, for the others to show it.
+@derive(std.Json)
+priv struct ServicesBusy { names: Vec<str>, keeper: Born }
+
+priv fn busy_file(home: str, project: str) -> str { child_path(services_dir(home), "$project.busy.json") }
+
+priv fn busy_services(home: str, project: str) -> Vec<str> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("names", .List([.Text])), vstack.contracts.required("keeper", .Fields([vstack.contracts.required("pid", .Int), vstack.contracts.required("at", .Int)]))])
+    let .Some(busy) = decode_text<ServicesBusy>(shape, read_file(busy_file(home, project)) ?? "") else { return [] }
+    if still_lives(busy.keeper) { busy.names.clone() } else { [] }
+}
+
+priv fn about_service(service: ComposeService, plan: ServicesPlan, older: bool) -> str {
+    let out = if service.built { "Built here" } else { service.image.clone() }
+    if older { out.push(" · Started with the old file") }
+    if !plan.needs.is_empty() && !plan.needs.contains(service.name) { out.push(" · The app starts without it") }
+    out
+}
+
+/// What Docker says that a container keeps outside its volumes, which goes when it is made again.
+priv fn lost_bytes(mut line: DockerLine, id: str) -> Option<str> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/containers/${query_text(id)}/json?size=true", "", 60_000)?
+    if !reply.is_fine() { return .None }
+    let bytes = member_number(vstack.contracts.parse_json(reply.body) ?? .Null, "SizeRw") ?? 0
+    if bytes > TRACES { .Some(short_size(bytes)) } else { .None }
+}
+
+/// The services with what Docker says of each. `read` is the file they were accepted from.
+priv fn live_services(mut line: DockerLine, home: str, plan: ServicesPlan, read: ComposeRead, all: ServiceContainers) -> Vec<ServiceView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let apps = running_apps(home, plan.project)
+    let busy = busy_services(home, plan.project)
+    let out: Vec<ServiceView> = []
+    for service in read.services {
+        let there = all.of(service.name)
+        let view = ServiceView { name: service.name.clone(), about: "", image: service.image.clone(), state: .Stopped, said: "Not started yet", address: service_address(service, there), needed: plan.needs.contains(service.name) }
+        if there is .Some(one) {
+            let (state, said) = container_state(one)
+            view.state = state
+            view.said = said
+            let hash = one.label(HASH_LABEL)
+            view.older = !service.hash.is_empty() && !hash.is_empty() && hash != service.hash
+            if one.is_on() && line.memory(one.id)? is .Some(bytes) { view.memory = .Some(short_size(bytes)) }
+            if one.is_on() && view.needed { view.users = apps.clone() }
+            if view.older { view.loses = lost_bytes(mut line, one.id)? }
+        }
+        if busy.contains(service.name) && !(view.state is .Running) {
+            view.state = .Starting
+            view.said = "Starting"
+        }
+        view.about = about_service(service, plan, view.older)
+        out.push(view)
+    }
+    out
+}
+
+/// With Docker off, or a container of another folder in the way, only the file says something.
+priv fn unknown_services(plan: ServicesPlan, read: ComposeRead, said: str) -> Vec<ServiceView> {
+    [ServiceView { name: one.name.clone(), about: about_service(one, plan, false), image: one.image.clone(), state: .Unknown, said: said.clone(), address: service_address(one, .None), needed: plan.needs.contains(one.name) } for one in read.services]
+}
+
+/// The database of the card when it is in a container that is not of the Compose file: somebody started it by hand.
+priv fn loose_database(mut line: DockerLine, home: str, plan: ServicesPlan, all: ServiceContainers) -> Option<SeenContainer> needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let port = plan.database ?? return .None
+    let known = ""
+    for one in docker_memory(home).servers { if one.port == port { known = one.container.clone() } }
+    let found: Option<SeenContainer> = .None
+    for one in line.containers([])? { if one.is_on() && one.publishes(port) || found is .None && !known.is_empty() && (one.id == known || one.name == known) { found = .Some(one.clone()) } }
+    let own = found ?? return .None
+    for one in all.own { if one.id == own.id { return .None } }
+    // A database of a task that has this port is not the shared one.
+    if own.label(OWN_LABEL).is_empty() { .Some(own) } else { .None }
+}
+
+priv fn loose_view(mut line: DockerLine, home: str, plan: ServicesPlan, one: SeenContainer) -> ServiceView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let (state, said) = container_state(one)
+    let view = ServiceView { name: one.name.clone(), about: "${one.image} · Not of the Compose file", image: one.image.clone(), state, said, address: .Some("127.0.0.1:${plan.database ?? 0}"), needed: true }
+    if one.is_on() {
+        if line.memory(one.id)? is .Some(bytes) { view.memory = .Some(short_size(bytes)) }
+        view.users = running_apps(home, plan.project)
+    }
+    view
+}
+
+/// The databases of its own that the tasks of a project have, as Docker says. Another part of vstack makes them.
+priv fn task_databases(mut _line: DockerLine, _home: str, _project: str) -> Vec<ServiceView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } { [] }
+
+/// The same with Docker off, by what vstack wrote of them.
+priv fn asleep_databases(_home: str, _project: str) -> Vec<ServiceView> needs { std.sys.Fs } { [] }
+
+/// Whether it is where the database of the card is: the tasks have their own, so nothing is said of sharing it.
+priv fn is_database(plan: ServicesPlan, service: ComposeService) -> bool {
+    let .Some(port) = plan.database else { return false }
+    for one in service.ports { if one.port == "$port" { return true } }
+    false
+}
+
+priv fn sharing_hints(plan: ServicesPlan, read: ComposeRead) -> Vec<str> {
+    let names = [one.name.clone() for one in read.services if plan.needs.contains(one.name) && !is_database(plan, one)]
+    if names.is_empty() { [] } else { ["What one task saves in ${and_list(names)}, the others see."] }
+}
+
+priv fn older_hints(services: Vec<ServiceView>) -> Vec<str> { ["${one.name} keeps ${one.loses ?? ""} outside its volumes: Update makes it again without them." for one in services if one.loses is .Some(_)] }
+
+/// The name of the service that has a port of this computer, by the file the person accepted: which one is the
+/// database that the tasks share.
+pub fn service_at(home: str, plan: ServicesPlan, port: i64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let record: Option<ServicesRecord> = try read_services_record(home, plan.project)
+    let read = accepted_compose(record ?? return .None, plan) ?? return .None
+    for one in read.services { for own in one.ports { if own.port == "$port" { return .Some(one.name.clone()) } } }
+    .None
+}
+
+/// What `GET /api/environments/services` answers.
+pub fn services_view(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, asker: ServiceAsker) -> ServicesView needs { DockerWire, WindowsProcesses, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let out = ServicesView { docker: "running", mayStart: asker.seat is .Here || plan.from_phone, mayAccept: asker.seat is .Here && !asker.agent }
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker(home, env)
+    match move opened {
+        .Ok(line) => {
+            let filled: Result<(), vstack.contracts.VstackError> = try fill_view(mut line, mut out, home, env, plan)
+            line.close()
+            if filled is .Err(e) { fail no(e.code, e.message) }
+        }
+        .Err(e) => {
+            out.docker = if e.code == "docker_missing" { "missing" } else { "off" }
+            if e.code == "docker_failed" { out.hints.push(e.message.clone()) }
+            fill_asleep(mut out, home, plan, if e.code == "docker_missing" { DOCKER_MISSING } else { "Docker is off" })?
+        }
+    }
+    out
+}
+
+/// What the file says next to what was accepted.
+priv fn compare_view(mut out: ServicesView, plan: ServicesPlan, accepted: Option<ComposeRead>, now: Option<ComposeRead>) {
+    out.accepted = accepted is .Some(_)
+    let .Some(read) = now else { return }
+    if accepted is .Some(before) { out.change = before.change(read); return }
+    let needs = if plan.compose is .None { likely_needs(read) } else { plan.needs.clone() }
+    out.found = .Some(FoundServices { file: read.file.clone(), seen: read.seen(), card: read.card(needs, true) })
+}
+
+priv fn fill_view(mut line: DockerLine, mut out: ServicesView, home: str, env: Vec<EnvEntry>, plan: ServicesPlan) needs { DockerWire, WindowsProcesses, std.sys.Random } fails { vstack.contracts.VstackError } {
+    out.file = plan.compose.clone()
+    out.databases = task_databases(mut line, home, plan.project)?
+    let accepted = accepted_compose(read_services_record(home, plan.project)?, plan)
+    let now: Option<ComposeRead> = .None
+    if compose_to_accept(plan) is .Some(file) {
+        let read: Result<Option<ComposeRead>, vstack.contracts.VstackError> = try look_at_compose(home, plan, file, .Some(line.place.clone()), env)
+        match read {
+            .Ok(found) => now = found.clone(),
+            .Err(e) => out.problem = .Some(e.message.clone()),
+        }
+    }
+    compare_view(mut out, plan, accepted, now)
+    let all = ServiceContainers { own: [], elsewhere: .None }
+    // Without a card, the file only waits: nothing says yet that its services are the project's.
+    let shown = if plan.compose is .None { Option<ComposeRead>.None } else if accepted is .Some(_) { accepted } else { now }
+    if shown is .Some(read) {
+        all = service_containers(mut line, plan, read)?
+        if all.elsewhere is .Some(folder) {
+            out.services = unknown_services(plan, read, "In another folder")
+            let why = elsewhere_failure(read.project, folder)
+            out.hints.push(why.message.clone())
+        } else {
+            out.services = live_services(mut line, home, plan, read, all)?
+            for one in older_hints(out.services) { out.hints.push(one.clone()) }
+            for one in sharing_hints(plan, read) { out.hints.push(one.clone()) }
+        }
+    }
+    if loose_database(mut line, home, plan, all)? is .Some(one) { out.services.push(loose_view(mut line, home, plan, one)?) }
+}
+
+priv fn fill_asleep(mut out: ServicesView, home: str, plan: ServicesPlan, said: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
+    out.file = plan.compose.clone()
+    out.databases = asleep_databases(home, plan.project)
+    let accepted = accepted_compose(read_services_record(home, plan.project)?, plan)
+    if plan.compose is .Some(file) {
+        let read: Result<Option<ComposeRead>, vstack.contracts.VstackError> = try look_at_compose(home, plan, file, .None, [])
+        match read {
+            .Ok(now) => {
+                compare_view(mut out, plan, accepted, now)
+                if accepted is .Some(_) && now is .None { out.problem = .Some("$file has changed since you accepted it; start Docker to read what is different") }
+            }
+            .Err(e) => {
+                out.accepted = accepted is .Some(_)
+                out.problem = .Some(e.message.clone())
+            }
+        }
+    }
+    if accepted is .Some(own) { out.services = unknown_services(plan, own, said) }
+    let port = plan.database ?? return
+    for one in out.services { if one.address is .Some(address) && address.ends_with(":$port") { return } }
+    for one in docker_memory(home).servers { if one.port == port { out.services.push(ServiceView { name: one.container.clone(), about: one.image.clone(), image: one.image.clone(), state: .Unknown, said: said.clone(), address: .Some("127.0.0.1:$port"), needed: true }) } }
+}

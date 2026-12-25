@@ -1,0 +1,373 @@
+/// Starting, stopping and making again the services of a project. What may be done, and who may ask for it, is decided
+/// here, so it is the same for the page, the terminal, a phone, an agent and the app of a task.
+namespace vstack.board
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ServiceAction {
+    @std.Json(rename: "start") Start,
+    @std.Json(rename: "stop") Stop,
+    @std.Json(rename: "restart") Restart,
+    /// Makes it again from the file as it is now.
+    @std.Json(rename: "update") Update,
+}
+
+impl vstack.contracts.Literal for ServiceAction {
+    fn all() -> Vec<Self> { [.Start, .Stop, .Restart, .Update] }
+    fn text(x: Self) -> str { match x { .Start => "start", .Stop => "stop", .Restart => "restart", .Update => "update" } }
+}
+
+pub struct ServicesOrder {
+    pub action: ServiceAction,
+    /// None of them: those the app needs to start, and all to do anything else.
+    pub names: Vec<str> = [],
+    /// The person knows which apps use them, or what is lost.
+    pub confirmed: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ServicesDone {
+    /// The services it did something with.
+    pub names: Vec<str> = [],
+    /// Nothing was done: these apps are using them, and nobody has confirmed it.
+    pub users: Vec<str> = [],
+}
+
+/// What an order of the services needs.
+pub bundle ServicesWork = { DockerWire, WindowsProcesses, std.sys.Random }
+
+priv const STOP_SECONDS: i64 = 10
+/// A database may take this long to open what a sudden end left.
+priv const HEALTH_MS: i64 = 120_000
+priv const SETTLED_MS: i64 = 700
+priv const LAST_WORDS: i64 = 5
+
+/// Who may do what. Accepting has its own gate.
+priv fn may_act(plan: ServicesPlan, asker: ServiceAsker, action: ServiceAction) fails { vstack.contracts.VstackError } {
+    if asker.agent && action != .Start { fail no("only_the_person", "an agent starts the services of the project and reads their logs; stopping them, starting them again and making them again is for the person") }
+    if !(asker.seat is .Phone) { return }
+    if action is .Update { fail no("env_on_computer", "a service is made again only on the computer") }
+    if !plan.from_phone { fail no("not_from_phone", "starting and stopping from the phone is off: 'try.fromPhone' is false in vstack's config.yaml") }
+}
+
+/// Those services and the ones that start before them, in that order. `except` and what only it needs stay out.
+priv fn with_those_before(read: ComposeRead, names: Vec<str>, except: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names { add_before(read, name, except, 0, mut out) }
+    out
+}
+
+priv fn add_before(read: ComposeRead, name: str, except: Option<str>, deep: i64, mut out: Vec<str>) {
+    if except == .Some(name.clone()) || out.contains(name) || deep > 50 { return }
+    if read.service(name) is .Some(one) { for other in one.after { add_before(read, other, except, deep + 1, mut out) } }
+    if !out.contains(name) { out.push(name.clone()) }
+}
+
+/// Values that a container or its files have and that no text may repeat. The very short ones stay, as does one that is
+/// a word of its image: covering `postgres` would hide the log of Postgres.
+priv fn hidden_values(pairs: Vec<EnvPair>, image: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in pairs {
+        if password_of(pair.value) is .Some(password) && password.len() >= 4 && !out.contains(password) { out.push(password.clone()) }
+        for line in pair.value.split("\n") {
+            let text = vstack.domain.js_trim(line)
+            let secret = names_a_secret(pair.key)
+            if text.len() < (if secret { 4u64 } else { 6u64 }) || is_yes_or_no(text) || !secret && image.contains(text) || out.contains(text) { continue }
+            out.push(text)
+        }
+    }
+    // A longer one may have a shorter one inside.
+    out.sort_by { a, b => b.len().cmp(a.len()) }
+    out
+}
+
+/// Everything the files of the project give to its services.
+priv fn compose_values(plan: ServicesPlan, file: str) -> Vec<EnvPair> needs { std.sys.Fs } {
+    let read: Result<ServiceFiles, vstack.contracts.VstackError> = try service_files(plan.main, file)
+    let .Ok(files) = read else { return [] }
+    let out = files.own.clone()
+    for one in files.values { for pair in one.pairs { out.push(pair.clone()) } }
+    for one in files.texts { for pair in one.told { out.push(pair.clone()) } }
+    out
+}
+
+/// The variables a container was made with, without those its image brings.
+priv fn container_values(mut line: DockerLine, id: str) -> Vec<EnvPair> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let seen = line.inspect(id)? ?? return []
+    let image = line.image(path_text(seen, ["Image"]))? ?? std.json.Value.Null
+    let usual: Vec<str> = [one.as_str() ?? "" for one in member_items(member_of(image, "Config") ?? .Null, "Env")]
+    let out: Vec<EnvPair> = []
+    for one in member_items(member_of(seen, "Config") ?? .Null, "Env") {
+        let text = one.as_str() ?? ""
+        let at = text.find("=") ?? continue
+        if !usual.contains(text) { out.push(EnvPair { key: "${text[0..at]}", value: "${text[at + 1..]}" }) }
+    }
+    out
+}
+
+/// The last thing a container wrote, with nothing secret in it.
+priv fn last_words(mut line: DockerLine, plan: ServicesPlan, one: SeenContainer) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let said: Result<Vec<ContainerWords>, vstack.contracts.VstackError> = try line.words(one.id, LAST_WORDS, "")
+    let .Ok(words) = said else { return "" }
+    let values: Vec<EnvPair> = if plan.compose is .Some(file) { compose_values(plan, file) } else { [] }
+    let own: Result<Vec<EnvPair>, vstack.contracts.VstackError> = try container_values(mut line, one.id)
+    if own is .Ok(more) { for pair in more { values.push(pair.clone()) } }
+    let hidden = hidden_values(values, one.image)
+    let out = ""
+    for word in container_lines(words) { if !vstack.domain.js_trim(word.text).is_empty() { out = shortened(without_secrets(without_colours(word.text), hidden), 300) } }
+    out
+}
+
+priv fn failed_service(name: str, why: str) -> vstack.contracts.VstackError { no("service_failed", "$name did not start${if why.is_empty() { "" } else { ": $why" }}") }
+
+/// Waits until it runs and, if it knows how to say it, until it says that it works.
+priv fn await_service(mut line: DockerLine, plan: ServicesPlan, read: ComposeRead, name: str) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let until = now_ms() + HEALTH_MS
+    let since: Option<i64> = .None
+    loop {
+        let all = service_containers(mut line, plan, read)?
+        let .Some(one) = all.of(name) else { fail failed_service(name, "its container is gone") }
+        let (state, _) = container_state(one)
+        match state {
+            .Running => {
+                let from = since ?? now_ms()
+                since = .Some(from)
+                if now_ms() - from >= SETTLED_MS { return }
+            }
+            .Stopped => if one.status.contains("Exited (0)") { return } else if one.state != "created" { fail failed_service(name, last_words(mut line, plan, one)) },
+            .Failed => fail failed_service(name, last_words(mut line, plan, one)),
+            _ => since = .None,
+        }
+        if now_ms() >= until { fail failed_service(name, "it did not say that it works in ${duration_text(HEALTH_MS)}") }
+        pause_ms(250)
+    }
+}
+
+/// What Compose says when something of `up` goes wrong, without a value of the project.
+priv fn up_problem(said: str, hidden: Vec<str>) -> str {
+    let out = ""
+    for line in said.replace("\r", "\n").split("\n") {
+        let text = vstack.domain.js_trim(without_colours(line))
+        let low = std.text.ascii_lower_str(text)
+        if text.is_empty() || low.starts_with("time=") { continue }
+        if out.is_empty() || low.contains("error") || low.contains("exited") || low.contains("unhealthy") { out = text }
+    }
+    shortened(without_secrets(out, hidden), 300)
+}
+
+/// Makes and starts services with Compose, which waits for them. The rest of what is on stays as it is.
+priv fn compose_up(mut line: DockerLine, env: Vec<EnvEntry>, plan: ServicesPlan, read: ComposeRead, flags: Vec<str>, names: Vec<str>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let files = service_files(plan.main, read.file)?
+    // Compose reads the files again: what it reads has to be what was looked at just now.
+    for one in files.texts { for was in read.files { if was.path == one.path && was.lines != one.lines() { fail no("compose_changed", "${one.path} has changed just now; read it again in VeinStack, on the computer") } } }
+    if files.texts.len() != read.files.len() { fail no("compose_changed", "${read.file} has changed just now; read it again in VeinStack, on the computer") }
+    let args: Vec<str> = ["up", "-d"]
+    for one in flags { args.push(one.clone()) }
+    args.push("--wait")
+    for name in names { args.push(name.clone()) }
+    let ran = run_compose(line.place, files.folder, compose_args(files.names, args), env, COMPOSE_UP_NS)
+    if ran.exit_code == .Some(0) { return }
+    let all = service_containers(mut line, plan, read)?
+    let wrong: Option<str> = .None
+    for name in names {
+        if all.of(name) is .Some(one) {
+            // Compose does not wait well for one that does its work and ends.
+            if one.is_on() && !one.status.contains("(unhealthy)") || one.status.contains("Exited (0)") { continue }
+            let (_, said) = container_state(one)
+            let words = last_words(mut line, plan, one)
+            fail failed_service(name, if words.is_empty() { up_problem(ran.stderr, hidden_values(compose_values(plan, read.file), "")) } else { "$words ($said)" })
+        }
+        if wrong is .None { wrong = .Some(name.clone()) }
+    }
+    let .Some(name) = wrong else { return }
+    if ran.exit_code is .None { fail failed_service(name, "Docker took more than ${duration_text((COMPOSE_UP_NS / 1_000_000).to_i64())}") }
+    let hidden = hidden_values(compose_values(plan, read.file), "")
+    for entry in env { if names_a_secret(entry.name) && entry.value.len() >= 4 { hidden.push(entry.value.clone()) } }
+    fail failed_service(name, up_problem(ran.stderr, hidden))
+}
+
+/// Tells the others what this process starts, until it ends.
+priv fn keep_busy(home: str, project: str, names: Vec<str>) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(own) = born_now(own_pid()) else { return }
+    let _ = try replace_file(busy_file(home, project), vstack.contracts.encode(ServicesBusy { names: names.clone(), keeper: own }))
+}
+
+/// Turns on those of `names` that are off, with the ones that go before, and answers which ones it had to.
+priv fn start_those(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, read: ComposeRead, names: Vec<str>, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let all = service_containers(mut line, plan, read)?
+    if all.elsewhere is .Some(folder) { fail elsewhere_failure(read.project, folder) }
+    let wanted = with_those_before(read, names, except)
+    let left: Vec<str> = []
+    let absent: Vec<str> = []
+    for name in wanted {
+        if all.of(name) is .Some(one) && one.is_on() { continue }
+        // One that did its work and ended goes before the others once.
+        if all.of(name) is .Some(done) && done.status.contains("Exited (0)") && !names.contains(name) && read.service(name) is .Some(own) && own.ports.is_empty() { continue }
+        left.push(name.clone())
+        if all.of(name) is .None { absent.push(name.clone()) }
+    }
+    if left.is_empty() { return left }
+    keep_busy(home, plan.project, left)
+    defer clear_busy(home, plan.project)
+    if !absent.is_empty() {
+        let flags: Vec<str> = ["--no-recreate"]
+        if except is .Some(own) { for name in absent { if read.service(name) is .Some(one) && one.after.contains(own) && !flags.contains("--no-deps") { flags.push("--no-deps") } } }
+        // Compose turns on what goes before them too.
+        compose_up(mut line, env, plan, read, flags, absent)?
+    }
+    for name in left {
+        let .Some(one) = service_containers(mut line, plan, read)?.of(name) else { continue }
+        if !one.is_on() {
+            let started: Result<(), vstack.contracts.VstackError> = try line.start(one.id)
+            if started is .Err(e) { fail failed_service(name, shortened(without_secrets(e.message, hidden_values(compose_values(plan, read.file), one.image)), 300)) }
+        } else if absent.contains(name) { continue }
+        await_service(mut line, plan, read, name)?
+    }
+    left
+}
+
+priv fn clear_busy(home: str, project: str) needs { std.sys.Fs } { let _ = try remove_file(busy_file(home, project)) }
+
+priv fn check_names(read: ComposeRead, names: Vec<str>) fails { vstack.contracts.VstackError } {
+    for name in names { if read.service(name) is .None { fail no("unknown_service", "${read.file} has no service called '$name'; it has ${std.text.join([one.name.clone() for one in read.services], ", ")}") } }
+}
+
+/// Whoever holds it is the only one touching the services of the project.
+priv fn services_lock(home: str, project: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(services_dir(home))?
+    child_path(services_dir(home), "$project.lock")
+}
+
+/// Starts, stops, starts again or makes again services of the project.
+pub fn order_services(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, asker: ServiceAsker, order: ServicesOrder) -> ServicesDone needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    may_act(plan, asker, order.action)?
+    try { std.sys.Fs.with_lock(services_lock(home, plan.project)?, .Exclusive, { => order_alone(home, env, plan, order)? })? } catch {
+        vstack.contracts.VstackError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+priv fn order_alone(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, order: ServicesOrder) -> ServicesDone needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let line = open_docker(home, env)?
+    let done: Result<ServicesDone, vstack.contracts.VstackError> = try order_with(mut line, home, env, plan, order)
+    line.close()
+    done?
+}
+
+priv fn order_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, order: ServicesOrder) -> ServicesDone needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let known = accepted_compose(read_services_record(home, plan.project)?, plan)
+    // The database of the card may be in a container that no Compose file has.
+    if order.names.len() == 1 && (if known is .Some(read) { read.service(order.names[0]) is .None } else { true }) {
+        let all = if known is .Some(read) { service_containers(mut line, plan, read)? } else { ServiceContainers { own: [], elsewhere: .None } }
+        if loose_database(mut line, home, plan, all)? is .Some(one) && one.name == order.names[0] { return order_loose(mut line, home, plan, one, order)? }
+    }
+    let read = if order.action is .Stop { known ?? fail no("compose_not_accepted", "nobody has accepted the Compose file of ${plan.project}, so its services are not VeinStack's to stop") } else { admitted_compose(home, plan, line.place, env)? }
+    check_names(read, order.names)?
+    if order.action is .Start {
+        let names = if !order.names.is_empty() { order.names.clone() } else if !plan.needs.is_empty() { plan.needs.clone() } else { [one.name.clone() for one in read.services] }
+        check_names(read, names)?
+        return ServicesDone { names: start_those(mut line, home, env, plan, read, names, .None)? }
+    }
+    let all = service_containers(mut line, plan, read)?
+    if all.elsewhere is .Some(folder) { fail elsewhere_failure(read.project, folder) }
+    let targets: Vec<SeenContainer> = []
+    let names: Vec<str> = []
+    let touches = false
+    for service in read.services {
+        if !order.names.is_empty() && !order.names.contains(service.name) { continue }
+        let .Some(one) = all.of(service.name) else { continue }
+        let older = one.label(HASH_LABEL) != service.hash
+        if order.names.is_empty() && (order.action is .Update && !older || !(order.action is .Update) && !one.is_on()) { continue }
+        if order.action is .Stop && !one.is_on() { continue }
+        if one.is_on() && plan.needs.contains(service.name) { touches = true }
+        targets.push(one)
+        names.push(service.name.clone())
+    }
+    if touches && !order.confirmed {
+        let users = running_apps(home, plan.project)
+        if !users.is_empty() { return ServicesDone { users } }
+    }
+    match order.action {
+        .Stop => {
+            // What goes before the others stops after them.
+            let turns = with_those_before(read, names, .None)
+            for i in 0..turns.len() {
+                for j in 0..names.len() { if names[j] == turns[turns.len() - 1 - i] { line.stop(targets[j].id, STOP_SECONDS)? } }
+            }
+        }
+        .Restart => {
+            for i in 0..names.len() {
+                if targets[i].is_on() { let _ = line.post("/containers/${query_text(targets[i].id)}/restart?t=$STOP_SECONDS", "", "${names[i]} did not start again", (STOP_SECONDS + 60) * 1000)? } else { line.start(targets[i].id)? }
+                await_service(mut line, plan, read, names[i])?
+            }
+        }
+        _ => {
+            if !order.confirmed {
+                for i in 0..names.len() { if lost_bytes(mut line, targets[i].id)? is .Some(size) { fail no("service_loses_data", "${names[i]} keeps $size outside its volumes, and making it again deletes them") } }
+            }
+            keep_busy(home, plan.project, names)
+            defer clear_busy(home, plan.project)
+            for name in names {
+                let built = if read.service(name) is .Some(own) { own.built } else { false }
+                compose_up(mut line, env, plan, read, if built { ["--no-deps", "--build"] } else { ["--no-deps"] }, [name.clone()])?
+            }
+        }
+    }
+    ServicesDone { names }
+}
+
+/// A database that somebody started without Compose is only turned on and off.
+priv fn order_loose(mut line: DockerLine, home: str, plan: ServicesPlan, one: SeenContainer, order: ServicesOrder) -> ServicesDone needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if order.action is .Update { fail no("unknown_service", "${one.name} is not of a Compose file, so VeinStack does not know how to make it again") }
+    if !(order.action is .Start) && one.is_on() && !order.confirmed {
+        let users = running_apps(home, plan.project)
+        if !users.is_empty() { return ServicesDone { users } }
+    }
+    match order.action {
+        .Stop => if one.is_on() { line.stop(one.id, STOP_SECONDS)? },
+        .Restart => if one.is_on() { let _ = line.post("/containers/${query_text(one.id)}/restart?t=$STOP_SECONDS", "", "${one.name} did not start again", (STOP_SECONDS + 60) * 1000)? } else { line.start(one.id)? },
+        _ => if !one.is_on() { line.start(one.id)? },
+    }
+    ServicesDone { names: [one.name.clone()] }
+}
+
+/// The services the app needs and that are off, without turning any on. `except` is the one with the shared database, for
+/// a task that has its own. A file that nobody has accepted counts too, by what it says now.
+pub fn stopped_services(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let names = [name.clone() for name in plan.needs if except != .Some(name.clone())]
+    if plan.compose is .None || names.is_empty() { return [] }
+    let line = open_docker(home, env)?
+    let out: Result<Vec<str>, vstack.contracts.VstackError> = try stopped_of(mut line, home, env, plan, names)
+    line.close()
+    out?
+}
+
+priv fn stopped_of(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, names: Vec<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let accepted = accepted_compose(read_services_record(home, plan.project)?, plan)
+    let read = accepted ?? (look_at_compose(home, plan, plan.compose ?? "", .Some(line.place.clone()), env)? ?? return names.clone())
+    let all = service_containers(mut line, plan, read)?
+    [name.clone() for name in names if !(if all.of(name) is .Some(one) { one.is_on() } else { false })]
+}
+
+/// Turns on what the app needs and is off, before it starts, and answers which ones. With all of them on it asks for
+/// nothing: a file that has changed stops only what would start from it.
+pub fn start_needed_services(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    if stopped_services(home, env, plan, except)?.is_empty() { return [] }
+    try { std.sys.Fs.with_lock(services_lock(home, plan.project)?, .Exclusive, { => start_needed(home, env, plan, except)? })? } catch {
+        vstack.contracts.VstackError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+priv fn start_needed(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let line = open_docker(home, env)?
+    let out: Result<Vec<str>, vstack.contracts.VstackError> = try start_needed_with(mut line, home, env, plan, except)
+    line.close()
+    out?
+}
+
+priv fn start_needed_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, except: Option<str>) -> Vec<str> needs { ServicesWork } fails { vstack.contracts.VstackError } {
+    let read = admitted_compose(home, plan, line.place, env)?
+    let names = [name.clone() for name in plan.needs if except != .Some(name.clone())]
+    check_names(read, names)?
+    start_those(mut line, home, env, plan, read, names, except)?
+}
