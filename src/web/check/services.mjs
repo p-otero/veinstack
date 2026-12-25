@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
 import { fakeTailscale, OWNER_LOGIN, TAILNET_HOST } from "./fake-tailscale.ts"
 import { buildFakeDocker } from "../../board/fixtures/data-home.mjs"
-import { dockerDaemon, emptyDocker, readDocker } from "../../board/fixtures/fake-docker.mjs"
+import { change, dockerDaemon, emptyDocker, readDocker } from "../../board/fixtures/fake-docker.mjs"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { sleep, until } from "./browser.mjs"
 import { assert, option, same } from "./person.mjs"
@@ -281,6 +281,18 @@ async function withWindows(ok) {
     same([used.status, used.json.code, used.json.users], [409, "service_in_use", ["TDW-001"]], "an app is using it")
     same(code(["services", "restart", "db"]), "service_in_use", "a terminal says so too")
     same((await view()).services[0].users, ["TDW-001"], "the list says who uses it")
+    // It is used and besides it keeps something that making it again deletes: knowing the first is not knowing the second.
+    change((now) => { const one = now.containers[boxOf("cache").Id]; one.SizeRw = 3 * 1024 * 1024; one.Config.Labels["com.docker.compose.config-hash"] = "of the old file" }, docker)
+    const both = await act("update", ["cache"]), had = boxOf("cache").Id
+    same([both.status, both.json.code, both.json.users, both.json.loses], [409, "service_in_use", ["TDW-001"], [{ name: "cache", size: "3 MB" }]], "who uses it and what is lost, at once")
+    const half = await act("update", ["cache"], { confirmed: true })
+    same([half.status, half.json.code, half.json.loses, boxOf("cache").Id === had], [409, "service_loses_data", [{ name: "cache", size: "3 MB" }], true], "nobody has said that the data can go")
+    same((await act("update", ["cache"], { losing: true })).json.code, "service_in_use", "nor, then, that the app can stay without it")
+    const inTerminal = vstack(["services", "update", "cache"])
+    assert(inTerminal.status !== 0 && inTerminal.stderr.includes("TDW-001") && inTerminal.stderr.includes("3 MB"), "a terminal says both too", inTerminal.stderr)
+    await acts("update", ["cache"], { confirmed: true, losing: true })
+    same(boxOf("cache").Id === had, false, "with both said, it is made again")
+    ok("making again one in use that loses data asks for both things")
     const volumes = Object.keys(readDocker(docker).volumes)
     await acts("stop", [], { confirmed: true })
     same([await state("db"), await state("cache"), Object.keys(readDocker(docker).volumes), boxOf("db").Mounts[0].Name], ["stopped", "stopped", volumes, "tidewater_berths"], "stopping deletes nothing")
@@ -311,7 +323,8 @@ async function withWindows(ok) {
     const lost = await good(accept((await view()).change.seen), "a last one")
     same(lost.services.find((one) => one.name === "keeps").loses, "3 MB", "what it keeps outside its volumes")
     same((await act("update", ["keeps"])).json.code, "service_loses_data", "that is lost only when the person says so")
-    await acts("update", ["keeps"], { confirmed: true })
+    same((await act("update", ["keeps"], { confirmed: true })).json.code, "service_loses_data", "and not when they answered another question")
+    await acts("update", ["keeps"], { losing: true })
     await acts("start")
     byHand("POST", "/containers/create?name=tidewater-db-9", { Image: "tides:7", Labels: { "com.docker.compose.project": "tidewater", "com.docker.compose.service": "db", "com.docker.compose.project.working_dir": "C:\\another\\harbour" } })
     same((await act("stop", ["db"], { confirmed: true })).json.code, "services_elsewhere", "another folder has the same name")

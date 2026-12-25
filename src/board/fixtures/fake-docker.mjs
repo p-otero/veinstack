@@ -292,6 +292,8 @@ async function dial() {
       const body = left.subarray(end + 4, end + 4 + size).toString();
       left = left.subarray(end + 4 + size);
       const [method, url] = head.split(" ");
+      // The connection breaks once, with Docker still there.
+      if (existsSync(join(DIR, "hang-up"))) { rmSync(join(DIR, "hang-up"), { force: true }); process.exit(1); }
       if (process.env.VSTACK_FAKE_DOCKER_LOG) writeFileSync(process.env.VSTACK_FAKE_DOCKER_LOG, `${method} ${url}\n`, { flag: "a" });
       let said;
       try { said = await answer(method, url, body); } catch (e) { said = [500, { message: String(e.stack) }]; }

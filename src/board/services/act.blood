@@ -20,17 +20,36 @@ pub struct ServicesOrder {
     pub action: ServiceAction,
     /// None of them: those the app needs to start, and all to do anything else.
     pub names: Vec<str> = [],
-    /// The person knows which apps use them, or what is lost.
+    /// The person knows which apps use them.
     pub confirmed: bool = false,
+    /// The person knows what is lost, which is another question.
+    pub losing: bool = false,
 }
 
 @derive(std.Json, Eq, Show)
 pub struct ServicesDone {
     /// The services it did something with.
     pub names: Vec<str> = [],
-    /// Nothing was done: these apps are using them, and nobody has confirmed it.
+    /// With one of these two nothing was done. The apps that are using them now, and what making them again deletes.
     pub users: Vec<str> = [],
+    pub loses: Vec<ServiceLoss> = [],
 }
+
+/// What a service keeps outside its volumes.
+@derive(std.Json, Eq, Show)
+pub struct ServiceLoss { pub name: str, pub size: str }
+
+/// Whether the person has to know something first.
+pub fn ServicesDone.asks(done: ServicesDone) -> bool { !done.users.is_empty() || !done.loses.is_empty() }
+
+/// All that they have to know, in a sentence each.
+pub fn ServicesDone.why(done: ServicesDone) -> str {
+    let out: Vec<str> = if done.users.is_empty() { [] } else { ["${and_list(done.users)} ${if done.users.len() == 1 { "is" } else { "are" }} using it now"] }
+    for one in done.loses { out.push("${one.name} keeps ${one.size} outside its volumes, and making it again deletes them") }
+    std.text.join(out, ". ")
+}
+
+pub fn ServicesDone.code(done: ServicesDone) -> str { if done.users.is_empty() { "service_loses_data" } else { "service_in_use" } }
 
 /// What an order of the services needs.
 pub bundle ServicesWork = { DockerWire, WindowsProcesses, std.sys.Random }
@@ -287,7 +306,10 @@ priv fn order_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: Se
         targets.push(one)
         names.push(service.name.clone())
     }
-    if !users.is_empty() && !order.confirmed { return ServicesDone { users } }
+    let loses: Vec<ServiceLoss> = []
+    if order.action is .Update { for i in 0..names.len() { if lost_bytes(mut line, targets[i].id)? is .Some(size) { loses.push(ServiceLoss { name: names[i].clone(), size }) } } }
+    // Both are said at once, and each one is confirmed on its own.
+    if !users.is_empty() && !order.confirmed || !loses.is_empty() && !order.losing { return ServicesDone { users: if order.confirmed { [] } else { users.clone() }, loses } }
     match order.action {
         .Stop => {
             // What goes before the others stops after them.
@@ -303,9 +325,6 @@ priv fn order_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: Se
             }
         }
         _ => {
-            if !order.confirmed {
-                for i in 0..names.len() { if lost_bytes(mut line, targets[i].id)? is .Some(size) { fail no("service_loses_data", "${names[i]} keeps $size outside its volumes, and making it again deletes them") } }
-            }
             keep_busy(home, plan.project, names)
             defer clear_busy(home, plan.project)
             for name in names {
