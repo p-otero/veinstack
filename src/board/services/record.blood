@@ -1,0 +1,128 @@
+/// `<home>/environments/services/<PROJECT>.json`: the Compose file the person accepted, as it was, with no value of its
+/// variables. What is there now is compared with it.
+namespace vstack.board
+
+/// What the engine needs to know of the services of a project.
+@derive(Eq, Show)
+pub struct ServicesPlan {
+    pub project: str,
+    /// The main checkout: the services are always those of its file.
+    pub main: str,
+    /// What the project's card says; none when it says nothing of services.
+    pub compose: Option<str> = .None,
+    pub needs: Vec<str> = [],
+    /// The port of this computer where the database of the card is.
+    pub database: Option<i64> = .None,
+    /// `try.fromPhone` lets the phone start and stop.
+    pub from_phone: bool = true,
+}
+
+/// A file read once, by the mark of what it was read from.
+@derive(std.Json, Eq)
+priv struct KnownCompose { key: str, at: i64, read: ComposeRead }
+
+@derive(std.Json, Eq)
+priv struct ServicesRecord {
+    salt: str,
+    accepted: Option<KnownCompose>,
+    /// The last one looked at, so that looking again does not ask Compose.
+    looked: Option<KnownCompose>,
+}
+
+priv fn services_dir(home: str) -> str { child_path(environments_dir(home), "services") }
+
+priv fn services_file(home: str, project: str) -> str { child_path(services_dir(home), "$project.json") }
+
+priv fn known_compose_shape() -> vstack.contracts.Shape { or_null(.Fields([vstack.contracts.required("key", .Text), vstack.contracts.required("at", .Int), vstack.contracts.required("read", compose_read_shape())])) }
+
+/// A damaged one says nothing, so the file has to be accepted again.
+priv fn read_services_record(home: str, project: str) -> ServicesRecord needs { std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("salt", .Text), vstack.contracts.required("accepted", known_compose_shape()), vstack.contracts.required("looked", known_compose_shape())])
+    decode_text<ServicesRecord>(shape, read_file(services_file(home, project)) ?? "") ?? ServicesRecord { salt: new_token()?, accepted: .None, looked: .None }
+}
+
+priv fn write_services_record(home: str, project: str, record: ServicesRecord) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try { std.sys.Fs.make_dir_all(services_dir(home))? } catch { e => fail io_failed(e) }
+    replace_file(services_file(home, project), vstack.contracts.encode(record))?
+}
+
+/// The mark of all that a file is read from, which is had without asking Compose.
+priv fn files_key(files: ServiceFiles, file: str, salt: str) -> str {
+    let out = "$salt\n$file\n${std.text.join(files.names, "\n")}"
+    for one in files.texts { out.push("\n${one.path}\n${one.text}") }
+    for one in files.values { for pair in one.pairs { out.push("\n${one.path} ${pair.key}=${pair.value}") } }
+    for pair in files.used() { out.push("\n${pair.key}=${pair.value}") }
+    sha256_hex(out)
+}
+
+/// What the person accepted, while the card names the same file.
+priv fn accepted_compose(record: ServicesRecord, plan: ServicesPlan) -> Option<ComposeRead> {
+    if record.accepted is .Some(own) && plan.compose == .Some(own.read.file.clone()) { .Some(own.read.clone()) } else { .None }
+}
+
+/// The file as it is now, or as `text` would leave it. None when that cannot be known without Docker.
+priv fn look_at_compose(home: str, plan: ServicesPlan, file: str, place: Option<DockerPlace>, env: Vec<EnvEntry>, text: Option<str>) -> Option<ComposeRead> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let record = read_services_record(home, plan.project)?
+    let files = service_files(plan.main, file, text)?
+    let key = files_key(files, file, record.salt)
+    for known in [record.accepted.clone(), record.looked.clone()] { if known is .Some(own) && own.key == key { return .Some(own.read.clone()) } }
+    let .Some(there) = place else { return .None }
+    let read = if text is .Some(own) {
+        try { std.sys.Fs.make_dir_all(services_dir(home))? } catch { e => fail io_failed(e) }
+        read_proposed(there, move files, own, child_path(services_dir(home), "${plan.project}.proposed.yaml"), file, record.salt, env)?
+    } else { compose_read(files, file, computed_compose(there, files, file, env)?, compose_hashes(there, files, env), record.salt) }
+    record.looked = .Some(KnownCompose { key, at: now_ms(), read: read.clone() })
+    write_services_record(home, plan.project, record)?
+    .Some(read)
+}
+
+/// The accepted file, once it is sure that the one there now is the same. Everything that starts something goes
+/// through here, whoever asks for it.
+priv fn admitted_compose(home: str, plan: ServicesPlan, place: DockerPlace, env: Vec<EnvEntry>) -> ComposeRead needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let .Some(file) = plan.compose else { fail no("compose_not_accepted", "nobody has said which Compose file ${plan.project} has; read it and accept it in VeinStack, on the computer") }
+    let record = read_services_record(home, plan.project)?
+    let .Some(accepted) = accepted_compose(record, plan) else { fail no("compose_not_accepted", "nobody has accepted $file; read it and accept it in VeinStack, on the computer: until then nothing of it starts") }
+    let now = read_compose(place, plan.main, file, record.salt, env)?
+    if accepted.change(now) is .Some(change) { fail no("compose_changed", "$file is not what you accepted: ${change.short()}. Read it again in VeinStack, on the computer: until then nothing of it starts") }
+    accepted
+}
+
+/// Who asks for something of the services.
+pub struct ServiceAsker {
+    pub seat: Seat = .Here,
+    /// It is an agent, and not the person.
+    pub agent: bool = false,
+}
+
+/// What was accepted, for the card of the project.
+@derive(Eq, Show)
+pub struct AcceptedServices { pub compose: str, pub needs: Vec<str> }
+
+/// Those the app needs when nobody has said it: what is not made here is what goes beside it.
+priv fn likely_needs(read: ComposeRead) -> Vec<str> {
+    let out = [one.name.clone() for one in read.services if !one.built]
+    if out.is_empty() { [one.name.clone() for one in read.services] } else { out }
+}
+
+/// Which file is there to accept: the one of the card, or the one the project has.
+priv fn compose_to_accept(plan: ServicesPlan) -> Option<str> needs { std.sys.Fs } { if plan.compose is .Some(_) { plan.compose.clone() } else { found_compose(plan.main) } }
+
+/// Accepts the file that the person has read. Only a person does it, on this computer.
+pub fn accept_services(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, asker: ServiceAsker, seen: str) -> AcceptedServices needs { DockerWire, std.sys.Random } fails { vstack.contracts.VstackError } {
+    if asker.seat is .Phone { fail no("env_on_computer", "a Compose file is read and accepted only on the computer") }
+    if asker.agent { fail no("only_the_person", "only a person accepts a Compose file; do it in VeinStack, on the computer") }
+    let .Some(file) = compose_to_accept(plan) else { fail no("compose_not_accepted", "the main checkout of ${plan.project} has no Compose file") }
+    let line = open_docker(home, env)?
+    let place = line.place.clone()
+    line.close()
+    let record = read_services_record(home, plan.project)?
+    let files = service_files(plan.main, file, .None)?
+    let now = compose_read(files, file, computed_compose(place, files, file, env)?, compose_hashes(place, files, env), record.salt)
+    if now.seen() != seen { fail no("compose_changed", "$file is not the one you were reading; read it again") }
+    let needs = if plan.compose is .None { likely_needs(now) } else { plan.needs.clone() }
+    for name in needs { if now.service(name) is .None { fail no("unknown_service", "$file has no '$name', which the app needs; correct it in how the app starts") } }
+    record.accepted = .Some(KnownCompose { key: files_key(files, file, record.salt), at: now_ms(), read: now })
+    record.looked = .None
+    write_services_record(home, plan.project, record)?
+    AcceptedServices { compose: file, needs }
+}

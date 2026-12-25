@@ -1,0 +1,263 @@
+/// The files a Compose file is made of: itself, what covers it, what it takes from others, the variables it reads and
+/// the recipes of the images it builds.
+namespace vstack.board
+
+priv const MAX_COMPOSE_FILES: u64 = 40
+priv const MAX_COMPOSE_BYTES: u64 = 1024 * 1024
+priv const COMPOSE_ALIASES: u64 = 10_000
+
+/// The names Compose looks for by itself, in its order.
+priv const COMPOSE_NAMES: [str; 4] = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"]
+priv const COVER_NAMES: [str; 4] = ["compose.override.yml", "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml"]
+
+/// A file of services or a `Dockerfile`, whose lines the person reads.
+pub struct ServiceText {
+    /// From the main checkout, or whole for one outside it.
+    path: str,
+    text: str,
+    /// Secrets it says itself, by the key they are under.
+    told: Vec<EnvPair>,
+}
+
+/// A file of variables, of which only the names are ever told.
+pub struct ServiceValues { path: str, pairs: Vec<EnvPair> }
+
+pub struct ServiceFiles {
+    /// The folder of the first file, where Compose works.
+    folder: str,
+    /// What Compose is given, by their names there.
+    names: Vec<str>,
+    texts: Vec<ServiceText>,
+    values: Vec<ServiceValues>,
+    /// The `.env` beside the first one.
+    own: Vec<EnvPair>,
+    /// The text of the first one while it is only proposed, and so not there.
+    proposed: Option<ServiceText> = .None,
+}
+
+priv fn yaml_field(doc: yaml.Doc, at: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let budget = COMPOSE_ALIASES
+    let map = doc.resolve_with_budget(at, mut budget) ?? return .None
+    if doc.kind(map) != .Map { return .None }
+    if doc.get(map, key) is .Some(own) { return doc.resolve_with_budget(own, mut budget) }
+    // What `<<` brings from another map, for one level.
+    let under = doc.resolve_with_budget(doc.get(map, "<<") ?? return .None, mut budget) ?? return .None
+    if doc.kind(under) != .Map { return .None }
+    doc.resolve_with_budget(doc.get(under, key) ?? return .None, mut budget)
+}
+
+priv fn yaml_items(doc: yaml.Doc, at: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    let budget = COMPOSE_ALIASES
+    let next = doc.first_child(at)
+    while next is .Some(item) {
+        if doc.resolve_with_budget(item, mut budget) is .Some(own) { out.push(own) }
+        next = doc.next_child(at, item)
+    }
+    out
+}
+
+/// The keys and the values of a map.
+priv fn yaml_pairs(doc: yaml.Doc, at: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(at) != .Map { return out }
+    let all = yaml_items(doc, at)
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        out.push((doc.as_str(all[i]) ?? "", all[i + 1]))
+        i += 2
+    }
+    out
+}
+
+/// One text, or each one of a list.
+priv fn yaml_texts(doc: yaml.Doc, at: Option<yaml.NodeId>) -> Vec<str> {
+    let .Some(own) = at else { return [] }
+    if doc.kind(own) == .Seq { return [doc.as_str(one) ?? "" for one in yaml_items(doc, own) if doc.kind(one) == .Scalar] }
+    if doc.kind(own) == .Scalar { [doc.as_str(own) ?? ""] } else { [] }
+}
+
+/// The paths of `include` and `env_file`: a text, a list of them, or a list of maps with `path`.
+priv fn yaml_paths(doc: yaml.Doc, at: Option<yaml.NodeId>) -> Vec<str> {
+    let .Some(own) = at else { return [] }
+    if doc.kind(own) == .Map { return yaml_texts(doc, yaml_field(doc, own, "path")) }
+    if doc.kind(own) != .Seq { return yaml_texts(doc, at) }
+    let out: Vec<str> = []
+    for one in yaml_items(doc, own) { for path in if doc.kind(one) == .Map { yaml_texts(doc, yaml_field(doc, one, "path")) } else { yaml_texts(doc, .Some(one)) } { out.push(path.clone()) } }
+    out
+}
+
+/// The text with the variables of `.env` in it; none when one has no value there.
+priv fn compose_path(text: str, own: Vec<EnvPair>) -> Option<str> {
+    let out = text.clone()
+    for pair in own { out = out.replace("$${${pair.key}}", pair.value).replace("$$${pair.key}", pair.value) }
+    if out.contains("$$") || out.contains("://") || out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn is_yes_or_no(text: str) -> bool {
+    let known: Vec<str> = ["", "true", "false", "yes", "no", "0", "1"]
+    known.contains(std.text.ascii_lower_str(text))
+}
+
+/// Values a file says itself under a name of a secret, and the password of an address.
+priv fn told_values(doc: yaml.Doc, at: yaml.NodeId, name: str, mut out: Vec<EnvPair>) {
+    let kind = doc.kind(at)
+    if kind == .Map { for (key, value) in yaml_pairs(doc, at) { told_values(doc, value, key, mut out) } }
+    if kind == .Seq { for one in yaml_items(doc, at) { told_values(doc, one, name, mut out) } }
+    if kind != .Scalar { return }
+    let text = doc.as_str(at) ?? ""
+    let key = name.clone()
+    let sign: Option<u64> = std.text.find_sub_in(text, 0, text.len(), "=")
+    if sign is .Some(equals) && is_env_key("${text[0..equals]}") {
+        key = "${text[0..equals]}"
+        text = "${text[equals + 1..]}"
+    }
+    if text.contains("$$") { return }
+    if password_of(text) is .Some(password) && !password.is_empty() { out.push(EnvPair { key, value: password.clone() }) } else if key == std.text.ascii_upper_str(key) && is_env_key(key) && names_a_secret(key) && !key.ends_with("_FILE") && !is_yes_or_no(text) { out.push(EnvPair { key, value: text }) }
+}
+
+/// Every line, without the secrets it says itself. The rest stays: the person has to read what the file does.
+pub fn ServiceText.lines(one: ServiceText) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in one.text.replace("\r", "").split("\n") {
+        let text = line.clone()
+        for pair in one.told {
+            let at: Option<u64> = std.text.find_sub_in(text, 0, text.len(), pair.key)
+            let from = if at is .Some(there) { there + pair.key.len() } else if text.contains("://") { 0u64 } else { continue }
+            let rest = "${text[from..]}"
+            text = "${text[0..from]}${rest.replace(pair.value, COVERED)}"
+        }
+        out.push(text)
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+/// How the person knows a file.
+priv fn told_path(main: str, file: str) -> str {
+    let path = normal_path(file).replace("\\", "/")
+    let root = "${normal_path(main).replace("\\", "/")}/"
+    if path.len() > root.len() && std.text.ascii_lower_str("${path[0..root.len()]}") == std.text.ascii_lower_str(root) { "${path[root.len()..]}" } else { path }
+}
+
+priv fn small_text(file: str) -> Option<str> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+    if (stat ?? return .None).len > MAX_COMPOSE_BYTES { return .None }
+    read_file(file)
+}
+
+pub fn ServiceFiles.has(files: ServiceFiles, path: str) -> bool {
+    for one in files.texts { if one.path == path { return true } }
+    for one in files.values { if one.path == path { return true } }
+    false
+}
+
+/// Reads one file of services and answers the others it takes services from.
+pub fn ServiceFiles.read(mut files: ServiceFiles, main: str, file: str) -> Vec<str> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let path = told_path(main, file)
+    if files.has(path) { return [] }
+    if files.texts.len() >= MAX_COMPOSE_FILES { fail no("invalid_compose", "$path takes its services from too many files") }
+    let offered: Option<str> = if files.proposed is .Some(own) && own.path == path { .Some(own.text.clone()) } else { .None }
+    let text = offered ?? small_text(file) ?? fail no("invalid_compose", "$path is not in the main checkout, or cannot be read")
+    let doc = try { yaml.parse_with(text.clone(), yaml.Options { validate_aliases: true })? } catch { e => fail no("invalid_compose", "$path is not well written: line ${e.line}, column ${e.col}") }
+    let told: Vec<EnvPair> = []
+    let root = doc.root_id() ?? fail no("invalid_compose", "$path is empty")
+    told_values(doc, root, "", mut told)
+    files.texts.push(ServiceText { path, text, told })
+    let folder = folder_of(file)
+    let next: Vec<str> = []
+    for one in yaml_paths(doc, yaml_field(doc, root, "include")) { if compose_path(one, files.own) is .Some(own) { next.push(absolute_from(folder, own)) } }
+    let services = yaml_field(doc, root, "services") ?? return next
+    for (_, service) in yaml_pairs(doc, services) {
+        if yaml_field(doc, service, "extends") is .Some(other) && yaml_field(doc, other, "file") is .Some(from) && compose_path(doc.as_str(from) ?? "", files.own) is .Some(own) { next.push(absolute_from(folder, own)) }
+        for one in yaml_paths(doc, yaml_field(doc, service, "env_file")) { if compose_path(one, files.own) is .Some(own) { files.take_values(main, absolute_from(folder, own)) } }
+        if yaml_field(doc, service, "build") is .Some(build) { files.take_recipe(main, folder, doc, build) }
+    }
+    next
+}
+
+pub fn ServiceFiles.take_values(mut files: ServiceFiles, main: str, file: str) needs { std.sys.Fs } {
+    let path = told_path(main, file)
+    if files.has(path) { return }
+    if small_text(file) is .Some(text) { files.values.push(ServiceValues { path, pairs: pairs_of(text) }) }
+}
+
+pub fn ServiceFiles.take_recipe(mut files: ServiceFiles, main: str, folder: str, doc: yaml.Doc, build: yaml.NodeId) needs { std.sys.Fs } {
+    let is_map = doc.kind(build) == .Map
+    if is_map && yaml_field(doc, build, "dockerfile_inline") is .Some(_) { return }
+    let context = if is_map { yaml_texts(doc, yaml_field(doc, build, "context")) } else { yaml_texts(doc, .Some(build)) }
+    let name = if is_map { yaml_texts(doc, yaml_field(doc, build, "dockerfile")) } else { Vec<str>.new() }
+    let .Some(place) = compose_path(if context.is_empty() { "." } else { context[0].clone() }, files.own) else { return }
+    let .Some(recipe) = compose_path(if name.is_empty() { "Dockerfile" } else { name[0].clone() }, files.own) else { return }
+    let file = absolute_from(absolute_from(folder, place), recipe)
+    let path = told_path(main, file)
+    if files.has(path) { return }
+    if small_text(file) is .Some(text) { files.texts.push(ServiceText { path, text, told: [] }) }
+}
+
+/// The Compose file that a project has without anybody saying it.
+pub fn found_compose(main: str) -> Option<str> needs { std.sys.Fs } {
+    for name in COMPOSE_NAMES { if exists(child_path(main, name)) { return .Some(name.clone()) } }
+    .None
+}
+
+/// Reads `compose`, from the root of the main checkout, with all it uses. `text` is its own while it is only proposed.
+priv fn service_files(main: str, compose: str, text: Option<str>) -> ServiceFiles needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let file = absolute_from(main, compose).replace("\\", "/")
+    let folder = folder_of(file)
+    let name = file_name(file)
+    let files = ServiceFiles { folder: folder.clone(), names: [name.clone()], texts: [], values: [], own: pairs_of(read_file(child_path(folder, ".env")) ?? "") }
+    if text is .Some(own) { files.proposed = .Some(ServiceText { path: told_path(main, file), text: own.clone(), told: [] }) }
+    let left: Vec<str> = [file]
+    let usual = false
+    for known in COMPOSE_NAMES { if known == name { usual = true } }
+    if usual {
+        for cover in COVER_NAMES {
+            if !exists(child_path(folder, cover)) { continue }
+            files.names.push(cover.clone())
+            left.push(child_path(folder, cover))
+            break
+        }
+    }
+    while !left.is_empty() {
+        let next = left[0].clone()
+        left = [left[i].clone() for i in 1..left.len()]
+        for one in files.read(main, next.replace("\\", "/"))? { left.push(one.clone()) }
+    }
+    files
+}
+
+/// Whether the branch of a worktree has other services: the ones of the main checkout are used all the same.
+pub fn compose_differs(main: str, worktree: str, compose: str) -> bool needs { std.sys.Fs } {
+    let here: Result<ServiceFiles, vstack.contracts.VstackError> = try service_files(main, compose, .None)
+    let there: Result<ServiceFiles, vstack.contracts.VstackError> = try service_files(worktree, compose, .None)
+    let .Ok(own) = here else { return false }
+    let .Ok(other) = there else { return exists(absolute_from(worktree, compose)) }
+    if own.texts.len() != other.texts.len() { return true }
+    for i in 0..own.texts.len() { if own.texts[i].path != other.texts[i].path || own.texts[i].text.replace("\r", "") != other.texts[i].text.replace("\r", "") { return true } }
+    false
+}
+
+/// Whether a text says that name, and not only a longer one that has it inside.
+priv fn says_name(text: str, name: str) -> bool {
+    let raw: [u8] = text
+    let from: u64 = 0
+    loop {
+        let found: Option<u64> = std.text.find_sub_in(text, from, text.len(), name)
+        let .Some(at) = found else { return false }
+        let end = at + name.len()
+        if (at == 0 || !is_key_byte(raw[at - 1], false) || raw[at - 1] == '-') && (end >= raw.len || !is_key_byte(raw[end], false) || raw[end] == '-' || raw[end] == '.') { return true }
+        from = end
+    }
+}
+
+/// The variables of the `.env` that the files use, or that change how Compose works.
+pub fn ServiceFiles.used(files: ServiceFiles) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = []
+    for pair in files.own {
+        let used = pair.key.starts_with("COMPOSE_") || pair.key.starts_with("DOCKER_")
+        for one in files.texts { if !used && says_name(one.text, pair.key) { used = true } }
+        if used { out.push(pair.clone()) }
+    }
+    out
+}

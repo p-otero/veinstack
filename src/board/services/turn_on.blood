@@ -1,0 +1,43 @@
+/// «Start Docker»: it answers at once, and how Docker is comes with the services.
+namespace vstack.board
+
+priv const DESKTOP_LOOK_NS: u64 = 10_000_000_000
+/// The service of Docker with either of the two ways a distribution has to start one.
+priv const START_SERVICE: str = "service docker start || systemctl start docker"
+
+/// Which Docker to turn on: the one that answered last, or the likely one.
+priv fn docker_to_start(home: str, env: Vec<EnvEntry>) -> Option<DockerPlace> needs { std.sys.Fs, std.sys.Process } {
+    let found = docker_places(env)
+    let all = found.places.clone()
+    for one in found.asleep { all.push(one.clone()) }
+    if docker_memory(home).place is .Some(last) && all.contains(last) { return .Some(last.clone()) }
+    for one in all { if one.distro is .Some(_) || desktop_program(one, env) is .Some(_) { return .Some(one.clone()) } }
+    .None
+}
+
+/// How to start the Docker of Windows: with its own order, or with its program when that version has none.
+priv struct DesktopStart { program: str, args: Vec<str> }
+
+priv fn desktop_program(place: DockerPlace, env: Vec<EnvEntry>) -> Option<DesktopStart> needs { std.sys.Fs, std.sys.Process } {
+    if run_program(place.program, ["desktop", "version"], env, DESKTOP_LOOK_NS).exit_code == .Some(0) { return .Some(DesktopStart { program: place.program.clone(), args: ["desktop", "start"] }) }
+    // Whoever says which Docker it is does not want another one opened.
+    if !(env_value(env, "VSTACK_DOCKER_CLI") ?? "").is_empty() { return .None }
+    let program = child_path(env_value(env, "ProgramFiles") ?? "C:\\Program Files", "Docker\\Docker\\Docker Desktop.exe")
+    if exists(program) { .Some(DesktopStart { program, args: [] }) } else { .None }
+}
+
+pub fn start_docker(home: str, env: Vec<EnvEntry>, plan_from_phone: bool, asker: ServiceAsker) needs { DockerWire } fails { vstack.contracts.VstackError } {
+    if asker.seat is .Phone && !plan_from_phone { fail no("not_from_phone", "starting from the phone is off: 'try.fromPhone' is false in vstack's config.yaml") }
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker(home, env)
+    match move opened {
+        .Ok(line) => {
+            line.close()
+            return
+        }
+        .Err(_) => (),
+    }
+    let place = docker_to_start(home, env) ?? fail no("docker_missing", DOCKER_MISSING)
+    let start = DesktopStart { program: place.program.clone(), args: [] }
+    if place.distro is .Some(distro) { start.args = ["-d", distro.clone(), "-u", "root", "--exec", "sh", "-c", START_SERVICE] } else { start = desktop_program(place, env) ?? fail no("docker_missing", "VeinStack does not know how to start this Docker; start it yourself") }
+    if spawn_detached(start.program, start.args, home, docker_env(env), .Null) is .None { fail no("docker_failed", "Docker could not be started; start it yourself") }
+}

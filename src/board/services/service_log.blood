@@ -1,0 +1,96 @@
+/// What a service writes, in parts, as the log of an app: without the values of the project.
+namespace vstack.board
+
+/// Lines of the first part, and at most in each of the next ones.
+priv const FIRST_LINES: i64 = 500
+priv const NEXT_LINES: i64 = 2000
+
+/// A line of a container with the moment Docker wrote it, in nanoseconds; 0 when it did not say it.
+@derive(Eq, Show)
+pub struct ContainerLine { at: i64, stderr: bool, text: str }
+
+/// `2026-01-02T03:04:05.123456789Z` in nanoseconds.
+priv fn docker_moment(text: str) -> Option<i64> {
+    let dot = text.find(".") ?? text.len()
+    let end = text.find("Z") ?? return .None
+    if end < dot && dot != text.len() || end > 40 { return .None }
+    let ms = vstack.domain.date_ms("${text[0..std.num.min(dot, end)]}Z") ?? return .None
+    let part: i64 = 0
+    let digits = if dot < end { "${text[dot + 1..end]}" } else { "" }
+    let raw: [u8] = digits
+    for i in 0u64..9 {
+        part *= 10
+        if i < raw.len {
+            if !std.text.is_ascii_digit(raw[i]) { return .None }
+            part += (raw[i] - '0').to_i64()
+        }
+    }
+    .Some(ms * 1_000_000 + part)
+}
+
+/// A cursor as Docker takes it: seconds with nine decimals.
+priv fn docker_since(at: i64) -> str {
+    let part = "${at % 1_000_000_000}"
+    "${at / 1_000_000_000}.${"0".repeat(9 - part.len())}$part"
+}
+
+/// The lines of what Docker gives, each with its moment before it.
+priv fn container_lines(words: Vec<ContainerWords>) -> Vec<ContainerLine> {
+    let out: Vec<ContainerLine> = []
+    for one in words {
+        for line in one.text.split("\n") {
+            if vstack.domain.js_trim(line).is_empty() { continue }
+            let space = line.find(" ") ?? line.len()
+            let at = docker_moment("${line[0..space]}")
+            let cleaner = Cleaner {}
+            let text = if at is .Some(_) { if space < line.len() { "${line[space + 1..]}" } else { "" } } else { line.clone() }
+            out.push(ContainerLine { at: at ?? 0, stderr: one.stderr, text: cleaner.clean(std.bytes.of_str(text)).replace("\n", "") })
+        }
+    }
+    out
+}
+
+/// The container of the database of a task, by the name of the task. Another part of vstack makes them.
+priv fn task_container(mut _line: DockerLine, _home: str, _project: str, _task: str) -> Option<SeenContainer> needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } { .None }
+
+/// The part of the log of `name`, a service or a task with a database, from `from`: 0, or the `next` of another part.
+/// That is a moment in microseconds: in nanoseconds it would not fit in a number of JSON.
+pub fn service_log(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, name: str, from: u64) -> LogPart needs { DockerWire, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let line = open_docker(home, env)?
+    let out: Result<LogPart, vstack.contracts.VstackError> = try log_with(mut line, home, env, plan, name, from)
+    line.close()
+    out?
+}
+
+priv fn log_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, name: str, from: u64) -> LogPart needs { DockerWire, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let part = LogPart { run: .None, from, next: from, lines: [], more: false, dropped: false }
+    let read = accepted_compose(read_services_record(home, plan.project)?, plan)
+    if read is .None && plan.compose is .Some(file) { read = look_at_compose(home, plan, file, .Some(line.place.clone()), env, .None)? }
+    let all = ServiceContainers { own: [], elsewhere: .None }
+    let known = false
+    if read is .Some(own) {
+        all = service_containers(mut line, plan, own)?
+        known = own.service(name) is .Some(_)
+    }
+    let found = if known { all.of(name) } else { task_container(mut line, home, plan.project, name)? }
+    if !known && found is .None && loose_database(mut line, home, plan, all)? is .Some(one) && one.name == name { found = .Some(one) }
+    let .Some(one) = found else {
+        if known { return part }
+        fail no("unknown_service", "${plan.project} has no service called '$name'")
+    }
+    let limit = if from == 0 { FIRST_LINES } else { NEXT_LINES }
+    let words = container_lines(line.words(one.id, limit, if from == 0 { "" } else { docker_since(from.to_i64() * 1000) })?)
+    let values = if plan.compose is .Some(file) { compose_values(plan, file) } else { Vec<EnvPair>.new() }
+    for pair in container_values(mut line, one.id)? { values.push(pair.clone()) }
+    let hidden = hidden_values(values, one.image)
+    part.run = .Some("${one.id[0..std.num.min(12u64, one.id.len())]}")
+    for own in words {
+        // Docker counts the moment itself in.
+        let at = (own.at / 1000).to_u64()
+        if from != 0 && at != 0 && at < from { continue }
+        part.lines.push(LogLine { app: .None, stderr: own.stderr, text: without_secrets(own.text, hidden) })
+        if at + 1 > part.next { part.next = at + 1 }
+    }
+    part.dropped = from != 0 && words.len().to_i64() >= limit
+    part
+}

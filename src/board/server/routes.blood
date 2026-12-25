@@ -40,6 +40,8 @@ priv enum Write {
     Env { key: str, call: EnvCall },
     /// How the app of a project starts and who has its fixed ports.
     Project(ProjectCall),
+    /// The services beside its app, and Docker.
+    Service(ServiceCall),
 }
 
 @derive(Eq, Show)
@@ -78,6 +80,7 @@ priv fn route_of(path: str) -> Route {
     if path == PHONE_ON_PATH { return .Phone(.On) }
     if path == PHONE_OFF_PATH { return .Phone(.Off) }
     if project_call(path) is .Some(call) { return .Write(.Project(call)) }
+    if service_call(path) is .Some(call) { return .Write(.Service(call)) }
     let parts: Vec<str> = [part.clone() for part in path.split("/")]
     if parts.len() == 6 && trial_key(parts) is .Some(key) {
         if parts[4] == "env" && env_call(parts[5]) is .Some(call) { return .Write(.Env { key, call }) }
@@ -108,13 +111,14 @@ priv fn write_name(write: Write) -> str {
         .Database { .. } => "the orders to a database",
         .Env { .. } => "the variables of a worktree",
         .Project(_) => "the settings of an app",
+        .Service(_) => "the orders to a service",
     }
 }
 
 priv fn body_limit(write: Write) -> u64 {
     match write {
         .Decide { .. } | .RetryNotice { .. } | .Try { .. } | .Database { .. } => MAX_ACTION_BODY_BYTES,
-        .Answer | .RetryMessage { .. } | .Env { .. } | .Project(_) => MAX_ANSWERS_BODY_BYTES,
+        .Answer | .RetryMessage { .. } | .Env { .. } | .Project(_) | .Service(_) => MAX_ANSWERS_BODY_BYTES,
     }
 }
 
@@ -182,7 +186,7 @@ pub fn respond_to_head(ask: Ask, site: Site, length: Option<u64>) -> Option<Repl
     .None
 }
 
-pub fn respond(ask: Ask, site: Site) -> Reply needs { BoardSource, Errands, PhoneAccess, PrivateAccess, Trials, std.sys.Fs } {
+pub fn respond(ask: Ask, site: Site) -> Reply needs { BoardSource, Errands, PhoneAccess, PrivateAccess, Services, Trials, std.sys.Fs } {
     if refusal_of(ask, site.port) is .Some(refusal) { return reply_error(ask, refusal.status, refusal.error) }
     let .Some(target) = read_target(ask.target) else { return invalid_target(ask) }
     let route = route_of(target.path)
@@ -232,7 +236,7 @@ priv fn action_failure(ask: Ask, e: SourceError) -> Reply {
     }
 }
 
-priv fn write_reply(ask: Ask, site: Site, target: Target, write: Write) -> Reply needs { BoardSource, Errands, PrivateAccess, Trials } fails { SourceError } {
+priv fn write_reply(ask: Ask, site: Site, target: Target, write: Write) -> Reply needs { BoardSource, Errands, PrivateAccess, Services, Trials } fails { SourceError } {
     match write {
         .Decide { task, accept } => decide_reply(ask, task, accept)?,
         .Answer => answers_reply(ask),
@@ -242,6 +246,7 @@ priv fn write_reply(ask: Ask, site: Site, target: Target, write: Write) -> Reply
         .Database { key } => tend_reply(ask, site, key, seat_of(ask, site)),
         .Env { key, call } => env_write_reply(ask, key, call, seat_of(ask, site)),
         .Project(call) => project_write_reply(ask, site, target, call, seat_of(ask, site)),
+        .Service(call) => service_write_reply(ask, site, target, call),
     }
 }
 
@@ -424,7 +429,7 @@ priv fn message_retry_reply(ask: Ask, id: str) -> Reply needs { BoardSource, Err
     reply_json(ask, 200, MessageRetryReport { message: message_report(BoardSource.message(id)? ?? requeued) })
 }
 
-priv fn read_reply(ask: Ask, site: Site, target: Target) -> Reply needs { BoardSource, PrivateAccess, Trials, std.sys.Fs } fails { SourceError } {
+priv fn read_reply(ask: Ask, site: Site, target: Target) -> Reply needs { BoardSource, PrivateAccess, Services, Trials, std.sys.Fs } fails { SourceError } {
     if target.path == "/" {
         return page_reply(site)
     }
@@ -433,6 +438,7 @@ priv fn read_reply(ask: Ask, site: Site, target: Target) -> Reply needs { BoardS
     if target.path == QUESTIONS_PATH { return questions_reply(ask, target)? }
     if try_read_reply(ask, site, target) is .Some(reply) { return move reply }
     if env_read_reply(ask, site, target) is .Some(reply) { return move reply }
+    if service_read_reply(ask, site, target) is .Some(reply) { return move reply }
     if git_reply(ask, target) is .Some(reply) { return move reply }
     if page_file_reply(ask, site, target.path) is .Some(reply) { return move reply }
     if target.path.starts_with("$ARTIFACT_BASE/") {

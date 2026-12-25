@@ -1,0 +1,91 @@
+/// `vstack services`: what runs beside the app of a project, for all its tasks.
+namespace vstack
+
+/// Whoever runs this command. An agent says so in its variables.
+priv fn service_asker() -> vstack.board.ServiceAsker needs { std.sys.Env } { vstack.board.ServiceAsker { agent: vstack.board.agent_name(vstack.board.read_env()) is .Some(_) } }
+
+priv fn services_here(cli: Cli) -> vstack.board.ServicesPlan needs { Work } fails { vstack.contracts.VstackError } { vstack.boarddata.services_plan(board_caller(cli, .None).home, vstack.boarddata.project_at(vstack.sources.resolve_path("."))?)? }
+
+priv fn service_lines(title: str, list: Vec<vstack.board.ServiceView>) -> str {
+    if list.is_empty() { return "" }
+    let names: u64 = 0
+    let said: u64 = 0
+    let places: u64 = 0
+    for one in list {
+        names = std.num.max(names, one.name.len())
+        said = std.num.max(said, one.said.len())
+        places = std.num.max(places, (one.address ?? "—").len())
+    }
+    let out = if title.is_empty() { "" } else { "\n$title" }
+    for one in list {
+        out.push("\n  ${padded(one.name, names)}  ${padded(one.said, said)}  ${padded(one.address ?? "—", places)}  ${padded(one.memory ?? "—", 7)}  ${one.about}")
+        if !one.users.is_empty() { out.push("\n      used now by ${std.text.join(one.users, ", ")}") }
+    }
+    out
+}
+
+priv fn services_text(project: str, view: vstack.board.ServicesView) -> str {
+    let docker = match view.docker { "running" => "", "missing" => "; Docker is not on this computer", _ => "; Docker is off" }
+    let out = "$project: ${if view.file is .Some(file) { "the services of $file${if view.accepted { "" } else { ", which nobody has accepted" }}" } else { "its settings name no Compose file" }}$docker"
+    out.push(service_lines("", view.services))
+    out.push(service_lines("the databases of its tasks", view.databases))
+    if view.change is .Some(own) { out.push("\n${own.file} has changed since the person accepted it: ${own.short()}\nNothing starts from it until the person reads it in VeinStack, on this computer") }
+    if view.found is .Some(found) { out.push("\n${found.file} waits for the person to read it and accept it in VeinStack, on this computer; until then nothing of it starts") }
+    if view.problem is .Some(why) { out.push("\n$why") }
+    for hint in view.hints { out.push("\n$hint") }
+    out
+}
+
+priv fn services_status(cli: Cli) needs { Work } fails { vstack.contracts.VstackError } {
+    let plan = services_here(cli)?
+    let caller = board_caller(cli, .None)
+    let view = vstack.board.services_view(caller.home, caller.env, plan, service_asker())?
+    emit(cli, view, services_text(plan.project, view))
+}
+
+priv fn done_text(action: vstack.board.ServiceAction, names: Vec<str>) -> str {
+    let list = std.text.join(names, ", ")
+    match action {
+        .Start => if names.is_empty() { "they were already running" } else { "running: $list" },
+        .Stop => if names.is_empty() { "nothing was running" } else { "stopped: $list" },
+        .Restart => if names.is_empty() { "nothing was running" } else { "started again: $list" },
+        .Update => if names.is_empty() { "all of them are as the file says" } else { "made again: $list" },
+    }
+}
+
+/// Orders it and, when a person at a terminal has to know something first, asks and orders it again.
+priv fn services_do(cli: Cli, a: Args, action: vstack.board.ServiceAction) needs { Work } fails { vstack.contracts.VstackError } {
+    let plan = services_here(cli)?
+    let caller = board_caller(cli, .None)
+    let person = !cli.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    let confirmed = false
+    loop {
+        let order = vstack.board.ServicesOrder { action, names: a.positionals.clone(), confirmed }
+        let ordered: Result<vstack.board.ServicesDone, vstack.contracts.VstackError> = try vstack.board.order_services(caller.home, caller.env, plan, service_asker(), order)
+        let why = ""
+        match ordered {
+            .Ok(done) => {
+                if done.users.is_empty() { return emit(cli, done, done_text(action, done.names)) }
+                why = "${std.text.join(done.users, ", ")} ${if done.users.len() == 1 { "is" } else { "are" }} using it now"
+                if !person { fail vstack.contracts.VstackError { code: "service_in_use", message: "$why; do it in VeinStack, or here in a terminal" } }
+            }
+            .Err(e) => {
+                if e.code != "service_loses_data" || !person { fail e.clone() }
+                why = e.message.clone()
+            }
+        }
+        if confirmed || !person_accepts("${sentence(why)}. Go on? [y/N] ") { fail vstack.contracts.VstackError { code: "not_accepted", message: "nothing was done" } }
+        confirmed = true
+    }
+}
+
+priv fn services_logs(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    if a.positionals.is_empty() { fail UsageError { message: "say of which: vstack services logs <name>" } }
+    let from = a.int("from")? ?? 0
+    if from < 0 { fail UsageError { message: "--from takes the 'next' of the part before" } }
+    let caller = board_caller(cli, .None)
+    let part = vstack.board.service_log(caller.home, caller.env, services_here(cli)?, a.positionals[0], from.to_u64())?
+    if cli.json { return emit(cli, part, "") }
+    let colours = std.sys.Stdio.is_tty(1)
+    for line in part.lines { write_out("${line_text(line, colours)}\n") }
+}

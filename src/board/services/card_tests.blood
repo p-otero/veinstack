@@ -1,0 +1,52 @@
+namespace vstack.board
+
+priv fn read_of(lines: Vec<str>, services: Vec<ComposeService>, password: str) -> ComposeRead {
+    ComposeRead {
+        file: "compose.yaml", project: "harbour", files: [ServiceFile { path: "compose.yaml", lines: lines.clone(), print: print_of("s", "", std.text.join(lines, "\n")) }],
+        marks: [ServiceMark { name: ".env DB_PASSWORD", print: password.clone() }, ServiceMark { name: "services.db.environment.DB_PASSWORD", print: password.clone() }], services: services.clone(), takes: ["DB_PASSWORD"],
+    }
+}
+
+priv fn plain_service(name: str, ip: str, port: str) -> ComposeService { ComposeService { name: name.clone(), image: "$name:1", built: false, hash: "h", ports: [ServicePort { ip: ip.clone(), port: port.clone(), inner: 1 }], folders: [], volumes: [], powers: [], after: [] } }
+
+priv fn signed(lines: Vec<ChangeLine>) -> str { std.text.join(["${one.sign}${one.text}" for one in lines], "|") }
+
+test "the card says what a file downloads, opens, reaches and takes" {
+    let quiet = read_of(["a"], [plain_service("db", "127.0.0.1", "5511"), plain_service("redis", "::1", "6411")], "1").card(["db"], true)
+    assert quiet.images == "db:1, redis:1" && quiet.ports == "5511, 6411" && quiet.needs == "db" && quiet.proposed && quiet.lines == ["a"]
+    assert quiet.reaches == "Only to this computer." && quiet.files == "None" && quiet.reads == "It reads no folder of yours. It takes DB_PASSWORD from your .env."
+    let open = ComposeService { built: true, folders: ["C:\\files", "/var/run/docker.sock"], powers: ["privileged", "docker", "cap SYS_ADMIN"], ..plain_service("runner", "", "8080") }
+    let card = read_of(["a"], [open], "1").card([], false)
+    assert card.reaches == "runner would answer to other computers of your network, at port 8080." && card.files == "C:\\files, /var/run/docker.sock" && card.images == "runner, built here"
+    for words in ["It reaches 2 folders or files of yours.", "its Dockerfile changes", "full control of this computer", "give orders to Docker itself", "cap SYS_ADMIN"] { assert card.reads.contains(words) }
+}
+
+test "a change shows its lines with a little around, and what the new file could do that the other could not" {
+    let before = read_of(["services:", "  db:", "    image: db:1", "  redis:", "    image: redis:1", "    ports:", "      - 1", "volumes: {}"], [plain_service("db", "127.0.0.1", "5511"), plain_service("redis", "127.0.0.1", "6411")], "1")
+    assert before.change(before) is .None
+    let now = read_of(["services:", "  db:", "    image: db:1", "  redis:", "    image: redis:1", "    ports:", "      - 2", "volumes: {}"], [plain_service("db", "127.0.0.1", "5511"), ComposeService { folders: ["C:\\files"], powers: ["privileged"], ..plain_service("redis", "", "6411") }], "1")
+    let change = before.change(now) ?? { assert false; return }
+    assert signed(change.lines) == "     image: redis:1|     ports:|-      - 1|+      - 2| volumes: {}"
+    assert change.more == .Some("redis would answer to other computers of your network, at port 6411. redis would reach C:\\files. redis would have full control of this computer: it is privileged.")
+    assert change.seen == now.seen() && change.values.is_empty() && change.short() == "2 lines are different"
+    // Going back asks less, so nothing is said of it.
+    assert (now.change(before) ?? { assert false; return }).more is .None
+}
+
+test "a value that changes is told by the name of its variable" {
+    let before = read_of(["a"], [], "1")
+    let change = before.change(read_of(["a"], [], "2")) ?? { assert false; return }
+    assert change.values == ["DB_PASSWORD"] && signed(change.lines) == "DB_PASSWORD has another value in .env" && change.short() == "DB_PASSWORD has another value"
+    // One that comes from the variables of whoever asks is only in what Compose computes.
+    let outside = before.clone()
+    outside.marks[1].print = "3"
+    let told = before.change(outside) ?? { assert false; return }
+    assert signed(told.lines) == "DB_PASSWORD has another value for db"
+}
+
+test "lines are compared by what they have in common" {
+    assert signed(compared_lines(["a", "b", "c", "d"], ["a", "c", "x", "d"])) == " a|-b| c|+x| d"
+    assert signed(compared_lines([], ["a"])) == "+a" && signed(compared_lines(["a"], [])) == "-a" && signed(compared_lines(["a", "a"], ["a"])) == " a|-a"
+    let far = near_changes(compared_lines(["1", "2", "3", "4", "5", "6", "7", "8", "9"], ["0", "2", "3", "4", "5", "6", "7", "8", "0"]))
+    assert signed(far) == "-1|+0| 2| 3|…| 7| 8|-9|+0"
+}

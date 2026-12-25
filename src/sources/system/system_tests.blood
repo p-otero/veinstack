@@ -137,7 +137,7 @@ test "the project config describes its app and names each mistake" {
     assert env.lookup("DATABASE_URL") == .Some("postgres://localhost/shop_{task}")
     let wrong = "try:\n  apps: []\n  env: {A B: x}\n  parts:\n  - name: A\n    url: http://x\n    port: 0\n    folder: ../b\n    envFiles: []\n  - name: A\n    kind: desktop\n    command: ''\n    ready: /x\n"
     let found = match (try parse_project_config(wrong, "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
-    assert found == "invalid project config p:\n  try.apps: unknown key (one of name|install|prepare|parts|order|env|keep|database)\n  try.env.A B: a variable is named with letters, digits and _\n  try.parts.0.envFiles: unknown key (one of name|kind|folder|command|url|ready|port|portEnv|env|skip)\n  try.parts.0.folder: must be a folder inside the project\n  try.parts.0.port: must be between 1 and 65535\n  try.parts.0.url: write the path to open, starting with '/'\n  try.parts.1.name: 'A' is already used\n  try.parts.1.command: must not be empty\n  try.parts.1: a desktop part has no url, ready or port"
+    assert found == "invalid project config p:\n  try.apps: unknown key (one of name|install|prepare|parts|order|env|keep|database|services)\n  try.env.A B: a variable is named with letters, digits and _\n  try.parts.0.envFiles: unknown key (one of name|kind|folder|command|url|ready|port|portEnv|env|skip)\n  try.parts.0.folder: must be a folder inside the project\n  try.parts.0.port: must be between 1 and 65535\n  try.parts.0.url: write the path to open, starting with '/'\n  try.parts.1.name: 'A' is already used\n  try.parts.1.command: must not be empty\n  try.parts.1: a desktop part has no url, ready or port"
 }
 
 test "a change of how the app starts leaves the rest of the project config as it was" {
@@ -223,6 +223,38 @@ test "a proposal says only how the app starts, gives no secret and repeats none"
     for line in ["defaultBranch: unknown key (one of try)", "try.env.API_TOKEN: a secret", "try.env.URL: a secret", "try.prepare.0.command: a secret", "try.parts.0.command: a secret", "try.parts.0.env.DB_PASSWORD: a secret"] { assert said.contains(line) }
     assert !said.contains("private-word") && !said.contains("try.parts.1")
     for empty in ["", "try: {}\n"] { assert match (try parse_proposal(empty, "p")) { .Ok(_) => false, .Err(e) => e.code == "invalid_try_proposal" } }
+}
+
+priv fn compose_card(text: str, needs: str) -> str {
+    let names: Vec<str> = if needs.is_empty() { [] } else { [one.clone() for one in needs.split(" ")] }
+    let services = vstack.contracts.TryServices { compose: "compose.yaml", needs: .Some(names), composeFile: .Some(text.clone()) }
+    vstack.contracts.encode(vstack.contracts.ProjectConfig { app: .Some(vstack.contracts.TrySettings { services: .Some(services) }) })
+}
+
+test "a proposal may bring its Compose file, without a secret in it, and only a proposal has its text" {
+    let file = "services:\n  db:\n    image: harbourdb:4\n    environment:\n      DB_PASSWORD: $${DB_PASSWORD}\n      DB_ROOT_PASSWORD_FILE: /run/secrets/root\n      DB_EMPTY_PASSWORD: \"yes\"\n  redis:\n    image: redis:8\n"
+    let settings = parse_proposal(compose_card(file, "db redis"), "p")?
+    assert (settings.services ?? { assert false; return }).composeFile == .Some(file.clone())
+    for (text, needs, problem) in [
+        (file.clone(), "mail", "'mail' is not one of the services of the file (db, redis)"),
+        (file.replace("$${DB_PASSWORD}", "private-word"), "db", "composeFile: DB_PASSWORD: a secret stays"),
+        ("services:\n  db:\n    environment: [DB_PASSWORD=private-word]\n", "db", "composeFile: DB_PASSWORD: a secret stays"),
+        ("services:\n  db:\n    command: [\"--from\", \"db://me:private-word@far/shop\"]\n", "db", "composeFile: command: a secret stays"),
+        ("volumes: {}\n", "", "it has no services"),
+        ("services: [", "", "composeFile: yaml:"),
+    ] {
+        let said = match (try parse_proposal(compose_card(text, needs), "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert said.contains(problem) && !said.contains("private-word")
+    }
+    let written = match (try parse_project_config(compose_card(file, "db"), "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert written.contains("only a proposal says it")
+    assert parse_project_config("try:\n  services:\n    compose: dev/compose.yaml\n    needs: [db]\n", "p")?.app.services == .Some(vstack.contracts.TryServices { compose: "dev/compose.yaml", needs: .Some(["db"]) })
+    for (line, problem) in [("compose: ../compose.yaml", "inside the project"), ("compose: run.sh", "must be a YAML file"), ("{ compose: c.yaml, needs: [db, db] }", "'db' is already there"), ("{ compose: c.yaml, needs: ['a b'] }", "a service is named"), ("{ compose: c.yaml, start: x }", "try.services.start: unknown key")] {
+        let said = match (try parse_project_config("try:\n  services:\n    $line\n", "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert said.contains(problem)
+    }
+    check_compose_needs(file, ["redis"])?
+    assert match (try check_compose_needs(file, ["mail"])) { .Ok(_) => false, .Err(e) => e.code == "invalid_try_proposal" }
 }
 
 test "the cards that the skill teaches are ones that vstack takes" {

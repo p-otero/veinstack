@@ -1,0 +1,67 @@
+/// The text of a Compose file that an agent proposes, before Compose has read it.
+namespace vstack.sources
+
+/// A value that says nothing by itself: another variable, a yes or a no.
+priv fn is_plain_answer(value: str) -> bool {
+    let answers: Vec<str> = ["", "1", "0", "true", "false", "yes", "no"]
+    value.contains("$$") || answers.contains(std.text.ascii_lower_str(value))
+}
+
+priv fn tells_value(name: str, value: str) -> bool {
+    if value.contains("://") && has_password(value) && !value.contains("$$") { return true }
+    name == std.text.ascii_upper_str(name) && is_variable(name) && names_a_secret(name) && !name.ends_with("_FILE") && !is_plain_answer(value)
+}
+
+priv fn leaf_text(value: std.json.Value) -> str { if value.as_str() is .Some(text) { text } else if value.is_null() { "" } else { std.json.encode(value) } }
+
+priv fn holds_more(value: std.json.Value) -> bool { match value { .Object { .. } | .List { .. } => true, _ => false } }
+
+/// The names of the variables whose secret the file says itself. It never repeats one.
+priv fn told_in_compose(value: std.json.Value, at: str, mut out: Vec<str>) {
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if holds_more(values[i]) { told_in_compose(values[i], keys[i], mut out) } else if tells_value(keys[i], leaf_text(values[i])) { out.push(keys[i].clone()) }
+        },
+        .List { items } => for i in 0..items.len() {
+            if holds_more(items[i]) {
+                told_in_compose(items[i], at, mut out)
+                continue
+            }
+            let text = leaf_text(items[i])
+            let sign: Option<u64> = std.text.find_sub_in(text, 0, text.len(), "=")
+            if sign is .Some(equals) {
+                if tells_value("${text[0..equals]}", "${text[equals + 1..]}") { out.push("${text[0..equals]}") }
+            } else if tells_value(at, text) { out.push(at.clone()) }
+        },
+        _ => (),
+    }
+}
+
+priv const COMPOSE_TEXT: str = "try.services.composeFile"
+
+/// What is wrong with the text of a proposed file, and with the services it is wanted for.
+priv fn compose_issues(text: str, needs: Vec<str>) -> Vec<str> {
+    let value = try { parse_yaml(text)? } catch { e => return ["$COMPOSE_TEXT: yaml: ${e.reason}"] }
+    let names = value_keys(vstack.domain.object_field(value, "services") ?? .Null)
+    if names.is_empty() { return ["$COMPOSE_TEXT: it has no services"] }
+    let out: Vec<str> = []
+    let told: Vec<str> = []
+    told_in_compose(value, "", mut told)
+    for name in told { out.push("$COMPOSE_TEXT: $name: a secret stays in the project's .env files; write $${$name} there") }
+    add_lines(mut out, unknown_needs(value, needs))
+    out
+}
+
+/// A file may take services from others, and only Compose knows those.
+priv fn unknown_needs(value: std.json.Value, needs: Vec<str>) -> Vec<str> {
+    if vstack.domain.object_field(value, "include") is .Some(_) { return [] }
+    let names = value_keys(vstack.domain.object_field(value, "services") ?? .Null)
+    ["try.services.needs: '$name' is not one of the services of the file (${std.text.join(names, ", ")})" for name in needs if !names.contains(name)]
+}
+
+/// Refuses services that a Compose file that is already there does not have.
+pub fn check_compose_needs(text: str, needs: Vec<str>) fails { vstack.contracts.VstackError } {
+    let value = try { parse_yaml(text)? } catch { e => fail invalid_try_proposal("of the services", ["the Compose file is no YAML: ${e.reason}"]) }
+    let issues = unknown_needs(value, needs)
+    if !issues.is_empty() { fail invalid_try_proposal("of the services", issues) }
+}

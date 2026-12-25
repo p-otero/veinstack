@@ -1,0 +1,52 @@
+namespace vstack.board
+
+priv const HARBOUR_COMPOSE: str = r##"include: [parts/mail.yaml]
+services:
+  db:
+    image: harbourdb:4
+    env_file: [{ path: db.env, required: false }, "${MODE}.env"]
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD}
+      ADMIN_PASSWORD: private-word
+      DB_ALLOW_EMPTY_PASSWORD: "yes"
+      SOURCE: "db://me:other-word@far/shop"
+    ports: ["127.0.0.1:5511:5432"]
+  worker:
+    extends: { file: parts/base.yaml, service: base }
+    build: { context: worker, dockerfile: Dev.Dockerfile }
+"##
+
+priv fn harbour_files(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["parts", "worker"] { std.sys.Fs.make_dir_all(child_path(root, folder))? }
+    for (path, text) in [
+        ("compose.yaml", HARBOUR_COMPOSE), ("compose.override.yaml", "services:\n  db: { restart: always }\n"), ("parts/mail.yaml", "services:\n  mail:\n    image: mailbox:1\n    env_file: mail.env\n"),
+        ("parts/base.yaml", "services:\n  base: { image: tool:1 }\n"), ("parts/mail.env", "MAIL_KEY=a\n"), ("db.env", "DB_NAME=shop\n"), ("local.env", "EXTRA=1\n"),
+        ("worker/Dev.Dockerfile", "FROM tool:1\n"), (".env", "MODE=local\nDB_PASSWORD=third-word\nOTHER=x\nDB_PASS=y\nCOMPOSE_PROJECT_NAME=harbour\n"),
+    ] { std.sys.write_text(child_path(root, path), text)? }
+}
+
+test "a Compose file is read with all it uses, and without the secrets it says" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-services")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        harbour_files(dir.path())?
+        assert found_compose(dir.path()) == .Some("compose.yaml")
+        let files = service_files(dir.path(), "compose.yaml", .None)?
+        assert files.names == ["compose.yaml", "compose.override.yaml"]
+        assert [one.path.clone() for one in files.texts] == ["compose.yaml", "worker/Dev.Dockerfile", "compose.override.yaml", "parts/mail.yaml", "parts/base.yaml"]
+        assert [one.path.clone() for one in files.values] == ["db.env", "local.env", "parts/mail.env"]
+        assert [pair.key.clone() for pair in files.used()] == ["MODE", "DB_PASSWORD", "COMPOSE_PROJECT_NAME"]
+        let shown = std.text.join(files.texts[0].lines(), "\n")
+        assert !shown.contains("private-word") && !shown.contains("other-word")
+        assert shown.contains("ADMIN_PASSWORD: $COVERED") && shown.contains("db://me:$COVERED@far/shop") && shown.contains("DB_PASSWORD: $${DB_PASSWORD}") && shown.contains("DB_ALLOW_EMPTY_PASSWORD: \"yes\"")
+        for (path, text, problem) in [("a.yaml", "services: [", "a.yaml is not well written: line"), ("b.yaml", "include: gone.yaml\n", "gone.yaml is not in the main checkout")] {
+            std.sys.write_text(child_path(dir.path(), path), text)?
+            let read: Result<ServiceFiles, vstack.contracts.VstackError> = try service_files(dir.path(), path, .None)
+            assert read is .Err(e) && e.code == "invalid_compose" && e.message.contains(problem)
+        }
+    }
+}
+
+test "a name counts only when it is whole" {
+    assert says_name("a: $${KEY}", "KEY") && says_name("- KEY", "KEY") && says_name("KEY: 1", "KEY") && !says_name("MY_KEY: 1", "KEY") && !says_name("KEY_FILE: 1", "KEY")
+}

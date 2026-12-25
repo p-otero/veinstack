@@ -1,0 +1,262 @@
+/// What Compose computes from its files. It writes the values of the variables, so what it answers never leaves the memory
+/// of this process: not in an error, nor in a log, nor on the disk.
+namespace vstack.board
+
+priv const COMPOSE_LIMIT_NS: u64 = 60_000_000_000
+/// Images come from far away.
+priv const COMPOSE_UP_NS: u64 = 15 * 60_000_000_000
+
+/// A port of a service that the computer opens.
+@derive(std.Json, Eq, Show)
+pub struct ServicePort {
+    /// The address it listens on; empty for every network of the computer.
+    ip: str,
+    /// Empty when Docker picks one.
+    port: str,
+    inner: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComposeService {
+    name: str,
+    image: str,
+    /// Its image is built here.
+    built: bool,
+    /// What Compose writes in the container it makes from this.
+    hash: str,
+    ports: Vec<ServicePort>,
+    /// Folders and files of the computer that it reaches, with ` (only to read)`.
+    folders: Vec<str>,
+    volumes: Vec<str>,
+    /// What gives it more of the computer than a container has: `privileged`, `docker`, `network host`.
+    powers: Vec<str>,
+    /// Those that start before it.
+    after: Vec<str>,
+}
+
+/// The mark of a value, which does not say it.
+@derive(std.Json, Eq, Show)
+pub struct ServiceMark { name: str, print: str }
+
+/// A file as the person reads it, without the secrets it says itself, and the mark of its whole text.
+@derive(std.Json, Eq, Show)
+pub struct ServiceFile { path: str, lines: Vec<str>, print: str }
+
+/// A Compose file with all it uses and all it comes to, with no value in it: it can be kept and shown.
+@derive(std.Json, Eq, Show)
+pub struct ComposeRead {
+    /// From the root of the main checkout.
+    file: str,
+    /// The name Compose gives to the project.
+    project: str,
+    files: Vec<ServiceFile>,
+    /// The variables it reads, by their file, and every value it computes, by its place.
+    marks: Vec<ServiceMark>,
+    services: Vec<ComposeService>,
+    /// The variables of the `.env` that it uses.
+    takes: Vec<str>,
+}
+
+priv fn compose_read_shape() -> vstack.contracts.Shape {
+    let port = vstack.contracts.Shape.Fields([vstack.contracts.required("ip", .Text), vstack.contracts.required("port", .Text), vstack.contracts.required("inner", .Int)])
+    let service = vstack.contracts.Shape.Fields([
+        vstack.contracts.required("name", .Text), vstack.contracts.required("image", .Text), vstack.contracts.required("built", .Flag), vstack.contracts.required("hash", .Text),
+        vstack.contracts.required("ports", .List([port])), vstack.contracts.required("folders", .List([.Text])), vstack.contracts.required("volumes", .List([.Text])),
+        vstack.contracts.required("powers", .List([.Text])), vstack.contracts.required("after", .List([.Text])),
+    ])
+    .Fields([
+        vstack.contracts.required("file", .Text), vstack.contracts.required("project", .Text),
+        vstack.contracts.required("files", .List([.Fields([vstack.contracts.required("path", .Text), vstack.contracts.required("lines", .List([.Text])), vstack.contracts.required("print", .Text)])])),
+        vstack.contracts.required("marks", .List([.Fields([vstack.contracts.required("name", .Text), vstack.contracts.required("print", .Text)])])),
+        vstack.contracts.required("services", .List([service])), vstack.contracts.required("takes", .List([.Text])),
+    ])
+}
+
+pub fn ComposeRead.service(read: ComposeRead, name: str) -> Option<ComposeService> {
+    for one in read.services { if one.name == name { return .Some(one.clone()) } }
+    .None
+}
+
+/// The same for what was accepted and for what is there now only when nothing at all has changed.
+pub fn ComposeRead.seen(read: ComposeRead) -> str { "${sha256_hex(vstack.contracts.encode(read))[0..32]}" }
+
+/// The words that run Compose there, in the folder of its first file.
+priv fn compose_words(place: DockerPlace, folder: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if place.distro is .Some(distro) {
+        let at = if is_windows() { folder.replace("/", "\\") } else { folder.clone() }
+        for word in ["-d", distro.clone(), "--cd", at, "--exec", "docker"] { out.push(word.clone()) }
+    }
+    out.push("compose")
+    for arg in args { out.push(arg.clone()) }
+    out
+}
+
+/// Another file, or another name for the project, does not come from the variables of whoever asks.
+priv fn compose_env(env: Vec<EnvEntry>) -> Vec<EnvEntry> { [entry.clone() for entry in docker_env(env) if !std.text.ascii_upper_str(entry.name).starts_with("COMPOSE_")] }
+
+priv fn run_compose(place: DockerPlace, folder: str, args: Vec<str>, env: Vec<EnvEntry>, limit_ns: u64) -> Ran needs { std.sys.Process } {
+    let command = std.sys.command(place.program)
+    command.args = compose_words(place, folder, args)
+    command.cwd = folder.clone()
+    command.env = .Some(env_lines(compose_env(env)))
+    command.timeout_ns = limit_ns
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command)
+    match done {
+        .Ok(output) => Ran { exit_code: if output.timed_out { .None } else if output.status is .Code { code } { .Some(code) } else { .Some(255) }, stdout: output.stdout.clone(), stderr: output.stderr.clone() },
+        .Err(_) => Ran { exit_code: .None },
+    }
+}
+
+/// `-f` for each file, with the services of every profile: what the person accepts is the whole file. A file that is only
+/// proposed is somewhere else, and even so the project is the folder where it goes.
+priv fn compose_args(names: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names { out.push("-f"); out.push(name.clone()) }
+    out.push("--project-directory")
+    out.push(".")
+    out.push("--profile")
+    out.push("*")
+    for one in more { out.push(one.clone()) }
+    out
+}
+
+/// Why Compose did not read the file. Only the name of a variable is taken from what it says, which may have values.
+priv fn compose_refusal(file: str, said: str) -> vstack.contracts.VstackError {
+    let words = std.text.ascii_lower_str(said)
+    if words.contains("is not a docker command") || words.contains("unknown shorthand flag") || words.contains("unknown command") { return no("docker_missing", "this Docker has no Compose") }
+    let at: Option<u64> = std.text.find_sub_in(said, 0, said.len(), "required variable ")
+    if at is .Some(from) {
+        let rest = "${said[from + 18..]}"
+        let name = rest.split(" ")[0].clone()
+        if is_env_key(name) { return no("invalid_compose", "$file needs a value for $name, and the .env beside it has none") }
+    }
+    no("invalid_compose", "Compose does not understand $file; 'docker compose config --quiet', run beside it, says why")
+}
+
+priv fn computed_compose(place: DockerPlace, files: ServiceFiles, file: str, env: Vec<EnvEntry>) -> std.json.Value needs { std.sys.Process } fails { vstack.contracts.VstackError } {
+    let ran = run_compose(place, files.folder, compose_args(files.names, ["config", "--format", "json"]), env, COMPOSE_LIMIT_NS)
+    if ran.exit_code is .None { fail no("docker_failed", "Compose did not answer about $file") }
+    if ran.exit_code != .Some(0) { fail compose_refusal(file, ran.stderr) }
+    vstack.contracts.parse_json(ran.stdout) ?? fail no("docker_failed", "Compose answered something vstack does not understand about $file")
+}
+
+/// What Compose will write in the container of each service.
+priv fn compose_hashes(place: DockerPlace, files: ServiceFiles, env: Vec<EnvEntry>) -> Vec<EnvPair> needs { std.sys.Process } {
+    let out: Vec<EnvPair> = []
+    for line in run_compose(place, files.folder, compose_args(files.names, ["config", "--hash", "*"]), env, COMPOSE_LIMIT_NS).stdout.replace("\r", "").split("\n") {
+        let words = line.split(" ")
+        if words.len() == 2 { out.push(EnvPair { key: words[0].clone(), value: words[1].clone() }) }
+    }
+    out
+}
+
+/// A folder as this computer calls it: Docker inside WSL says `/mnt/c/…`.
+priv fn windows_path(path: str) -> str {
+    let raw: [u8] = path
+    if !path.starts_with("/mnt/") || raw.len < 6 || raw.len > 6 && raw[6] != '/' { return path.replace("/", if raw.len > 1 && raw[1] == ':' { "\\" } else { "/" }) }
+    let rest = "${path[6..]}"
+    "${std.text.ascii_upper_str("${path[5..6]}")}:${if rest.is_empty() { "\\" } else { rest.replace("/", "\\") }}"
+}
+
+/// Whether two ways of saying a folder are the same one.
+priv fn same_folder(left: str, right: str) -> bool { path_key(windows_path(normal_path(left).replace("\\", "/"))) == path_key(windows_path(normal_path(right).replace("\\", "/"))) }
+
+/// The marks of everything under a value, by its place. What says nothing is left out: another Compose may not say it.
+priv fn mark_values(value: std.json.Value, at: str, salt: str, mut out: Vec<ServiceMark>) {
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() { mark_values(values[i], if at.is_empty() { keys[i].clone() } else { "$at.${keys[i]}" }, salt, mut out) },
+        .List { items } => for i in 0..items.len() { mark_values(items[i], "$at.$i", salt, mut out) },
+        .Null => (),
+        _ => out.push(ServiceMark { name: at.clone(), print: print_of(salt, at, value.as_str() ?? std.json.encode(value)) }),
+    }
+}
+
+priv fn is_docker_socket(path: str) -> bool { path.ends_with("docker.sock") || path.contains("docker_engine") }
+
+/// What Compose says of a service that gives it more than a container has.
+priv fn powers_of(service: std.json.Value, folders: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if member_flag(service, "privileged") { out.push("privileged") }
+    let socket = member_flag(service, "use_api_socket")
+    for folder in folders { if is_docker_socket(folder.replace(" (only to read)", "")) { socket = true } }
+    if socket { out.push("docker") }
+    for (key, what) in [("network_mode", "network"), ("pid", "pid"), ("ipc", "ipc"), ("userns_mode", "userns"), ("cgroup", "cgroup")] { if member_text(service, key) is .Some(own) && own == "host" { out.push("$what host") } }
+    for (key, what) in [("cap_add", "cap"), ("security_opt", "security"), ("volumes_from", "volumes")] { for one in member_items(service, key) { if one.as_str() is .Some(own) { out.push("$what $own") } } }
+    for one in member_items(service, "devices") { out.push("device ${one.as_str() ?? member_text(one, "source") ?? ""}") }
+    out
+}
+
+/// The folders and files of the computer that a service reaches, by itself, by a volume that is one of them, or as a secret.
+priv fn folders_of(service: std.json.Value, whole: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for mount in member_items(service, "volumes") {
+        let source = member_text(mount, "source") ?? ""
+        let folder = if member_text(mount, "type") == .Some("volume") { path_text(whole, ["volumes", source, "driver_opts", "device"]) } else if member_text(mount, "type") == .Some("bind") || member_text(mount, "type") == .Some("npipe") { source } else { "" }
+        if folder.is_empty() { continue }
+        out.push("${windows_path(folder)}${if member_flag(mount, "read_only") { " (only to read)" } else { "" }}")
+    }
+    for kind in ["secrets", "configs"] {
+        for one in member_items(service, kind) {
+            let file = path_text(whole, [kind.clone(), member_text(one, "source") ?? "", "file"])
+            if !file.is_empty() { out.push("${windows_path(file)} (only to read)") }
+        }
+    }
+    out
+}
+
+priv fn compose_service(name: str, service: std.json.Value, whole: std.json.Value, project: str, hash: str) -> ComposeService {
+    let ports: Vec<ServicePort> = []
+    for one in member_items(service, "ports") {
+        let ip = member_text(one, "host_ip") ?? ""
+        let port = member_text(one, "published") ?? (if member_number(one, "published") is .Some(number) { "$number" } else { "" })
+        ports.push(ServicePort { ip: if ip == "0.0.0.0" || ip == "::" { "" } else { ip }, port: if port == "0" { "" } else { port }, inner: member_number(one, "target") ?? 0 })
+    }
+    let folders = folders_of(service, whole)
+    let volumes: Vec<str> = []
+    for mount in member_items(service, "volumes") { if member_text(mount, "type") == .Some("volume") { volumes.push(member_text(mount, "target") ?? "") } }
+    ComposeService {
+        name: name.clone(), image: member_text(service, "image") ?? "$project-$name", built: member_of(service, "build") is .Some(_), hash: hash.clone(), ports, powers: powers_of(service, folders), folders, volumes,
+        after: [one.0.clone() for one in member_pairs(service, "depends_on")],
+    }
+}
+
+priv fn compose_read(files: ServiceFiles, file: str, value: std.json.Value, hashes: Vec<EnvPair>, salt: str) -> ComposeRead {
+    let marks: Vec<ServiceMark> = []
+    let used = files.used()
+    for pair in used { marks.push(ServiceMark { name: ".env ${pair.key}", print: print_of(salt, pair.key, pair.value) }) }
+    for one in files.values { for pair in one.pairs { marks.push(ServiceMark { name: "${one.path} ${pair.key}", print: print_of(salt, pair.key, pair.value) }) } }
+    mark_values(value, "", salt, mut marks)
+    let project = member_text(value, "name") ?? ""
+    ComposeRead {
+        file: file.clone(), project,
+        files: [ServiceFile { path: one.path.clone(), lines: one.lines(), print: print_of(salt, one.path, one.text) } for one in files.texts],
+        marks,
+        services: [compose_service(one.0, one.1, value, project, pair_value(hashes, one.0) ?? "") for one in member_pairs(value, "services")],
+        takes: [pair.key.clone() for pair in used if !pair.key.starts_with("COMPOSE_") && !pair.key.starts_with("DOCKER_")],
+    }
+}
+
+/// Asks Compose now. What it answers is all that can be accepted.
+priv fn read_compose(place: DockerPlace, main: str, file: str, salt: str, env: Vec<EnvEntry>) -> ComposeRead needs { std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    let files = service_files(main, file, .None)?
+    let value = computed_compose(place, files, file, env)?
+    compose_read(files, file, value, compose_hashes(place, files, env), salt)
+}
+
+/// `C:\…` as a distribution of WSL calls it.
+priv fn distro_path(path: str) -> str {
+    let raw: [u8] = path
+    if raw.len < 3 || raw[1] != ':' { return path.clone() }
+    let rest = "${path[2..]}"
+    "/mnt/${std.text.ascii_lower_str("${path[0..1]}")}${rest.replace("\\", "/")}"
+}
+
+/// The same of a file that is only proposed: Compose reads its text from `aside`, as if it were already in its place.
+priv fn read_proposed(place: DockerPlace, move files: ServiceFiles, text: str, aside: str, file: str, salt: str, env: Vec<EnvEntry>) -> ComposeRead needs { std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    try { std.sys.Fs.write_atomic(aside, text)? } catch { e => fail io_failed(e) }
+    defer { let _ = try remove_file(aside) }
+    files.names[0] = if place.distro is .Some(_) { distro_path(aside) } else { aside.clone() }
+    let value = computed_compose(place, files, file, env)?
+    compose_read(files, file, value, compose_hashes(place, files, env), salt)
+}
