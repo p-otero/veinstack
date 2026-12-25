@@ -26,6 +26,7 @@ Own priorities, acceptance, routing and recovery. T3 executes; Git holds code ev
 3. Read `references/task-contract.md` and `references/routing.md`. Run `vstack status`: live attempts with liveness, ready tasks and proposals. For others: `vstack task list --status <status>`.
 4. A live attempt whose liveness is not `running`, or a `blocked` task in `vstack status`: read `references/recovery.md`, and only then.
 5. `vstack policy status`: exit 3 means call `orchestrator_capabilities` once per routing environment (`search` for models the short catalog omits), pipe each to `vstack policy check [--env <id>]` and report its lines once. Missing `$VSTACK_HOME/policy.yaml`: `vstack policy propose --init --file <capabilities>`; tell the user.
+6. `vstack try setup`: when it shows no part to start, or a project with a database that it does not know, and no proposal waits, delegate `vstack-setup` once to a bounded worker, without a task. Tell the user that it waits for them in Environments, How it starts. Never accept it or write it yourself.
 
 ## Choose the next action
 
