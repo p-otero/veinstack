@@ -36,13 +36,40 @@ priv fn services_file(home: str, project: str) -> str { child_path(services_dir(
 priv fn known_compose_shape() -> vstack.contracts.Shape { or_null(.Fields([vstack.contracts.required("key", .Text), vstack.contracts.required("at", .Int), vstack.contracts.required("read", compose_read_shape())])) }
 
 /// A damaged one says nothing, so the file has to be accepted again.
-priv fn read_services_record(home: str, project: str) -> ServicesRecord needs { std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+priv fn written_services_record(home: str, project: str) -> Option<ServicesRecord> needs { std.sys.Fs } {
     let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("salt", .Text), vstack.contracts.required("accepted", known_compose_shape()), vstack.contracts.required("looked", known_compose_shape())])
-    decode_text<ServicesRecord>(shape, read_file(services_file(home, project)) ?? "") ?? ServicesRecord { salt: new_token()?, accepted: .None, looked: .None }
+    decode_text<ServicesRecord>(shape, read_file(services_file(home, project)) ?? "")
+}
+
+/// What is written of the services of a project. The first one to ask writes it, so that whoever reads the file at the
+/// same time marks it with the same salt.
+priv fn read_services_record(home: str, project: str) -> ServicesRecord needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+    if written_services_record(home, project) is .Some(own) { return own.clone() }
+    note_compose(home, project, new_token()?, .None, .None)?
+}
+
+/// Notes a file that was accepted or looked at in what is written now, and not in what was read before asking Compose:
+/// somebody may have accepted another one since.
+priv fn note_compose(home: str, project: str, salt: str, accepted: Option<KnownCompose>, looked: Option<KnownCompose>) -> ServicesRecord needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try {
+        std.sys.Fs.make_dir_all(services_dir(home))?
+        std.sys.Fs.with_lock(child_path(services_dir(home), "$project.record.lock"), .Exclusive, { => note_compose_locked(home, project, salt, accepted, looked)? })?
+    } catch {
+        vstack.contracts.VstackError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+priv fn note_compose_locked(home: str, project: str, salt: str, accepted: Option<KnownCompose>, looked: Option<KnownCompose>) -> ServicesRecord needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let written = written_services_record(home, project)
+    if accepted is .None && looked is .None && written is .Some(own) { return own.clone() }
+    let now = written ?? ServicesRecord { salt: salt.clone(), accepted: .None, looked: .None }
+    let record = if accepted is .Some(_) { ServicesRecord { salt: salt.clone(), accepted: accepted.clone(), looked: .None } } else { ServicesRecord { looked: looked.clone(), ..now } }
+    write_services_record(home, project, record)?
+    record
 }
 
 priv fn write_services_record(home: str, project: str, record: ServicesRecord) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    try { std.sys.Fs.make_dir_all(services_dir(home))? } catch { e => fail io_failed(e) }
     replace_file(services_file(home, project), vstack.contracts.encode(record))?
 }
 
@@ -68,11 +95,9 @@ priv fn look_at_compose(home: str, plan: ServicesPlan, file: str, place: Option<
     for known in [record.accepted.clone(), record.looked.clone()] { if known is .Some(own) && own.key == key { return .Some(own.read.clone()) } }
     let .Some(there) = place else { return .None }
     let read = if text is .Some(own) {
-        try { std.sys.Fs.make_dir_all(services_dir(home))? } catch { e => fail io_failed(e) }
-        read_proposed(there, move files, own, child_path(services_dir(home), "${plan.project}.proposed.yaml"), file, record.salt, env)?
+        read_proposed(there, move files, own, child_path(services_dir(home), "${plan.project}.${new_token()?}.proposed.yaml"), file, record.salt, env)?
     } else { compose_read(files, file, computed_compose(there, files, file, env)?, compose_hashes(there, files, env), record.salt) }
-    record.looked = .Some(KnownCompose { key, at: now_ms(), read: read.clone() })
-    write_services_record(home, plan.project, record)?
+    let _ = note_compose(home, plan.project, record.salt, .None, .Some(KnownCompose { key, at: now_ms(), read: read.clone() }))?
     .Some(read)
 }
 
@@ -81,7 +106,7 @@ priv struct AdmittedCompose { read: ComposeRead, key: str, salt: str }
 
 /// The accepted file, once it is sure that the one there now is the same. Everything that starts something goes
 /// through here, whoever asks for it.
-priv fn admitted_compose(home: str, plan: ServicesPlan, place: DockerPlace, env: Vec<EnvEntry>) -> AdmittedCompose needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
+priv fn admitted_compose(home: str, plan: ServicesPlan, place: DockerPlace, env: Vec<EnvEntry>) -> AdmittedCompose needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
     let .Some(file) = plan.compose else { fail no("compose_not_accepted", "nobody has said which Compose file ${plan.project} has; read it and accept it in VeinStack, on the computer") }
     let record = read_services_record(home, plan.project)?
     let .Some(accepted) = accepted_compose(record, plan) else { fail no("compose_not_accepted", "nobody has accepted $file; read it and accept it in VeinStack, on the computer: until then nothing of it starts") }
@@ -125,8 +150,6 @@ pub fn accept_services(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, asker:
     if now.seen() != seen { fail no("compose_changed", "$file is not the one you were reading; read it again") }
     let needs = if plan.compose is .None { likely_needs(now) } else { plan.needs.clone() }
     for name in needs { if now.service(name) is .None { fail no("unknown_service", "$file has no '$name', which the app needs; correct it in how the app starts") } }
-    record.accepted = .Some(KnownCompose { key: files_key(files, file, record.salt), at: now_ms(), read: now })
-    record.looked = .None
-    write_services_record(home, plan.project, record)?
+    let _ = note_compose(home, plan.project, record.salt, .Some(KnownCompose { key: files_key(files, file, record.salt), at: now_ms(), read: now }), .None)?
     AcceptedServices { compose: file, needs }
 }
