@@ -78,7 +78,7 @@ priv fn common_address(main: str, folder: str, own: Connection) -> Option<Reache
 }
 
 /// Deletes a database vstack made and forgets it. One it cannot be sure of stays, and stays noted.
-priv fn delete_made(home: str, made: MadeDatabase) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+priv fn delete_made(home: str, made: MadeDatabase, env: Vec<EnvEntry>) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
     if made.engine is .Sqlite {
         let folder = databases_dir(home, made.environment)
         if child_path(folder, file_name(made.name)) != made.name { fail no("not_ours", "${made.name} is not where vstack keeps its databases; vstack does not delete it") }
@@ -88,7 +88,12 @@ priv fn delete_made(home: str, made: MadeDatabase) needs { DatabaseServers } fai
     } else {
         let label = made.connection.label()
         let .Some(Reached { address, .. }) = common_address(made.main, made.folder, made.connection) else { fail no("database_unreachable", "$label is no longer in the .env files of the main checkout, and vstack needs it to delete ${made.name}") }
-        if !(address.engine is .Postgres) || !same_server(made.host, made.port, address) { fail no("database_unreachable", "$label now names another server, and ${made.name} is at ${made.host}:${made.port}") }
+        if address.engine != made.engine || !same_server(made.host, made.port, address) { fail no("database_unreachable", "$label now names another server, and ${made.name} is at ${server_text(made.host, made.port)}") }
+        if made.drop is .Some(how) {
+            drop_by_command(home, made, how, env)?
+            return note_database(home, .Dropped { environment: made.environment.clone(), staging: made.staging.clone() })?
+        }
+        if !(address.engine is .Postgres) { fail no("not_ours", "vstack does not know how to delete ${made.name}") }
         remove_file(child_path(databases_dir(home, made.environment), "copy.dump"))?
         try { drop_made(address, made)? } catch { e => fail fault_error(address, e) }
     }
@@ -105,7 +110,7 @@ priv fn is_left(made: MadeDatabase) -> bool needs { std.sys.Fs } { !exists(made.
 
 /// The databases whose worktree was removed.
 pub fn left_databases(home: str) -> Vec<LeftDatabase> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
-    [LeftDatabase { name: made.name.clone(), engine: made.engine, place: if made.engine is .Sqlite { "" } else { "${made.host}:${made.port}" }, worktree: made.worktree.clone() } for made in read_notes(home)?.made if is_left(made)]
+    [LeftDatabase { name: made.name.clone(), engine: made.engine, place: if made.engine is .Sqlite { "" } else { server_text(made.host, made.port) }, worktree: made.worktree.clone() } for made in read_notes(home)?.made if is_left(made)]
 }
 
 @derive(std.Json, Eq, Show)
@@ -118,19 +123,19 @@ pub struct LeftDatabase {
 }
 
 /// Deletes one of those, by its note as it is now.
-pub fn delete_left(home: str, left: LeftDatabase) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
-    for made in read_notes(home)?.made { if made.name == left.name && made.worktree == left.worktree && is_left(made) { delete_made(home, made)? } }
+pub fn delete_left(home: str, left: LeftDatabase, env: Vec<EnvEntry>) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+    for made in read_notes(home)?.made { if made.name == left.name && made.worktree == left.worktree && is_left(made) { delete_made(home, made, env)? } }
 }
 
 /// Deletes the databases vstack made for worktrees that were removed, and says so in vstack's log and to whoever
 /// asks. One that cannot be deleted now is tried again the next time.
-pub fn tidy_databases(home: str) -> Vec<str> needs { DatabaseServers } {
+pub fn tidy_databases(home: str, env: Vec<EnvEntry>) -> Vec<str> needs { DatabaseServers } {
     let said: Vec<str> = []
     let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
     let .Ok(notes) = read else { return said }
     for made in notes.made {
         if !is_left(made) { continue }
-        let done: Result<(), vstack.contracts.VstackError> = try delete_made(home, made)
+        let done: Result<(), vstack.contracts.VstackError> = try delete_made(home, made, env)
         said.push(if done is .Err(e) { "the database ${made.name} of ${made.label}, a worktree that was removed, is still there: ${e.message}" } else { "deleted the database ${made.name} of ${made.label}, a worktree that was removed" })
     }
     for one in notes.chosen {

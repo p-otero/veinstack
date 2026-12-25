@@ -147,6 +147,9 @@ pub struct StartAsk {
     pub seat: Seat = .Here,
     /// Where the migrations of the branch go, when the person has just chosen.
     pub database: Option<DatabaseAsk> = .None,
+    /// A terminal shows every command before it asks. The page does not show yet the ones that make and delete
+    /// databases, so it cannot accept them.
+    pub terminal: bool = false,
 }
 
 priv fn job_name(run: str) -> str { "Local\\vstack-try-$run" }
@@ -369,6 +372,9 @@ priv fn commands_text(commands: Vec<AcceptedCommand>) -> str {
     std.text.join(out, "; ")
 }
 
+/// Whether some of its commands are those that make and delete databases.
+priv fn database_steps_hidden(app: TrialApp) -> bool { if app.database is .Some(plan) { plan.asks() && plan.commands is .Some(_) } else { false } }
+
 /// The gate every start passes: nothing runs that the person has not read and accepted here.
 priv fn admit(home: str, plan: TrialPlan, app: TrialApp, ask: StartAsk) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
     if !is_readable(app) { fail no("unreadable_command", "a command of this app, or a script it runs, has characters that hide part of it; vstack does not run it") }
@@ -380,7 +386,9 @@ priv fn admit(home: str, plan: TrialPlan, app: TrialApp, ask: StartAsk) needs { 
     let list = read_accepted(home, plan.project)
     if is_accepted(list, print) { return }
     if ask.seat is .Phone { fail no("accept_on_computer", "the commands of '${app.name}' have not been accepted; read them and accept them on the computer first") }
-    if ask.accept == .Some(print) { return accept(home, plan.project, app)? }
+    let accepts = ask.accept == .Some(print)
+    if accepts && !ask.terminal && database_steps_hidden(app) { fail no("accept_in_terminal", "this project has commands of its own to make and delete databases, and this page does not show them yet; read them all and accept them with vstack try ${plan.task} in a terminal") }
+    if accepts { return accept(home, plan.project, app)? }
     let before = if accepted_before(list) is .Some(old) { "; what you accepted was: ${commands_text(old)}" } else { "" }
     fail no("command_not_accepted", "vstack does not run this until you accept it: ${commands_text(app_commands(app))}$before")
 }
@@ -464,6 +472,11 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
     for step in app.prepare { steps.push(filled_step(words, step)?) }
     let database = launch_database(home, setup, environment, settled, app, words)?
     if database is .Some(wanted) { give_database(mut values, setup, environment, settled, app.database ?? DatabasePlan {}, wanted.choice)? }
+    if database is .Some(wanted) && wanted.commands is .Some(_) {
+        let plan = app.database ?? DatabasePlan {}
+        values.common = common_pairs(setup.place.main, if plan.commands is .Some(own) { own.create.folder.clone() } else { "." })
+        for secret in secrets_of(values.common, plan.connection ?? Connection {}) { if !values.secrets.contains(secret) { values.secrets.push(secret.clone()) } }
+    }
     connect_part(mut values, settled, app)?
     let at = now_ms()
     let launch = Launch {
@@ -489,12 +502,23 @@ priv fn filled_step(words: TemplateWords, step: PrepareStep) -> LaunchStep fails
     LaunchStep { command: words.fill(step.command, .None, "'${step.command}'")?, folder: step.folder.clone(), lockFile: step.lock_file.clone() }
 }
 
+/// A branch that no longer asks shows no command of the database, so what is left to run is looked for among
+/// those accepted before.
+priv fn check_accepted(home: str, setup: EnvSetup, step: PrepareStep) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if !accepts_command(home, setup.place.project, setup.place.main, step) { fail no("command_not_accepted", "'${step.command}', which makes the database of this worktree, is not what you accepted; vstack does not run it") }
+}
+
+priv fn database_command(setup: EnvSetup, step: PrepareStep, name: str) -> LaunchStep fails { vstack.contracts.VstackError } {
+    LaunchStep { command: named_command(step.command, name)?, folder: child_path(setup.place.main, step.folder), lockFile: .None }
+}
+
 /// What the keeper does with the database, none when nothing was chosen or nothing is left to do.
 priv fn launch_database(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, app: TrialApp, words: TemplateWords) -> Option<LaunchDatabase> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     let notes = read_notes(home)?
     let .Some(chosen) = choice_of(notes, environment.id) else { return .None }
     let plan = app.database ?? DatabasePlan {}
-    let half = if chosen.choice.is_own() && made_for(notes, environment.id) is .Some(made) { !made.ready } else { false }
+    let made = if chosen.choice.is_own() { made_for(notes, environment.id) } else { Option<MadeDatabase>.None }
+    let half = if made is .Some(there) { !there.ready } else { false }
     if !plan.asks() && !half { return .None }
     let migrate: Option<LaunchStep> = .None
     let seed: Option<LaunchStep> = .None
@@ -503,7 +527,18 @@ priv fn launch_database(home: str, setup: EnvSetup, environment: Environment, se
         if plan.migrate is .Some(step) { migrate = .Some(filled_step(words, step)?) }
         if plan.seed is .Some(step) { seed = .Some(filled_step(words, step)?) }
     }
-    .Some(LaunchDatabase { choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: (plan.connection ?? Connection {}).label(), migrate, seed, onStart: plan.on_start.clone() })
+    let commands: Option<LaunchCommands> = .None
+    if made is .Some(there) && half && there.drop is .Some(_) {
+        let .Some(own) = plan.commands else { fail no("database_failed", "the project's settings no longer say how to make ${there.name}; choose the database again") }
+        let copy: Option<LaunchStep> = .None
+        if there.kind is .Copy && own.copy is .Some(step) {
+            check_accepted(home, setup, step)?
+            copy = .Some(database_command(setup, step, there.name)?)
+        }
+        check_accepted(home, setup, own.create)?
+        commands = .Some(LaunchCommands { create: database_command(setup, own.create, there.name)?, copy })
+    }
+    .Some(LaunchDatabase { commands, choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: (plan.connection ?? Connection {}).label(), migrate, seed, onStart: plan.on_start.clone() })
 }
 
 /// The variables that lead to the database of this worktree, whatever file says them.
@@ -565,7 +600,7 @@ priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSet
     }
     if unshare_ports(home, plan.task, caller.env) is .Some(problem) { fail no("still_shared", problem) }
     check_worktree(home, plan)?
-    if decision is .Some(found) { apply_decision(home, found)? }
+    if decision is .Some(found) { apply_decision(home, found, caller.env)? }
     let Prepared { launch, values } = prepared_launch(home, plan, app, setup, phone)?
     for old in [TrialFile.Stop, TrialFile.Share, TrialFile.State] { remove_file(trial_file(home, plan.task, old))? }
     clear_log(trial_dir(home, plan.task))
@@ -745,7 +780,7 @@ priv const TIDY_EVERY_NS: u64 = 10 * 60_000_000_000
 pub fn keep_tidy(home: str, env: Vec<EnvEntry>, stopping: std.sync.Channel<bool>) needs { WindowsProcesses, DatabaseServers } {
     tidy_shares(home, env)
     loop {
-        let _ = tidy_databases(home)
+        let _ = tidy_databases(home, env)
         if stopping.recv_timeout(TIDY_EVERY_NS) is .Err(.Closed) { return }
     }
 }

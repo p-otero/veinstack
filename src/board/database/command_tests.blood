@@ -1,0 +1,140 @@
+/// An engine that vstack knows nothing of: each database is a file of `store`, and one command makes, copies
+/// and deletes them. It writes down what it was asked and with which address.
+namespace vstack.board
+
+priv const HARBOUR_ENGINE: str = "@echo off\r\ncd /d \"%~dp0\"\r\necho %1 %2 %HARBOUR_URL%>>engine.txt\r\nif exist \"refuse-%1\" ( echo no way in with %HARBOUR_URL% & exit /b 5 )\r\nif %1==create if exist \"store\\%2\" exit /b 6\r\nif %1==create type nul>\"store\\%2\"\r\nif %1==copy copy /y store\\shop \"store\\%2\" >nul\r\nif %1==drop if not exist \"store\\%2\" exit /b 7\r\nif %1==drop del \"store\\%2\"\r\nexit /b 0\r\n"
+
+priv fn engine_step(what: str) -> PrepareStep { PrepareStep { command: ".\\engine.cmd $what {database}" } }
+
+priv fn harbour_plan(names: Vec<str>) -> DatabasePlan {
+    DatabasePlan { connection: .Some(Connection { variable: .Some("HARBOUR_URL") }), commands: .Some(DatabaseCommands { create: engine_step("create"), copy: .Some(engine_step("copy")), drop: engine_step("drop") }), ..plan_of_app(database_app(names)) }
+}
+
+priv fn harbour_app(names: Vec<str>) -> TrialApp { with_plan(database_app(names), harbour_plan(names)) }
+
+priv fn harbour_bench(dir: str, port: i64) -> TrialBench needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, vstack.contracts.VstackError } {
+    let bench = port_bench(dir, port)?
+    std.sys.Fs.make_dir_all(child_path(dir, "store"))?
+    for name in ["shop", "shop_of_others"] { write_file(child_path(child_path(dir, "store"), name), "one berth")? }
+    write_file(child_path(dir, ".env"), "HARBOUR_URL=harbour://me:private-word@localhost:7000/shop\nDATABASE_URL=unused\n")?
+    write_file(child_path(dir, "engine.cmd"), HARBOUR_ENGINE)?
+    write_file(child_path(bench.worktree, "tool.cmd"), MIGRATE_SCRIPT.replace("%DATABASE_URL% %DIRECT_URL%", "%HARBOUR_URL%"))?
+    write_file(child_path(bench.worktree, "server.ps1"), SERVER)?
+    bench
+}
+
+priv fn at_terminal(app: TrialApp, choice: DatabaseChoice, fresh: bool = false) -> StartAsk { StartAsk { terminal: true, accept: .Some(fingerprint(app)), database: .Some(DatabaseAsk { choice, seen: seen_of(app), fresh }) } }
+
+priv fn stored(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = [one.name.clone() for one in std.sys.Fs.list(child_path(dir, "store"))?]
+    names.sort()
+    std.text.join(["$name=${vstack.domain.js_trim(read_file(child_path(child_path(dir, "store"), name)) ?? "-")}" for name in names], " ")
+}
+
+priv fn deletion_code(bench: TrialBench, made: MadeDatabase) -> str needs { DatabaseServers, std.sys.Env } {
+    let done: Result<(), vstack.contracts.VstackError> = try delete_made(bench.caller.home, made, read_env())
+    if done is .Err(e) { e.code.clone() } else { "deleted" }
+}
+
+priv fn engine_orders(dir: str) -> Vec<str> needs { std.sys.Fs } { [vstack.domain.js_trim(line) for line in (read_file(child_path(dir, "engine.txt")) ?? "").split("\n") if !line.is_empty()] }
+
+test "an engine of the project's own commands gives each worktree its database and deletes only that one" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-engine")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = harbour_bench(dir.path(), 43410)?
+        let app = harbour_app(["0014_layers"])
+        let view = database_seen(bench, app)?
+        let own = "shop_tt_1_${environment_id(bench.worktree)[0..6]}"
+        assert view.engine == .Some(.Other) && view.place == .Some("localhost:7000") && view.own == .Some(own.clone())
+        assert options_of(view) == [true, true, true, true]
+        assert [one.command.clone() for one in app_commands(app)].len() == 6
+        // The page does not show those commands yet, so it cannot accept them.
+        assert started(bench, app, choosing(app, .Copy), .Ready)? == "accept_in_terminal"
+        assert engine_orders(dir.path()).is_empty()
+
+        assert started(bench, app, at_terminal(app, .Copy), .Ready)? == "stopped"
+        assert stored(dir.path())? == "shop=one berth shop_of_others=one berth $own=one berth"
+        let common = "harbour://me:private-word@localhost:7000/shop"
+        assert engine_orders(dir.path()) == ["create $own $common", "copy $own $common"]
+        assert moves(bench) == ["migrate harbour://me:private-word@localhost:7000/$own"]
+        let log = trial_log(bench.caller.home, "TT-1", 0)
+        for line in log.lines { assert !line.text.contains("private-word") }
+
+        assert started(bench, app, at_terminal(app, .Empty), .Ready)? == "stopped"
+        assert stored(dir.path())? == "shop=one berth shop_of_others=one berth $own="
+        std.sys.Fs.rename(bench.worktree, "${bench.worktree}-gone")?
+        assert tidy_databases(bench.caller.home, read_env()) == ["deleted the database $own of tt-1, a worktree that was removed"]
+        assert stored(dir.path())? == "shop=one berth shop_of_others=one berth"
+        assert read_notes(bench.caller.home)?.made.is_empty()
+    }
+}
+
+test "a name that somebody else has is left alone, and choosing again takes another" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-engine")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = harbour_bench(dir.path(), 43420)?
+        let app = harbour_app(["0014_layers"])
+        let own = "shop_tt_1_${environment_id(bench.worktree)[0..6]}"
+        write_file(child_path(child_path(dir.path(), "store"), own), "theirs")?
+        let taken = started(bench, app, at_terminal(app, .Copy), .Failed)?
+        assert taken == "database_failed: '.\\engine.cmd create $own' ended with code 6; its log says why. If it left $own half made, vstack does not delete it"
+        assert started(bench, app, at_terminal(app, .Copy, true), .Ready)? == "stopped"
+        assert stored(dir.path())? == "shop=one berth shop_of_others=one berth $own=theirs ${own}_2=one berth"
+    }
+}
+
+test "a database that was made and not filled is made again, and one that cannot be deleted stays noted" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-engine")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = harbour_bench(dir.path(), 43440)?
+        let app = harbour_app(["0014_layers"])
+        write_file(child_path(dir.path(), "refuse-copy"), "")?
+        assert started(bench, app, at_terminal(app, .Copy), .Failed)?.contains("ended with code 5; its log says why")
+        remove_file(child_path(dir.path(), "refuse-copy"))?
+        assert started(bench, app, StartAsk {}, .Ready)? == "stopped"
+        assert stored(dir.path())?.ends_with("=one berth")
+        assert std.text.join([line.split(" ")[0].clone() for line in engine_orders(dir.path())], " ") == "create copy drop create copy"
+        write_file(child_path(dir.path(), "refuse-drop"), "")?
+        std.sys.Fs.rename(bench.worktree, "${bench.worktree}-gone")?
+        let said = tidy_databases(bench.caller.home, read_env())
+        assert said.len() == 1 && said[0].contains("is still there: '.\\engine.cmd drop") && said[0].contains("no way in with") && !said[0].contains("private-word")
+        assert read_notes(bench.caller.home)?.made.len() == 1
+    }
+}
+
+test "what deletes a database runs only as the person accepted it, and only on a name of vstack's" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-engine")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = harbour_bench(dir.path(), 43430)?
+        let app = harbour_app(["0014_layers"])
+        assert started(bench, app, at_terminal(app, .Copy), .Ready)? == "stopped"
+        let made = made_for(read_notes(bench.caller.home)?, environment_id(bench.worktree)) ?? fail no("bad", "it is not noted")
+        let how = made.drop ?? fail no("bad", "it does not say how to delete it")
+        let before = stored(dir.path())?
+        assert deletion_code(bench, MadeDatabase { drop: .Some(NotedDrop { command: ".\\engine.cmd drop {database} & del store\\*", ..how.clone() }), ..made.clone() }) == "command_not_accepted"
+        assert deletion_code(bench, MadeDatabase { name: "shop & del *", ..made.clone() }) == "not_ours"
+        assert deletion_code(bench, MadeDatabase { name: "shop", ..made.clone() }) == "not_ours"
+        assert stored(dir.path())? == before
+        write_file(child_path(dir.path(), ".env"), "HARBOUR_URL=harbour://me:private-word@localhost:7001/shop\n")?
+        assert deletion_code(bench, made.clone()) == "database_unreachable"
+        assert stored(dir.path())? == before
+    }
+}
+
+test "the name of a database never says anything else inside a command" {
+    let place = Environment { id: "3fa1c20000000000", name: "x & del *.*", task: .None, worktree: "", main: "", project: "", branch: .None, ports: [], fixed: [], at: 0 }
+    for base in ["Shop & del *", "9lives", "", "tienda\"|more", "a_very_long_name_of_a_database_that_never_ends_at_all"] {
+        let name = command_database(base, place, 2)
+        assert is_command_database(name)
+        assert name.ends_with("_3fa1c2_2")
+    }
+    for wrong in ["shop;ls", "Shop", "1shop", "a b", "", "a%PATH%", "tienda\n"] { assert !is_command_database(wrong) }
+}

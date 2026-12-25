@@ -612,6 +612,30 @@ priv fn Record.doing(mut record: Record, step: DatabaseStep) needs { std.sys.Clo
     record.save()
 }
 
+/// Makes the worktree's own database with the commands of the project; none when all went well. One that was made
+/// and not filled is deleted and made again.
+priv fn make_by_command(record: Record, mut log: LogWriter, launch: Launch, chosen: ChosenDatabase, made: MadeDatabase, own: LaunchCommands, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let home = record.home.clone()
+    let ours = made.clone()
+    if made.oid is .Some(_) && made.drop is .Some(how) {
+        let gone: Result<(), vstack.contracts.VstackError> = try drop_by_command(home, made, how, env)
+        if gone is .Err(e) { return .Some(database_stopped(home, chosen, .Create, e.message)) }
+    }
+    if run_database_step(record, mut log, launch, own.create, env, passed) is .Some(end) {
+        if end is .Stopped { return .Some(.Stopped) }
+        return .Some(database_stopped(home, chosen, .Create, step_message(end, own.create, "its log says why. If it left ${made.name} half made, vstack does not delete it")))
+    }
+    ours.oid = .Some("made")
+    let noted: Result<(), vstack.contracts.VstackError> = try note_database(home, .Made(ours.clone()))
+    if noted is .Err(e) { return .Some(failed("database_failed", e.message)) }
+    if own.copy is .Some(step) && run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
+        if end is .Stopped { return .Some(.Stopped) }
+        return .Some(database_stopped(home, chosen, .Copy, step_message(end, step, "its log says why")))
+    }
+    let _ = try note_database(home, .Made(MadeDatabase { ready: true, ..ours.clone() }))
+    .None
+}
+
 /// Leaves the database as the person chose before the app starts; none when all went well. What is done
 /// for the same migrations is not done again.
 priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch, wanted: LaunchDatabase, values: LaunchValues, env: Vec<EnvEntry>) -> Option<TrialEnd> needs { DatabaseServers } {
@@ -625,14 +649,18 @@ priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch,
     if is_own && own is .Some(made) && !made.ready {
         let step: DatabaseStep = if made.kind is .Copy { .Copy } else { .Create }
         record.doing(step)
-        let .Some(address) = parse_address(values.shared ?? "") else { return .Some(database_stopped(home, chosen, step, "vstack no longer finds the address of the shared database in ${wanted.variable}")) }
-        let done: Result<Vec<str>, vstack.contracts.VstackError> = try make_database(home, made, address, env)
-        match done {
-            .Err(e) => return .Some(database_stopped(home, chosen, step, e.message)),
-            .Ok(said) => {
-                let voice = Voice { part: .Some(DATABASE_NAME) }
-                for line in said { log.take(mut voice, "$line\n", false, now_ms()) }
-                log.settle(mut voice, .None)
+        if wanted.commands is .Some(own) {
+            if make_by_command(record, mut log, launch, chosen, made, own, env, app_environment(env, record.task, values.common)) is .Some(end) { return .Some(end) }
+        } else {
+            let .Some(address) = parse_address(values.shared ?? "") else { return .Some(database_stopped(home, chosen, step, "vstack no longer finds the address of the shared database in ${wanted.variable}")) }
+            let done: Result<Vec<str>, vstack.contracts.VstackError> = try make_database(home, made, address, env)
+            match done {
+                .Err(e) => return .Some(database_stopped(home, chosen, step, e.message)),
+                .Ok(said) => {
+                    let voice = Voice { part: .Some(DATABASE_NAME) }
+                    for line in said { log.take(mut voice, "$line\n", false, now_ms()) }
+                    log.settle(mut voice, .None)
+                }
             }
         }
         chosen.migrated = []

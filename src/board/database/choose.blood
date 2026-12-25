@@ -84,13 +84,21 @@ pub struct DatabaseView {
     pub chosen: Option<DatabaseChosen>,
     pub migrate: Option<AcceptedCommand>,
     pub seed: Option<AcceptedCommand>,
+    /// What makes and deletes one of its own, for an engine vstack does not know.
+    pub commands: Option<DatabaseCommandsView>,
     /// Why vstack does not know which one is the shared one.
     pub problem: Option<str>,
 }
 
 priv fn step_command(step: Option<PrepareStep>) -> Option<AcceptedCommand> {
-    let .Some(found) = step else { return .None }
-    .Some(AcceptedCommand { part: .None, folder: found.folder.clone(), command: found.command.clone(), scripts: found.scripts.clone() })
+    if step is .Some(found) { .Some(accepted_step(found)) } else { .None }
+}
+
+priv fn accepted_step(step: PrepareStep) -> AcceptedCommand { AcceptedCommand { part: .None, folder: step.folder.clone(), command: step.command.clone(), scripts: step.scripts.clone() } }
+
+priv fn commands_view(commands: Option<DatabaseCommands>) -> Option<DatabaseCommandsView> {
+    let .Some(own) = commands else { return .None }
+    .Some(DatabaseCommandsView { create: accepted_step(own.create), copy: step_command(own.copy), drop: accepted_step(own.drop) })
 }
 
 priv fn found_shared(setup: EnvSetup, settled: SettledEnv, plan: DatabasePlan) -> Result<SharedDatabase, NoShared> needs { std.sys.Fs } { try shared_database(setup, settled, plan) }
@@ -109,6 +117,7 @@ priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<Share
         .Err(e) => .Some(e.why.clone()),
         .Ok(found) => {
             if own_problem(setup, plan, found) is .Some(why) { return .Some(why.clone()) }
+            if choice is .Copy && !is_known_engine(found.address.engine) && plan.commands is .Some(own) && own.copy is .None { return .Some("the project's settings do not say how to copy it, in try.database.copy") }
             if choice is .Copy && found.address.engine is .Sqlite && !exists(found.base) { .Some("there is no ${file_name(found.base)} in the main checkout yet") } else { .None }
         }
     }
@@ -138,7 +147,10 @@ priv fn shared_users(home: str, setup: EnvSetup, environment: Environment) -> Ve
 }
 
 /// The name an own database would have, as a person reads it.
-priv fn own_label(engine: Engine, base: str, word: str, turn: i64) -> str { if engine is .Sqlite { "${own_name(file_stem(base), word, turn)}.db" } else { own_name(base, word, turn) } }
+priv fn own_label(engine: Engine, base: str, environment: Environment, turn: i64) -> str {
+    let word = task_word(environment)
+    match engine { .Sqlite => "${own_name(file_stem(base), word, turn)}.db", .Postgres => own_name(base, word, turn), _ => command_database(base, environment, turn) }
+}
 
 priv fn file_stem(path: str) -> str {
     let name = file_name(path)
@@ -156,7 +168,7 @@ pub fn database_view(home: str, setup: EnvSetup, environment: Environment, settl
         migrations: plan.names(),
         seen: plan.seen(), pending: true, marked: plan.said.marked, delivered: plan.said.delivered, once: is_blind(plan), shared: .None, place: .None, far: .None, own: .None, ownReady: false,
         options: [DatabaseOption { choice, problem: option_problem(setup, plan, shared, choice) } for choice in [DatabaseChoice.Copy, .Empty, .Shared, .Unmigrated]],
-        users: shared_users(home, setup, environment)?, chosen: .None, migrate: step_command(plan.migrate), seed: step_command(plan.seed), problem: .None,
+        users: shared_users(home, setup, environment)?, chosen: .None, migrate: step_command(plan.migrate), seed: step_command(plan.seed), commands: commands_view(plan.commands), problem: .None,
     }
     if chosen is .Some(own) {
         view.pending = !covers(own, plan)
@@ -171,7 +183,7 @@ pub fn database_view(home: str, setup: EnvSetup, environment: Environment, settl
                 view.place = .Some(found.address.place())
                 if !is_near(found.address.host) { view.far = .Some(found.address.host.clone()) }
             }
-            if own_problem(setup, plan, found) is .None { view.own = .Some(own_label(found.address.engine, found.base, task_word(environment), 1)) }
+            if own_problem(setup, plan, found) is .None { view.own = .Some(own_label(found.address.engine, found.base, environment, 1)) }
         }
     }
     if made is .Some(there) {
@@ -193,7 +205,7 @@ priv struct DatabaseDecision {
 priv fn free_database(home: str, notes: DatabaseNotes, environment: Environment, shared: SharedDatabase, names: Vec<str>) -> str needs { std.sys.Fs } {
     let turn: i64 = 1
     loop {
-        let label = own_label(shared.address.engine, shared.base, task_word(environment), turn)
+        let label = own_label(shared.address.engine, shared.base, environment, turn)
         let name = if shared.address.engine is .Sqlite { child_path(databases_dir(home, environment.id), label) } else { label }
         let taken = names.contains(name) || exists(name)
         for one in notes.made { if one.name == name { taken = true } }
@@ -256,19 +268,28 @@ priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, se
     chosen.migrated = []
     chosen.whole = .None
     chosen.migratedAt = .None
+    // One its command never said it made could be there all the same: its name is not asked for again.
+    let names = look.names.clone()
+    let named: Option<str> = .None
+    let drop: Option<NotedDrop> = .None
+    if !is_known_engine(found.address.engine) && plan.commands is .Some(own) {
+        if made is .Some(old) && old.oid is .None { names.push(old.name.clone()) }
+        if made is .Some(old) && old.oid is .Some(_) && old.base == found.base { named = .Some(old.name.clone()) }
+        drop = .Some(NotedDrop { project: setup.place.project.clone(), folder: own.drop.folder.clone(), command: own.drop.command.clone() })
+    }
     let make = MadeDatabase {
         environment: environment.id.clone(), worktree: setup.place.worktree.clone(), label: environment.name.clone(), main: setup.place.main.clone(),
         engine: found.address.engine, kind: asked.choice, host: found.address.host.clone(), port: found.address.port, base: found.base.clone(),
-        name: free_database(home, notes, environment, found, look.names), staging: new_staging()?, server: look.identity, oid: .None, ready: false, seeded: false,
-        connection: (plan.connection ?? Connection {}).clone(), folder: plan.folder.clone(), at: now_ms(),
+        name: if named is .Some(same) { same.clone() } else { free_database(home, notes, environment, found, names) }, staging: new_staging()?, server: look.identity, oid: .None, ready: false, seeded: false,
+        connection: (plan.connection ?? Connection {}).clone(), folder: plan.folder.clone(), at: now_ms(), drop,
     }
     .Some(DatabaseDecision { chosen, drop: made, make: .Some(make) })
 }
 
 /// Notes what was decided, with the app of the worktree already stopped. Its old database goes first, so
 /// that a worktree never has two.
-priv fn apply_decision(home: str, decision: DatabaseDecision) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
-    if decision.drop is .Some(old) { delete_made(home, old)? }
+priv fn apply_decision(home: str, decision: DatabaseDecision, env: Vec<EnvEntry>) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+    if decision.drop is .Some(old) { delete_made(home, old, env)? }
     if decision.make is .Some(made) { note_database(home, .Made(made.clone()))? }
     note_database(home, .Choice(decision.chosen.clone()))?
 }
