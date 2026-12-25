@@ -44,7 +44,29 @@ try:
 - **It migrates when it starts:** `migratesOnStart: api` in place of `migrate`, and `withoutMigrating: { API_MIGRATE: "off" }` only if you saw in its code or settings that this stops it.
 - **Its address is in pieces:** `variables` with `host`, `port`, `name`, `user` and `password`, and `engine`, without `variable`.
 - **No database:** leave `database` out and say that there is none.
-- **Neither Postgres nor SQLite:** leave out `create`, `copy` and `drop`. VeinStack does not show them yet, so a proposal with them cannot be accepted. Name in your answer the commands you saw.
+- **Neither Postgres nor SQLite:** propose also `create`, `copy` and `drop`, as below. Without them the person can only choose the shared database.
+
+## Commands for another engine
+
+VeinStack makes the databases of Postgres and SQLite by itself. For MySQL, MariaDB or any other it runs the commands you propose, on Windows, in `folder` of the main checkout and with the variables of its `.env` files. It writes in `{database}` a name of its own: lower case letters, digits and `_`.
+
+```yaml
+try:
+  database:
+    engine: mysql
+    variables: { host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD, name: DB_NAME }
+    migrate: npm run db:migrate
+    create: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "CREATE DATABASE {database}"'
+    copy: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysqldump -h %DB_HOST% -P %DB_PORT% -u %DB_USER% --single-transaction --routines --no-tablespaces --result-file="%TEMP%\{database}.sql" "%DB_NAME%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% {database} < "%TEMP%\{database}.sql"&& del "%TEMP%\{database}.sql"'
+    drop: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "DROP DATABASE {database}"'
+```
+
+- `create` makes it empty, and fails if it exists. `copy` fills it with what the shared one has. `drop` deletes it. `create` and `drop` go together and `{database}` is in every one; leave `copy` out if you do not know how.
+- Use the names of this project's variables and only those it has: no `-P` without a variable for the port. Never a password in a command, only its variable.
+- Each command must fail when any step of it fails. That is why the copy goes through a file: with `|` a dump that breaks leaves an empty database that looks like a copy.
+- `copy` only reads the shared one. Never `mysqldump --databases`: it writes the name of the shared one in the dump, and loading it would change that one.
+- Prefer the command of the project when it has one that takes the name. When its whole address is in one variable that no client reads, that is the only way: without one, leave the three out and say so.
+- Say in your answer which programs they need, such as `mysql` and `mysqldump`, and that you did not run them.
 
 ## The variable of the database
 
