@@ -196,7 +196,8 @@ async function withWindows(ok) {
     // The Compose file is there, and nobody has said anything of it.
     put(shop, { "compose.yaml": composeText(ports), ".env": values(ports) })
     await own.serve()
-    const first = await view()
+    const [first, ...others] = await Promise.all([view(), view(), view(), view()])
+    same(others.map((one) => one.found.seen), others.map(() => first.found.seen), "whoever reads it first at the same time reads the same")
     same([first.docker, first.file, first.accepted, first.services, first.databases, first.change], ["running", null, false, [], [], null], "a file that waits")
     same([first.found.file, first.found.card.proposed, first.found.card.images, first.found.card.reaches], ["compose.yaml", true, "harbourdb:1, tides:7", "Only to this computer."], "what it does")
     assert(first.found.card.lines.includes("      DB_PASSWORD: ${DB_PASSWORD}") && first.found.card.reads.includes("DB_PASSWORD"), "its text is whole and names the variable", first.found.card)
@@ -498,7 +499,7 @@ async function withPage(ok) {
     await hit(page, "Accept the new compose.yaml")
     await hit(page, "Update cache", 9000)
     await hit(page, "Update it", 9000)
-    await until("cache to be made again", () => boxOf("cache").Config.Image === "tides:8", 9000)
+    await until("cache to be made again", () => boxOf("cache")?.Config.Image === "tides:8", 9000)
     await gone("Update cache")
     ok("a changed file is read against the one before, and Update makes the service again")
 
