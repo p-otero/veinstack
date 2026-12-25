@@ -1,0 +1,74 @@
+/// How an agent proposes that the app of a project starts, and what the person does with it.
+namespace vstack.boarddata
+
+/// The registered project whose checkout, or a worktree of it, a folder is in.
+pub fn project_at(folder: str) -> str needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(top) = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) else { fail vstack.contracts.VstackError { code: "no_worktree", message: "$folder is in no git repository" } }
+    prefix_at(main_checkout(top) ?? top.clone())? ?? fail vstack.contracts.VstackError { code: "no_project", message: "vstack does not know this project; register it with vstack init" }
+}
+
+/// How the app of the main checkout starts, with what waits for the person.
+pub fn project_app(home: str, prefix: str) -> vstack.board.AppSetup needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let settings = app_settings(home, .Some(prefix.clone()))?
+    let place = main_workplace(home, prefix)?
+    let out = vstack.board.app_setup(prefix, settings, place.app, place.problem)
+    if vstack.sources.load_proposal(home, prefix) is .Some(proposal) { out.proposal = .Some(proposal_view(home, prefix, proposal, settings)?) }
+    out
+}
+
+priv fn place_with(home: str, prefix: str, settings: vstack.contracts.TrySettings) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let main = main_of(prefix)?
+    workplace_with(home, .Some(prefix.clone()), settings, main, main, .None, vstack.board.AgentWord {})?
+}
+
+priv fn seen_of(proposal: vstack.sources.TryProposal, now: vstack.contracts.TrySettings) -> str { "${vstack.board.sha256_hex("${vstack.contracts.encode(proposal)}\n${vstack.contracts.encode(now)}")[0..24]}" }
+
+priv fn has_unseen(settings: vstack.contracts.TrySettings) -> bool {
+    let .Some(own) = settings.database else { return false }
+    own.create is .Some(_) || own.copy is .Some(_) || own.drop is .Some(_)
+}
+
+priv fn proposal_view(home: str, prefix: str, proposal: vstack.sources.TryProposal, now: vstack.contracts.TrySettings) -> vstack.board.ProposalView needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let settings = proposal.over(now)
+    let place = place_with(home, prefix, settings)?
+    let database: Option<vstack.board.DatabaseFound> = .None
+    if place.app is .Some(app) && app.database is .Some(plan) { database = vstack.board.found_database(place.setup.place.main, plan) }
+    let vstack.board.AppSetup { prepare, parts, problem, .. } = vstack.board.app_setup(prefix, settings, place.app, place.problem)
+    vstack.board.ProposalView { by: proposal.by.clone(), at: proposal.at.clone(), seen: seen_of(proposal, now), unseen: has_unseen(settings), settings, prepare, parts, problem, database }
+}
+
+/// Keeps what an agent proposes, instead of what was waiting, once it is sure that an app would start with it.
+pub fn propose_app(home: str, prefix: str, settings: vstack.contracts.TrySettings, by: Option<str>) -> vstack.board.AppSetup needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let now = app_settings(home, .Some(prefix.clone()))?
+    let proposal = vstack.sources.TryProposal { by: by.clone(), at: wall_iso(), settings: settings.clone() }
+    check_app(home, prefix, proposal.over(now))?
+    vstack.sources.save_proposal(home, prefix, proposal)?
+    project_app(home, prefix)?
+}
+
+priv fn check_app(home: str, prefix: str, settings: vstack.contracts.TrySettings) needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    vstack.sources.check_try_settings(settings, "for $prefix")?
+    let place = place_with(home, prefix, settings)?
+    if place.app is .None || place.problem is .Some(_) { fail vstack.contracts.VstackError { code: "invalid_try_proposal", message: "with that no app would start in the main checkout: ${place.problem ?? "it has no part to start"}" } }
+}
+
+/// Only for the person: whoever calls it has made sure of that.
+pub fn settle_proposal(home: str, prefix: str, seen: str, act: vstack.board.ProposalAct) needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let now = app_settings(home, .Some(prefix.clone()))?
+    let .Some(proposal) = vstack.sources.load_proposal(home, prefix) else { fail vstack.contracts.VstackError { code: "no_proposal", message: "nothing is proposed now for $prefix; look at it again" } }
+    if seen != seen_of(proposal, now) { fail vstack.contracts.VstackError { code: "proposal_changed", message: "the proposal has changed since you read it; read it again" } }
+    match act {
+        .Discard => (),
+        .Correct(settings) => {
+            check_app(home, prefix, settings)?
+            vstack.sources.save_proposal(home, prefix, vstack.sources.TryProposal { by: proposal.by.clone(), at: proposal.at.clone(), settings: settings.clone(), whole: true })?
+            return
+        }
+        .Accept => {
+            let settings = proposal.over(now)
+            if has_unseen(settings) { fail vstack.contracts.VstackError { code: "proposal_not_shown", message: "this proposal has commands that make, copy or delete databases, and vstack does not show them yet, so it cannot be accepted" } }
+            vstack.sources.save_try_settings(home, prefix, settings)?
+        }
+    }
+    vstack.sources.drop_proposal(home, prefix)?
+}

@@ -1,0 +1,133 @@
+/// What an agent proposes that `try` says of a project. It waits beside the settings and changes nothing: only
+/// the person takes it to them.
+namespace vstack.sources
+
+@derive(std.Json, Eq, Show)
+pub struct TryProposal {
+    /// Which agent it was, none when no agent was known.
+    pub by: Option<str> = .None,
+    pub at: str,
+    pub settings: vstack.contracts.TrySettings,
+    /// It is all that the settings would say; without it, what it does not say stays as it is.
+    pub whole: bool = false,
+}
+
+priv fn proposal_shape() -> vstack.contracts.Shape {
+    .Fields([
+        vstack.contracts.optional("by", .OneOf([.Text, .Null])),
+        vstack.contracts.required("at", .Text),
+        vstack.contracts.required("settings", vstack.contracts.TrySettings.shape()),
+        vstack.contracts.required("whole", .Flag),
+    ])
+}
+
+/// `$VSTACK_HOME/projects/<prefix>.proposal.json`.
+pub fn try_proposal_file(home: str, prefix: str) -> str { child(child(home, "projects"), "$prefix.proposal.json") }
+
+priv fn invalid_try_proposal(source: str, issues: Vec<str>) -> vstack.contracts.VstackError { invalid_file("invalid_try_proposal", "proposal $source", issues) }
+
+/// A command that gives a secret by its value. One that reads a variable, `$PASSWORD` or `%PASSWORD%`, does not.
+priv fn tells_a_secret(command: str) -> bool {
+    if has_password(command) { return true }
+    for word in command.replace("\"", "").replace("'", "").split(" ") {
+        let sign: Option<u64> = std.text.find_sub_in(word, 0, word.len(), "=")
+        let .Some(at) = sign else { continue }
+        let value = word[at + 1..]
+        if names_a_secret("${word[0..at]}") && !value.is_empty() && !value.starts_with("$") && !value.starts_with("%") { return true }
+    }
+    false
+}
+
+priv fn secret_issues(env: Option<Map<str, str>>, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in (env ?? Map.new()).entries() { if names_a_secret(name) || has_password(value) { out.push("$path.$name: a secret stays in the project's .env files; vstack needs only the name of its variable") } }
+    out
+}
+
+priv fn check_command(mut issues: Vec<str>, path: str, command: Option<str>) { if tells_a_secret(command ?? "") { issues.push("$path: a secret stays in the project's .env files, and the command reads its variable") } }
+
+/// Whoever proposes has read the project's files, so what it says is looked at closer than what a person writes.
+/// It never repeats the value that is wrong.
+priv fn told_secrets(settings: vstack.contracts.TrySettings) -> Vec<str> {
+    let issues = secret_issues(settings.env, "try.env")
+    let steps = settings.prepare ?? []
+    for i in 0..steps.len() { check_command(mut issues, "try.prepare.$i.command", .Some(steps[i].command.clone())) }
+    let parts = settings.parts ?? []
+    for i in 0..parts.len() {
+        check_command(mut issues, "try.parts.$i.command", parts[i].command)
+        add_lines(mut issues, secret_issues(parts[i].env, "try.parts.$i.env"))
+    }
+    let own = settings.database ?? vstack.contracts.TryDatabase {}
+    for (name, command) in [("migrate", own.migrate.clone()), ("seed", own.seed.clone()), ("create", own.create.clone()), ("copy", own.copy.clone()), ("drop", own.drop.clone())] { check_command(mut issues, "try.database.$name", command) }
+    issues
+}
+
+/// Reads a proposal, which only says `try`, in YAML or JSON.
+pub fn parse_proposal(text: str, source: str) -> vstack.contracts.TrySettings fails { vstack.contracts.VstackError } {
+    let ReadConfig { document, config } = try { read_config(text)? } catch { Mistaken { issues } => fail invalid_try_proposal(source, issues) }
+    let issues: Vec<str> = []
+    for key in unknown_keys(.Some(document.clone()), ["try"], "") { issues.push(key.clone()) }
+    let settings = config.app ?? vstack.contracts.TrySettings {}
+    let silent = settings == vstack.contracts.TrySettings {}
+    if issues.is_empty() && silent { issues.push("try: says nothing of how the app starts") }
+    add_lines(mut issues, told_secrets(settings))
+    if issues.len() > 0 { fail invalid_try_proposal(source, issues) }
+    settings
+}
+
+/// Whether a project's configuration could say those settings.
+pub fn check_try_settings(settings: vstack.contracts.TrySettings, source: str) fails { vstack.contracts.VstackError } {
+    let _ = try { read_config(vstack.contracts.encode(vstack.contracts.ProjectConfig { app: .Some(settings.clone()) }))? } catch { Mistaken { issues } => fail invalid_try_proposal(source, issues) }
+}
+
+priv fn given<T: Clone>(new: Option<T>, now: Option<T>) -> Option<T> { if new is .Some(_) { new.clone() } else { now.clone() } }
+
+priv fn merged_part(now: vstack.contracts.TryPart, new: vstack.contracts.TryPart) -> vstack.contracts.TryPart {
+    vstack.contracts.TryPart {
+        name: now.name.clone(), kind: given(new.kind, now.kind), folder: given(new.folder, now.folder), command: given(new.command, now.command), url: given(new.url, now.url), ready: given(new.ready, now.ready),
+        port: given(new.port, now.port), portEnv: given(new.portEnv, now.portEnv), env: given(new.env, now.env), skip: given(new.skip, now.skip),
+    }
+}
+
+/// What the settings would say with the proposal accepted.
+pub fn TryProposal.over(proposal: TryProposal, now: vstack.contracts.TrySettings) -> vstack.contracts.TrySettings {
+    let new = proposal.settings.clone()
+    if proposal.whole { return new }
+    let parts = now.parts.clone() ?? []
+    for part in new.parts ?? [] {
+        let at: Option<u64> = .None
+        for i in 0..parts.len() { if parts[i].name == part.name { at = .Some(i) } }
+        if at is .Some(i) { parts[i] = merged_part(parts[i], part) } else { parts.push(part.clone()) }
+    }
+    vstack.contracts.TrySettings {
+        name: given(new.name, now.name), install: given(new.install, now.install), prepare: given(new.prepare, now.prepare), parts: if parts.is_empty() { .None } else { .Some(parts) },
+        order: given(new.order, now.order), env: given(new.env, now.env), keep: given(new.keep, now.keep), database: given(new.database, now.database),
+    }
+}
+
+/// The proposal that waits, none without one. A file that vstack would not have written is none either.
+pub fn load_proposal(home: str, prefix: str) -> Option<TryProposal> needs { std.sys.Fs } {
+    let file = try_proposal_file(home, prefix)
+    if !path_exists(file) { return .None }
+    let text = try { read_file(file)? } catch { _ => return .None }
+    let .Some(value) = vstack.contracts.parse_json(text) else { return .None }
+    let read: Result<TryProposal, vstack.contracts.Issue> = try vstack.contracts.decode_value(proposal_shape(), value)
+    let .Ok(proposal) = read else { return .None }
+    let checked: Result<(), vstack.contracts.VstackError> = try check_try_settings(proposal.settings, file)
+    // The person may write what an agent may not.
+    if checked is .Err(_) || !proposal.whole && !told_secrets(proposal.settings).is_empty() { .None } else { .Some(proposal) }
+}
+
+pub fn save_proposal(home: str, prefix: str, proposal: TryProposal) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let file = try_proposal_file(home, prefix)
+    try {
+        std.sys.Fs.make_dir_all(child(home, "projects"))?
+        std.sys.Fs.write_atomic(file, vstack.contracts.encode(proposal))?
+    } catch { e => fail vstack.contracts.VstackError { code: "io", message: "$file cannot be written: $e" } }
+}
+
+pub fn drop_proposal(home: str, prefix: str) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let file = try_proposal_file(home, prefix)
+    if !path_exists(file) { return }
+    try { std.sys.Fs.remove(file)? } catch { e => fail vstack.contracts.VstackError { code: "io", message: "$file cannot be deleted: $e" } }
+}

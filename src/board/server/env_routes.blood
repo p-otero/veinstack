@@ -9,11 +9,14 @@ priv enum EnvCall { Change, Reveal, Seen }
 
 /// What it orders about a whole project.
 @derive(Copy, Eq, Show)
-priv enum ProjectCall { App, Port }
+priv enum ProjectCall { App, Port, Accept, Discard, Correct }
 
 priv fn env_call(name: str) -> Option<EnvCall> { match name { "change" => .Some(.Change), "reveal" => .Some(.Reveal), "seen" => .Some(.Seen), _ => .None } }
 
-priv fn project_call(path: str) -> Option<ProjectCall> { if path == "$ENVIRONMENTS_API/app/save" { .Some(.App) } else if path == "$ENVIRONMENTS_API/port" { .Some(.Port) } else { .None } }
+priv fn project_call(path: str) -> Option<ProjectCall> {
+    for (own, call) in [("app/save", ProjectCall.App), ("port", ProjectCall.Port), ("proposal/accept", ProjectCall.Accept), ("proposal/discard", ProjectCall.Discard), ("proposal/correct", ProjectCall.Correct)] { if path == "$ENVIRONMENTS_API/$own" { return .Some(call) } }
+    .None
+}
 
 /// The task of `/api/tasks/<KEY>/…`, or the worktree of `/api/worktrees/<ID>/…`.
 priv fn trial_key(parts: Vec<str>) -> Option<str> {
@@ -44,6 +47,13 @@ priv struct RevealReport {
 @derive(std.Json)
 priv struct AppBody {
     settings: vstack.contracts.TrySettings,
+}
+
+@derive(std.Json)
+priv struct ProposalBody {
+    seen: str,
+    /// Of a correction.
+    settings: Option<vstack.contracts.TrySettings> = .None,
 }
 
 @derive(std.Json)
@@ -170,18 +180,39 @@ priv fn port_reply(ask: Ask, project: str) -> Reply needs { BoardSource, Trials 
     reply_json(ask, 200, report)
 }
 
-priv fn project_write(ask: Ask, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError, vstack.contracts.VstackError } {
+/// How the app of a project starts is the person's to say: an agent proposes it, and what it proposes waits.
+priv fn by_the_person(site: Site) needs { PrivateAccess } fails { vstack.contracts.VstackError } {
+    if PrivateAccess.agent(site.port) { fail no("only_the_person", "an agent is connected to this board, and only a person says how the app starts; do it in VeinStack's window, or here once the agent has finished") }
+}
+
+priv fn proposal_act(call: ProjectCall, body: ProposalBody) -> Option<ProposalAct> {
+    match call {
+        .Accept => .Some(.Accept),
+        .Discard => .Some(.Discard),
+        _ => if body.settings is .Some(settings) { .Some(.Correct(settings.clone())) } else { .None },
+    }
+}
+
+priv fn project_write(ask: Ask, site: Site, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Trials } fails { SourceError, vstack.contracts.VstackError } {
     at_computer(seat)?
     let project = asked_project(target)?
     if call is .Port { return port_reply(ask, project)? }
-    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("settings", vstack.contracts.TrySettings.shape())])
-    let .Some(body) = decode_text<AppBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with settings, as the project's vstack configuration has them under try") }
-    BoardSource.save_app(project, body.settings)?
+    by_the_person(site)?
+    if call is .App {
+        let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("settings", vstack.contracts.TrySettings.shape())])
+        let .Some(body) = decode_text<AppBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with settings, as the project's vstack configuration has them under try") }
+        BoardSource.save_app(project, body.settings)?
+    } else {
+        let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("seen", .Text), vstack.contracts.optional("settings", vstack.contracts.TrySettings.shape())])
+        let .Some(body) = decode_text<ProposalBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with seen, and with settings to correct the proposal") }
+        let .Some(act) = proposal_act(call, body) else { return reply_error(ask, 400, "expected the settings that correct the proposal") }
+        BoardSource.settle_proposal(project, body.seen, act)?
+    }
     reply_json(ask, 200, BoardSource.app_setup(project)?)
 }
 
-priv fn project_write_reply(ask: Ask, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, Trials } {
-    try { project_write(ask, target, call, seat)? } catch {
+priv fn project_write_reply(ask: Ask, site: Site, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Trials } {
+    try { project_write(ask, site, target, call, seat)? } catch {
         vstack.contracts.VstackError { code, message } => try_failure(ask, no(code, message)),
         e => source_failure(ask, e),
     }

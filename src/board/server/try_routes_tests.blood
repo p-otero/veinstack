@@ -3,9 +3,10 @@ namespace vstack.board
 priv const PHONE_HOST: str = "vstackbox.example-tailnet.ts.net:5151"
 
 /// The board as its owner's phone reaches it.
-priv layer PrivateAccess.OwnersPhone: PrivateAccess {
+priv layer PrivateAccess.OwnersPhone(agent: bool): PrivateAccess {
     fn origin(_port: u16) -> Option<str> { .Some("http://$PHONE_HOST") }
     fn owner() -> Option<str> { .Some("owner@example.test") }
+    fn agent(_port: u16) -> bool { agent }
 }
 
 priv fn from_phone(ask: Ask) -> Ask {
@@ -47,14 +48,17 @@ priv layer Trials.Echo: Trials {
     fn reveal(_setup: EnvSetup, file: str, key: str, shared: bool) -> str fails { vstack.contracts.VstackError } { "$file $key${if shared { " shared" } else { "" }}" }
 }
 
-priv fn tried(ask: Ask) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn tried(ask: Ask) -> str needs { std.sys.Clock, std.sys.Fs } { answered_to(ask, false) }
+
+/// `agent`: one is connected to the board while the request arrives.
+priv fn answered_to(ask: Ask, agent: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
     let board = MemoryBoard { projects: [ProjectRef { id: "p1", prefix: "BX" }], plans: [
         TrialPlan { task: "BX-001", project: "BX", worktree: .None },
         TrialPlan { task: "BX-003", project: "BX", worktree: .None, app: .Some(TrialApp { name: "Shop", parts: [], database: .Some(DatabasePlan { brought: [BranchMigration { name: "0014_layers", print: "p" }], said: AgentWord { marked: .Some(false) } }) }) },
         TrialPlan { task: "BX-002", project: "BX", worktree: .Some("w"), setup: .Some(EnvSetup { place: Place { worktree: "w", main: "m", project: "BX", task: .Some("BX-002") }, files: [] }) },
         TrialPlan { task: "0123456789abcdef", project: "BX", worktree: .Some("w"), setup: .Some(EnvSetup { place: Place { worktree: "w", main: "m", project: "BX", task: .Some("BX-002") }, files: [] }) },
     ] }
-    provide { BoardSource.Memory(board), Errands.Direct, PhoneAccess.Never, PrivateAccess.OwnersPhone, Trials.Echo } {
+    provide { BoardSource.Memory(board), Errands.Direct, PhoneAccess.Never, PrivateAccess.OwnersPhone(agent), Trials.Echo } {
         let reply = respond(ask, site("/h"))
         "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
     }
@@ -134,7 +138,7 @@ test "the variables of a worktree are seen and changed at the computer and never
 test "the worktrees of a project, its common variables and how it starts are ordered at the computer" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let empty = "{\"project\":\"BX 2\",\"fixedPorts\":[],\"worktrees\":[]}"
-        let setup = "200 {\"project\":\"BX\",\"settings\":{},\"prepare\":[],\"parts\":[],\"problem\":null}"
+        let setup = "200 {\"project\":\"BX\",\"settings\":{},\"prepare\":[],\"parts\":[],\"problem\":null,\"proposal\":null}"
         assert tried(get("/api/environments?project=bx")) == "200 $empty"
         assert tried(get("/api/environments")).starts_with("404 ")
         assert tried(get("/api/environments/shared?project=BX")).contains("\"id\":\"0123456789abcdef\"")
@@ -148,5 +152,28 @@ test "the worktrees of a project, its common variables and how it starts are ord
         for ask in [get("/api/environments/shared?project=BX"), post("/api/environments/app/save?project=BX", "{\"settings\":{}}"), post("/api/environments/port?project=BX", "{\"port\":3000,\"worktree\":null}")] {
             assert tried(from_phone(ask)).contains("\"code\":\"env_on_computer\"")
         }
+    }
+}
+
+test "only the person, at the computer, accepts, corrects or discards what an agent proposes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let asks = [
+            post("/api/environments/proposal/accept?project=BX", "{\"seen\":\"s1\"}"), post("/api/environments/proposal/discard?project=BX", "{\"seen\":\"s1\"}"),
+            post("/api/environments/proposal/correct?project=BX", "{\"seen\":\"s1\",\"settings\":{\"order\":[\"api\"]}}"),
+        ]
+        for i in 0u64..3 {
+            // The board of these tests says what it was asked to do.
+            assert answered_to(asks[i], false).starts_with("409 {\"error\":\"s1 ${["accept", "discard", "correct api"][i]}")
+            assert answered_to(asks[i], true).starts_with("403 ") && answered_to(asks[i], true).contains("\"code\":\"only_the_person\"")
+            assert answered_to(from_phone(asks[i]), false).contains("\"code\":\"env_on_computer\"")
+            assert answered_to(without(asks[i], "x-vstack-board-token"), false).starts_with("403 ")
+        }
+        // Writing the settings by hand would be accepting it by another way.
+        assert answered_to(post("/api/environments/app/save?project=BX", "{\"settings\":{}}"), true).contains("\"code\":\"only_the_person\"")
+        assert answered_to(get("/api/environments/app?project=BX"), true).starts_with("200 ")
+        for body in ["{}", "{\"settings\":{}}"] { assert tried(post("/api/environments/proposal/accept?project=BX", body)).starts_with("400 ") }
+        assert tried(post("/api/environments/proposal/correct?project=BX", "{\"seen\":\"s1\"}")).starts_with("400 ")
+        assert tried(get("/api/environments/proposal/accept?project=BX")).starts_with("405 ")
+        assert tried(post("/api/environments/proposal/accept?project=QQ", "{\"seen\":\"s1\"}")).starts_with("404 ")
     }
 }

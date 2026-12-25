@@ -1,0 +1,106 @@
+/// Whether whoever talks to the board is an agent. There is no secret between a person and the agents that work
+/// as them on the same machine, so this looks at the processes: an agent's have its session in their variables.
+namespace vstack.board
+
+/// PROCESS_QUERY_INFORMATION and PROCESS_VM_READ.
+priv const MAY_READ: u32 = 0x0410
+/// TCP_TABLE_OWNER_PID_CONNECTIONS: who talks to what.
+priv const TALKERS: i32 = 4
+/// The block of variables of a process is never larger for Windows.
+priv const VARIABLES_BYTES: u64 = 65_536
+
+/// Variables that only a session of an agent has; a person may keep `CODEX_HOME` and others for all they start.
+priv fn is_agent_variable(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    for known in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI", "AI_AGENT", "T3CODE_THREAD_ID"] { if upper == known { return true } }
+    upper.starts_with("T3_ACP_")
+}
+
+/// The agent that a process with those variables works for, none for a person's.
+pub fn agent_name(env: Vec<EnvEntry>) -> Option<str> {
+    let out: Option<str> = .None
+    for entry in env {
+        if entry.value.is_empty() || !is_agent_variable(entry.name) { continue }
+        let upper = std.text.ascii_upper_str(entry.name)
+        if upper.starts_with("CODEX_") { return .Some("Codex") }
+        if upper.starts_with("CLAUDE") { out = .Some("Claude") } else if out is .None { out = .Some("An agent") }
+    }
+    out
+}
+
+/// The processes of this machine with a connection open to that port. Each row of the table has `width` numbers.
+priv fn talkers_of_table(port: i64, family: u32, width: u64, port_at: u64, pid_at: u64, mut out: Vec<i64>) needs { WindowsProcesses } {
+    let table: [u32; 16_384] = [0; 16_384]
+    let bytes: [u32; 1] = [(TABLE_WORDS * 4).to_u32()]
+    if WindowsProcesses.tcp_table(mut table, mut bytes, 0, family, TALKERS, 0) != 0 { return }
+    for i in 0u64..table[0].to_u64() {
+        let row = 1 + i * width
+        if row + width > TABLE_WORDS { return }
+        let pid = table[row + pid_at].to_i64()
+        if table_port(table[row + port_at]) == port && pid != 0 && !out.contains(pid) { out.push(pid) }
+    }
+}
+
+priv fn talkers(port: i64) -> Vec<i64> needs { WindowsProcesses } {
+    let out: Vec<i64> = []
+    talkers_of_table(port, 2, 6, 4, 5, mut out)
+    talkers_of_table(port, 23, 14, 11, 13, mut out)
+    out
+}
+
+/// Eight bytes of another process, 0 when they cannot be read.
+priv fn word_at(process: u64, at: u64) -> u64 needs { WindowsProcesses } {
+    let word: [u8; 8] = [0; 8]
+    if at == 0 || WindowsProcesses.read(process, at, mut word, 8, 0) == 0 { return 0 }
+    let out: u64 = 0
+    for i in 0u64..8 { out |= word[i].to_u64() << (8 * i) }
+    out
+}
+
+/// The variables a process has now, none for one of another person or of Windows.
+priv fn variables_of(pid: i64) -> Vec<EnvEntry> needs { WindowsProcesses } {
+    let process = WindowsProcesses.open(MAY_READ, 0, pid.to_u32())
+    if process == 0 { return [] }
+    let out = variables_in(process)
+    let _ = WindowsProcesses.close(process)
+    out
+}
+
+/// Windows says where the block of a process is, which has the address of its parameters at 0x20 and they have
+/// that of the variables at 0x80 and their bytes at 0x3f0.
+priv fn variables_in(process: u64) -> Vec<EnvEntry> needs { WindowsProcesses } {
+    let basic: [u64; 6] = [0; 6]
+    if WindowsProcesses.about(process, 0, mut basic, 48, 0) != 0 { return [] }
+    let parameters = word_at(process, basic[1] + 0x20)
+    if parameters == 0 { return [] }
+    let from = word_at(process, parameters + 0x80)
+    let bytes = std.num.min(word_at(process, parameters + 0x3f0), VARIABLES_BYTES)
+    let block: Vec<u8> = Vec.filled(bytes, 0u8)
+    if from == 0 || bytes == 0 || WindowsProcesses.read(process, from, mut block, bytes, 0) == 0 { return [] }
+    let units: Vec<u16> = []
+    for i in 0u64..bytes / 2 { units.push(block[2 * i].to_u16() | block[2 * i + 1].to_u16() << 8) }
+    entries_in(units)
+}
+
+/// `NAME=value` texts, each with a zero after it and another one at the end. One of a drive starts with `=`.
+priv fn entries_in(units: Vec<u16>) -> Vec<EnvEntry> {
+    let out: Vec<EnvEntry> = []
+    let from: u64 = 0
+    for i in 0u64..units.len() {
+        if units[i] != 0 { continue }
+        if i == from { break }
+        let text = std.utf16.utf16_to_utf8_lossy(units[from..i])
+        let sign: Option<u64> = std.text.find_sub_in(text, 0, text.len(), "=")
+        if sign is .Some(at) && at > 0 { out.push(EnvEntry { name: "${text[0..at]}", value: "${text[at + 1..]}" }) }
+        from = i + 1
+    }
+    out
+}
+
+/// Whether an agent's process is connected to that port of this machine. The server is not told which connection
+/// a request came by, so one of an agent speaks for all: the person only has to ask again.
+priv fn agent_talks(port: u16) -> bool needs { WindowsProcesses } {
+    if !is_windows() { return false }
+    for pid in talkers(port.to_i64()) { if agent_name(variables_of(pid)) is .Some(_) { return true } }
+    false
+}

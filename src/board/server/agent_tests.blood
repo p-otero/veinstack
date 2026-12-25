@@ -1,0 +1,44 @@
+namespace vstack.board
+
+priv fn waiting(env: Vec<str>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let command = std.sys.command("cmd.exe")
+    command.args = ["/d", "/c", "pause"]
+    let all = [entry.clone() for entry in read_env() if !is_agent_variable(entry.name)]
+    for own in env { all.push(EnvEntry { name: "${own.split("=")[0]}", value: "${own.split("=")[1]}" }) }
+    command.env = .Some(env_lines(all))
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+}
+
+priv fn said(name: str) -> str { agent_name([EnvEntry { name: "PATH", value: "x" }, EnvEntry { name: name.clone(), value: "1" }]) ?? "nobody" }
+
+test "an agent is told by the variables of its session, and a person's settings of one are not a session" {
+    assert [said(name) for name in ["CLAUDECODE", "CODEX_THREAD_ID", "AI_AGENT", "t3_acp_run", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_HOME", "PATH"]] == ["Claude", "Codex", "An agent", "An agent", "nobody", "nobody", "nobody", "nobody"]
+    assert agent_name([EnvEntry { name: "AI_AGENT", value: "" }]) is .None
+    // One agent that another one started.
+    assert agent_name([EnvEntry { name: "CLAUDECODE", value: "1" }, EnvEntry { name: "CODEX_THREAD_ID", value: "t" }]) == .Some("Codex")
+}
+
+test "the variables of another process are read, and a process that is not there has none" {
+    if !is_windows() { return }
+    provide { std.sys.Host, WindowsProcesses } {
+        for (own, wanted) in [("CLAUDECODE=1", "Claude"), ("CODEX_HOME=C:/x", "nobody")] {
+            let child = waiting([own.clone()])?
+            assert (agent_name(variables_of(child.pid().to_i64())) ?? "nobody") == wanted
+            child.abort()
+        }
+        assert variables_of(4).is_empty() && variables_of(0).is_empty()
+    }
+}
+
+test "whoever is connected to a port of this machine is known by its process" {
+    if !is_windows() { return }
+    provide { std.sys.Host, WindowsProcesses } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+        let port = (std.sys.Net.local_port(listener) ?? 0).to_i64()
+        assert talkers(port).is_empty() && !agent_talks(port.to_u16())
+        let mine = std.sys.Net.connect(loopback(port), .None) catch { _ => { let _ = try std.sys.Net.close(listener); assert false; return } }
+        assert talkers(port) == [own_pid()]
+        let _ = try std.sys.Net.close(mine)
+        let _ = try std.sys.Net.close(listener)
+    }
+}

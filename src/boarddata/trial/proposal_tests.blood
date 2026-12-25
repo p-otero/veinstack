@@ -1,0 +1,93 @@
+namespace vstack.boarddata
+
+priv const PLAIN: str = r##"{"workspaces":["web","api"]}"##
+priv const PAGE: str = r##"{"name":"web","scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"##
+priv const SERVER: str = "node server.js"
+
+priv struct Proposing { home: str, root: str }
+
+priv fn shop_repo(home: str) -> Proposing needs { vstack.sources.Git, vstack.store.Store, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError, std.sys.IoError, std.sys.Nonzero } {
+    let root = at_path(home, "repo")
+    std.sys.Fs.make_dir_all(root)?
+    say(root, ["init", "-q", "-b", "main"])?
+    committed(root, [["package.json", PLAIN], ["web/package.json", PAGE], ["api/server.js", "x"]])?
+    write_all(root, [["api/.env", "SHOP_DB=postgres://me:private-word@localhost:5433/shop\nOLD_DB=postgres://me@localhost/old\nQUEUE=https://queue.example.test\n"]])?
+    let _ = new_project(root)?
+    Proposing { home: home.clone(), root }
+}
+
+priv fn server_part(command: str) -> vstack.contracts.TryPart { vstack.contracts.TryPart { name: "api", kind: .Some(.Api), folder: .Some("api"), command: .Some(command.clone()) } }
+
+/// An API that migrates when it starts, told by an agent.
+priv fn told_app(variable: str) -> vstack.contracts.TrySettings {
+    vstack.contracts.TrySettings { parts: .Some([server_part(SERVER)]), database: .Some(vstack.contracts.TryDatabase { variable: .Some(variable.clone()), migratesOnStart: .Some("api") }) }
+}
+
+priv fn refusal_code(done: Result<(), vstack.contracts.VstackError>) -> str { if done is .Err(e) { e.code.clone() } else { "done" } }
+
+test "a proposal changes nothing until the person accepts the one they read, whole or corrected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-propose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let Proposing { home, root } = shop_repo(dir.path())?
+                let nothing = vstack.contracts.TrySettings {}
+                let refused: Result<(), vstack.contracts.VstackError> = try settle_proposal(home, "T", "x", .Accept)
+                assert refusal_code(refused) == "no_proposal"
+                let after = propose_app(home, "T", told_app("SHOP_DB"), .Some("Codex"))?
+                let .Some(first) = after.proposal.clone() else { assert false; return }
+                assert app_settings(home, .Some("T"))? == nothing && after.settings == nothing
+                assert [part.name.clone() for part in after.parts] == ["web"] && [part.name.clone() for part in first.parts] == ["api", "web"]
+                assert (first.by.clone(), first.unseen) == (.Some("Codex"), false)
+                // Where the variable leads, and what else there could be what the program reads.
+                assert first.database == .Some(vstack.board.DatabaseFound { name: .Some("shop"), place: .Some("localhost:5433"), file: .Some("api/.env"), others: ["OLD_DB"] })
+                assert !vstack.contracts.encode(after).contains("private-word")
+                // Another one takes its place, so an answer to the first one is late.
+                let second = propose_app(home, "T", told_app("OTHER_DB"), .None)?.proposal ?? { assert false; return }
+                assert (second.database ?? vstack.board.DatabaseFound {}).problem is .Some(_)
+                let late: Result<(), vstack.contracts.VstackError> = try settle_proposal(home, "T", first.seen, .Accept)
+                assert refusal_code(late) == "proposal_changed"
+                settle_proposal(home, "T", second.seen, .Correct(told_app("SHOP_DB")))?
+                let mended = project_app(home, "T")?
+                let .Some(third) = mended.proposal.clone() else { assert false; return }
+                assert third.settings == told_app("SHOP_DB") && mended.settings == nothing && third.seen != second.seen
+                // Nor does it hold once the settings it would change are other ones.
+                vstack.sources.save_try_settings(home, "T", vstack.contracts.TrySettings { install: .Some(false) })?
+                let moved: Result<(), vstack.contracts.VstackError> = try settle_proposal(home, "T", third.seen, .Accept)
+                assert refusal_code(moved) == "proposal_changed"
+                settle_proposal(home, "T", (project_app(home, "T")?.proposal ?? { assert false; return }).seen, .Accept)?
+                let done = project_app(home, "T")?
+                assert done.settings == told_app("SHOP_DB") && done.proposal is .None && [part.name.clone() for part in done.parts] == ["api", "web"]
+                let _ = root
+            }
+        }
+    }
+}
+
+test "what would start no app is not proposed, what is not shown is not accepted, and a discarded one is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-propose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let Proposing { home, root } = shop_repo(dir.path())?
+                let lost = told_app("SHOP_DB")
+                lost.parts = .None
+                let wrong: Result<vstack.board.AppSetup, vstack.contracts.VstackError> = try propose_app(home, "T", lost, .None)
+                assert wrong is .Err(e) && e.code == "invalid_try_proposal" && e.message.contains("no part with that name")
+                assert project_app(home, "T")?.proposal is .None
+                let harbour = told_app("SHOP_DB")
+                harbour.database = .Some(vstack.contracts.TryDatabase { variable: .Some("SHOP_DB"), create: .Some("tool make {database}"), drop: .Some("tool drop {database}") })
+                let view = propose_app(home, "T", harbour, .Some("Claude"))?.proposal ?? { assert false; return }
+                let hidden: Result<(), vstack.contracts.VstackError> = try settle_proposal(home, "T", view.seen, .Accept)
+                assert view.unseen && refusal_code(hidden) == "proposal_not_shown"
+                settle_proposal(home, "T", view.seen, .Discard)?
+                assert project_app(home, "T")?.proposal is .None && app_settings(home, .Some("T"))? == vstack.contracts.TrySettings {}
+                assert project_at(at_path(root, "api"))? == "T"
+                let nowhere: Result<str, vstack.contracts.VstackError> = try project_at(home)
+                assert nowhere is .Err(gone) && gone.code == "no_worktree"
+            }
+        }
+    }
+}

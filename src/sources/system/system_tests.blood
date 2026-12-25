@@ -208,3 +208,38 @@ test "the commands for another engine say where the name of the new database goe
         assert said.contains(problem) && !said.contains("private-word")
     }
 }
+
+test "a proposal says only how the app starts, gives no secret and repeats none" {
+    let text = "try:\n  parts:\n    - name: api\n      command: gradlew.bat run\n      env: { MODE: local }\n  database: { variable: DB_URL, migratesOnStart: api }\n"
+    let settings = parse_proposal(text, "p")?
+    assert parse_proposal(vstack.contracts.encode(vstack.contracts.ProjectConfig { app: .Some(settings.clone()) }), "p")? == settings
+    let wrong = "defaultBranch: dev\ntry:\n  env: { API_TOKEN: private-word, URL: 'postgres://me:private-word@localhost/shop' }\n  prepare:\n    - command: tool --password=private-word\n  parts:\n    - name: api\n      command: DB_PASSWORD=private-word node server.js\n      env: { DB_PASSWORD: private-word }\n    - name: web\n      command: DB_PASSWORD=$$DB_PASSWORD node web.js\n"
+    let said = match (try parse_proposal(wrong, "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    for line in ["defaultBranch: unknown key (one of try)", "try.env.API_TOKEN: a secret", "try.env.URL: a secret", "try.prepare.0.command: a secret", "try.parts.0.command: a secret", "try.parts.0.env.DB_PASSWORD: a secret"] { assert said.contains(line) }
+    assert !said.contains("private-word") && !said.contains("try.parts.1")
+    for empty in ["", "try: {}\n"] { assert match (try parse_proposal(empty, "p")) { .Ok(_) => false, .Err(e) => e.code == "invalid_try_proposal" } }
+}
+
+test "what a proposal does not say stays as it is, and what waits is only what vstack would have written" {
+    let now = parse_project_config("try:\n  install: false\n  parts:\n    - { name: web, command: npm run dev, port: 3000 }\n    - { name: docs, skip: true }\n", "p")?.app
+    let settings = parse_proposal("try:\n  parts:\n    - { name: web, command: npm start }\n    - { name: api, command: node api.js }\n  database: { variable: DB_URL }\n", "p")?
+    let proposal = TryProposal { at: "2026-01-02T03:04:05.000Z", settings }
+    let after = proposal.over(now)
+    assert ["${part.name} ${part.command ?? "-"} ${part.port ?? 0}" for part in after.parts ?? []] == ["web npm start 3000", "docs - 0", "api node api.js 0"]
+    assert after.install == .Some(false) && after.database is .Some(_)
+    let all = TryProposal { whole: true, ..proposal.clone() }
+    assert all.over(now) == proposal.settings
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-proposal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert load_proposal(dir.path(), "SHOP") is .None
+        save_proposal(dir.path(), "SHOP", proposal)?
+        assert load_proposal(dir.path(), "SHOP") == .Some(proposal.clone())
+        assert load_project_config(dir.path(), "SHOP")? == default_project_config()
+        std.sys.write_text(try_proposal_file(dir.path(), "SHOP"), "{\"at\":\"x\",\"whole\":false,\"settings\":{\"env\":{\"API_TOKEN\":\"y\"}}}")?
+        assert load_proposal(dir.path(), "SHOP") is .None
+        drop_proposal(dir.path(), "SHOP")?
+        drop_proposal(dir.path(), "SHOP")?
+        assert !path_exists(try_proposal_file(dir.path(), "SHOP"))
+    }
+}
