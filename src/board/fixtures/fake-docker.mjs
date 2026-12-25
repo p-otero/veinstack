@@ -171,6 +171,8 @@ function stopContainer(id) {
     settle(one);
     if (!one.State.Running) return [304, ""];
     if (one.pid) { try { process.kill(one.pid); } catch { /* it had ended */ } }
+    // Its port is free once it is gone, which takes a while on a busy computer.
+    for (let waited = 0; one.pid && alive(one.pid) && waited < 5000; waited += 20) pause(20);
     rmSync(pausedFile(one.Id), { force: true });
     one.State = { ...one.State, Running: false, Paused: false, Status: "exited", ExitCode: 0, FinishedAt: new Date().toISOString() };
     return [204, ""];
