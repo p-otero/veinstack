@@ -1,0 +1,76 @@
+/// The download of an image, and how far it is. `docker pull` knows the accounts of the person, and Docker itself does
+/// not.
+namespace vstack.board
+
+/// The pieces of an image, by what `docker pull` says of each on a line of its own.
+@derive(Eq, Show)
+pub struct PulledPieces {
+    known: Vec<str>,
+    here: Vec<str>,
+}
+
+fn PulledPieces.hear(mut pieces: PulledPieces, line: str) {
+    let at = line.find(": ") ?? return
+    let piece = line[..at].clone()
+    let state = line[at + 2..].trim()
+    let is_here = state == "Already exists" || state == "Download complete" || state == "Pull complete"
+    if !is_here && state != "Pulling fs layer" { return }
+    if !pieces.known.contains(piece) { pieces.known.push(piece.clone()) }
+    if is_here && !pieces.here.contains(piece) { pieces.here.push(piece.clone()) }
+}
+
+fn PulledPieces.words(pieces: PulledPieces) -> str { "${pieces.here.len()} of ${pieces.known.len()} pieces" }
+
+pub struct Pull {
+    child: std.sys.IoChild,
+    name: str,
+    said: std.bytes.Bytes,
+    heard: std.bytes.Bytes,
+    pieces: PulledPieces,
+    code: Option<i64>,
+}
+
+/// `name` is the image for a person.
+priv fn begin_pull(line: DockerLine, image: str, name: str, env: Vec<EnvEntry>) -> Pull needs { std.sys.Process } fails { vstack.contracts.VstackError } {
+    let command = std.sys.command(line.place.program)
+    command.args = line.place.words(["pull", image.clone()])
+    command.env = .Some(env_lines(docker_env(env)))
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Err(e) => fail no("database_failed", "docker pull could not be started: $e"),
+        .Ok(child) => Pull { child: child, name: name.clone(), said: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new(), pieces: PulledPieces { known: [], here: [] }, code: .None },
+    }
+}
+
+/// How far it is each time that changes, and nothing once Docker ends or `stop` asks for it.
+pub fn Pull.goes_on(mut pull: Pull, stop: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let before = pull.pieces.here.len()
+    loop {
+        let _: Result<u64, std.sys.IoError> = try pull.child.read_stdout_within(mut pull.heard, 100_000_000)
+        let _: Result<u64, std.sys.IoError> = try pull.child.read_stderr_within(mut pull.said, 1_000_000)
+        // A line that is not whole yet waits for its end.
+        let lines = std.text.from_utf8_lossy(pull.heard.view_of()).split("\n")
+        for i in 0..lines.len() - 1 { pull.pieces.hear(lines[i]) }
+        if pull.pieces.here.len() > before { return .Some(pull.pieces.words()) }
+        let ended: Option<Option<std.sys.Exit>> = try pull.child.try_wait()
+        if ended is .Some(.Some(exit)) { pull.code = .Some(exit_number(exit)); return .None }
+        if is_called_off(stop) { return .None }
+        pause_ms(50)
+    }
+}
+
+/// Fails unless the image is here.
+pub fn Pull.end(move pull: Pull) needs { std.sys.Process } fails { vstack.contracts.VstackError } {
+    let said = shortened(first_line(std.text.from_utf8_lossy(pull.said.view_of())), 300)
+    let (code, name) = (pull.code, pull.name.clone())
+    pull.child.abort()
+    let .Some(number) = code else { fail no(CALLED_OFF, "somebody stopped it") }
+    if number != 0 { fail no("database_failed", "Docker could not download $name: $said") }
+}
+
+/// Downloads it for whoever has nowhere to say how far it is.
+priv fn fetch_image(line: DockerLine, image: str, name: str, stop: str, env: Vec<EnvEntry>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let pull = begin_pull(line, image, name, env)?
+    while pull.goes_on(stop) is .Some(_) {}
+    pull.end()?
+}

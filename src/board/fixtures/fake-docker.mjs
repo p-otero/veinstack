@@ -382,7 +382,12 @@ async function main([name, ...args]) {
   if (["start", "stop", "pause", "unpause"].includes(args[0])) { await answer("POST", `/containers/${args[1]}/${args[0]}`, ""); return 0; }
   if (args[0] === "pull") {
     const own = imageOf(readDocker(), args.at(-1));
-    for (let waited = 0; waited < Number(readText(join(DIR, "slow-pull")) || 0); waited += 50) pause(50);
+    const pieces = own ? ["a1", "b2", "c3"] : [];
+    for (const piece of pieces) process.stdout.write(`${piece}: Pulling fs layer\n`);
+    for (const piece of [...pieces.slice(1), ""]) {
+      if (piece) process.stdout.write(`${piece}: Download complete\n`);
+      for (let waited = 0; waited < Number(readText(join(DIR, "slow-pull")) || 0) / (pieces.length || 1); waited += 50) pause(50);
+    }
     if (!own) { process.stderr.write(`Error response from daemon: pull access denied for ${args.at(-1)}, repository does not exist or may require 'docker login'\n`); return 1; }
     change((state) => { delete state.images[own[0]].away; });
     return 0;

@@ -703,6 +703,7 @@ const remote = async ({ base, home, shop, tree, vstack, denied, ok, post, asAgen
   same([line.kind, line.name], ["empty", "tidewater_tdw_001"], "the one of the task")
   assert(![...await logOf("TDW-001"), readText(join(home, "logs/vstack.log"))].join("\n").includes(madeUp(home)[0]), "its password is not in the log")
   assert(!madeUp(home).includes("far-away-password"), "nor does it have the one of the server")
+  same((await logOf("TDW-001")).filter((line) => line.endsWith(" pieces")).at(-1)?.endsWith("2 of 3 pieces"), true, "how far the download is")
   await stop("TDW-001")
   await starts("TDW-001", {})
   same((await app("TDW-001")).berths, 2, "it comes back with its data")
