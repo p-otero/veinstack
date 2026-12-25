@@ -23,7 +23,7 @@ Implement only the assigned brief. Host and project instructions take precedence
 5. If `vstack` is on PATH and the brief names an attempt, commit, then send one report from the assigned worktree with the "Return evidence" block on stdin (or `--file <path>`):
    `vstack attempt report <ATTEMPT> --kind result --check "1=cmd: <command>" --check "2=<what you observed>"`
    - One `--check` per acceptance item you verified, by its number, again in a repair; omit failed or unchecked items and name them in the block. Evidence a command verifies starts with `cmd:`.
-   - If the branch adds or changes database migrations, add `--migrations "<names>"`: the reviewer sees it, and the person chooses where they run. Never run them against the database other worktrees use.
+   - In a project with a database, always add `--migrations "<names>"` with the migrations the branch adds or changes, or `--migrations none`: with them the person chooses where they run. Never run them against the database other worktrees use.
    - It records worktree, branch and commits. If a `note:` on stderr says it did not, report again from the right checkout or run the `vstack attempt update <ATTEMPT>` command it names (never `--branch` on an integration).
    - Use `--kind checkpoint` only after a milestone costly to redo.
    - Besides these and `attach`/`detach`, run no `vstack` command that writes, and never edit the task store or `.nf/tasks.json`. Without `vstack`, report in the final message only.
