@@ -108,8 +108,12 @@ pub struct TrialRun {
     pub readyAt: Option<i64>,
     pub endedAt: Option<i64>,
     pub reason: Option<TrialReason>,
-    /// What is being done with the database before the app starts.
+    /// What is being done before the app starts.
     pub databaseStep: Option<DatabaseStep>,
+    /// All that this start goes through before the app, in order.
+    pub steps: Vec<DatabaseStep>,
+    /// The services it had to start.
+    pub services: Vec<str>,
     /// The last lines of the log, only for an app that failed.
     pub tail: Vec<LogLine>,
     pub parts: Vec<TrialPartRun>,
@@ -147,6 +151,8 @@ pub struct StartAsk {
     pub seat: Seat = .Here,
     /// Where the migrations of the branch go, when the person has just chosen.
     pub database: Option<DatabaseAsk> = .None,
+    /// An agent asks, and there are things only the person does.
+    pub by_agent: bool = false,
 }
 
 priv fn job_name(run: str) -> str { "Local\\vstack-try-$run" }
@@ -231,6 +237,8 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         endedAt: kept.endedAt,
         reason: kept.reason.clone(),
         databaseStep: if kept.state is .Preparing || kept.state is .Starting { kept.databaseStep } else { .None },
+        steps: kept.steps.clone(),
+        services: kept.services.clone(),
         tail: if kept.state is .Failed { last_lines(trial_dir(home, task), TAIL_LINES) } else { [] },
         parts: [TrialPartRun { name: part.name.clone(), kind: part.kind, state: part_state(kept, part.name), command: part.command.clone(), port: part.port, url: address_at(host, part.port, part.path) } for part in launch.parts],
     }
@@ -264,17 +272,17 @@ priv fn surroundings(home: str, setup: EnvSetup) -> Surroundings needs { std.sys
     Surroundings { environment, settled }
 }
 
-priv fn app_database(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>) -> Option<DatabaseView> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+priv fn app_database(caller: Caller, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>) -> Option<DatabaseView> needs { WindowsProcesses, DatabaseServers } {
     let .Some(database) = app.database else { return .None }
     let .Some(setup) = plan.setup else { return .None }
     let .Some(there) = around else { return .None }
     if !database.asks() { return .None }
-    let view: Result<DatabaseView, vstack.contracts.VstackError> = try database_view(home, setup, there.environment, there.settled, database)
+    let view: Result<DatabaseView, vstack.contracts.VstackError> = try database_view(caller.home, caller.env, setup, there.environment, there.settled, database)
     if view is .Ok(found) { .Some(found.clone()) } else { .None }
 }
 
-priv fn app_view(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>, seat: Seat) -> TrialAppView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
-    let accepted = read_accepted(home, plan.project)
+priv fn app_view(caller: Caller, plan: TrialPlan, app: TrialApp, around: Option<Surroundings>, seat: Seat) -> TrialAppView needs { WindowsProcesses, DatabaseServers } {
+    let accepted = read_accepted(caller.home, plan.project)
     let print = fingerprint(app)
     let known = is_accepted(accepted, print)
     let main = app.main_part()
@@ -307,7 +315,7 @@ priv fn app_view(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surro
         parts,
         missing,
         phoneProblem: if main is .Some(part) && part.kind is .Desktop { .Some(DESKTOP_ON_PHONE) } else { .None },
-        database: app_database(home, plan, app, around),
+        database: app_database(caller, plan, app, around),
         databaseNote: if app.database is .Some(database) { unsaid_note(database) } else { .None },
     }
 }
@@ -323,7 +331,8 @@ priv fn compared_run(home: str, run: TrialRun, around: Surroundings) -> TrialRun
     out
 }
 
-pub fn trial_view(home: str, plan: TrialPlan, seat: Seat) -> TrialView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+pub fn trial_view(caller: Caller, plan: TrialPlan, seat: Seat) -> TrialView needs { WindowsProcesses, DatabaseServers } {
+    let home = caller.home.clone()
     let run = trial_run(home, plan.task)
     let view = TrialView {
         task: plan.task.clone(),
@@ -348,7 +357,7 @@ pub fn trial_view(home: str, plan: TrialPlan, seat: Seat) -> TrialView needs { W
             .Err(e) => if view.problem is .None { view.problem = .Some(e.message.clone()) },
         }
     }
-    if plan.app is .Some(app) { view.app = .Some(app_view(home, plan, app, around, seat)) }
+    if plan.app is .Some(app) { view.app = .Some(app_view(caller, plan, app, around, seat)) }
     view
 }
 
@@ -462,13 +471,9 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
     }
     let steps: Vec<LaunchStep> = []
     for step in app.prepare { steps.push(filled_step(words, step)?) }
-    let database = launch_database(home, setup, environment, settled, app, words)?
+    let database = launch_database(home, environment, app, words)?
     if database is .Some(wanted) { give_database(mut values, setup, environment, settled, app.database ?? DatabasePlan {}, wanted.choice)? }
-    if database is .Some(wanted) && wanted.commands is .Some(_) {
-        let plan = app.database ?? DatabasePlan {}
-        values.common = common_pairs(setup.place.main, if plan.commands is .Some(own) { own.create.folder.clone() } else { "." })
-        for secret in secrets_of(values.common, plan.connection ?? Connection {}) { if !values.secrets.contains(secret) { values.secrets.push(secret.clone()) } }
-    }
+    if settled.database is .Some(swap) && swap.place is .Some(own) && !own.password.is_empty() { values.secrets.push(own.password.clone()) }
     connect_part(mut values, settled, app)?
     let at = now_ms()
     let launch = Launch {
@@ -494,23 +499,16 @@ priv fn filled_step(words: TemplateWords, step: PrepareStep) -> LaunchStep fails
     LaunchStep { command: words.fill(step.command, .None, "'${step.command}'")?, folder: step.folder.clone(), lockFile: step.lock_file.clone() }
 }
 
-/// A branch that no longer asks shows no command of the database, so what is left to run is looked for among
-/// those accepted before.
-priv fn check_accepted(home: str, setup: EnvSetup, step: PrepareStep) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
-    if !accepts_command(home, setup.place.project, setup.place.main, step) { fail no("command_not_accepted", "'${step.command}', which makes the database of this worktree, is not what you accepted; vstack does not run it") }
-}
-
-priv fn database_command(setup: EnvSetup, step: PrepareStep, name: str) -> LaunchStep fails { vstack.contracts.VstackError } {
-    LaunchStep { command: named_command(step.command, name)?, folder: child_path(setup.place.main, step.folder), lockFile: .None }
-}
-
-/// What the keeper does with the database, none when nothing was chosen or nothing is left to do.
-priv fn launch_database(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, app: TrialApp, words: TemplateWords) -> Option<LaunchDatabase> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// What the keeper does with the database, none when nothing was chosen or nothing is left to do. A container of its
+/// own has to be turned on each time.
+priv fn launch_database(home: str, environment: Environment, app: TrialApp, words: TemplateWords) -> Option<LaunchDatabase> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     let notes = read_notes(home)?
     let .Some(chosen) = choice_of(notes, environment.id) else { return .None }
     let plan = app.database ?? DatabasePlan {}
     let made = if chosen.choice.is_own() { made_for(notes, environment.id) } else { Option<MadeDatabase>.None }
-    let half = if made is .Some(there) { !there.ready } else { false }
+    // With no database of its own the app would find the shared one, and could migrate it.
+    if chosen.choice.is_own() && made is .None { fail no("database_failed", "vstack lost track of the database of this worktree; choose again") }
+    let half = if made is .Some(there) { !there.ready || there.server is .Some(_) } else { false }
     if !plan.asks() && !half { return .None }
     let migrate: Option<LaunchStep> = .None
     let seed: Option<LaunchStep> = .None
@@ -519,18 +517,7 @@ priv fn launch_database(home: str, setup: EnvSetup, environment: Environment, se
         if plan.migrate is .Some(step) { migrate = .Some(filled_step(words, step)?) }
         if plan.seed is .Some(step) { seed = .Some(filled_step(words, step)?) }
     }
-    let commands: Option<LaunchCommands> = .None
-    if made is .Some(there) && half && there.drop is .Some(_) {
-        let .Some(own) = plan.commands else { fail no("database_failed", "the project's settings no longer say how to make ${there.name}; choose the database again") }
-        let copy: Option<LaunchStep> = .None
-        if there.kind is .Copy && own.copy is .Some(step) {
-            check_accepted(home, setup, step)?
-            copy = .Some(database_command(setup, step, there.name)?)
-        }
-        check_accepted(home, setup, own.create)?
-        commands = .Some(LaunchCommands { create: database_command(setup, own.create, there.name)?, copy })
-    }
-    .Some(LaunchDatabase { commands, choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: (plan.connection ?? Connection {}).label(), migrate, seed, onStart: plan.on_start.clone() })
+    .Some(LaunchDatabase { image: plan.image.clone(), choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: (plan.connection ?? Connection {}).label(), migrate, seed, onStart: plan.on_start.clone() })
 }
 
 /// The variables that lead to the database of this worktree, whatever file says them.
@@ -546,7 +533,7 @@ priv fn leading_pairs(settled: SettledEnv, plan: DatabasePlan) -> Vec<EnvPair> {
 priv fn check_reach(given: Vec<EnvPair>, plan: DatabasePlan, swap: DatabaseSwap) fails { vstack.contracts.VstackError } {
     let own = plan.connection ?? Connection {}
     let found: Result<Reached, NoShared> = try reached_by(own, [FoundValue { pair: pair.clone(), file: "" } for pair in given])
-    let reached = if found is .Ok(there) { if swap.engine is .Sqlite { path_key(there.address.name) == path_key(swap.name) } else { there.address.name == swap.name } } else { false }
+    let reached = if found is .Ok(there) { if swap.engine is .Sqlite { path_key(there.address.name) == path_key(swap.name) } else { there.address.name == swap.name && there.address.host == "127.0.0.1" && swap.place is .Some(place) && there.address.port == place.port } } else { false }
     if !reached { fail no("database_not_connected", "${own.label()} does not lead to ${file_name(swap.name)}, so the migrations could reach the shared database; vstack does not run them") }
 }
 
@@ -574,10 +561,29 @@ priv fn connect_part(mut values: LaunchValues, settled: SettledEnv, app: TrialAp
 }
 
 /// What the start does with the databases, none when it goes on with what was chosen before.
-priv fn database_decision(home: str, setup: EnvSetup, app: TrialApp, ask: StartAsk) -> Option<DatabaseDecision> needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+priv fn database_decision(caller: Caller, setup: EnvSetup, app: TrialApp, ask: StartAsk) -> Option<DatabaseDecision> needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+    let environment = reserve_environment(caller.home, setup.place, port_names(setup.parts))?
+    if ask.by_agent && app.unsaid_database && choice_of(read_notes(caller.home)?, environment.id) is .None {
+        fail no("database_unknown", "the project's settings do not say which database this app has, so only the person starts it: one that migrates by itself would change the shared one. Propose it with vstack try setup --propose, or 'database: none' if it has none")
+    }
     let .Some(plan) = app.database else { return .None }
-    let environment = reserve_environment(home, setup.place, port_names(setup.parts))?
-    decide_database(home, setup, environment, look_at_env(home, setup, environment, .None)?, plan, ask.database, ask.seat)?
+    decide_database(caller, setup, environment, look_at_env(caller.home, setup, environment, .None)?, plan, ask)?
+}
+
+/// How long a port that was just left may still look taken.
+priv const PORT_LEAVES_MS: i64 = 3_000
+
+/// The port of the worktree's own database, another one when some other program has taken it.
+priv fn settle_database_port(home: str, setup: EnvSetup) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { vstack.contracts.VstackError } {
+    let .Some(made) = made_for(read_notes(home)?, environment_id(setup.place.worktree)) else { return }
+    let .Some(server) = made.server else { return }
+    if made.on { return }
+    let environment = reserve_environment(home, setup.place, with_database_port(setup))?
+    let port = environment.port_of(DATABASE_PART) ?? server.port
+    let until = now_ms() + PORT_LEAVES_MS
+    while !is_open_port(port) && now_ms() < until { pause_ms(LOOK_AGAIN_MS) }
+    if !is_open_port(port) { port = move_ports(home, environment.id, [DATABASE_PART])?.port_of(DATABASE_PART) ?? port }
+    if port != server.port { note_database(home, .Made(MadeDatabase { server: .Some(OwnServer { port, ..server.clone() }), ..made.clone() }))? }
 }
 
 /// With the task's lock held: two starts at once make one run.
@@ -593,6 +599,7 @@ priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSet
     if unshare_ports(home, plan.task, caller.env) is .Some(problem) { fail no("still_shared", problem) }
     check_worktree(home, plan)?
     if decision is .Some(found) { apply_decision(home, found, caller.env)? }
+    settle_database_port(home, setup)?
     let Prepared { launch, values } = prepared_launch(home, plan, app, setup, phone)?
     for old in [TrialFile.Stop, TrialFile.Share, TrialFile.State] { remove_file(trial_file(home, plan.task, old))? }
     clear_log(trial_dir(home, plan.task))
@@ -616,7 +623,7 @@ pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepe
     let .Some(setup) = plan.setup else { fail no("no_worktree", plan.problem ?? "${plan.task} has no worktree on this machine") }
     let .Some(app) = plan.app else { fail no("no_app", plan.problem ?? "vstack found no app to start in ${plan.project}; describe its parts under 'try' in the project's vstack configuration") }
     admit(caller.home, plan, app, ask)?
-    let decision = database_decision(caller.home, setup, app, ask)?
+    let decision = database_decision(caller, setup, app, ask)?
     let phone = host_for_seat(caller, ask.seat)?
     if ask.restart {
         // What cannot start again goes on as it is.
@@ -625,7 +632,8 @@ pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepe
     }
     try {
         std.sys.Fs.make_dir_all(trial_dir(caller.home, plan.task))?
-        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => launch_app(caller, plan, app, setup, phone, decision)? })?
+        let own = own_lock(caller.home, environment_id(setup.place.worktree))?
+        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => std.sys.Fs.with_lock(own, .Exclusive, { => launch_app(caller, plan, app, setup, phone, decision)? })? })?
     } catch {
         vstack.contracts.VstackError { code, message } => fail no(code, message),
         e => fail io_failed(e),
@@ -713,10 +721,15 @@ pub shareable service Trials {
     fn reveal(setup: EnvSetup, file: str, key: str, shared: bool) -> str fails { vstack.contracts.VstackError }
     /// The person has seen what vstack made of the files written by hand.
     fn seen(setup: EnvSetup) fails { vstack.contracts.VstackError }
+    /// The setup of an app with where its shared database is.
+    fn located(setup: AppSetup, main: MainPlace) -> AppSetup fails { vstack.contracts.VstackError }
+    fn let_copy(main: MainPlace, may: bool) fails { vstack.contracts.VstackError }
+    /// What the person does with the database of its own that a worktree has.
+    fn tend(plan: TrialPlan, deed: DatabaseDeed) fails { vstack.contracts.VstackError }
 }
 
 pub layer Trials.Live(caller: Caller): Trials needs { WindowsProcesses, DatabaseServers } {
-    fn view(plan: TrialPlan, seat: Seat) -> TrialView { trial_view(caller.home, plan, seat) }
+    fn view(plan: TrialPlan, seat: Seat) -> TrialView { trial_view(caller, plan, seat) }
     fn runs() -> Vec<TrialRun> { trial_runs(caller.home) }
     fn start(plan: TrialPlan, ask: StartAsk) fails { vstack.contracts.VstackError } { provide { Keepers.Processes(caller) } { start_trial(caller, plan, ask)? } }
     fn stop(task: str) fails { vstack.contracts.VstackError } { stop_trial(caller, task)? }
@@ -728,6 +741,12 @@ pub layer Trials.Live(caller: Caller): Trials needs { WindowsProcesses, Database
     fn environment(setup: EnvSetup) -> EnvironmentView fails { vstack.contracts.VstackError } { open_environment(caller.home, setup)? }
     fn change(setup: EnvSetup, shared: SharedPlace, changes: Vec<EnvChange>) -> EnvSaved fails { vstack.contracts.VstackError } {
         change_environment(caller.home, setup, reserve_environment(caller.home, setup.place, port_names(setup.parts))?, shared, changes)?
+    }
+    fn located(setup: AppSetup, main: MainPlace) -> AppSetup fails { vstack.contracts.VstackError } { located_setup(caller, setup, main)? }
+    fn let_copy(main: MainPlace, may: bool) fails { vstack.contracts.VstackError } { let_agents_copy(caller, main, may)? }
+    fn tend(plan: TrialPlan, deed: DatabaseDeed) fails { vstack.contracts.VstackError } {
+        let .Some(setup) = plan.setup else { fail no("no_worktree", plan.problem ?? "${plan.task} has no worktree on this machine") }
+        tend_database(caller, setup, if plan.app is .Some(app) { app.database.clone() } else { .None }, deed, DatabaseAsker { by_agent: false, inside: .None })?
     }
     fn seen(setup: EnvSetup) fails { vstack.contracts.VstackError } { forget_found(caller.home, environment_id(setup.place.worktree))? }
     fn reveal(setup: EnvSetup, file: str, key: str, shared: bool) -> str fails { vstack.contracts.VstackError } {
@@ -760,19 +779,28 @@ pub layer Trials.Idle: Trials {
     fn give_port(_port: i64, _holder: Option<str>) fails { vstack.contracts.VstackError } { () }
     fn shared(_main: EnvSetup) -> SharedEnvView fails { vstack.contracts.VstackError } { fail no("no_worktree", "there is no worktree here") }
     fn seen(_setup: EnvSetup) fails { vstack.contracts.VstackError } { () }
+    fn located(setup: AppSetup, _main: MainPlace) -> AppSetup fails { vstack.contracts.VstackError } { setup.clone() }
+    fn let_copy(_main: MainPlace, _may: bool) fails { vstack.contracts.VstackError } { () }
+    fn tend(_plan: TrialPlan, _deed: DatabaseDeed) fails { vstack.contracts.VstackError } { fail no("no_worktree", "there is no worktree here") }
     fn environment(_setup: EnvSetup) -> EnvironmentView fails { vstack.contracts.VstackError } { fail no("no_worktree", "there is no worktree here") }
     fn change(_setup: EnvSetup, _shared: SharedPlace, _changes: Vec<EnvChange>) -> EnvSaved fails { vstack.contracts.VstackError } { fail no("no_worktree", "there is no worktree here") }
     fn reveal(_setup: EnvSetup, _file: str, _key: str, _shared: bool) -> str fails { vstack.contracts.VstackError } { fail no("no_worktree", "there is no worktree here") }
 }
 
 priv const TIDY_EVERY_NS: u64 = 10 * 60_000_000_000
+priv const REPAIR_EVERY_NS: u64 = 5_000_000_000
 
 /// Takes away what apps and removed worktrees left behind, now and from time to time while the board runs:
-/// the worktrees are removed by others, who do not tell vstack.
+/// the worktrees are removed by others, who do not tell vstack. A pause of the shared database that nobody watches is
+/// looked for much more often.
 pub fn keep_tidy(home: str, env: Vec<EnvEntry>, stopping: std.sync.Channel<bool>) needs { WindowsProcesses, DatabaseServers } {
     tidy_shares(home, env)
+    let turn: u64 = 0
     loop {
-        let _ = tidy_databases(home, env)
-        if stopping.recv_timeout(TIDY_EVERY_NS) is .Err(.Closed) { return }
+        repair_pauses(home, env)
+        rest_databases(home, env)
+        if turn % (TIDY_EVERY_NS / REPAIR_EVERY_NS) == 0 { let _ = tidy_databases(home, env) }
+        turn += 1
+        if stopping.recv_timeout(REPAIR_EVERY_NS) is .Err(.Closed) { return }
     }
 }

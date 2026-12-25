@@ -6,7 +6,6 @@ namespace vstack.board
 pub enum Engine {
     @std.Json(rename: "postgres") Postgres,
     @std.Json(rename: "sqlite") Sqlite,
-    /// vstack makes none of its databases by itself, and neither of the next: the project says with which commands.
     @std.Json(rename: "mysql") Mysql,
     @std.Json(rename: "other") Other,
 }
@@ -16,12 +15,9 @@ impl vstack.contracts.Literal for Engine {
     fn text(x: Self) -> str { match x { .Postgres => "postgres", .Sqlite => "sqlite", .Mysql => "mysql", .Other => "other" } }
 }
 
-/// vstack makes a database of this engine without any command of the project.
-priv fn is_known_engine(engine: Engine) -> bool { engine is .Postgres || engine is .Sqlite }
-
 priv fn usual_port(engine: Engine) -> i64 { match engine { .Postgres => 5432, .Mysql => 3306, _ => 0 } }
 
-pub fn Engine.title(engine: Engine) -> str { match engine { .Postgres => "Postgres", .Sqlite => "SQLite", .Mysql => "MySQL", .Other => "of another engine" } }
+pub fn Engine.title(engine: Engine) -> str { match engine { .Postgres => "Postgres", .Sqlite => "SQLite", .Mysql => "MySQL", .Other => "another engine" } }
 
 @derive(Eq)
 pub struct DatabaseAddress {
@@ -131,6 +127,47 @@ pub fn parse_address(text: str) -> Option<DatabaseAddress> {
 
 /// The same address with another database. `name` has nothing that an address would need to escape.
 pub fn DatabaseAddress.with_name(address: DatabaseAddress, text: str, name: str) -> str { "${text[0..address.from]}$name${text[address.to..]}" }
+
+/// Where the server of a worktree is, on 127.0.0.1.
+@derive(Eq)
+priv struct OwnPlace {
+    port: i64,
+    /// Those vstack made up; empty when they are the ones of the shared one.
+    user: str,
+    password: str,
+}
+
+/// What a remote server asks of a connection and one in Docker does not have.
+priv const REMOTE_WORDS: [str; 10] = ["sslmode", "sslrootcert", "sslcert", "sslkey", "ssl", "usessl", "requiressl", "verifyservercertificate", "channel_binding", "gssencmode"]
+
+priv fn is_remote_word(name: str) -> bool {
+    let word = std.text.ascii_lower_str(name)
+    if word.starts_with("tls") || word.starts_with("ssl") || word == "replicaset" || word == "directconnection" { return true }
+    for one in REMOTE_WORDS { if word == one { return true } }
+    false
+}
+
+/// The same address for the server of a worktree. All that it says and is not about the server stays as it was.
+pub fn DatabaseAddress.moved(address: DatabaseAddress, text: str, to: OwnPlace, name: str) -> str {
+    let mark: Option<u64> = std.text.find_sub_in(text, 0, text.len(), "://")
+    let .Some(colon) = mark else { return text.clone() }
+    let start = colon + 3
+    let who = "${text[start..sign_after(text, start, "/?#")]}"
+    let at: Option<u64> = try std.text.rfind(who, "@")
+    let own = !to.user.is_empty()
+    let scheme = if own { "${text[0..colon]}".replace("+srv", "") } else { "${text[0..colon]}" }
+    let login = if at is .Some(end) { if own { "${encoded(to.user)}:${encoded(to.password)}@" } else { "${who[0..end + 1]}" } } else { "" }
+    let end = sign_after(text, address.to, "#")
+    let words: Vec<str> = []
+    let has_user = !login.is_empty()
+    for word in (if address.to < end { "${text[address.to + 1..end]}" } else { "" }).split("&") {
+        let key = "${word[0..sign_after(word, 0, "=")]}"
+        if word.is_empty() || own && is_remote_word(key) { continue }
+        if own && key == "user" { has_user = true; words.push("user=${encoded(to.user)}") } else if own && key == "password" { words.push("password=${encoded(to.password)}") } else { words.push(word.clone()) }
+    }
+    if own && !has_user { login = "${encoded(to.user)}:${encoded(to.password)}@" }
+    "$scheme://${login}127.0.0.1:${to.port}/$name${if words.is_empty() { "" } else { "?${std.text.join(words, "&")}" }}${text[end..]}"
+}
 
 /// How the server is named to a person.
 pub fn DatabaseAddress.place(address: DatabaseAddress) -> str { server_text(address.host, address.port) }

@@ -26,7 +26,7 @@ priv layer Trials.Echo: Trials {
     fn runs() -> Vec<TrialRun> { [] }
     fn start(plan: TrialPlan, ask: StartAsk) fails { vstack.contracts.VstackError } {
         if ask.seat is .Phone { fail no("accept_on_computer", "read it on the computer") }
-        if ask.database is .Some(own) { fail no("choose_database", "${own.choice.text()} ${own.seen} ${own.fresh} ${own.far ?? "near"}") }
+        if ask.database is .Some(own) { fail no("choose_database", "${own.choice.text()} ${own.seen} ${own.fresh} ${own.far ?? "near"}${if ask.by_agent { " by an agent" } else { "" }}") }
         if ask.accept != .Some("print") { fail no("command_not_accepted", "${plan.task} ${ask.restart}") }
     }
     fn stop(_task: str) fails { vstack.contracts.VstackError } { () }
@@ -37,6 +37,9 @@ priv layer Trials.Echo: Trials {
     fn project(project: str, places: Vec<PlacePlan>) -> ProjectEnvironments fails { vstack.contracts.VstackError } { ProjectEnvironments { project: "$project ${places.len()}", fixedPorts: [], worktrees: [] } }
     fn give_port(port: i64, holder: Option<str>) fails { vstack.contracts.VstackError } { if port != 3000 { fail no("no_environment", "$port ${holder ?? "nobody"}") } }
     fn shared(main: EnvSetup) -> SharedEnvView fails { vstack.contracts.VstackError } { SharedEnvView { project: main.place.project.clone(), id: "0123456789abcdef", worktree: "m", files: [] } }
+    fn located(setup: AppSetup, main: MainPlace) -> AppSetup fails { vstack.contracts.VstackError } { AppSetup { known: true, remote: .Some(main.setup.place.main.clone()), ..setup.clone() } }
+    fn let_copy(_main: MainPlace, may: bool) fails { vstack.contracts.VstackError } { fail no("copies", "$may") }
+    fn tend(plan: TrialPlan, deed: DatabaseDeed) fails { vstack.contracts.VstackError } { if deed is .Delete { fail no("deleted", plan.task) } }
     fn seen(_setup: EnvSetup) fails { vstack.contracts.VstackError } { () }
     fn environment(setup: EnvSetup) -> EnvironmentView fails { vstack.contracts.VstackError } {
         EnvironmentView { id: "0123456789abcdef", name: "bx-001", project: setup.place.project.clone(), task: setup.place.task.clone(), branch: .None, worktree: "w", main: false, addresses: [], files: [], missing: [], changedAt: 1 }
@@ -138,7 +141,7 @@ test "the variables of a worktree are seen and changed at the computer and never
 test "the worktrees of a project, its common variables and how it starts are ordered at the computer" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let empty = "{\"project\":\"BX 2\",\"fixedPorts\":[],\"worktrees\":[]}"
-        let setup = "200 {\"project\":\"BX\",\"settings\":{},\"prepare\":[],\"parts\":[],\"problem\":null,\"accepted\":[],\"proposal\":null}"
+        let setup = "200 {\"project\":\"BX\",\"settings\":{},\"prepare\":[],\"parts\":[],\"problem\":null,\"accepted\":[],\"proposal\":null,\"known\":true,\"remote\":\"m\",\"image\":\"\",\"service\":null,\"agentsCopy\":false}"
         assert tried(get("/api/environments?project=bx")) == "200 $empty"
         assert tried(get("/api/environments")).starts_with("404 ")
         assert tried(get("/api/environments/shared?project=BX")).contains("\"id\":\"0123456789abcdef\"")
@@ -173,6 +176,7 @@ test "only the person, at the computer, accepts, corrects or discards what an ag
             assert answered_to(post(start, "{\"accept\":\"print\"}"), true).contains("\"code\":\"only_the_person\"")
             assert !answered_to(post(start, "{}"), true).contains("only_the_person")
         }
+        assert answered_to(post("/api/tasks/BX-001/try/start", "{\"database\":{\"choice\":\"shared\",\"seen\":\"s1\"}}"), true).contains("by an agent")
         // Writing the settings by hand would be accepting it by another way.
         assert answered_to(post("/api/environments/app/save?project=BX", "{\"settings\":{}}"), true).contains("\"code\":\"only_the_person\"")
         assert answered_to(get("/api/environments/app?project=BX"), true).starts_with("200 ")
@@ -180,5 +184,19 @@ test "only the person, at the computer, accepts, corrects or discards what an ag
         assert tried(post("/api/environments/proposal/correct?project=BX", "{\"seen\":\"s1\"}")).starts_with("400 ")
         assert tried(get("/api/environments/proposal/accept?project=BX")).starts_with("405 ")
         assert tried(post("/api/environments/proposal/accept?project=QQ", "{\"seen\":\"s1\"}")).starts_with("404 ")
+    }
+}
+
+test "the database of a worktree is turned off and deleted by the person, and agents get no permission from another agent" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let path = "/api/tasks/BX-002/database/do"
+        assert tried(post(path, "{\"action\":\"stop\"}")).starts_with("200 ") && tried(from_phone(post(path, "{\"action\":\"stop\"}"))).starts_with("200 ")
+        assert tried(post(path, "{\"action\":\"delete\"}")) == "409 {\"error\":\"BX-002\",\"code\":\"deleted\"}"
+        assert tried(from_phone(post(path, "{\"action\":\"delete\"}"))).contains("\"code\":\"env_on_computer\"")
+        for action in ["start", "stop", "delete"] { assert answered_to(post(path, "{\"action\":\"$action\"}"), true).contains("\"code\":\"only_the_person\"") }
+        assert tried(post(path, "{\"action\":\"create\"}")).starts_with("400 ") && tried(get(path)).starts_with("405 ")
+        let copies = post("/api/environments/agents-copy?project=BX", "{\"allow\":true}")
+        assert tried(copies) == "409 {\"error\":\"true\",\"code\":\"copies\"}"
+        assert answered_to(copies, true).contains("\"code\":\"only_the_person\"") && tried(from_phone(copies)).contains("\"code\":\"env_on_computer\"")
     }
 }

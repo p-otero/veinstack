@@ -1,0 +1,244 @@
+/// `vstack db`: the database of a worktree by itself, without its app.
+namespace vstack.board
+
+@derive(Copy, Eq, Show)
+pub enum DatabaseDeed { Create, Copy, Start, Stop, Delete }
+
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum OwnState {
+    @std.Json(rename: "none") Absent,
+    @std.Json(rename: "file") File,
+    @std.Json(rename: "running") Running,
+    @std.Json(rename: "stopped") Stopped,
+    /// Docker does not answer.
+    @std.Json(rename: "unknown") Unknown,
+}
+
+/// The database of a worktree, with no password and no address that has one.
+@derive(std.Json, Eq, Show)
+pub struct OwnDatabase {
+    pub worktree: str,
+    pub task: Option<str>,
+    pub state: OwnState,
+    pub name: Option<str>,
+    /// `copy` or `empty`.
+    pub kind: Option<DatabaseChoice>,
+    pub container: Option<str>,
+    pub size: Option<str>,
+    /// `127.0.0.1:4312`, or the file.
+    pub at: Option<str>,
+    /// The ones that lead to it.
+    pub variables: Vec<str>,
+    pub byAgent: bool,
+    pub problem: Option<str>,
+}
+
+/// Who asks for something, and from which worktree.
+pub struct DatabaseAsker {
+    pub by_agent: bool,
+    /// The id of the worktree they are in, none when nobody knows it.
+    pub inside: Option<str>,
+}
+
+priv fn known_environment(home: str, setup: EnvSetup) -> Environment needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { vstack.contracts.VstackError } { reserve_environment(home, setup.place, port_names(setup.parts))? }
+
+priv fn leads_to(address: DatabaseAddress, made: MadeDatabase) -> bool {
+    if made.server is .Some(server) { return address.host == "127.0.0.1" && address.port == server.port }
+    address.engine is .Sqlite && path_key(address.name) == path_key(made.name)
+}
+
+priv fn leading_variables(settled: SettledEnv, made: MadeDatabase) -> Vec<str> {
+    let out = made.connection.variables()
+    for file in settled.files {
+        for one in file.values { if parse_address(one.value) is .Some(address) && leads_to(address, made) && !out.contains(one.key) { out.push(one.key.clone()) } }
+    }
+    out
+}
+
+priv fn file_size(path: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if found is .Some(own) { .Some(size_text(own.len.to_i64())) } else { .None }
+}
+
+pub fn own_database(caller: Caller, setup: EnvSetup) -> OwnDatabase needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+    let environment = known_environment(caller.home, setup)?
+    let out = OwnDatabase { worktree: setup.place.worktree.clone(), task: setup.place.task.clone(), state: .Absent, name: .None, kind: .None, container: .None, size: .None, at: .None, variables: [], byAgent: false, problem: .None }
+    let notes = read_notes(caller.home)?
+    let .Some(made) = made_for(notes, environment.id) else { return out }
+    out.name = .Some(file_name(made.name))
+    out.kind = .Some(made.kind)
+    out.byAgent = made.byAgent
+    out.variables = leading_variables(look_at_env(caller.home, setup, environment, .None)?, made)
+    if choice_of(notes, environment.id) is .Some(chosen) && chosen.failure is .Some(failure) { out.problem = .Some(failure.message.clone()) }
+    let .Some(server) = made.server else {
+        out.state = .File
+        out.at = .Some(made.name.clone())
+        out.size = file_size(made.name)
+        return out
+    }
+    out.container = .Some(server.container.clone())
+    out.size = if server.bytes is .Some(bytes) { .Some(size_text(bytes)) } else { .None }
+    out.state = .Unknown
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker_at(server.place, caller.env)
+    match move opened {
+        .Err(e) => out.problem = .Some(e.message.clone()),
+        .Ok(line) => {
+            let seen: Result<Option<SeenContainer>, vstack.contracts.VstackError> = try own_container(mut line, caller.home, server.container)
+            line.close()
+            match seen {
+                .Err(e) => out.problem = .Some(e.message.clone()),
+                .Ok(one) => {
+                    let on = if one is .Some(own) { own.is_on() } else { false }
+                    out.state = if on { .Running } else { .Stopped }
+                    if on { out.at = .Some("127.0.0.1:${server.port}") }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Does what is asked. Nothing of it runs a command of the project.
+pub fn tend_database(caller: Caller, setup: EnvSetup, plan: Option<DatabasePlan>, deed: DatabaseDeed, asker: DatabaseAsker) needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let environment = known_environment(caller.home, setup)?
+    if asker.by_agent && asker.inside != .Some(environment.id.clone()) { fail no("only_the_person", "an agent works only with the database of its own worktree, and that one is of ${environment.name}") }
+    try {
+        std.sys.Fs.with_lock(own_lock(caller.home, environment.id)?, .Exclusive, { => tend_locked(caller, setup, environment, plan, deed, asker.by_agent)? })?
+    } catch {
+        vstack.contracts.VstackError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+/// Held while the database of a worktree is made, turned on or off, or deleted.
+priv fn own_lock(home: str, environment: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(environments_dir(home))?
+    child_path(environments_dir(home), "database-$environment.lock")
+}
+
+priv fn tend_locked(caller: Caller, setup: EnvSetup, environment: Environment, plan: Option<DatabasePlan>, deed: DatabaseDeed, by_agent: bool) needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let home = caller.home.clone()
+    let made = made_for(read_notes(home)?, environment.id)
+    let used = is_used(home, environment.id)
+    if deed is .Start && used && made is .Some(there) && there.on { return }
+    if used { fail no("app_running", "the app of this worktree is using its database; stop it first") }
+    match deed {
+        .Create => make_here(caller, setup, environment, plan, .Empty, by_agent)?,
+        .Copy => make_here(caller, setup, environment, plan, .Copy, by_agent)?,
+        .Start => start_here(caller, setup, made ?? fail no("no_database", "this worktree has no database of its own; vstack db create makes an empty one, and vstack db copy one like the shared one"), plan)?,
+        .Stop => {
+            let own = made ?? fail no("no_database", "this worktree has no database of its own")
+            if own.server is .Some(server) {
+                let line = open_docker_at(server.place, caller.env)?
+                let done: Result<(), vstack.contracts.VstackError> = try sleep_server(mut line, home, own, server)
+                line.close()
+                done?
+            }
+        }
+        .Delete => {
+            let own = made ?? fail no("no_database", "this worktree has no database of its own")
+            if by_agent && !own.byAgent { fail no("only_the_person", "the person made the database of this worktree, so only they delete it") }
+            // Without the choice the next start asks again, instead of going to the shared one.
+            note_database(home, .Forgotten { environment: environment.id.clone() })?
+            delete_made(home, own, caller.env)?
+            let _ = settle_environment(home, setup, environment)?
+        }
+    }
+}
+
+priv fn make_here(caller: Caller, setup: EnvSetup, environment: Environment, given: Option<DatabasePlan>, choice: DatabaseChoice, by_agent: bool) needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let home = caller.home.clone()
+    let .Some(plan) = given else { fail no("database_unknown", "the project's settings do not say which database this app has; propose it with vstack try setup --propose") }
+    let shared = found_shared(setup, look_at_env(home, setup, environment, .None)?, plan)
+    let found = match shared { .Ok(own) => own, .Err(e) => fail no("database_unavailable", e.why) }
+    let look = look_for(home, environment, shared, caller.env)
+    if option_problem(setup, plan, shared, look, choice) is .Some(why) { fail refused_choice(look, why) }
+    if made_for(read_notes(home)?, environment.id) is .Some(there) {
+        if there.ready { fail no("database_exists", "this worktree already has ${file_name(there.name)}, ${if there.kind is .Copy { "a copy of the shared one" } else { "an empty one" }}; delete it first with vstack db delete") }
+        // One that was left half made goes on.
+        if serves(there, choice, found) { return start_here(caller, setup, there, given)? }
+    }
+    let decision = own_decision(home, setup, environment, plan, found, look, choice, by_agent)?
+    apply_decision(home, decision, caller.env)?
+    start_here(caller, setup, decision.make ?? { return }, given)?
+}
+
+/// Leaves it on for an hour, made first when it is not there yet.
+priv fn start_here(caller: Caller, setup: EnvSetup, given: MadeDatabase, plan: Option<DatabasePlan>) needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let home = caller.home.clone()
+    if given.server is .None {
+        if !given.ready { let _ = make_file(home, given)? }
+        let _ = settle_environment(home, setup, known_environment(home, setup)?)?
+        return
+    }
+    settle_database_port(home, setup)?
+    let made = made_for(read_notes(home)?, given.environment) ?? given.clone()
+    let server = made.server ?? { return }
+    made.awake = .Some(now_ms() + AWAKE_MS)
+    let address = shared_address(home, setup, plan)?
+    let line = open_docker_at(server.place, caller.env)?
+    let image = if plan is .Some(own) { own.image.clone() } else { Option<DatabaseImage>.None }
+    let done: Result<(), vstack.contracts.VstackError> = try raise_here(mut line, caller, made, server, image, address)
+    line.close()
+    done?
+    let _ = settle_environment(home, setup, known_environment(home, setup)?)?
+}
+
+priv fn raise_here(mut line: DockerLine, caller: Caller, made: MadeDatabase, server: OwnServer, image: Option<DatabaseImage>, shared: DatabaseAddress) needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    // Nobody but Ctrl+C calls this off, and what is left half made is made again.
+    let stop = child_path(environments_dir(caller.home), "never")
+    if made.ready {
+        if own_container(mut line, caller.home, server.container)? is .Some(own) && own.is_on() { return note_state(caller.home, made.environment, made.token, true, made.awake)? }
+        let _ = wake_server(mut line, caller.home, made, server, image, shared, stop, caller.env)?
+        return
+    }
+    let plan = server_plan(mut line, made, server, image)?
+    if plan.missing {
+        fetch_image(mut line, plan, stop, caller.env)?
+        plan = server_plan(mut line, made, server, image)?
+        if plan.missing { fail no("database_failed", "Docker downloaded ${plan.name} and does not have it; try again") }
+    }
+    let whole = build_server(mut line, caller, made, server, plan, stop)?
+    let _ = raise_server(mut line, caller.home, whole, whole.server ?? server.clone(), shared, stop, caller.env)?
+}
+
+/// The address of the shared one as the common files say it.
+priv fn shared_address(home: str, setup: EnvSetup, plan: Option<DatabasePlan>) -> DatabaseAddress needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let .Some(own) = plan else { fail no("database_unknown", "the project's settings no longer say which database this app has") }
+    let settled = look_at_env(home, setup, known_environment(home, setup)?, .None)?
+    match found_shared(setup, settled, own) { .Ok(found) => found.address.clone(), .Err(e) => fail no("database_unavailable", e.why) }
+}
+
+/// How long one that a command uses stays on, unless the command ends before.
+priv const COMMAND_MS: i64 = 12 * 60 * 60_000
+
+/// Turns on the worktree's own database for a command of a terminal. The connection it answers with is for as long
+/// as the command runs: WSL turns itself off with Docker inside when nobody talks to it.
+pub fn wake_for_command(caller: Caller, setup: EnvSetup, plan: Option<DatabasePlan>) -> Vec<DockerLine> needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let id = environment_id(setup.place.worktree)
+    let notes = read_notes(caller.home)?
+    let .Some(made) = made_for(notes, id) else { return [] }
+    let .Some(server) = made.server else { return [] }
+    if !made.ready || !(choice_of(notes, id) is .Some(chosen) && chosen.choice.is_own()) { return [] }
+    let line = open_docker_at(server.place, caller.env)?
+    let seen: Result<Option<SeenContainer>, vstack.contracts.VstackError> = try own_container(mut line, caller.home, server.container)
+    let on = seen is .Ok(.Some(own)) && own.is_on()
+    if !on {
+        let done: Result<(), vstack.contracts.VstackError> = try tend_database(caller, setup, plan, .Start, DatabaseAsker { by_agent: false, inside: .None })
+        if done is .Err(e) {
+            line.close()
+            fail no(e.code, e.message)
+        }
+    }
+    let _ = try note_state(caller.home, id, made.token, true, .Some(now_ms() + COMMAND_MS))
+    [move line]
+}
+
+/// The command is over: the database goes off after an hour, unless an app has it.
+pub fn end_command(home: str, setup: EnvSetup, move held: Vec<DockerLine>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let used = !held.is_empty()
+    for line in move held { line.close() }
+    if !used { return }
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    if read is .Ok(notes) && made_for(notes, environment_id(setup.place.worktree)) is .Some(made) && made.on { let _ = try note_state(home, made.environment, made.token, true, .Some(now_ms() + AWAKE_MS)) }
+}

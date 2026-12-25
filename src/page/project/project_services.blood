@@ -1,0 +1,455 @@
+/// The services of a project, which every task shares, and the databases of its own that a task has: how each one is, and
+/// what starts, stops and shows it.
+namespace vstack.page.project_services
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const SEMIBOLD: u8 = vstack.kit.metrics.SEMIBOLD
+priv const MONO: u8 = vstack.kit.metrics.MONO
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+priv const CODE: vstack.kit.theme.Type = vstack.kit.theme.Type { size: 13.0, line: 20.0 }
+priv const MARK: f32 = 16.0
+priv const ROW: f32 = 60.0
+priv const BETWEEN: f32 = 2.0
+priv const STATE: f32 = 250.0
+priv const PLACE: f32 = 170.0
+priv const MEMORY: f32 = 100.0
+priv const ACROSS: f32 = 900.0
+/// The log of a service in the pieces of the page.
+pub const LOG: str = "service-log"
+priv fn log_tall(room: f32) -> f32 { if is_wide(room) { 600.0 } else { 460.0 } }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum How {
+    @std.Json(rename: "running") Running
+    @std.Json(rename: "starting") Starting
+    @std.Json(rename: "stopped") Stopped
+    @std.Json(rename: "failed") Failed
+    /// Docker does not answer, so nobody knows.
+    @std.Json(rename: "unknown") Unknown
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Service {
+    pub name: str
+    /// The task whose database it is.
+    pub title: str = ""
+    pub about: str
+    pub state: How
+    pub said: str
+    pub address: Option<str> = .None
+    pub memory: Option<str> = .None
+    pub users: Vec<str> = []
+    /// It was made from the file as it was before.
+    pub older: bool = false
+    pub log: Vec<str> = []
+}
+
+/// A line of a file: `+`, `-` or a space, and its text.
+@derive(std.Json, Eq, Show)
+pub struct Line { pub sign: str, pub text: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub file: str
+    pub lines: Vec<Line>
+    /// What it could do that the accepted one could not.
+    pub more: Option<str> = .None
+}
+
+/// The answer of `GET /api/environments/services?project=…`.
+@derive(std.Json, Eq, Show)
+pub struct Services {
+    pub docker: str
+    pub file: Option<str> = .None
+    pub services: Vec<Service> = []
+    pub databases: Vec<Service> = []
+    pub change: Option<Change> = .None
+    pub hints: Vec<str> = []
+    pub deleted: Vec<str> = []
+}
+
+/// What the project says of its Compose file, in how it starts.
+@derive(std.Json, Eq, Show)
+pub struct Card {
+    pub file: str
+    pub proposed: bool = false
+    pub needs: str
+    pub images: str
+    pub ports: str
+    pub reaches: str
+    pub files: str
+    pub reads: str
+    pub lines: Vec<str> = []
+}
+
+pub fn Services.find(all: Services, name: str) -> Option<Service> {
+    for list in [all.services.clone(), all.databases.clone()] { for own in list { if own.name == name { return .Some(own.clone()) } } }
+    .None
+}
+
+priv fn is_wide(room: f32) -> bool { room >= ACROSS }
+priv fn inner(room: f32, sp: vstack.kit.theme.Space) -> f32 { room - 2.0 - vstack.kit.lists.LEAD - sp.items }
+
+priv fn row_height(one: Service, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    if is_wide(room) { return ROW }
+    if one.state is .Unknown { return 2.0 * sp.items + 3.0 * TEXT.line + SMALL.line + 3.0 * BETWEEN }
+    2.0 * sp.items + 3.0 * TEXT.line + SMALL.line + 3.0 * BETWEEN + sp.items + sp.pressed(sp.control_small)
+}
+
+priv fn list_height(list: Vec<Service>, room: f32, sp: vstack.kit.theme.Space) -> f32 { vstack.kit.lists.height([row_height(one, room, sp) for one in list], if is_wide(room) { vstack.kit.lists.HEAD } else { 0.0 }) }
+
+priv fn head_height(note: str, buttons: bool, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    if is_wide(room) { return sp.pressed(sp.control) }
+    sp.title_small.line + sp.inline + vstack.kit.prose.height(note, TEXT, REGULAR, room) + (if buttons { sp.group + sp.pressed(sp.control) } else { 0.0 })
+}
+
+priv const EVERY: str = "Every task uses the same ones, and they go on when an app stops."
+priv const OWN: str = "Each one stops with its app and is deleted with its worktree."
+
+priv fn docker_note(all: Services) -> Option<vstack.page.marks.Callout> {
+    let mark = vstack.kit.icon.TRIANGLE_ALERT
+    match all.docker {
+        "off" => .Some(vstack.page.marks.Callout { tone: .Warning, mark, title: "Docker is not running", text: "The services of this project and the databases of its tasks are in it. Nothing is lost while it is off." }),
+        "missing" => .Some(vstack.page.marks.Callout { tone: .Warning, mark, title: "Docker is not on this computer", text: "The services of this project need it." }),
+        _ => .None,
+    }
+}
+
+priv fn hints(icon: str, texts: Vec<str>) -> Vec<(str, str)> { [(icon.clone(), own.clone()) for own in texts] }
+
+priv fn hints_height(texts: Vec<str>, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h: f32 = 0.0
+    for text in texts { h += sp.group + vstack.page.project_hint.height(text, room, sp) }
+    h
+}
+
+priv fn between(sp: vstack.kit.theme.Space) -> f32 { sp.items + 2.0 * sp.group }
+
+priv const NONE_TEXT: str = "A service is what the app needs beside it, such as a database or redis. If the repository has a Compose file, VeinStack can start it from here. An agent can propose one: you read it before anything is written or runs."
+
+pub fn height(s: vstack.page.State, all: Services, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    if s.environments.log is .Some(_) { return log_head(room, sp) + sp.group + log_tall(room) }
+    if all.file is .None && all.databases.is_empty() { return 260.0 }
+    let h: f32 = 0.0
+    if docker_note(all) is .Some(note) { h += vstack.page.marks.callout_height(note, room, sp) + sp.items + sp.pressed(sp.control) + sp.group }
+    if all.change is .Some(own) { h += change_height(s, own, room, sp) + between(sp) + sp.group }
+    if !all.services.is_empty() { h += head_height(EVERY, all.docker == "running", room, sp) + sp.group + list_height(all.services, room, sp) + hints_height(all.hints, room, sp) }
+    if !all.databases.is_empty() { h += between(sp) + head_height(OWN, false, room, sp) + sp.group + list_height(all.databases, room, sp) + hints_height(all.deleted, room, sp) }
+    h
+}
+
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, all: Services, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    if s.environments.log is .Some(name) { if all.find(name) is .Some(own) { log(mut v, s, own, room, t) }; return }
+    if all.file is .None && all.databases.is_empty() { none(mut v, s, room, t); return }
+    if docker_note(all) is .Some(note) {
+        v.col("docker", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.items }) { mut v =>
+            vstack.page.marks.callout(mut v, "said", note, room, t, t.page, sp)
+            vstack.page.project_database.button(mut v, "start", "Start Docker", "Start Docker", vstack.kit.icon.PLAY, .Plain, .Environments(.Retry), t)
+        }
+    }
+    if all.change is .Some(own) { change(mut v, s, own, room, t); vstack.kit.controls.gap_h(mut v, "after-change", between(sp) - sp.group) }
+    v.col("lists", ui.Box { w: .Fixed(room), h: .Hug, gap: between(sp) }) { mut v =>
+        if !all.services.is_empty() { block(mut v, s, "services", "Services", EVERY, all.services, hints(vstack.kit.icon.LAYERS, all.hints), all.docker == "running", false, room, t) }
+        if !all.databases.is_empty() { block(mut v, s, "databases", "Databases of tasks", OWN, all.databases, hints(vstack.kit.icon.CHECK, all.deleted), false, true, room, t) }
+    }
+}
+
+priv fn none(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, room: f32, t: vstack.kit.theme.Theme) {
+    let w = room.min(480.0)
+    v.col("none", ui.Box { w: .Fixed(room), h: .Fixed(260.0), align: .Center, gap: t.space.group }) { mut v =>
+        vstack.kit.controls.gap_h(mut v, "above", t.space.section)
+        v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(t.space.title.line) }) { mut v => vstack.kit.controls.line(mut v, "text", "No services yet", t.space.title.size, SEMIBOLD, t.ink, t.space.title.line) }
+        vstack.kit.prose.draw(mut v, "text", NONE_TEXT, TEXT, REGULAR, t.quiet, w)
+        if vstack.page.project_trees.opens(s) { v.row("way", ui.Box { w: .Fixed(w), h: .Hug }) { mut v => vstack.page.project_proposal.copy(mut v, false, .Primary, t) } }
+    }
+}
+
+priv fn block(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, key: str, title: str, note: str, list: Vec<Service>, notes: Vec<(str, str)>, buttons: bool, own: bool, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let runs = false
+    for one in list { if one.state is .Running { runs = true } }
+    v.col(key, ui.Box { w: .Fixed(room), h: .Hug, gap: sp.group }) { mut v =>
+        v.col("title", ui.Box { w: .Fixed(room), h: .Fixed(head_height(note, buttons, room, sp)), gap: sp.inline }) { mut v =>
+            let wide = is_wide(room)
+            v.row("line", ui.Box { w: .Fixed(room), h: .Fixed(if wide { sp.pressed(sp.control) } else { sp.title_small.line }), align: .Center, gap: sp.items }) { mut v =>
+                vstack.kit.controls.line(mut v, "name", title, sp.title_small.size, SEMIBOLD, t.ink, sp.title_small.line)
+                if wide {
+                    vstack.kit.controls.line(mut v, "note", note, TEXT.size, REGULAR, t.quiet, TEXT.line)
+                    v.spacer("rest", .Fill, .Fixed(1.0))
+                    if buttons { all_buttons(mut v, runs, t) }
+                }
+            }
+            if !wide {
+                vstack.kit.prose.draw(mut v, "note", note, TEXT, REGULAR, t.quiet, room)
+                if buttons {
+                    vstack.kit.controls.gap_h(mut v, "lift", sp.group - 2.0 * sp.inline)
+                    v.row("ways", ui.Box { w: .Fixed(room), h: .Fixed(sp.pressed(sp.control)), gap: sp.items }) { mut v => all_buttons(mut v, runs, t) }
+                }
+            }
+        }
+        rows(mut v, s, list, own, room, t)
+        for i in 0..notes.len() { vstack.page.project_hint.draw(mut v, "hint$i", notes[i].0, notes[i].1, t.quiet, room, t) }
+    }
+}
+
+priv fn all_buttons(mut v: ui.View<vstack.page.Msg>, runs: bool, t: vstack.kit.theme.Theme) {
+    if !runs { vstack.page.project_database.button(mut v, "start", "Start all the services", "Start all", vstack.kit.icon.PLAY, .Primary, .Environments(.Retry), t); return }
+    vstack.page.project_database.button(mut v, "restart", "Restart all the services", "Restart all", vstack.kit.icon.REFRESH, .Plain, .Environments(.Retry), t)
+    vstack.page.project_database.button(mut v, "stop", "Stop all the services", "Stop all", vstack.kit.icon.STOP, .Plain, .Environments(.Retry), t)
+}
+
+priv fn rows(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, list: Vec<Service>, own: bool, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let wide = is_wide(room)
+    let name = (inner(room, sp) - STATE - PLACE - MEMORY - 210.0).min(420.0)
+    vstack.kit.lists.frame(mut v, "list", room, list_height(list, room, sp), t, t.page) { mut v =>
+        if wide { vstack.kit.lists.head(mut v, [(if own { "Task" } else { "Service" }, name), ("State", STATE), ("Address", PLACE), ("Memory", MEMORY)], t) }
+        for i in 0..list.len() {
+            let one = list[i].clone()
+            vstack.kit.lists.row(mut v, i, row_height(one, room, sp), wide || i > 0u64, t) { mut v =>
+                if wide { across(mut v, s, one, own, name, t) } else { stacked(mut v, s, one, own, inner(room, sp), t) }
+            }
+        }
+    }
+}
+
+priv fn across(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, one: Service, own: bool, name: f32, t: vstack.kit.theme.Theme) {
+    names(mut v, one, name - vstack.kit.lists.GAP, t)
+    vstack.kit.controls.gap_w(mut v, "gap", vstack.kit.lists.GAP)
+    v.row("state", ui.Box { w: .Fixed(STATE), h: .Fixed(TEXT.line), align: .Center, gap: t.space.items }) { mut v => state(mut v, one, STATE, true, t) }
+    vstack.kit.lists.cell(mut v, "address", one.address ?? "—", CODE, MONO, if one.state is .Running { t.ink } else { t.quiet }, PLACE)
+    vstack.kit.lists.cell(mut v, "memory", one.memory ?? "—", TEXT, REGULAR, t.quiet, MEMORY)
+    v.spacer("rest", .Fill, .Fixed(1.0))
+    buttons(mut v, s, one, own, t)
+}
+
+priv fn names(mut v: ui.View<vstack.page.Msg>, one: Service, w: f32, t: vstack.kit.theme.Theme) {
+    v.col("names", ui.Box { w: .Fixed(w), h: .Fixed(TEXT.line + BETWEEN + SMALL.line), gap: BETWEEN }) { mut v => name_lines(mut v, one, w, t) }
+}
+
+priv fn name_lines(mut v: ui.View<vstack.page.Msg>, one: Service, w: f32, t: vstack.kit.theme.Theme) {
+    if one.title == "" { vstack.kit.controls.clipped(mut v, "name", one.name, TEXT.size, MEDIUM, t.ink, TEXT.line, w) } else {
+        v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(TEXT.line), gap: t.space.items }) { mut v =>
+            vstack.kit.controls.line(mut v, "id", one.name, TEXT.size, MONO, t.quiet, TEXT.line)
+            vstack.kit.controls.clipped(mut v, "text", one.title, TEXT.size, MEDIUM, t.ink, TEXT.line, w - vstack.kit.metrics.width(one.name, TEXT.size, MONO) - t.space.items - 1.0)
+        }
+    }
+    vstack.kit.controls.clipped(mut v, "about", one.about, SMALL.size, REGULAR, t.quiet, SMALL.line, w)
+}
+
+priv fn state(mut v: ui.View<vstack.page.Msg>, one: Service, w: f32, lined: bool, t: vstack.kit.theme.Theme) {
+    let marked = true
+    match one.state {
+        .Running => vstack.kit.controls.glyph(mut v, "mark", vstack.kit.icon.CHECK, MARK, t.tint(.Success).solid),
+        .Failed => vstack.kit.controls.glyph(mut v, "mark", vstack.kit.icon.X, MARK, t.tint(.Destructive).solid),
+        .Starting => vstack.page.marks.spinner(mut v, "mark", MARK, t.quiet, t.stat, t),
+        _ => { marked = false; if lined { vstack.kit.controls.gap_w(mut v, "none", MARK) } }
+    }
+    let ink = match one.state { .Running | .Starting => t.ink, .Failed => t.tint(.Destructive).solid, _ => t.quiet }
+    vstack.kit.controls.clipped(mut v, "text", one.said, TEXT.size, REGULAR, ink, TEXT.line, w - (if marked || lined { MARK + t.space.items } else { 0.0 }) - vstack.kit.lists.GAP)
+}
+
+priv fn small(mut v: ui.View<vstack.page.Msg>, key: str, text: str, name: str, move msg: vstack.page.Msg, t: vstack.kit.theme.Theme) { vstack.page.env_list.small_button(mut v, key, text, "$text $name", t, move msg) }
+
+priv fn buttons(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, one: Service, own: bool, t: vstack.kit.theme.Theme) {
+    let name = one.name.clone()
+    if one.state is .Unknown { return }
+    small(mut v, "logs", "Logs", name, .Environments(.ServiceLog(.Some(name.clone()))), t)
+    if own && vstack.page.project_trees.opens(s) && !(one.state is .Running) { small(mut v, "delete", "Delete", name, .Environments(.Retry), t) }
+    if one.state is .Running {
+        if one.older { small(mut v, "update", "Update", name, .Environments(.Retry), t) } else if !own { small(mut v, "restart", "Restart", name, .Environments(.Retry), t) }
+        small(mut v, "stop", "Stop", name, .Environments(.StopService(name.clone())), t)
+    } else { small(mut v, "start", "Start", name, .Environments(.Retry), t) }
+}
+
+priv fn stacked(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, one: Service, own: bool, w: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    v.col("lines", ui.Box { w: .Fixed(w), h: .Hug, gap: BETWEEN }) { mut v =>
+        name_lines(mut v, one, w, t)
+        v.row("state", ui.Box { w: .Fixed(w), h: .Fixed(TEXT.line), align: .Center, gap: sp.items }) { mut v => state(mut v, one, w, false, t) }
+        v.row("place", ui.Box { w: .Fixed(w), h: .Fixed(TEXT.line), align: .Center, gap: sp.items }) { mut v =>
+            vstack.kit.controls.line(mut v, "address", one.address ?? "—", CODE.size, MONO, if one.state is .Running { t.ink } else { t.quiet }, CODE.line)
+            if one.memory is .Some(memory) { vstack.kit.controls.line(mut v, "memory", "· $memory", TEXT.size, REGULAR, t.quiet, TEXT.line) }
+        }
+        if one.state is .Unknown { return }
+        vstack.kit.controls.gap_h(mut v, "lift", sp.items - 2.0 * BETWEEN)
+        v.row("buttons", ui.Box { w: .Fixed(w), h: .Fixed(sp.pressed(sp.control_small)), align: .Center }) { mut v =>
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            buttons(mut v, s, one, own, t)
+        }
+    }
+}
+
+/// A file as it is read before it is accepted, whole: nothing of it is cut.
+pub fn file_height(lines: Vec<Line>, w: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h: f32 = 2.0 + 2.0 * sp.items
+    for own in lines { h += line_height(own, w) }
+    h
+}
+
+priv const SIGN: f32 = 18.0
+/// What is left of the spaces it begins with, and how wide those are: a line that goes on keeps under them.
+priv fn split(own: Line) -> (f32, str) {
+    let at: u64 = 0u64
+    while at < own.text.len && own.text[at..at + 1u64] == " " { at += 1u64 }
+    (at.to_f32() * vstack.kit.metrics.width("0", CODE.size, MONO), own.text[at..own.text.len].clone())
+}
+
+priv fn text_room(own: Line, w: f32) -> f32 { w - 2.0 - 2.0 * vstack.kit.lists.LEAD - (if own.sign == "" { 0.0 } else { SIGN }) - split(own).0 }
+
+priv fn line_height(own: Line, w: f32) -> f32 { vstack.kit.prose.height(split(own).1, CODE, MONO, text_room(own, w)).max(CODE.line) }
+
+pub fn file(mut v: ui.View<vstack.page.Msg>, key: str, lines: Vec<Line>, w: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let h = file_height(lines, w, sp)
+    let style = v.style(ui.Style { bg: .Some(vstack.page.trial_parts.ground(t)), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h).min(14.0), pad: ui.Insets { left: 1.0, right: 1.0, top: sp.items + 1.0, bottom: sp.items + 1.0 }, clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
+        for i in 0..lines.len() {
+            let own = lines[i].clone()
+            let pad = ui.Insets { left: vstack.kit.lists.LEAD, right: vstack.kit.lists.LEAD, top: 0.0, bottom: 0.0 }
+            let look = if own.sign == "+" { v.style(ui.Style { bg: .Some(t.added().line), pad }) } else if own.sign == "-" { v.style(ui.Style { bg: .Some(t.removed().line), pad }) } else { v.style(ui.Style { pad }) }
+            let ink = if own.sign == "+" { t.added().ink } else if own.sign == "-" { t.removed().ink } else { t.quiet }
+            v.row_at("line", i, ui.Box { w: .Fixed(w - 2.0), h: .Fixed(line_height(own, w)), style: look }) { mut v =>
+                if own.sign != "" { v.row("sign", ui.Box { w: .Fixed(SIGN), h: .Fixed(CODE.line) }) { mut v => if own.sign.trim() != "" { vstack.kit.controls.line(mut v, "text", own.sign, CODE.size, MONO, ink, CODE.line) } } }
+                vstack.kit.controls.gap_w(mut v, "indent", split(own).0)
+                vstack.kit.prose.draw(mut v, "text", split(own).1, CODE, MONO, t.ink, text_room(own, w))
+            }
+        }
+    }
+}
+
+priv fn change_note(s: vstack.page.State) -> str { if vstack.page.project_trees.opens(s) { "VeinStack starts nothing with the new one until you accept it. What runs now goes on with the old one." } else { "VeinStack starts nothing with the new one until you accept it on your PC. What runs now goes on with the old one." } }
+
+priv fn change_room(s: vstack.page.State, room: f32, sp: vstack.kit.theme.Space) -> f32 { if vstack.page.project_trees.opens(s) && is_wide(room) { room - vstack.kit.bars.button_width("Accept it", "", sp) - sp.section } else { room } }
+
+priv fn more(own: Change) -> Option<vstack.page.marks.Callout> {
+    let .Some(text) = own.more else { return .None }
+    .Some(vstack.page.marks.Callout { tone: .Warning, mark: vstack.kit.icon.TRIANGLE_ALERT, title: "It can do more than the one you accepted", text: text.clone() })
+}
+
+priv fn change_height(s: vstack.page.State, own: Change, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h = sp.title.line + 2.0 + vstack.kit.prose.height(change_note(s), TEXT, REGULAR, change_room(s, room, sp)) + sp.group + file_height(own.lines, room, sp)
+    if more(own) is .Some(note) { h += sp.group + vstack.page.marks.callout_height(note, room, sp) }
+    h
+}
+
+/// The Compose file against the one that was accepted.
+priv fn change(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Change, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let w = change_room(s, room, sp)
+    v.col("change", ui.Box { w: .Fixed(room), h: .Fixed(change_height(s, own, room, sp)), gap: sp.group }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed(w), h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(sp.title.line), align: .Center, gap: sp.items }) { mut v =>
+                    vstack.kit.controls.glyph(mut v, "icon", vstack.kit.icon.CIRCLE_DASHED, MARK, t.tint(.Warning).solid)
+                    vstack.kit.controls.clipped(mut v, "text", "${own.file} changed", sp.title.size, SEMIBOLD, t.ink, sp.title.line, w - MARK - sp.items)
+                }
+                vstack.kit.prose.draw(mut v, "note", change_note(s), TEXT, REGULAR, t.quiet, w)
+            }
+            if w < room { v.spacer("rest", .Fill, .Fixed(1.0)); vstack.page.project_database.button(mut v, "accept", "Accept the new ${own.file}", "Accept it", "", .Primary, .Environments(.Retry), t) }
+        }
+        if more(own) is .Some(note) { vstack.page.marks.callout(mut v, "more", note, room, t, t.page, sp) }
+        file(mut v, "file", own.lines, room, t)
+    }
+}
+
+priv fn card_facts(own: Card) -> Vec<vstack.page.project_database.Fact> {
+    let out: Vec<vstack.page.project_database.Fact> = [
+        vstack.page.project_database.Fact { name: "Its file", value: own.file.clone(), code: true, about: if own.proposed { "It is not there yet. VeinStack writes it when you accept." } else { "The one of the main checkout. VeinStack asks again if it changes." } }
+        vstack.page.project_database.Fact { name: "The app needs", value: own.needs.clone(), code: true, about: "Try it starts them if they are stopped." }
+    ]
+    if own.proposed {
+        out.push(vstack.page.project_database.Fact { name: "It downloads", value: own.images.clone(), code: true, about: "From Docker Hub, the first time." })
+        out.push(vstack.page.project_database.Fact { name: "It opens", value: own.ports.clone(), code: true, about: own.reaches.clone() })
+        out.push(vstack.page.project_database.Fact { name: "Your files", value: own.files.clone(), code: own.files.contains("/"), about: own.reads.clone() })
+    }
+    move out
+}
+
+priv fn as_lines(own: Card) -> Vec<Line> { [Line { sign: "", text: text.clone() } for text in own.lines] }
+
+priv fn card_note(own: Card) -> str { if own.proposed { "Proposed. They start before the app, once for every task." } else { "They start before the app, once for every task." } }
+
+pub fn card_height(own: Card, opens: bool, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let wide = room >= 480.0
+    let top = (if opens && !own.proposed || opens && wide { sp.pressed(sp.control) } else { sp.title_small.line }) + (if wide { 0.0 } else { sp.inline + vstack.kit.prose.height(card_note(own), TEXT, REGULAR, room) })
+    top + sp.group + vstack.page.project_database.list_height(card_facts(own), room, sp) + (if own.proposed { sp.group + file_height(as_lines(own), room, sp) } else { 0.0 })
+}
+
+/// What the project says of its services, in how it starts. A proposed file is there whole.
+pub fn card(mut v: ui.View<vstack.page.Msg>, own: Card, opens: bool, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let wide = room >= 480.0
+    v.col("services", ui.Box { w: .Fixed(room), h: .Fixed(card_height(own, opens, room, sp)), gap: sp.group }) { mut v =>
+        v.col("title", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.inline }) { mut v =>
+            v.row("line", ui.Box { w: .Fixed(room), h: .Fixed(if opens && !own.proposed || opens && wide { sp.pressed(sp.control) } else { sp.title_small.line }), align: .Center, gap: sp.items }) { mut v =>
+                vstack.kit.controls.line(mut v, "name", "Its services", sp.title_small.size, SEMIBOLD, t.ink, sp.title_small.line)
+                if wide { vstack.kit.controls.line(mut v, "note", card_note(own), TEXT.size, REGULAR, t.quiet, TEXT.line) }
+                v.spacer("rest", .Fill, .Fixed(1.0))
+                if opens { vstack.page.project_database.button(mut v, "edit", "Edit the services", "Edit it", "", .Plain, .Environments(.Retry), t) }
+            }
+            if !wide { vstack.kit.prose.draw(mut v, "note", card_note(own), TEXT, REGULAR, t.quiet, room) }
+        }
+        vstack.page.project_database.list(mut v, card_facts(own), room, t)
+        if own.proposed { file(mut v, "file", as_lines(own), room, t) }
+    }
+}
+
+priv fn log_head(room: f32, sp: vstack.kit.theme.Space) -> f32 { if is_wide(room) { sp.pressed(sp.control) } else { 2.0 * sp.pressed(sp.control) + sp.items } }
+
+priv fn log(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, one: Service, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let h = sp.pressed(sp.control)
+    v.col("head", ui.Box { w: .Fixed(room), h: .Fixed(log_head(room, sp)), gap: sp.items }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(room), h: .Fixed(h), align: .Center, gap: sp.items }) { mut v =>
+            vstack.kit.controls.icon_button(mut v, "back", "Back to the services", vstack.kit.icon.ARROW_LEFT, h, t.ink, vstack.kit.controls.Skin.ghost(t, t.page, t.shape.control_at(h)), .Environments(.ServiceLog(.None)))
+            vstack.kit.controls.line(mut v, "name", one.name, sp.title_small.size, SEMIBOLD, t.ink, sp.title_small.line)
+            state(mut v, one, 260.0, false, t)
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            if is_wide(room) { log_buttons(mut v, one, t) }
+        }
+        if !is_wide(room) { v.row("ways", ui.Box { w: .Fixed(room), h: .Fixed(h), gap: sp.items }) { mut v => log_buttons(mut v, one, t) } }
+    }
+    let at = s.pieces.log(LOG) ?? return
+    let base = vstack.page.trial_parts.ground(t)
+    let style = v.style(ui.Style { bg: .Some(base), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(log_tall(room)), pad: ui.Insets.all(1.0), clip_children: true })
+    v.col("panel", ui.Box { w: .Fixed(room), h: .Fixed(log_tall(room)), style }) { mut v =>
+        vstack.kit.log_viewer.draw(mut v, LOG, s.pieces.logs[at].1, t.scrolling(vstack.kit.place.Place {}), room - 2.0, log_tall(room) - 2.0, vstack.kit.log_viewer.Frame { base, title: "Logs", still: !(s.overlay is .None) })
+    }
+}
+
+priv fn log_buttons(mut v: ui.View<vstack.page.Msg>, one: Service, t: vstack.kit.theme.Theme) {
+    if !(one.state is .Running) { vstack.page.project_database.button(mut v, "start", "Start ${one.name}", "Start", vstack.kit.icon.PLAY, .Primary, .Environments(.Retry), t); return }
+    vstack.page.project_database.button(mut v, "restart", "Restart ${one.name}", "Restart", vstack.kit.icon.REFRESH, .Plain, .Environments(.Retry), t)
+    vstack.page.project_database.button(mut v, "stop", "Stop ${one.name}", "Stop", vstack.kit.icon.STOP, .Plain, .Environments(.StopService(one.name.clone())), t)
+}
+
+/// The question before a service that somebody uses stops.
+pub fn stop(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, name: str, t: vstack.kit.theme.Theme) {
+    let .Some(all) = s.environments.services.data else { return }
+    let .Some(one) = all.find(name) else { return }
+    let sp = t.space
+    let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
+    let who = vstack.page.trial_words.listed(one.users)
+    let many = one.users.len() != 1u64
+    let list: Vec<(str, str)> = [
+        (vstack.kit.icon.TRIANGLE_ALERT.clone(), "$who ${if many { "are" } else { "is" }} running and ${if many { "use" } else { "uses" }} it. ${if many { "They" } else { "It" }} may fail until it starts again.")
+        (vstack.kit.icon.LAYERS.clone(), "Its data is kept.")
+    ]
+    let body: f32 = sp.items
+    for (_, text) in list { body += vstack.page.project_hint.height(text, room, sp) }
+    let frame = vstack.page.dialog.Frame {
+        title: "Stop $name?", about: "Every task of this project uses the same one.", body
+        buttons: [vstack.page.dialog.Button { text: "Cancel", look: .Plain, msg: .Close }, vstack.page.dialog.Button { text: "Stop it", look: .Primary, msg: .Close }]
+    }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
+        said(mut v, list, room, t)
+    }
+}
+
+priv fn said(mut v: ui.View<vstack.page.Msg>, list: Vec<(str, str)>, room: f32, t: vstack.kit.theme.Theme) {
+    v.col("hints", ui.Box { w: .Fixed(room), h: .Hug, gap: t.space.items }) { mut v => for i in 0..list.len() { vstack.page.project_hint.draw(mut v, "hint$i", list[i].0, list[i].1, t.ink, room, t) } }
+}

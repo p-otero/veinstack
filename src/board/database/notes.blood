@@ -21,17 +21,25 @@ impl vstack.contracts.Literal for DatabaseChoice {
 
 pub fn DatabaseChoice.is_own(choice: DatabaseChoice) -> bool { choice is .Copy || choice is .Empty }
 
+/// What a start goes through before the app, in this order.
 @derive(std.Json, Eq, Hash, Copy, Show)
 pub enum DatabaseStep {
+    /// The services of the project that are stopped.
+    @std.Json(rename: "services") Services,
+    /// What the project runs first.
+    @std.Json(rename: "ready") Ready,
+    /// An image that is not on this computer.
+    @std.Json(rename: "download") Download,
     @std.Json(rename: "copy") Copy,
     @std.Json(rename: "create") Create,
+    @std.Json(rename: "open") Open,
     @std.Json(rename: "migrate") Migrate,
     @std.Json(rename: "seed") Seed,
 }
 
 impl vstack.contracts.Literal for DatabaseStep {
-    fn all() -> Vec<Self> { [.Copy, .Create, .Migrate, .Seed] }
-    fn text(x: Self) -> str { match x { .Copy => "copy", .Create => "create", .Migrate => "migrate", .Seed => "seed" } }
+    fn all() -> Vec<Self> { [.Services, .Ready, .Download, .Copy, .Create, .Open, .Migrate, .Seed] }
+    fn text(x: Self) -> str { match x { .Services => "services", .Ready => "ready", .Download => "download", .Copy => "copy", .Create => "create", .Open => "open", .Migrate => "migrate", .Seed => "seed" } }
 }
 
 /// Where the last try stopped.
@@ -57,9 +65,11 @@ priv struct ChosenDatabase {
     failure: Option<DatabaseFailure>,
     /// The whole path of the shared one, for one in a file that this worktree uses.
     path: Option<str> = .None,
+    /// Only for the start it was chosen for.
+    once: bool = false,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, Eq)
 priv struct MadeDatabase {
     environment: str,
     /// The worktree it is for and the name it has in its addresses.
@@ -75,26 +85,40 @@ priv struct MadeDatabase {
     base: str,
     /// Its name, or the whole path of its file.
     name: str,
-    /// The name it has while it is being made, which nobody could guess.
-    staging: str,
-    /// What tells the server and the database apart from others with the same names.
-    server: str,
-    oid: Option<str>,
-    /// Whole, with its final name.
+    /// Tells it apart from any other one of the same worktree.
+    token: str,
+    /// Its container, none for a file.
+    server: Option<OwnServer>,
+    /// Whole, and it has been used once.
     ready: bool,
     seeded: bool,
     /// The variables whose common values open the server, and the folder of the main checkout they are read from.
     connection: Connection,
     folder: str,
     at: i64,
-    /// For one made with the commands of the project; `oid` is then a word that says it was made.
-    drop: Option<NotedDrop> = .None,
+    /// An agent asked for it, so an agent may delete it.
+    byAgent: bool = false,
+    /// vstack turned its container on and has not turned it off.
+    on: bool = false,
+    /// Until when it stays on without the app.
+    awake: Option<i64> = .None,
 }
 
+/// The person lets the agents of a project copy the shared database, while it is the same one.
 @derive(std.Json, Eq, Show)
+priv struct AllowedCopy {
+    /// The main checkout.
+    main: str,
+    /// Its container, or the path of its file.
+    source: str,
+    at: i64,
+}
+
+@derive(std.Json, Eq)
 priv struct DatabaseNotes {
     chosen: Vec<ChosenDatabase> = [],
     made: Vec<MadeDatabase> = [],
+    allowed: Vec<AllowedCopy> = [],
 }
 
 priv fn notes_shape() -> vstack.contracts.Shape {
@@ -109,6 +133,7 @@ priv fn notes_shape() -> vstack.contracts.Shape {
             vstack.contracts.required("migratedAt", or_null(.Int)),
             vstack.contracts.required("failure", or_null(.Fields([vstack.contracts.required("step", vstack.contracts.literals<DatabaseStep>()), vstack.contracts.required("message", .Text)]))),
             vstack.contracts.required("path", or_null(.Text)),
+            vstack.contracts.required("once", .Flag),
         ])])),
         vstack.contracts.required("made", .List([.Fields([
             vstack.contracts.required("environment", .Text),
@@ -121,16 +146,18 @@ priv fn notes_shape() -> vstack.contracts.Shape {
             vstack.contracts.required("port", .Int),
             vstack.contracts.required("base", .Text),
             vstack.contracts.required("name", .Text),
-            vstack.contracts.required("staging", .Text),
-            vstack.contracts.required("server", .Text),
-            vstack.contracts.required("oid", or_null(.Text)),
+            vstack.contracts.required("token", .Text),
+            vstack.contracts.required("server", or_null(own_server_shape())),
             vstack.contracts.required("ready", .Flag),
             vstack.contracts.required("seeded", .Flag),
             vstack.contracts.required("connection", connection_shape()),
             vstack.contracts.required("folder", .Text),
             vstack.contracts.required("at", .Int),
-            vstack.contracts.optional("drop", or_null(.Fields([vstack.contracts.required("project", .Text), vstack.contracts.required("folder", .Text), vstack.contracts.required("command", .Text)]))),
+            vstack.contracts.required("byAgent", .Flag),
+            vstack.contracts.required("on", .Flag),
+            vstack.contracts.required("awake", or_null(.Int)),
         ])])),
+        vstack.contracts.required("allowed", .List([.Fields([vstack.contracts.required("main", .Text), vstack.contracts.required("source", .Text), vstack.contracts.required("at", .Int)])])),
     ])
 }
 
@@ -161,8 +188,12 @@ priv fn made_for(notes: DatabaseNotes, environment: str) -> Option<MadeDatabase>
 priv enum NoteChange {
     Choice(ChosenDatabase),
     Made(MadeDatabase),
-    Dropped { environment: str, staging: str },
+    Dropped { environment: str, token: str },
     Forgotten { environment: str },
+    /// Whether its container is on, and until when without the app.
+    Power { environment: str, token: str, on: bool, awake: Option<i64> },
+    /// None takes the permission away.
+    Allowed { main: str, source: Option<str> },
 }
 
 priv fn note_locked(home: str, change: NoteChange) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
@@ -173,11 +204,22 @@ priv fn note_locked(home: str, change: NoteChange) needs { std.sys.Clock, std.sy
             notes.chosen.push(chosen.clone())
         }
         .Made(made) => {
-            notes.made = [one.clone() for one in notes.made if one.staging != made.staging]
+            notes.made = [one.clone() for one in notes.made if one.token != made.token]
             notes.made.push(made.clone())
         }
-        .Dropped { environment, staging } => notes.made = [one.clone() for one in notes.made if one.environment != environment || one.staging != staging],
+        .Dropped { environment, token } => notes.made = [one.clone() for one in notes.made if one.environment != environment || one.token != token],
         .Forgotten { environment } => notes.chosen = [one.clone() for one in notes.chosen if one.environment != environment],
+        .Power { environment, token, on, awake } => {
+            for one in mut notes.made {
+                if one.environment != environment || one.token != token { continue }
+                one.on = on
+                one.awake = awake
+            }
+        }
+        .Allowed { main, source } => {
+            notes.allowed = [one.clone() for one in notes.allowed if one.main != main]
+            if source is .Some(own) { notes.allowed.push(AllowedCopy { main: main.clone(), source: own.clone(), at: now_ms() }) }
+        }
     }
     replace_file(notes_file(home), vstack.contracts.encode(notes))?
 }
@@ -193,4 +235,12 @@ priv fn note_database(home: str, change: NoteChange) needs { std.sys.Clock, std.
 priv fn databases_lock(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(environments_dir(home))?
     child_path(environments_dir(home), "databases.lock")
+}
+
+priv fn note_state(home: str, environment: str, token: str, on: bool, awake: Option<i64>) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } { note_database(home, .Power { environment: environment.clone(), token: token.clone(), on, awake })? }
+
+/// Whether the person lets agents copy that one in this project.
+priv fn may_copy(notes: DatabaseNotes, main: str, source: str) -> bool needs { std.sys.Fs } {
+    for one in notes.allowed { if same_home(one.main, main) && one.source == source { return true } }
+    false
 }

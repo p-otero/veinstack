@@ -1,35 +1,12 @@
 /// Making and deleting the databases that are vstack's.
 namespace vstack.board
 
-/// The same words for whoever cannot reach the server, at the start or half way.
-priv fn fault_error(address: DatabaseAddress, fault: Fault) -> vstack.contracts.VstackError {
-    let place = address.place()
-    match fault.code {
-        "unreachable" => no("database_unreachable", "vstack cannot reach the Postgres at $place; start it and try again (${fault.message})"),
-        "auth" | "28P01" | "28000" => no("database_refused", "the Postgres at $place does not let '${address.user}' in: ${fault.message}"),
-        "tls" => no("database_unreachable", "the Postgres at $place does not speak in a way vstack trusts: ${fault.message}"),
-        "3D000" => no("no_database", "there is no database '${address.name}' at $place yet"),
-        "42501" => no("database_not_allowed", "'${address.user}' may not do that at $place: ${fault.message}"),
-        _ => no("database_failed", "the Postgres at $place said: ${fault.message}"),
-    }
-}
-
 /// Where the databases in files that are vstack's live, outside every repository.
 priv fn databases_dir(home: str, environment: str) -> str { child_path(child_path(environments_dir(home), "databases"), environment) }
 
-priv fn new_staging() -> str needs { std.sys.Random } fails { vstack.contracts.VstackError } { "veinstack_${new_token()?[0..24]}" }
-
-/// Makes the database that was noted, and answers what it did in words for the log. What was left half
-/// made is made again; the shared one is only read.
-priv fn make_database(home: str, made: MadeDatabase, address: DatabaseAddress, env: Vec<EnvEntry>) -> Vec<str> needs { DatabaseServers } fails { vstack.contracts.VstackError } {
-    if made.engine is .Sqlite { return make_file(home, made)? }
-    try { make_on_server(home, made, address, env)? } catch {
-        Fault { code, message } => fail fault_error(address, Fault { code: code.clone(), message: message.clone() }),
-        vstack.contracts.VstackError { code, message } => fail no(code, message),
-    }
-}
-
-priv fn make_file(home: str, made: MadeDatabase) -> Vec<str> needs { vstack.sqlite.Sys, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// Makes the file that was noted, and answers what it did in words for the log. What was left half made is made
+/// again; the shared one is only read.
+priv fn make_file(home: str, made: MadeDatabase) -> str needs { vstack.sqlite.Sys, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
     try { std.sys.Fs.make_dir_all(databases_dir(home, made.environment))? } catch { e => fail io_failed(e) }
     remove_file_database(made.name)?
     if made.kind is .Copy {
@@ -39,65 +16,30 @@ priv fn make_file(home: str, made: MadeDatabase) -> Vec<str> needs { vstack.sqli
         write_file(made.name, "")?
     }
     note_database(home, .Made(MadeDatabase { ready: true, ..made.clone() }))?
-    [if made.kind is .Copy { "copied ${made.base} to ${made.name}" } else { "made ${made.name}, empty" }]
+    if made.kind is .Copy { "copied ${made.base} to ${made.name}" } else { "made ${made.name}, empty" }
 }
 
-priv fn make_on_server(home: str, made: MadeDatabase, address: DatabaseAddress, env: Vec<EnvEntry>) -> Vec<str> needs { DatabaseServers } fails { Fault, vstack.contracts.VstackError } {
-    let said: Vec<str> = []
-    // Only what is whole has its own name.
-    if made.oid is .Some(_) && name_now(address, made)? == .Some(made.name.clone()) {
-        note_database(home, .Made(MadeDatabase { ready: true, ..made.clone() }))?
-        return ["${made.name} was already there"]
-    }
-    if oid_of(address, made.staging)? is .Some(_) { drop_made(address, made)? }
-    if made.kind is .Copy {
-        let copied: Result<(), Fault> = try copy_inside(address, made.staging)
-        if copied is .Err(e) {
-            if e.code != IN_USE && e.code != NOT_ALLOWED { fail e.clone() }
-            said.push(if e.code == IN_USE { "somebody is using ${address.name}; vstack copies it without disturbing them, which takes longer" } else { "the server does not let ${address.user} copy ${address.name} in one go; vstack takes the longer way" })
-            create_like(address, made.staging)?
-            copy_with_programs(address, made.staging, look_at_server(address)?.version, databases_dir(home, made.environment), env)?
-        }
-    } else {
-        create_like(address, made.staging)?
-    }
-    let whole = made.clone()
-    whole.oid = oid_of(address, made.staging)?
-    note_database(home, .Made(whole.clone()))?
-    rename_database(address, made.staging, made.name)?
-    whole.ready = true
-    note_database(home, .Made(whole))?
-    said.push(if made.kind is .Copy { "copied ${address.name} to ${made.name} at ${address.place()}" } else { "made ${made.name}, empty, at ${address.place()}" })
-    said
-}
-
-/// The address the main checkout gives, which is the only place the password is ever read from again.
+/// The address the main checkout gives.
 priv fn common_address(main: str, folder: str, own: Connection) -> Option<Reached> needs { std.sys.Fs } {
     let found: Result<Reached, NoShared> = try reached_by(own, values_on_disk(main, folder, own))
     if found is .Ok(there) { .Some(there.clone()) } else { .None }
 }
 
-/// Deletes a database vstack made and forgets it. One it cannot be sure of stays, and stays noted.
+/// Deletes a database vstack made and forgets it. While Docker does not answer it stays noted.
 priv fn delete_made(home: str, made: MadeDatabase, env: Vec<EnvEntry>) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
-    if made.engine is .Sqlite {
+    if made.server is .Some(server) {
+        let line = open_docker_at(server.place, env)?
+        let done: Result<(), vstack.contracts.VstackError> = try delete_server(mut line, home, made.environment, server)
+        line.close()
+        done?
+    } else {
         let folder = databases_dir(home, made.environment)
         if child_path(folder, file_name(made.name)) != made.name { fail no("not_ours", "${made.name} is not where vstack keeps its databases; vstack does not delete it") }
         remove_file_database(made.name)?
         remove_file_database("${made.name}.partial")?
         let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(folder)
-    } else {
-        let label = made.connection.label()
-        let .Some(Reached { address, .. }) = common_address(made.main, made.folder, made.connection) else { fail no("database_unreachable", "$label is no longer in the .env files of the main checkout, and vstack needs it to delete ${made.name}") }
-        if address.engine != made.engine || !same_server(made.host, made.port, address) { fail no("database_unreachable", "$label now names another server, and ${made.name} is at ${server_text(made.host, made.port)}") }
-        if made.drop is .Some(how) {
-            drop_by_command(home, made, how, env)?
-            return note_database(home, .Dropped { environment: made.environment.clone(), staging: made.staging.clone() })?
-        }
-        if !(address.engine is .Postgres) { fail no("not_ours", "vstack does not know how to delete ${made.name}") }
-        remove_file(child_path(databases_dir(home, made.environment), "copy.dump"))?
-        try { drop_made(address, made)? } catch { e => fail fault_error(address, e) }
     }
-    note_database(home, .Dropped { environment: made.environment.clone(), staging: made.staging.clone() })?
+    note_database(home, .Dropped { environment: made.environment.clone(), token: made.token.clone() })?
 }
 
 priv fn file_name(path: str) -> str {
@@ -108,23 +50,44 @@ priv fn file_name(path: str) -> str {
 /// A database whose worktree is no longer there, while the repository it came from is.
 priv fn is_left(made: MadeDatabase) -> bool needs { std.sys.Fs } { !exists(made.worktree) && exists(made.main) }
 
+priv fn left_view(made: MadeDatabase) -> LeftDatabase { LeftDatabase { name: file_name(made.name), engine: made.engine, place: if made.server is .Some(server) { "Docker, ${server.container}" } else { "" }, worktree: made.worktree.clone(), token: made.token.clone() } }
+
 /// The databases whose worktree was removed.
-pub fn left_databases(home: str) -> Vec<LeftDatabase> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
-    [LeftDatabase { name: made.name.clone(), engine: made.engine, place: if made.engine is .Sqlite { "" } else { server_text(made.host, made.port) }, worktree: made.worktree.clone() } for made in read_notes(home)?.made if is_left(made)]
-}
+pub fn left_databases(home: str) -> Vec<LeftDatabase> needs { std.sys.Fs } fails { vstack.contracts.VstackError } { [left_view(made) for made in read_notes(home)?.made if is_left(made)] }
 
 @derive(std.Json, Eq, Show)
 pub struct LeftDatabase {
     pub name: str,
     pub engine: Engine,
-    /// The server it is in, empty for a file.
+    /// Its container, empty for a file.
     pub place: str,
     pub worktree: str,
+    pub token: str,
 }
 
 /// Deletes one of those, by its note as it is now.
 pub fn delete_left(home: str, left: LeftDatabase, env: Vec<EnvEntry>) needs { DatabaseServers } fails { vstack.contracts.VstackError } {
-    for made in read_notes(home)?.made { if made.name == left.name && made.worktree == left.worktree && is_left(made) { delete_made(home, made, env)? } }
+    for made in read_notes(home)?.made { if made.token == left.token && is_left(made) { delete_made(home, made, env)? } }
+}
+
+/// Containers and volumes with the label of this vstack that it has not noted. They are told and never deleted.
+pub fn unnoted_databases(home: str, env: Vec<EnvEntry>) -> Vec<str> needs { DockerWire } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    let .Ok(notes) = read else { return [] }
+    // Without ever having used Docker for this there is nothing to look for.
+    if docker_memory(home).place is .None { return [] }
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker(home, env)
+    let known: Vec<str> = []
+    for made in notes.made { if made.server is .Some(server) { known.push(server.container.clone()) } }
+    match move opened {
+        .Err(_) => [],
+        .Ok(line) => {
+            let seen: Result<Vec<SeenContainer>, vstack.contracts.VstackError> = try line.containers(["$HOME_LABEL=${environment_id(home)}"])
+            line.close()
+            let .Ok(all) = seen else { return [] }
+            [one.name.clone() for one in all if !known.any({ name => one.name == name || one.name.starts_with("$name-") })]
+        }
+    }
 }
 
 /// Deletes the databases vstack made for worktrees that were removed, and says so in vstack's log and to whoever
@@ -136,13 +99,44 @@ pub fn tidy_databases(home: str, env: Vec<EnvEntry>) -> Vec<str> needs { Databas
     for made in notes.made {
         if !is_left(made) { continue }
         let done: Result<(), vstack.contracts.VstackError> = try delete_made(home, made, env)
-        said.push(if done is .Err(e) { "the database ${made.name} of ${made.label}, a worktree that was removed, is still there: ${e.message}" } else { "deleted the database ${made.name} of ${made.label}, a worktree that was removed" })
+        if done is .Err(e) && (e.code == "docker_off" || e.code == "docker_missing") { continue }
+        said.push(if done is .Err(e) { "the database of ${made.label}, a worktree that was removed, is still there: ${e.message}" } else { "deleted the database of ${made.label}, a worktree that was removed" })
     }
     for one in notes.chosen {
         if made_for(notes, one.environment) is .None && !has_environment(home, one.environment) { let _ = try note_database(home, .Forgotten { environment: one.environment.clone() }) }
     }
     for line in said { log_line(home, line) }
     said
+}
+
+/// Turns off the databases that no app has any more: their keeper died, or the hour without one is over.
+pub fn rest_databases(home: str, env: Vec<EnvEntry>) needs { WindowsProcesses, DatabaseServers } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    let .Ok(notes) = read else { return }
+    for made in notes.made {
+        let .Some(server) = made.server else { continue }
+        if !is_idle(home, made) { continue }
+        let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker_at(server.place, env)
+        match move opened {
+            // A Docker that is off has it off too.
+            .Err(e) => if e.code == "docker_off" { let _ = try note_state(home, made.environment, made.token, false, .None) },
+            .Ok(line) => {
+                let _ = try sleep_server(mut line, home, made, server)
+                line.close()
+            }
+        }
+    }
+}
+
+/// Whether it is on for nobody.
+priv fn is_idle(home: str, made: MadeDatabase) -> bool needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } { made.on && (made.awake ?? 0) <= now_ms() && !is_used(home, made.environment) }
+
+/// Whether the app of that worktree has a live keeper, though it is ending.
+priv fn is_used(home: str, environment: str) -> bool needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    for task in tried_tasks(home) {
+        if seen_now(home, task) is .Some(seen) && seen.launch.environment == environment && (is_running(seen.kept.state) || still_lives(seen.kept.keeper)) { return true }
+    }
+    false
 }
 
 /// Whether the environment is still noted, or cannot be known.

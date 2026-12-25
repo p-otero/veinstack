@@ -43,30 +43,25 @@ try:
 
 - **It migrates when it starts:** `migratesOnStart: api` in place of `migrate`, and `withoutMigrating: { API_MIGRATE: "off" }` only if you saw in its code or settings that this stops it.
 - **Its address is in pieces:** `variables` with `host`, `port`, `name`, `user` and `password`, and `engine`, without `variable`.
-- **No database:** leave `database` out and say that there is none.
-- **Neither Postgres nor SQLite:** propose also `create`, `copy` and `drop`, as below. Without them the person can only choose the shared database.
+- **No database:** write `database: none`. Without it, and without a card, VeinStack does not let an agent start the app.
 
-## Commands for another engine
+## Databases for tasks
 
-VeinStack makes the databases of Postgres and SQLite by itself. For MySQL, MariaDB or any other it runs the commands you propose, on Windows, in `folder` of the main checkout and with the variables of its `.env` files. It writes in `{database}` a name of its own: lower case letters, digits and `_`.
+A task whose branch brings migrations gets a database of its own. For a shared one in Docker of this computer, of any engine, or in a SQLite file, VeinStack needs nothing else: it makes another one like it. When the shared one is on a **remote server**, or installed on this computer without Docker, say what an empty one is made with:
 
 ```yaml
 try:
   database:
-    engine: mysql
-    variables: { host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD, name: DB_NAME }
+    variable: DATABASE_URL
     migrate: npm run db:migrate
-    create: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "CREATE DATABASE {database}"'
-    copy: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysqldump -h %DB_HOST% -P %DB_PORT% -u %DB_USER% --single-transaction --routines --no-tablespaces --result-file="%TEMP%\{database}.sql" "%DB_NAME%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% {database} < "%TEMP%\{database}.sql"&& del "%TEMP%\{database}.sql"'
-    drop: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "DROP DATABASE {database}"'
+    image: mysql:8.4              # the engine and version of the server, by its name in a registry
+    imageEnv: { MYSQL_USER: "{user}", MYSQL_PASSWORD: "{password}", MYSQL_DATABASE: "{name}", MYSQL_RANDOM_ROOT_PASSWORD: "yes" }
 ```
 
-- `create` makes it empty, and fails if it exists. `copy` fills it with what the shared one has. `drop` deletes it. `create` and `drop` go together and `{database}` is in every one; leave `copy` out if you do not know how.
-- Use the names of this project's variables and only those it has: no `-P` without a variable for the port. Never a password in a command, only its variable.
-- Each command must fail when any step of it fails. That is why the copy goes through a file: with `|` a dump that breaks leaves an empty database that looks like a copy.
-- `copy` only reads the shared one. Never `mysqldump --databases`: it writes the name of the shared one in the dump, and loading it would change that one.
-- Prefer the command of the project when it has one that takes the name. When its whole address is in one variable that no client reads, that is the only way: without one, leave the three out and say so.
-- Say in your answer which programs they need, such as `mysql` and `mysqldump`, and that you did not run them.
+- `imageEnv` has the variables with which **that image** makes its user and its database. VeinStack makes up `{user}`, `{password}` and `{name}`: never write a password, nor those of the remote server.
+- `imagePort` and `imageData` only when the image does not declare its port and its data folder.
+- Take the version from what the project says of its server, such as its compose or deployment files. If you did not find it, say so.
+- It starts empty and runs every migration from the first one. If the history of the project is not whole, say so.
 
 ## The variable of the database
 

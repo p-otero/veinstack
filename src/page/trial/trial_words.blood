@@ -73,6 +73,13 @@ pub fn Where.is_own(w: Where) -> bool { w is .Copy || w is .Empty }
 
 @derive(std.Json, Copy, Eq, Show)
 pub enum Work {
+    /// The services of the project that were stopped.
+    @std.Json(rename: "services") Services
+    /// What the project runs before the app.
+    @std.Json(rename: "ready") Ready
+    /// An image that is not on this computer.
+    @std.Json(rename: "download") Download
+    @std.Json(rename: "open") Open
     @std.Json(rename: "copy") Copy
     @std.Json(rename: "create") Create
     @std.Json(rename: "migrate") Migrate
@@ -91,6 +98,26 @@ pub struct Way {
     pub choice: Where
     /// Why it cannot be picked.
     pub problem: Option<str> = .None
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Docked {
+    @std.Json(rename: "running") Running
+    @std.Json(rename: "stopped") Stopped
+    @std.Json(rename: "off") Off
+    @std.Json(rename: "missing") Missing
+}
+
+/// The container that the shared database is in, and the one of the worktree.
+@derive(std.Json, Eq, Show)
+pub struct Server {
+    pub state: Docked
+    pub image: str
+    /// What a copy takes and how long the shared one waits for it; none while nobody has measured it.
+    pub size: Option<str> = .None
+    pub waits: Option<str> = .None
+    /// Where the worktree's own one is reached, while it runs.
+    pub at: Option<str> = .None
 }
 
 /// Another worktree that uses the shared database.
@@ -142,15 +169,8 @@ pub struct Database {
     pub chosen: Option<Chosen> = .None
     pub migrate: Option<Order> = .None
     pub seed: Option<Order> = .None
-    pub commands: Option<Databases> = .None
-}
-
-/// What makes, fills and deletes the databases for tasks of an engine that VeinStack does not know.
-@derive(std.Json, Eq, Show)
-pub struct Databases {
-    pub create: Order
-    pub copy: Option<Order> = .None
-    pub drop: Order
+    /// The Docker of the databases for tasks; none for one in a file.
+    pub server: Option<Server> = .None
 }
 
 /// The answer of `GET <home>/migrations`: what a task does to the database.
@@ -244,6 +264,10 @@ pub struct Run {
     pub reason: Option<Reason> = .None
     /// What is being done with the database, while it is.
     pub databaseStep: Option<Work> = .None
+    /// All that this start goes through before the app, in order.
+    pub steps: Vec<Work> = []
+    /// The services it had to start.
+    pub services: Vec<str> = []
     /// Its last lines, only when it failed.
     pub tail: Vec<Line> = []
     pub parts: Vec<RunPart>
@@ -347,11 +371,6 @@ pub fn names_of(app: App) -> str { listed([own.name.clone() for own in app.parts
 /// The commands of the database: each one, when it runs and what for.
 priv fn database_orders(own: Database) -> Vec<(Order, str, str)> {
     let out: Vec<(Order, str, str)> = []
-    if own.commands is .Some(made) {
-        out.push((made.create.clone(), "New database", "to make a database for the task"))
-        if made.copy is .Some(copy) { out.push((copy.clone(), "Copy yours", "to copy the shared database into it")) }
-        out.push((made.drop.clone(), "Delete it", "to delete a database that VeinStack made"))
-    }
     if own.migrate is .Some(migrate) { out.push((migrate.clone(), "Migrate", "to migrate the database")) }
     if own.seed is .Some(seed) { out.push((seed.clone(), "Test data", "to fill an empty database")) }
     out
@@ -452,15 +471,23 @@ pub struct Step {
     pub now: Mark
 }
 
-/// What the app goes through until it answers.
-pub fn steps(app: App, state: Now, work: Option<Work>) -> Vec<Step> {
+priv fn step_words(app: App, run: Run, own: Work) -> str {
+    let server: Option<Server> = if app.database is .Some(database) { database.server.clone() } else { .None }
+    match own {
+        .Services => "Start ${listed(run.services)}", .Ready => "Get it ready"
+        .Download => "Download ${if server is .Some(known) { known.image.clone() } else { "it" }}, only this time"
+        .Copy => if server is .Some(known) && known.size is .Some(size) { "Copy the database, $size" } else { "Copy the database" }
+        .Create => "Start an empty database", .Open => "Start its database", .Migrate => "Run the migrations", .Seed => "Load the test data"
+    }
+}
+
+/// What the app goes through until it answers, all of it from the beginning.
+pub fn steps(app: App, state: Now, run: Run) -> Vec<Step> {
     let preparing = state is .Preparing
     let out: Vec<Step> = [Step { text: "Give it a name and its ports", now: .Done }, Step { text: "Write its .env files", now: .Done }]
-    if !app.prepare.is_empty() { out.push(Step { text: "Get it ready", now: if preparing && work is .None { .Busy } else { .Done } }) }
-    if app.database is .Some(own) && own.chosen is .Some(chosen) && !(chosen.choice is .Unmigrated) {
-        let text: str = match work { .Some(.Copy) => "Copy the database", .Some(.Create) => "Create its database", .Some(.Migrate) => "Run the migrations", .Some(.Seed) => "Load the test data", .None => "Get the database ready" }
-        out.push(Step { text: "$text", now: if work == .Some(.Seed) { .Busy } else if !preparing { .Done } else if work is .Some(_) || app.prepare.is_empty() { .Busy } else { .Later } })
-    }
+    let at = run.steps.len()
+    if preparing && run.databaseStep is .Some(work) { for i in 0..run.steps.len() { if run.steps[i] == work { at = i } } }
+    for i in 0..run.steps.len() { out.push(Step { text: step_words(app, run, run.steps[i]), now: if i < at { .Done } else if i == at { .Busy } else { .Later } }) }
     out.push(Step { text: "Start ${names_of(app)}", now: if preparing { .Later } else { .Done } })
     let wait = match app.parts.len() { 1u64 => "Wait for it to answer", 2u64 => "Wait for both to answer", _ => "Wait for all of them to answer" }
     out.push(Step { text: "$wait", now: if preparing { .Later } else { .Busy } })
@@ -478,7 +505,7 @@ pub const OWN: str = "VeinStack"
 /// Whose line of the log it is.
 pub fn source(own: Line) -> str {
     let name = own.app ?? "$OWN"
-    match name { "prepare" => "Get ready", "database" => "Database", _ => "$name" }
+    match name { "prepare" => "Get ready", "database" => "Database", "services" => "Services", _ => "$name" }
 }
 
 /// An address as it is read: without the slash of a page that has no name.
