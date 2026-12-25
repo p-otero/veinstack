@@ -19,12 +19,14 @@ priv struct PauseNote {
     helper: str,
     copier: Born,
     until: i64,
+    /// Docker has been asked for the pause. Until then, one that it has is of somebody else.
+    asked: bool,
 }
 
 priv fn pause_shape() -> vstack.contracts.Shape {
     .Fields([
         vstack.contracts.required("place", docker_place_shape()), vstack.contracts.required("container", .Text), vstack.contracts.required("helper", .Text),
-        vstack.contracts.required("copier", born_shape()), vstack.contracts.required("until", .Int),
+        vstack.contracts.required("copier", born_shape()), vstack.contracts.required("until", .Int), vstack.contracts.required("asked", .Flag),
     ])
 }
 
@@ -46,10 +48,10 @@ priv fn is_pause_token(text: str) -> bool {
     raw.len >= 8 && raw.len <= 64
 }
 
-/// Notes the pause, waits until somebody watches it and stops the container.
+/// Notes the pause, waits until somebody watches it and stops the container. The note stays only if it may be stopped by it.
 priv fn begin_pause(mut line: DockerLine, caller: Caller, token: str, container: str, helper: str, limit_ms: i64) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
     let own = born_now(own_pid()) ?? fail no("unsupported", "vstack copies databases only on Windows for now")
-    replace_file(pause_file(caller.home, token), vstack.contracts.encode(PauseNote { place: line.place.clone(), container: container.clone(), helper: helper.clone(), copier: own, until: now_ms() + WATCHER_ANSWER_MS + limit_ms }))?
+    replace_file(pause_file(caller.home, token), vstack.contracts.encode(PauseNote { place: line.place.clone(), container: container.clone(), helper: helper.clone(), copier: own, until: now_ms() + WATCHER_ANSWER_MS + limit_ms, asked: false }))?
     let env = [entry.clone() for entry in server_environment(caller.cwd, caller.env) if !same_name(entry.name, "VSTACK_HOME")]
     env.push(EnvEntry { name: "VSTACK_HOME", value: caller.home.clone() })
     let args: Vec<str> = ["db", "--$WATCH_FLAG=$token"]
@@ -57,11 +59,16 @@ priv fn begin_pause(mut line: DockerLine, caller: Caller, token: str, container:
     let until = now_ms() + WATCHER_ANSWER_MS
     while started && now_ms() < until {
         if watcher_of(caller.home, token) is .Some(who) && still_lives(who) {
-            replace_file(pause_file(caller.home, token), vstack.contracts.encode(PauseNote { place: line.place.clone(), container: container.clone(), helper: helper.clone(), copier: own, until: now_ms() + limit_ms }))?
-            return line.pause(container)?
+            replace_file(pause_file(caller.home, token), vstack.contracts.encode(PauseNote { place: line.place.clone(), container: container.clone(), helper: helper.clone(), copier: own, until: now_ms() + limit_ms, asked: true }))?
+            let reply = line.call("POST", "/containers/${query_text(container)}/pause", "", DOCKER_ANSWER_MS)?
+            if reply.is_fine() { return }
+            // Somebody else has it paused, or stopped it: there is nothing of this copy to take away.
+            if reply.status == 409 || reply.status == 404 { forget_pause(caller.home, token) }
+            fail reply.fault("Docker did not pause the database")
         }
         pause_ms(20)
     }
+    forget_pause(caller.home, token)
     fail no("copy_failed", "vstack could not start the process that lets the shared database go on if something fails, so it did not stop it")
 }
 
@@ -78,7 +85,7 @@ priv fn forget_pause(home: str, token: str) needs { std.sys.Fs } {
 
 /// Ends a copy that nobody will finish: first the shared one goes on, and then what copied goes away.
 priv fn lift_pause(mut line: DockerLine, home: str, token: str, note: PauseNote) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    line.unpause(note.container)?
+    if note.asked { line.unpause(note.container)? }
     if own_container(mut line, home, note.helper)? is .Some(helper) { line.remove(helper.id)? }
     forget_pause(home, token)
 }
@@ -131,12 +138,30 @@ priv fn lift_noted(home: str, token: str, note: PauseNote, env: Vec<EnvEntry>) n
     done?
 }
 
+/// Waits until no copy that ended half way has the container paused still.
+priv fn await_unwatched(caller: Caller, container: str) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    let until = now_ms() + WATCHER_ANSWER_MS
+    while is_noted(caller.home, container) {
+        if now_ms() >= until { fail no("copy_failed", "another copy of the shared database has not ended; try again") }
+        repair_pauses(caller.home, caller.env)
+        pause_ms(200)
+    }
+}
+
+/// The pauses that are noted, by what tells each one.
+priv fn noted_pauses(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(environments_dir(home))
+    ["${entry.name[6..entry.name.len() - 5]}" for entry in listed ?? [] if entry.name.starts_with("pause-") && entry.name.ends_with(".json")]
+}
+
+priv fn is_noted(home: str, container: str) -> bool needs { std.sys.Fs } {
+    for token in noted_pauses(home) { if read_pause(home, token) is .Some(note) && note.container == container { return true } }
+    false
+}
+
 /// Takes away the pauses that nobody watches any more. Without one it only reads a folder.
 pub fn repair_pauses(home: str, env: Vec<EnvEntry>) needs { WindowsProcesses, DockerWire } {
-    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(environments_dir(home))
-    for entry in listed ?? [] {
-        if !entry.name.starts_with("pause-") || !entry.name.ends_with(".json") { continue }
-        let token = "${entry.name[6..entry.name.len() - 5]}"
+    for token in noted_pauses(home) {
         let .Some(note) = read_pause(home, token) else { continue }
         let late = now_ms() >= note.until + PAUSE_GRACE_MS
         let watched = watcher_of(home, token) is .Some(who) && still_lives(who)

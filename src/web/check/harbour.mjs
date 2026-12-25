@@ -195,7 +195,7 @@ export const fakeShared = async (dir) => {
     },
     /** Every container and volume there is, by name. */
     all: () => { const now = readDocker(home); return { containers: Object.values(now.containers).map((one) => ({ name: one.Name.slice(1), on: one.State.Running, paused: one.State.Paused, labels: one.Config.Labels ?? {}, id: one.Id })), volumes: Object.keys(now.volumes) } },
-    start: (name) => docker("start", name), stop: (name) => docker("stop", name),
+    start: (name) => docker("start", name), stop: (name) => docker("stop", name), pause: (name) => docker("pause", name), unpause: (name) => docker("unpause", name),
     /** `slow-copy`, `off` and the others that the fake one looks at; null takes it away. */
     say: (name, text) => text === null ? rmSync(join(home, name), { force: true }) : writeFileSync(join(home, name), String(text)),
     close: () => new Promise((done) => { daemon.once("exit", done); daemon.stdin.end() }),
@@ -238,7 +238,7 @@ export const realShared = async (name, docker) => {
       const containers = lines(docker(["ps", "-a", "--filter", `label=${PROBE}`, "--format", "{{.Names}}|{{.State}}|{{.ID}}"])).map((line) => { const [own, state, id] = line.split("|"); return { name: own, on: state === "running" || state === "paused", paused: state === "paused", id } })
       return { containers, volumes: lines(docker(["volume", "ls", "--filter", `label=${PROBE}`, "--format", "{{.Name}}"])) }
     },
-    start: (one) => docker(["start", one]), stop: (one) => docker(["stop", "-t", "10", one]),
+    start: (one) => docker(["start", one]), stop: (one) => docker(["stop", "-t", "10", one]), pause: (one) => docker(["pause", one]), unpause: (one) => docker(["unpause", one]),
     close: () => {
       try { docker(["rm", "-f", container]) } catch { /* it was not made */ }
       try { docker(["volume", "rm", container]) } catch { /* nor this */ }

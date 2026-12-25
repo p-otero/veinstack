@@ -578,6 +578,40 @@ const pauses = async ({ base, home, tree, env, told, vstack, ok, serve, endServe
   again()
 }
 
+/** What moves the shared one while it is copied: another copy. */
+const moves = async ({ base, home, tree, env, told, ok, ownWords, container }) => {
+  const shared = () => container(base.container)
+  const notes = () => readdirSync(join(home, "environments")).filter((name) => name.startsWith("pause-"))
+  const wrong = [], loose = (when) => { const all = base.all().containers, one = all.find((own) => own.name === base.container); if (one.on && !one.paused && all.some((own) => own.name.endsWith("-copy") && own.on)) wrong.push(when) }
+  const copy = (key) => {
+    let words = ""
+    const child = spawn(exe, ["db", "copy"], { cwd: tree(key), env, stdio: ["ignore", "ignore", "pipe"] })
+    child.stderr.on("data", (data) => { words += data })
+    return new Promise((done) => child.on("exit", (code) => done({ code, words })))
+  }
+  /** Looks all the time until they end: nobody copies while the shared one goes on. */
+  const ended = async (...all) => {
+    let left = all.length
+    for (const one of all) void one.then(() => { left-- })
+    while (left > 0) { loose(all.length); await sleep(30) }
+    return Promise.all(all)
+  }
+  const remove = (...keys) => { for (const key of keys) told(tree(key), ["db", "delete"]) }
+  const berths = (words) => words.filter((word) => word.startsWith("berth ")).length
+  await base.slow(true)
+
+  const first = copy("TDW-001")
+  await until("the first one to have it waiting", () => shared().paused, 40_000)
+  same((await ended(first, copy("TDW-002"))).map((one) => [one.code, one.words.includes("ERR")]), [[0, false], [0, false]], "both copies")
+  same([wrong, berths(ownWords("TDW-001")), berths(ownWords("TDW-002")), shared().paused, notes()], [[], 3, 3, false, []], "each one had it waiting for itself")
+  remove("TDW-001", "TDW-002")
+  same((await ended(copy("TDW-001"), copy("TDW-002"))).map((one) => one.code), [0, 0], "two that start at once")
+  same([wrong, shared().paused, notes()], [[], false, []], "each one had it waiting for itself")
+  remove("TDW-001", "TDW-002")
+  ok("two copies at once: one waits for the other, and neither lets the shared one go on under the other")
+
+}
+
 /** The shared one on a remote server: an empty one is made from the image of the card. */
 const remote = async ({ base, home, shop, tree, vstack, denied, ok, post, asAgent, view, starts, refused, stop, answer, app, phoneOn, serve, logOf, own }) => {
   put(shop, { ".env": "DATABASE_URL=harbourdb://office:far-away-password@db.harbour.example.test:7432/tidewater?sslmode=require\n" })
@@ -703,7 +737,7 @@ ${more}volumes:
 
 const COMMAND = { files: invented.harbour, card: invented.harbourCard, values: invented.harbourValues, act: withCommand }
 const ON_START = { files: invented.backend, card: invented.backendCard, values: invented.backendValues, act: onStart }
-const slowFake = async (dir) => { const own = await fakeShared(dir); return { ...own, slow: async (on) => own.say("slow-copy", on ? "3000" : null) } }
+const slowFake = async (dir) => { const own = await fakeShared(dir); return { ...own, quick: true, slow: async (on) => own.say("slow-copy", on ? "3000" : null) } }
 const IMAGE_CARD = `    image: ${FAKE_IMAGE}\n    imageEnv: { DB_USER: "{user}", DB_PASSWORD: "{password}", DB_NAME: "{name}" }\n`
 const STORIES = [
   { name: "sqlite, command", shared: sqliteShared, ...COMMAND },
@@ -712,6 +746,7 @@ const STORIES = [
   { name: "docker, on start", shared: fakeShared, ...ON_START },
   { name: "limits", shared: fakeShared, ...COMMAND, act: limits },
   { name: "pauses", shared: slowFake, ...COMMAND, act: pauses },
+  { name: "moves", shared: slowFake, ...COMMAND, act: moves },
   { name: "services", shared: async (dir) => ({ ...await fakeShared(dir), make: null }), ...COMMAND, card: (own) => `${invented.harbourCard(own)}  services:\n    compose: compose.yaml\n    needs: [cache]\n`, act: beside },
   { name: "remote", shared: fakeShared, ...COMMAND, card: (own) => invented.harbourCard({ ...own, card: IMAGE_CARD }), act: remote },
 ]
@@ -770,7 +805,7 @@ if (process.argv.includes("--docker")) {
   same(left(), ["", ""], "something with the label of this check is there already, and it deletes nothing it did not make")
   process.env.HARBOUR_CLIENTS = realClients(join(tmpdir(), "vstack-harbour-clients"))
   const stories = (asked.length ? asked : REAL_ENGINES).map((name) => ({ name, shared: () => realShared(name, docker), ...COMMAND, act: real }))
-  if (!asked.length || asked.includes("postgres")) stories.push({ name: "postgres, pauses", shared: slowReal("postgres", docker), ...COMMAND, act: pauses })
+  if (!asked.length || asked.includes("postgres")) stories.push(...[["pauses", pauses], ["moves", moves]].map(([name, act]) => ({ name: `postgres, ${name}`, shared: slowReal("postgres", docker), ...COMMAND, act })))
   await together(stories, 1)
   same(left(), ["", ""], "nothing of it is left in Docker")
 } else await together(STORIES, 3)

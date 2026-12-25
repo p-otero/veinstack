@@ -194,7 +194,7 @@ async function answer(method, url, body) {
     const one = containerOf(readDocker(), id);
     if (!one) return [404, { message: `No such container: ${id}` }];
     settle(one);
-    if (what === "json") return [200, { ...one, log: undefined, pid: undefined }];
+    if (what === "json") return [200, { ...one, State: { ...one.State, Status: one.State.Paused ? "paused" : one.State.Status }, log: undefined, pid: undefined }];
     if (what === "start") return startContainer(id);
     if (what === "stop") return stopContainer(id);
     if (what === "restart") { stopContainer(id); return startContainer(id); }
@@ -376,7 +376,7 @@ async function main([name, ...args]) {
   if (command === "desktop version") return existsSync(join(DIR, "no-desktop")) ? 1 : 0;
   if (command === "desktop start") { rmSync(join(DIR, "off"), { force: true }); return 0; }
   if (existsSync(join(DIR, "off"))) { process.stderr.write("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"); return 1; }
-  if (["start", "stop"].includes(args[0])) { await answer("POST", `/containers/${args[1]}/${args[0]}`, ""); return 0; }
+  if (["start", "stop", "pause", "unpause"].includes(args[0])) { await answer("POST", `/containers/${args[1]}/${args[0]}`, ""); return 0; }
   if (args[0] === "pull") {
     const own = imageOf(readDocker(), args.at(-1));
     for (let waited = 0; waited < Number(readText(join(DIR, "slow-pull")) || 0); waited += 50) pause(50);

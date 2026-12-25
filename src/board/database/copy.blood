@@ -155,25 +155,57 @@ priv fn copy_server(mut line: DockerLine, caller: Caller, made: MadeDatabase, se
         orders.push("cp -a /vstack/from/$i/. /vstack/to/$i")
         next += 1
     }
-    let name = "${server.container}-copy"
-    let helper = line.create(name, helper_body(plan, std.text.join(orders, " && "), mounts, line.own_labels(caller.home, made.environment)))?
     let source = server.source ?? ""
-    let limit = copy_limit_ms(measured.bytes, measured.slow_bytes)
-    // One that the person has paused is copied and left as it is.
-    let waits = plan.state == "running"
-    let done: Result<(), vstack.contracts.VstackError> = try copied_waiting(mut line, caller, made.token, source, name, helper, waits, limit, stop)
-    let lifted: Result<(), vstack.contracts.VstackError> = if waits { try end_pause(mut line, caller.home, made.token, source) } else { .Ok(()) }
+    loop {
+        if is_called_off(stop) { fail no(CALLED_OFF, "somebody stopped it") }
+        // Another copy may have it waiting: with two at once, the end of one would let it go on under the other.
+        try {
+            std.sys.Fs.with_lock(source_lock(caller.home, source), .ExclusiveNonBlocking, { => copy_alone(mut line, caller, made, "${server.container}-copy", helper_body(plan, std.text.join(orders, " && "), mounts, line.own_labels(caller.home, made.environment)), source, copy_limit_ms(measured.bytes, measured.slow_bytes), stop)? })?
+        } catch {
+            vstack.contracts.VstackError { code, message } => fail no(code, message),
+            e => {
+                if !(e.kind is .WouldBlock) { fail io_failed(e) }
+                pause_ms(200)
+                continue
+            }
+        }
+        return
+    }
+}
+
+/// Who copies a container, one at a time.
+priv fn source_lock(home: str, source: str) -> str { child_path(environments_dir(home), "copy-${sha256_hex(source)[0..16]}.lock") }
+
+/// How the shared one is at a moment.
+@derive(Eq, Show)
+priv struct SourceMoment { status: str, started: str }
+
+priv fn source_moment(mut line: DockerLine, source: str) -> SourceMoment needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let value = line.inspect(source)? ?? fail no("no_database", "the container of the shared database is no longer there")
+    SourceMoment { status: path_text(value, ["State", "Status"]), started: path_text(value, ["State", "StartedAt"]) }
+}
+
+priv fn copy_alone(mut line: DockerLine, caller: Caller, made: MadeDatabase, name: str, body: std.json.Value, source: str, limit: i64, stop: str) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    await_unwatched(caller, source)?
+    let before = source_moment(mut line, source)?
+    // One that is off, or that the person has paused, is copied and left as it is.
+    let waits = before.status == "running"
+    if before.status == "restarting" { fail no("copy_failed", "the shared database is starting again and again; look at it first") }
+    let helper = line.create(name, body)?
+    let done: Result<(), vstack.contracts.VstackError> = try copied_still(mut line, caller, made.token, source, name, helper, before, waits, limit, stop)
+    // Without a note there is no pause of this copy: it did not begin, or whoever watches took it away.
+    let lifted: Result<(), vstack.contracts.VstackError> = if read_pause(caller.home, made.token) is .Some(_) { try end_pause(mut line, caller.home, made.token, source) } else { .Ok(()) }
     // With this connection broken, another one is tried at once and not when the time is over.
     if lifted is .Err(_) && read_pause(caller.home, made.token) is .Some(left) { lifted = try lift_noted(caller.home, made.token, left, caller.env) }
     let _ = try line.remove(helper)
     done?
     lifted?
-    if !waits && plan.state != "paused" && line.inspect(source)? is .Some(now) && path_text(now, ["State", "Status"]) == "running" { fail no("copy_failed", "the shared database started while it was being copied; try again") }
 }
 
-priv fn copied_waiting(mut line: DockerLine, caller: Caller, token: str, source: str, name: str, helper: str, waits: bool, limit: i64, stop: str) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+priv fn copied_still(mut line: DockerLine, caller: Caller, token: str, source: str, name: str, helper: str, before: SourceMoment, waits: bool, limit: i64, stop: str) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
     if waits { begin_pause(mut line, caller, token, source, name, limit)? }
     copied_by(mut line, helper, now_ms() + limit, stop)?
+    if !waits && before.status != "paused" && source_moment(mut line, source)?.status == "running" { fail no("copy_failed", "the shared database started while it was being copied; try again") }
 }
 
 priv fn copied_by(mut line: DockerLine, helper: str, until: i64, stop: str) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
