@@ -532,6 +532,15 @@ const pauses = async ({ base, home, tree, env, told, vstack, ok, serve, endServe
     same(told(tree("TDW-001"), ["db", "copy"]).state, "running", "the next one is made")
     told(tree("TDW-001"), ["db", "delete"])
   }
+  if (base.quick) {
+    base.say("copy-fails", "")
+    const full = vstack(tree("TDW-001"), ["db", "copy"])
+    base.say("copy-fails", null)
+    assert(full.status !== 0 && full.stderr.includes("ran out of room"), "a copy without room says so", full.stderr)
+    same(paused(), false, "and the shared one goes on")
+    goesOn("after a copy without room")
+    ok("a copy that Docker has no room for: the shared one goes on, and nothing is left of it")
+  }
   await base.slow(true)
 
   process.kill((await copying(alone)).copier)
