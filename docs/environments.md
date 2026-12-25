@@ -195,10 +195,51 @@ try:
 | `withoutMigrating` | Variables con las que esa parte arranca sin migrar. Sin ellas no se ofrece «sin migrar», y se dice por qué |
 | `migrations` | Dónde están los ficheros. Sirve para verlos sin esperar al agente |
 | `fileFolder` | Desde dónde cuenta la ruta relativa de una base SQLite, si no es `folder` |
+| `create`, `copy` y `drop` | Órdenes para otro motor: ver «Las órdenes para otro motor» |
 
 La ficha lleva **nombres** de variables, nunca una contraseña: VeinStack rechaza una dirección que la lleve, sin
-repetirla. Las órdenes se aceptan con las demás de la app. La pantalla del proyecto conserva este bloque, pero todavía
-no lo edita.
+repetirla. Las órdenes se aceptan con las demás de la app.
+
+### Quién la escribe y quién la acepta
+
+1. Un agente la propone con la skill `vstack-setup` y `vstack try setup --propose <fichero>` (`-` lee la entrada). La
+   skill solo lee el proyecto: no arranca, no migra y no copia secretos. `vstack-meta` la encarga si falta la ficha.
+2. VeinStack la comprueba y la guarda en `~/.veinstack/projects/<PREFIJO>.proposal.json`. No cambia nada más. Lo que la
+   propuesta no dice se queda como está.
+3. La persona la ve en «How it starts», con lo que cambiaría y a dónde lleva la variable de la base. La acepta, la
+   corrige o la descarta. También puede escribir la ficha a mano.
+4. Aceptar la ficha no acepta sus órdenes: el primer arranque las enseña, como siempre.
+
+**Solo la persona, en el PC.** El servidor rechaza aceptar, corregir, descartar y guardar la ficha si lo pide el móvil
+(`env_on_computer`) o un agente (`only_the_person`). Reconoce al agente por las variables que Claude Code, Codex y T3 Code
+dejan en sus programas: mira qué programa está al otro lado de la conexión. La ventana de VeinStack nunca cuenta como
+agente.
+
+- Un navegador que abrió un agente cuenta como el agente: hay que usar la ventana de VeinStack u otro navegador.
+- No distingue a un agente que maneja el navegador de la persona, que borra esas variables o que escribe
+  `projects/<PREFIJO>.yaml` directamente. Todos corren con el usuario de la persona.
+
+**La variable de la base se comprueba antes de aceptar.** La pantalla dice su nombre, la base a la que lleva y si hay otras
+variables con la dirección de una base. Lo que VeinStack no puede saber es si el programa lee esa: lo mira la persona.
+
+### Las órdenes para otro motor
+
+VeinStack hace por sí mismo las bases de Postgres y SQLite. Para otro motor corre las órdenes del proyecto:
+
+```yaml
+try:
+  database:
+    variable: HARBOUR_URL
+    create: harbour new {database}        # la hace vacía
+    copy: harbour copy tienda {database}  # opcional: sin ella no se ofrece la copia
+    drop: harbour drop {database}
+```
+
+- Corren en `folder`, en el checkout principal y con sus variables. `{database}` tiene que estar en las tres.
+- El nombre lo hace VeinStack: minúsculas, cifras y `_`, sin nada que venga del título ni de la rama sin limpiar.
+- `drop` solo corre sobre una base que VeinStack creó y apuntó, y solo mientras la orden siga siendo la aceptada.
+- **Todavía no se ven en «How it starts».** Una propuesta que las lleve no se puede aceptar (`proposal_not_shown`) y la
+  pantalla lo dice. Escritas a mano, se leen y se aceptan en la terminal (`accept_in_terminal`).
 
 ### Cuándo pregunta
 
@@ -210,12 +251,12 @@ no lo edita.
 | Ninguna | Arranca. Si la ficha tiene carpeta y la rama la toca, pregunta |
 | Nada, o aún no ha entregado | Pregunta si el proyecto migra al arrancar o si la rama toca la carpeta. Si no, solo avisa |
 
-- Sin base en la ficha también pregunta, pero solo se puede arrancar sin migrar: VeinStack no sabe qué orden migra ni qué
-  variable cambiar. Si la ficha dice que migra al arrancar, pero no la conexión, también se puede elegir la común.
+- Sin base en la ficha también pregunta, pero solo ofrece «Start anyway»: VeinStack no sabe qué orden migra ni qué
+  variable cambiar, y si la app migra sola cambiaría la común. No viene elegido, y el texto lo avisa. Si la ficha dice que migra al arrancar, pero no la conexión, también se puede elegir la común.
 - **Qué es otra migración:** un fichero de la carpeta que cambia o, sin carpeta, otra entrega que nombra migraciones. Lo
   ya elegido deja de valer y se pregunta otra vez.
-- Si migra al arrancar y no se sabe qué trae, elegir la común vale para un solo arranque: la rama puede cambiar sin que
-  VeinStack lo vea.
+- Si migra al arrancar y no se sabe qué trae, elegir la común vale para un solo arranque, y la pantalla lo dice: la rama
+  puede cambiar sin que VeinStack lo vea. Las otras respuestas se recuerdan.
 - Quien revisa la tarea ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
 
 **Lo que no puede evitar:** si la ficha nombra mal la variable, la app no usa la base que VeinStack le da. Con una orden
@@ -224,8 +265,8 @@ al arrancar y saca la dirección de otro sitio migraría la común.
 
 ### Qué falta
 
-Está dibujado y espera el visto bueno de Pablo: que el agente proponga la ficha (`vstack try setup`), que la persona la
-acepte o la corrija en «How it starts», y las órdenes para crear, copiar y borrar bases de otros motores.
+Ver y editar en «How it starts» las órdenes para crear, copiar y borrar bases de otro motor. Está dibujado y espera el
+visto bueno de Pablo.
 
 ### Las bases propias
 
@@ -235,8 +276,8 @@ acepte o la corrija en «How it starts», y las órdenes para crear, copiar y bo
 2. Si alguien la usa, `pg_dump` y `pg_restore` de este PC, de una versión igual o posterior a la del servidor.
 3. Si no están, los del contenedor de Docker que publica ese puerto.
 
-VeinStack nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. Con MySQL solo
-se puede elegir la común o sin migrar.
+VeinStack nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. Con otro motor,
+como MySQL, hacen falta sus órdenes; sin ellas solo se puede elegir la común o sin migrar.
 
 **Dónde está cada una.** En Postgres, en el mismo servidor y con otro nombre: `tienda_tdw_005`. En SQLite, en
 `~/.veinstack/environments/databases/<id>/`. El worktree recibe su dirección como un valor de VeinStack (`vstack`) en
@@ -340,6 +381,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 |---|---|
 | `vstack try [<tarea>] [--restart] [--no-open]` | Arranca la app y espera a que esté lista. Sin tarea, la del worktree en que se está |
 | `vstack try --database copy\|empty\|shared\|none [--fresh]` | Dónde corren las migraciones de la rama. Sin la opción, en una terminal lo pregunta. `--fresh` hace de nuevo la base propia |
+| `vstack try setup [--propose <fichero>\|-]` | Cómo arranca el proyecto y qué hay propuesto. Con la opción, un agente propone la ficha |
 | `vstack try status`, `vstack try stop`, `vstack try logs [--from <cursor>]` | Estado, parar y registros |
 | `vstack env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `vstack run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
@@ -354,7 +396,8 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
   pregunta antes, y dice quién lo pierde y qué apps se reinician. Al arrancar una app cuyas órdenes nadie ha aceptado,
   las enseña.
 - **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
-- **How it starts**: la preparación y las partes, con de dónde salen. Al guardar solo se escribe lo que cambia respecto
+- **How it starts**: la preparación, las partes y la base, con de dónde salen, y lo que propone un agente. Si no
+  encuentra la app o la base, hay un botón que copia el encargo para un agente. Al guardar solo se escribe lo que cambia respecto
   de lo detectado, así que lo demás sigue a la rama.
 
 Desde el móvil solo se ven nombres, y nada se cambia. La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
@@ -378,8 +421,9 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `POST …/env/seen` | Ya ha visto lo que VeinStack encontró escrito a mano |
 | `GET /api/environments?project=` | Worktrees del proyecto, con estado, dirección, tarea y quién tiene cada puerto fijo |
 | `GET /api/environments/shared?project=` | Los `.env` comunes y qué worktrees tienen el suyo |
-| `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido y `settings` |
+| `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`, `unseen`) o `null` |
 | `POST /api/environments/app/save?project=` `{settings}` | Guarda el bloque `try` entero |
+| `POST /api/environments/proposal/accept?project=`, `…/discard`, `…/correct` `{seen, settings?}` | Lo mismo que `app`. `seen` es el de `proposal`: si ha cambiado, `proposal_changed` |
 | `POST /api/environments/port?project=` `{port, worktree}` | Da el puerto fijo; `worktree: null` lo suelta. `{restarted, notRestarted, environments}` |
 
 - **`app`**: `fingerprint`, `accepted`, `acceptedBefore`, `prepare`, `parts` (con `command`, `scripts`, `port`, `fixedPort`,
@@ -412,8 +456,12 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `restart_for_phone`, `not_shared`, `still_shared`, `tailscale_*` | Hay que reiniciar para el móvil, o Tailscale no publicó o no retiró |
 | `invalid_key`, `invalid_change`, `no_value`, `unknown_file`, `unknown_key`, `unwritable_value` | El cambio no vale |
 | `tracked_file`, `not_ignored`, `set_by_vstack`, `template_only_shared` | Ahí no se escribe, o la clave la decide la configuración del proyecto |
+| `no_proposal`, `proposal_changed`, `proposal_not_shown` | No hay propuesta, es otra que la que se miró, o lleva órdenes que la pantalla no enseña |
+| `invalid_try_proposal` | La propuesta de `vstack try setup --propose` no vale: dice en qué |
+| `accept_in_terminal` | Las órdenes de la base se leen y se aceptan en la terminal |
 | `project_config_not_edited`, `invalid_project_config` | VeinStack no pudo cambiar el fichero del proyecto sin romperlo |
 | `not_from_phone`, `accept_on_computer`, `desktop_from_phone`, `env_on_computer` (403) | Desde el móvil no |
+| `only_the_person` (403) | Lo pide un agente, y es de la persona |
 | `not_found` (404); `io`, `environments_unreadable` (500) | No existe; o fallo del disco |
 
 ## Comprobar
