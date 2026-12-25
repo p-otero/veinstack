@@ -4,9 +4,8 @@
 viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Las del proyecto están en
 `src/page/project` y la pestaña `Try it` de la tarea en `src/page/trial`. Lo pedido por Pablo va marcado con (P).
 
-**Propuesto el 25-12-2026 y sin construir:** las bases en Docker o en un servidor remoto, los servicios del proyecto, la
-pestaña «Services» y la lista completa de pasos. Este documento cuenta cómo quedará; lo que el código hace todavía de otra
-manera está en «Lo que se quita».
+**Aprobado y construido el 25-12-2026:** las bases en Docker o en un servidor remoto, los servicios del proyecto, la
+pestaña «Services» y la lista completa de pasos.
 
 ## Qué cumple
 
@@ -316,6 +315,7 @@ existe como orden.
 - Docker apagado: está en Docker si lo estaba la última vez o si un servicio de Compose publica ese puerto. Si no se sabe,
   lo dice y no ofrece la común hasta que Docker conteste.
 - Es un servicio que nunca se ha creado: no hay datos que copiar. Se ofrece una vacía con su imagen.
+- Una dirección que lleva al mismo servidor y puerto es la misma base, aunque la nombre otra variable.
 
 #### Copiar
 
@@ -338,7 +338,9 @@ copia sin pausa y no hace falta encenderla.
 | Una imagen sin `sh` ni `cp` | No se copia; se ofrece una vacía |
 
 - Nunca hay dos servidores sobre los mismos datos.
-- Se copia **el servidor entero**, con sus otras bases. La pantalla dice el tamaño. Si no cabe, no empieza.
+- Se copia **el servidor entero**, con sus otras bases. La pantalla dice el tamaño, que mide un contenedor auxiliar de solo
+  lectura. Si no cabe, no empieza. Mientras nadie lo ha podido medir, un agente no copia.
+- Dos copias de la misma común se turnan. Si la común se mueve de contenedor durante la copia, la copia se descarta.
 - No se copian el reinicio automático ni las etiquetas de Compose: Compose creería que el contenedor es suyo.
 - Si el puerto es de un intermediario (PgBouncer, por ejemplo), no hay datos que copiar y lo dice.
 
@@ -387,6 +389,7 @@ seguro: la primera migración puede llegar pronto, y se reintenta la espera, no 
   sitio queda libre para Docker, pero el disco virtual no encoge en Windows.
 - **Solo borra lo que lleva la etiqueta de VeinStack y además está apuntado.** Lo etiquetado sin apuntar solo se lista en
   `vstack clean`. La común nunca se borra ni se vacía.
+- La app aguanta 30 segundos sin respuesta de Docker y vuelve a abrir la conexión antes de dar la base por caída.
 - **Si algo falla,** la app no arranca (`database_failed`), y la pantalla dice en qué paso. «Try again» sigue donde se
   quedó. La común no se toca, salvo que se eligiera migrarla.
 - La contraseña no sale en errores, registros ni respuestas.
@@ -407,7 +410,7 @@ La usan la app, la persona y los agentes. Sin tarea, la del worktree en que se e
 | `vstack db start`, `vstack db stop` | Enciende y apaga la de la tarea | Sí |
 | `vstack db delete` | La borra con sus datos | Solo si la creó un agente |
 
-- Responde nombre, estado, tamaño, `127.0.0.1:4312` y **qué variables** llevan la dirección. Nunca la contraseña ni la
+- Responde nombre, estado, tamaño (de una vacía no lo dice), `127.0.0.1:4312` y **qué variables** llevan la dirección. Nunca la contraseña ni la
   dirección con ella. El agente entra con `vstack run -- <orden>`, que además la enciende si estaba parada.
 - Sin app en marcha se apaga al cabo de una hora.
 - Un agente nunca migra la común ni toca la base de otro worktree (`only_the_person`). No es una barrera: un agente con
@@ -436,7 +439,9 @@ try:
   de una tarea no está aquí: la hace VeinStack.
 - **Un servicio con datos se comparte.** Lo que una tarea guarda en redis lo ven las demás. La pantalla lo dice y no
   bloquea. Si el proyecto deja poner un prefijo a sus claves, `try.env` puede darle uno por tarea con `{task}`.
-- Una base que se arrancó sin Compose también sale en la lista, si es a la que lleva la ficha.
+- Una base que se arrancó sin Compose también sale en la lista, si es a la que lleva la ficha, y sigue ahí cuando se para.
+  VeinStack no sabe rehacerla, así que no tiene «Update».
+- La base común se enciende con la app si la tarea no tiene la suya.
 - Solo se enseñan los contenedores del proyecto y los de VeinStack, no los demás del PC.
 
 ### Aceptar el fichero
@@ -444,16 +449,25 @@ try:
 Un fichero de Compose puede leer carpetas del PC, abrir puertos y construir imágenes con órdenes propias. Por eso **no se
 arranca nada de él hasta que la persona lo acepta en el PC**, lo tuviera ya el proyecto o lo proponga un agente.
 
+- **El que ya tenía el proyecto** se lee y se acepta en «Services»: qué hace, el fichero entero y «Accept it». Al aceptar un
+  Compose que la ficha no nombra, `needs` son los servicios que no se construyen aquí, o todos si todos se construyen. Solo
+  si no hay fichero se ofrece pedírselo a un agente.
 - **La propuesta de un agente** va con la de la ficha y se ve entera, debajo de lo que hace: imágenes que descarga,
   puertos y si abren solo a este PC, carpetas que lee y variables que usa. El fichero se escribe al aceptar, nunca
-  encima de otro (`compose_exists`). Subirlo a git es cosa de la persona.
+  encima de otro (`compose_exists`). Subirlo a git es cosa de la persona. Aceptar la propuesta acepta también su Compose si
+  Docker respondía cuando la persona lo leyó; con Docker apagado solo se enseña el texto, y el fichero queda por aceptar.
+  Se rechaza uno con una contraseña escrita.
 - **La huella** lleva el texto del fichero y de lo que usa: `compose.override.yaml`, `include`, `extends`, `env_file`, el
   `.env` de al lado y los `Dockerfile` de `build`. También el resultado que calcula Compose. No lleva lo demás de la
-  carpeta de un `build`, y la pantalla lo dice.
+  carpeta de un `build`, y la pantalla lo dice. Del `.env` cuentan las claves que nombran los ficheros y las `COMPOSE_*` y
+  `DOCKER_*`, no las demás. Compose corre siempre con `-f`, `--project-directory .` y `--profile *`, sin las `COMPOSE_*`
+  de quien lo pide. Se vuelve a mirar justo antes de que corra.
 - **Si cambia, vuelve a preguntar** y enseña la diferencia. Lo que está en marcha sigue; no se crea nada con el nuevo.
   Avisa aparte si puede más que antes: otro puerto abierto a la red, otra carpeta, `privileged` o el propio Docker.
 - De los valores nunca enseña ninguno: si cambia uno, dice cuál es la variable. Para notarlo guarda un resumen con sal, no
-  el valor.
+  el valor. Lo que el propio fichero o un `Dockerfile` lleva escrito y parece un secreto, por el nombre de su clave o por una
+  opción larga como `--password`, sale tapado.
+- Con Docker apagado, de un fichero cambiado se dice que cambió, sin la diferencia.
 - **Siempre el del checkout principal.** Si la rama de una tarea lo cambia, «Try it» avisa y usa el principal: aceptarlo
   tocaría los servicios de todas.
 
@@ -466,9 +480,10 @@ arranca nada de él hasta que la persona lo acepta en el PC**, lo tuviera ya el 
 - **Crear:** `docker compose up -d --no-recreate --wait <servicios>`. Sin `--no-recreate`, un fichero cambiado reharía un
   servicio en uso. Los que ya existen se encienden, paran y reinician por la API de Docker.
 - **Uno hecho con el fichero anterior** lo dice y ofrece «Update», que lo rehace. Conserva sus volúmenes; si guarda datos
-  fuera de ellos, avisa de que se pierden.
+  fuera de ellos, avisa de que se pierden. Con el fichero cambiado y sin aceptar tampoco se reinicia.
 - **Parar es `stop`:** nunca `down`, ni borrar volúmenes. Antes de parar, reiniciar o rehacer uno en uso, dice qué apps en
-  marcha lo usan. VeinStack cuenta las suyas; no ve un programa abierto a mano.
+  marcha lo usan; de la base común, solo las que no tienen la suya. VeinStack cuenta las suyas; no ve un programa abierto a
+  mano. Saber quién lo usa y saber qué se pierde se confirman por separado.
 - **Siguen encendidos** al parar una app o cerrar VeinStack. Solo se paran si la persona lo pide.
 - Los registros se ven en el visor de siempre, con los valores del `.env` y de Compose tapados, salvo los muy cortos.
 
@@ -490,19 +505,10 @@ Compose 5.0.0, sin crear contenedores, con un repositorio en `C:` y espacios en 
 | `vstack services logs <nombre>` | Registros | Sí |
 | `vstack services stop\|restart\|update [<nombre>…]` | Para, reinicia o rehace | No (`only_the_person`) |
 
-## Lo que se quita
+`stop`, `restart` y `update` preguntan en una terminal si el servicio está en uso; sin terminal, fallan.
 
-No hay versión publicada ni datos que conservar, así que se borra entero y sin compatibilidad:
-
-- **Claves de la ficha:** `create`, `copy` y `drop`, con su parte del formulario, la aceptación, la skill `vstack-setup`,
-  `app.database.commands` y la opción «Your commands do».
-- **Ficheros:** `src/board/database/command.blood`, `command_tests.blood` y `dump.blood` (`pg_dump` y `pg_restore`).
-- **Hacer bases en un servidor ajeno:** en `make.blood`, `make_on_server` y su borrado; en `postgres.blood`, la copia con
-  `TEMPLATE`, crear, renombrar y borrar. Se queda lo que sabe si un Postgres está listo. En `notes.blood`, los apuntes con
-  la orden de borrado.
-- **Pruebas:** `--postgres` y `--mysql` en `databases.mjs`.
-
-`migrate`, `migratesOnStart`, `withoutMigrating`, `migrations` y `seed` no cambian.
+**Límite conocido:** una orden larga, como descargar una imagen, ocupa hasta que acaba uno de los 16 hilos del tablero, con
+un máximo de 15 minutos.
 
 ## Comprobado con Docker de verdad
 
@@ -615,7 +621,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | Ver estado y registros, abrir y parar | Sí | Sí |
 | Arrancar órdenes ya aceptadas | Sí | Sí; `try.fromPhone: false` en `~/.veinstack/config.yaml` lo apaga, junto con arrancar y parar servicios |
 | Servicios y bases de tareas: ver, arrancar, parar y leer registros | Sí | Sí, con lo ya aceptado |
-| «Start Docker» | Sí | Sí |
+| «Start Docker» | Sí | Sí, si `try.fromPhone` no es `false` |
 | Migrar un servidor remoto, borrar la base de una tarea, aceptar o editar el fichero de Compose | Sí | No |
 | App de escritorio | Sí | No |
 | Aceptar órdenes, ver o editar valores, puerto fijo, configuración | Sí | No |
@@ -643,17 +649,17 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
   pregunta antes, y dice quién lo pierde y qué apps se reinician. Al arrancar una app cuyas órdenes nadie ha aceptado,
   las enseña.
 - **Services**: los servicios comunes, con estado, dirección, memoria y sus botones, uno a uno o todos; debajo, las
-  bases propias de las tareas, con su tamaño y además «Delete» con la base parada. Aquí se ve también el fichero de
-  Compose cuando ha cambiado y las bases borradas hace poco. Es el único sitio donde se manejan: «Worktrees» no repite
+  bases propias de las tareas, con su tamaño y además «Delete» con la base parada. Aquí se lee y se acepta también el
+  fichero de Compose, cuando nadie lo ha aceptado o ha cambiado, y se ven las bases borradas en el último día. Es el único sitio donde se manejan: «Worktrees» no repite
   nada de esto.
 - **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
 - **How it starts**: la preparación, las partes, la base y qué fichero de Compose y qué servicios hacen falta, con de
-  dónde salen, y lo que propone un agente. Si no encuentra la app o la base, hay un botón que copia el encargo para un
+  dónde salen, y lo que propone un agente. «Edit it» cambia el nombre del fichero y qué servicios necesita la app. Si no encuentra la app o la base, hay un botón que copia el encargo para un
   agente. Al guardar solo se escribe lo que cambia respecto de lo detectado, así que lo demás sigue a la rama.
 
 Desde el móvil solo se ven nombres, y nada de la configuración se cambia. En una pantalla estrecha las pestañas se llaman
 «Worktrees», «Services», «.env» y «Start». La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
-arranca, y vuelve a leer los worktrees una vez de cada doce.
+arranca, y vuelve a leer los worktrees una vez de cada doce. Con «Services» a la vista lee también los servicios.
 
 ## HTTP para las pantallas
 
@@ -673,13 +679,13 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `POST …/env/seen` | Ya ha visto lo que VeinStack encontró escrito a mano |
 | `GET /api/environments?project=` | Worktrees del proyecto, con estado, dirección, tarea y quién tiene cada puerto fijo |
 | `GET /api/environments/shared?project=` | Los `.env` comunes y qué worktrees tienen el suyo |
-| `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`) o `null` |
+| `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta), `compose` (qué hace su fichero de Compose; `there` dice si ya existe) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`, `compose`) o `null` |
 | `POST /api/environments/app/save?project=` `{settings}` | Guarda el bloque `try` entero |
 | `POST /api/environments/proposal/accept?project=`, `…/discard`, `…/correct` `{seen, settings?}` | Lo mismo que `app`. `seen` es el de `proposal`: si ha cambiado, `proposal_changed` |
-| `GET /api/environments/services?project=` | `{docker, file, accepted, services, databases, change, deleted}`. `docker`: `running`, `off` o `missing`. Cada servicio: `name`, `image`, `state`, `address`, `memory`, `needed`, `users`, `older`. No enciende nada |
-| `GET /api/environments/services/log?project=&name=&from=` | Líneas y el cursor siguiente; `name` es un servicio o la tarea de una base |
-| `POST /api/environments/services/do?project=` `{action, names, confirmed?}` | `action`: `start`, `stop`, `restart` o `update`. Sin `confirmed`, uno en uso responde `service_in_use` y `users` |
-| `POST /api/environments/services/accept?project=` `{seen}` | Acepta el fichero cambiado que se enseñó |
+| `GET /api/environments/services?project=` | `{docker, file, accepted, services, databases, change, found, problem, hints, deleted, mayStart, mayAccept}`. `docker`: `running`, `off` o `missing`. Cada servicio: `name`, `key` (con qué se pide la base de una tarea), `image`, `state`, `address`, `memory`, `needed`, `users`, `older`, `loses` y `loose` (se arrancó sin Compose). `change` y `found` llevan `seen`, y `change` también `values`, solo con nombres. No enciende nada |
+| `GET /api/environments/services/log?project=&name=&from=` | Líneas y el cursor siguiente, en microsegundos; `name` es un servicio o la tarea de una base |
+| `POST /api/environments/services/do?project=` `{action, names, confirmed?, losing?}` | Los servicios. `action`: `start`, `stop`, `restart` o `update`. Sin `confirmed`, uno en uso responde `service_in_use`; sin `losing`, uno que perdería datos responde `service_loses_data`. Los dos dicen `users` y `loses` |
+| `POST /api/environments/services/accept?project=` `{seen}` | Acepta el fichero que se enseñó, nuevo o cambiado |
 | `POST …/database/do` `{action}` | La base propia de una tarea: `start`, `stop` o `delete` |
 | `POST /api/environments/docker/start` | «Start Docker». Contesta enseguida; el estado llega con `services` |
 | `POST /api/environments/port?project=` `{port, worktree}` | Da el puerto fijo; `worktree: null` lo suelta. `{restarted, notRestarted, environments}` |
@@ -695,7 +701,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
   `failure`), `migrate`, `seed` y `problem`. Quien pide aceptar tiene que enseñar todas las órdenes.
 - **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated` y `changedKeys` (falta reiniciar),
   `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts`, `services` (los que ha tenido que arrancar), `steps`
-  (todos los de este arranque, en orden) y `step` (el que está en curso). Los pasos son `services`, `ready`, `download`,
+  (todos los de este arranque, en orden) y `databaseStep` (el que está en curso). Los pasos son `services`, `ready`, `download`,
   `copy`, `create`, `open`, `migrate` y `seed`.
 - **Fichero de `env`**: `state` es `written`, `git`, `not_ignored` o `main`. Cada clave lleva `source` (`git`, `common`,
   `worktree`, `vstack`), `changed`, `shared`, `template` y, si VeinStack halló el fichero escrito a mano, `found`
@@ -713,7 +719,7 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `database_unknown`, `copy_not_accepted` | Un agente pide arrancar sin que nadie haya dicho qué base hay, o copiar sin permiso |
 | `docker_off`, `docker_missing` | Docker está apagado o no está en este PC |
 | `compose_not_accepted`, `compose_changed`, `compose_exists`, `invalid_compose` | Falta aceptar el fichero, es otro que el que se miró, ya había uno con ese nombre o Compose no lo entiende |
-| `service_in_use`, `service_failed`, `services_elsewhere`, `unknown_service` | Lo usa una app en marcha, no arrancó, es de otra carpeta o no existe |
+| `service_in_use`, `service_loses_data`, `service_failed`, `services_elsewhere`, `unknown_service` | Lo usa una app en marcha, perdería datos, no arrancó, es de otra carpeta o no existe |
 | `database_not_connected`, `app_running` | La variable no llevaría a la base propia, así que no se migra; o la app está en marcha y hay que reiniciarla para cambiar de base |
 | `port_in_use`, `no_port`, `worktree_busy` | Otro programa tiene el puerto fijo, no quedan libres, o ya corre otra app en ese worktree |
 | `no_worktree`, `no_app`, `no_environment`, `no_project`, `no_part`, `unknown_part` | Falta lo que se pide o no existe |
@@ -736,8 +742,11 @@ parar. Instala Vite desde npm en una carpeta temporal.
 
 `node --no-warnings src/web/check/databases.mjs <vstack.exe> [--docker]` recorre las migraciones: marcadas y sin marcar,
 copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con SQLite, con un
-servidor remoto inventado y con un Docker falso. Con `--docker` usa el de verdad, y recorre también los servicios: solo
-crea contenedores con una etiqueta de prueba, en puertos libres, y solo toca y borra esos.
+servidor remoto inventado y con un Docker falso. Con `--docker` usa el de verdad: solo crea contenedores con una etiqueta de
+prueba, en puertos libres, y solo toca y borra esos.
+
+`node --no-warnings src/web/check/services.mjs <vstack.exe> [--docker]` hace lo mismo con los servicios: quién puede qué, que
+nada de un Compose sin aceptar arranca, que ningún valor sale, y la página entera, de aceptar el fichero a encender Docker.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 
