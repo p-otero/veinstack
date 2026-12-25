@@ -257,11 +257,13 @@ export const realClients = (folder) => {
 
 /** Asks the shared database until it answers, and puts the first words in it. */
 export const fill = async (shared, shop, env) => {
-  const say = (...words) => { const ran = spawnSync(process.execPath, ["--no-warnings", "--env-file=.env", "add.mjs", ...words], { cwd: shop, env, encoding: "utf8" }); return ran.status === 0 ? JSON.parse(ran.stdout) : null }
-  await until(`${shared.title} to answer`, async () => { if (say()) return true; await sleep(500); return false }, 90_000)
+  let trouble = ""
+  const say = (...words) => { const ran = spawnSync(process.execPath, ["--no-warnings", "--env-file=.env", "add.mjs", ...words], { cwd: shop, env, encoding: "utf8" }); trouble = ran.stderr; return ran.status === 0 ? JSON.parse(ran.stdout) : null }
+  const answers = (what) => until(`${shared.title} ${what}`, async () => { if (say()) return true; await sleep(500); return false }, 90_000).catch((error) => { throw Error(`${error.message}: ${trouble}`) })
+  await answers("to answer")
   // The first server of some images ends once it has made its database, and another one starts.
   await sleep(shared.docker ? 2000 : 0)
-  await until(`${shared.title} to go on`, async () => { if (say()) return true; await sleep(500); return false }, 90_000)
+  await answers("to go on")
   if (shared.engine !== "sqlite") for (const word of FIRST_WORDS) assert(say(...word.split(" ")), `${word} in the shared one`)
 }
 export const readText = (path) => { try { return readFileSync(path, "utf8") } catch { return "" } }
