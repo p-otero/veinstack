@@ -6,6 +6,8 @@ pub const KEEPER_FLAG: str = "keeper"
 priv const PUMP_NS: u64 = 100_000_000
 priv const LOOK_MS: i64 = 200
 priv const SERVER_LOOK_MS: i64 = 2_000
+/// How long the app goes on while Docker does not answer.
+priv const DOCKER_AWAY_MS: i64 = 30_000
 priv const ASK_EVERY_MS: i64 = 300
 priv const ASK_LIMIT_MS: i64 = 30_000
 priv const READY_MS: i64 = 10 * 60_000
@@ -464,24 +466,50 @@ priv fn own_name_of(home: str, launch: Launch) -> Option<str> needs { std.sys.Fs
     if launch.database is .Some(wanted) && wanted.choice.is_own() && read is .Ok(notes) && made_for(notes, launch.environment) is .Some(made) && made.server is .Some(server) { .Some(server.container.clone()) } else { .None }
 }
 
-/// The end of the app when its database is no longer there, as when one of its parts ends.
-priv fn fallen_server(mut line: DockerLine, home: str, name: str) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs } {
-    let seen: Result<Option<SeenContainer>, vstack.contracts.VstackError> = try own_container(mut line, home, name)
+/// The end of the app when its database is no longer there, as when one of its parts ends. A connection that breaks says
+/// nothing of it: another one is opened and asked, and the app goes on for a while without any.
+priv fn fallen_server(mut docker: Vec<DockerLine>, home: str, name: str, env: Vec<EnvEntry>, mut away: Option<i64>) -> Option<TrialEnd> needs { DockerWire } {
+    let seen: Result<Option<SeenContainer>, vstack.contracts.VstackError> = try own_container(mut docker[0], home, name)
+    if seen is .Err(_) {
+        match renewed(mut docker, env) {
+            .None => seen = try own_container(mut docker[0], home, name),
+            .Some(e) => seen = .Err(e),
+        }
+    }
     match seen {
-        .Err(e) => .Some(failed("database_failed", "${e.message}, and the database of this app was in it")),
+        .Err(e) => {
+            let since = away ?? now_ms()
+            away = .Some(since)
+            if now_ms() - since < DOCKER_AWAY_MS { .None } else { .Some(failed("database_failed", "${e.message}, and the database of this app was in it")) }
+        }
         .Ok(.None) => .Some(failed("database_failed", "somebody deleted the container of the database of this app")),
         .Ok(.Some(own)) => {
+            away = .None
             if own.state == "running" || own.state == "paused" || own.state == "restarting" { return .None }
-            let said = last_words(mut line, own.id, [])
+            let said = last_words(mut docker[0], own.id, [])
             .Some(failed("database_failed", "the database of this app stopped${if said.is_empty() { "" } else { ": $said" }}"))
         }
     }
 }
 
+/// Changes a connection that broke for another one with the same Docker, or answers why it cannot.
+priv fn renewed(mut docker: Vec<DockerLine>, env: Vec<EnvEntry>) -> Option<vstack.contracts.VstackError> needs { DockerWire } {
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker_at(docker[0].place.clone(), env)
+    match move opened {
+        .Err(e) => .Some(e),
+        .Ok(line) => {
+            let old = std.mem.replace(mut docker[0], move line)
+            old.close()
+            .None
+        }
+    }
+}
+
 /// Watches the parts until one of them, or the person, ends the app. Nothing of it is alive afterwards.
-priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, afterwards: Option<Afterwards>, news: std.sync.Channel<News>, mut docker: Vec<DockerLine>, server: Option<str>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, afterwards: Option<Afterwards>, news: std.sync.Channel<News>, mut docker: Vec<DockerLine>, server: Option<str>, env: Vec<EnvEntry>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let looked: i64 = 0
     let asked = now_ms()
+    let away: Option<i64> = .None
     let end: TrialEnd = .Ended
     let begun = false
     loop {
@@ -503,7 +531,7 @@ priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWrite
         if seen is .None { seen = watch.look(mut running, mut record, launch) }
         if seen is .None && server is .Some(name) && !docker.is_empty() && looked - asked >= SERVER_LOOK_MS {
             asked = looked
-            seen = fallen_server(mut docker[0], record.home, name)
+            seen = fallen_server(mut docker, record.home, name, env, mut away)
         }
         record.save()
         if seen is .Some(found) {
@@ -924,7 +952,7 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, c
     let end: TrialEnd = .Ended
     scope {
         let looking = fork { outlook.run(news, leaving) }
-        end = attend(move running, mut record, mut log, launch, move watch, afterwards, news, mut docker, own_name_of(home, launch))
+        end = attend(move running, mut record, mut log, launch, move watch, afterwards, news, mut docker, own_name_of(home, launch), env)
         leaving.close()
         let _ = std.tasks.Task.join(move looking)
     }
@@ -943,10 +971,13 @@ priv fn docker_of(home: str, launch: Launch, env: Vec<EnvEntry>) -> Result<Docke
 }
 
 /// Turns off the worktree's own database, unless somebody asked for it apart from the app.
-priv fn rest_own_server(mut line: DockerLine, home: str, environment: str) needs { std.sys.Clock, std.sys.Fs } {
+priv fn rest_own_server(mut docker: Vec<DockerLine>, home: str, environment: str, env: Vec<EnvEntry>) needs { DockerWire } {
     let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
     if read is .Ok(notes) && made_for(notes, environment) is .Some(made) && made.on && made.server is .Some(server) && (made.awake ?? 0) <= now_ms() {
-        if (try sleep_server(mut line, home, made, server)) is .Err(e) { log_line(home, "the database of ${made.label} could not be stopped: ${e.message}") }
+        let rested: Result<(), vstack.contracts.VstackError> = try sleep_server(mut docker[0], home, made, server)
+        // One opened while the app ran was among its programs, and ended with them.
+        if rested is .Err(_) && renewed(mut docker, env) is .None { rested = try sleep_server(mut docker[0], home, made, server) }
+        if rested is .Err(e) { log_line(home, "the database of ${made.label} could not be stopped: ${e.message}") }
     }
 }
 
@@ -970,8 +1001,6 @@ pub fn keep_app(caller: Caller, task: str) needs { WindowsProcesses, DatabaseSer
         record.finish(end)
         let _ = unshare_ports(home, task, caller.env)
     }
-    for line in move docker {
-        rest_own_server(mut line, home, launch.environment)
-        line.close()
-    }
+    if !docker.is_empty() { rest_own_server(mut docker, home, launch.environment, caller.env) }
+    for line in move docker { line.close() }
 }
