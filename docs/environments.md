@@ -3,6 +3,7 @@
 **Diseño aprobado por Pablo el 24-12-2026; motor, órdenes, HTTP y pantallas construidos.** Las 27 pantallas aprobadas (P)
 viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Las del proyecto están en
 `src/page/project` y la pestaña `Try it` de la tarea en `src/page/trial`. Lo pedido por Pablo va marcado con (P).
+«Un contenedor por tarea» está propuesto y sin construir.
 
 ## Qué cumple
 
@@ -313,6 +314,152 @@ prueba. «Try again» sigue donde se quedó. La común no se toca, salvo que se 
   migrar.
 - Un agente no elige la común ni un servidor de fuera: `vstack try --database shared` pide una persona en una terminal.
 - La contraseña no sale en errores, registros ni respuestas. No se guarda: se lee del `.env` común cada vez.
+
+### Un contenedor por tarea (propuesto)
+
+**Propuesto el 25-12-2026, sin construir.** Si la base común está en Docker, cada tarea puede tener su propio servidor:
+otro contenedor, con la misma imagen y la misma configuración. Vale para cualquier motor, porque VeinStack copia los
+ficheros del servidor y no habla con él. Las cuatro opciones de «Try it» no cambian.
+
+| Dónde está la común | Cómo se hace la de la tarea |
+|---|---|
+| En Docker | Otro contenedor, también con Postgres y aunque la ficha tenga órdenes |
+| Un fichero SQLite | Copia del fichero, como ahora |
+| Postgres sin Docker | Otra base en el mismo servidor, como ahora |
+| Otro motor sin Docker | Las órdenes `create`, `copy` y `drop` de la ficha, como ahora |
+
+**Qué Docker.** `VSTACK_DOCKER_CLI`; si no, `docker` en Windows; si no, el de dentro de WSL, primero en la distribución
+predeterminada. Gana el que tenga la base. No hace falta Docker Desktop y VeinStack no instala nada. Mirar una pantalla no
+enciende una distribución apagada; arrancar una app, sí.
+
+**Cómo le habla.** Cada orden por WSL cuesta 0,26 s y se ve en la lista de procesos. Por eso VeinStack abre una sola
+conexión, `docker system dial-stdio`, y por ella usa la API de Docker: la configuración, que lleva contraseñas, no pasa
+por ninguna orden. Comprobado aquí a través de WSL con Docker 29.1.3. Es una orden oculta, la que usa Docker para conectar
+por SSH; si faltara, quedan las normales con `-e NOMBRE`, que toma el valor del entorno. Todo pasa por una interfaz de unas
+diez operaciones, donde después cabría `wslc`.
+
+#### Reconocer la común
+
+La ficha no lleva nada nuevo. VeinStack toma el puerto de la dirección, si es de este PC, y busca qué contenedor lo publica:
+
+- Uno en marcha: es ese. Si está parado, se busca en la configuración de los parados y solo vale si hay uno.
+- Varios parados con ese puerto: no elige. Dice sus nombres y pide arrancar el bueno.
+- Ninguno: la base no está en Docker, y sigue la tabla de arriba.
+- Docker apagado: se sabe porque VeinStack recuerda dónde vio la común la última vez. Solo se puede arrancar sin base.
+
+#### Copiar
+
+1. Descarga la imagen si falta. Es raro: solo si alguien la borró a la fuerza. Pide la misma por su `digest`.
+2. Crea los volúmenes nuevos y los apunta antes de crearlos.
+3. Pausa la común, copia y quita la pausa. Medido: 1,2 GB en 4,2 s. Nadie se desconecta; las consultas esperan. Una app
+   con un límite de espera más corto que la pausa sí puede dar un error.
+4. Arranca el contenedor nuevo. El servidor se recupera como tras un corte de luz (5,1 s), con los datos de ese momento.
+
+Copia un contenedor auxiliar de la misma imagen, sin red y con el original en solo lectura. Si la común está parada, se
+copia sin pausa.
+
+| Qué tiene el contenedor | Qué se hace |
+|---|---|
+| Volumen, con nombre o anónimo | Se copia a uno nuevo |
+| Carpeta de Windows o de Linux | Se copia a un volumen nuevo; desde Windows tarda más |
+| Varios | Todos en la misma pausa |
+| Ficheros o carpetas de solo lectura | Se usan los mismos |
+| Datos dentro del contenedor, sin volumen, o en memoria | No se copia; se ofrece una vacía |
+| Una imagen sin `sh` ni `cp` | No se copia; se ofrece una vacía |
+
+- Nunca hay dos servidores sobre los mismos datos.
+- Se copia **el servidor entero**, con sus otras bases. La pantalla dice el tamaño. Si no cabe, no empieza.
+- No se copian el reinicio automático ni las etiquetas de Compose: Compose creería que el contenedor es suyo.
+- Si el puerto es de un intermediario (PgBouncer, por ejemplo), no hay datos que copiar y lo dice.
+
+#### La pausa siempre se quita
+
+Es el mayor riesgo: una base pausada parece colgada. Hay tres defensas:
+
+1. **Se apunta antes de pausar**, con el identificador del contenedor.
+2. **Un vigilante**, otro proceso de VeinStack, tiene que estar en marcha y haber contestado antes de la pausa. La quita al
+   acabar la copia, si muere quien copia o al pasar el límite: el triple de lo calculado, entre 1 y 10 minutos.
+3. **Reparar al volver.** Si mueren los dos, el tablero o cualquier orden `vstack` encuentra lo apuntado y quita la pausa.
+
+Pasado el límite, la copia se descarta y la app no arranca. Si se apaga el PC o WSL, la pausa no sobrevive. VeinStack solo
+quita la que puso: si la persona ya la tenía pausada, la copia y la deja igual. **Lo que no cubre:** si mueren los dos
+procesos y nadie vuelve a usar VeinStack, queda pausada hasta que alguien ejecute `docker unpause`.
+
+#### Vacía
+
+El mismo servidor con volúmenes nuevos. La imagen crea el usuario y la base con las mismas variables que creó los de la
+común. Los que alguien creó después a mano no están; si la app no puede entrar, el error lo dice y ofrece la copia.
+
+**Lo único propio de un motor:** Postgres acepta conexiones antes de estar listo, así que VeinStack espera con el
+cliente que ya tiene, y crea la base si falta. Con los demás espera al `HEALTHCHECK` de la imagen o, si no lleva, a que el
+puerto mantenga abierta una conexión. Es menos seguro: la primera migración puede llegar pronto, y se reintenta la espera,
+no la migración.
+
+#### La dirección
+
+- Un puerto del bloque de diez de su worktree, siempre el mismo y solo en `127.0.0.1`.
+- Todas las variables que llevaban a ese servidor reciben el puerto nuevo como valores de VeinStack (`vstack`), igual que
+  ahora. El usuario, la contraseña y el nombre no cambian. No se escribe en el `.env` del proyecto.
+- Si la ficha usa variables separadas y ninguna es el puerto, no se puede: dice qué falta.
+
+#### Su vida
+
+- **Arranca y se para con la app.** Al volver a arrancar sigue con sus datos. Lo que se conserva es el volumen: si alguien
+  borra el contenedor o el puerto está ocupado, se hace otro contenedor sobre el mismo volumen.
+- **WSL se apaga solo** aunque Docker esté en marcha, salvo que `.wslconfig` diga otra cosa. El guardián mantiene abierta
+  su conexión mientras la app corre, y eso lo evita. Si la base se cae, la app termina como cuando acaba una parte.
+- **Si el guardián muere,** el tablero o cualquier orden `vstack` para las bases que quedaron encendidas.
+- **Se borra con su worktree**, volúmenes incluidos. Con Docker apagado, se queda apuntada y se borra otro día. En WSL el
+  sitio queda libre para Docker, pero el disco virtual no encoge en Windows.
+- **Solo borra lo que lleva la etiqueta de VeinStack y además está apuntado.** Lo etiquetado sin apuntar solo se lista en
+  `vstack clean`.
+
+#### `vstack db`
+
+La usan la app, la persona y los agentes. Sin tarea, la del worktree en que se está.
+
+| Orden | Qué hace | Un agente, en su worktree |
+|---|---|---|
+| `vstack db [<tarea>]` | Estado | Sí |
+| `vstack db create` | Una vacía, sin migrar | Sí |
+| `vstack db copy` | Copia la común | Solo si la persona lo permitió en el proyecto |
+| `vstack db start`, `vstack db stop` | Enciende y apaga la de la tarea | Sí |
+| `vstack db delete` | La borra con sus datos | Solo si la creó un agente |
+
+- Responde nombre, estado, tamaño, `127.0.0.1:4312` y **qué variables** llevan la dirección. Nunca la contraseña ni la
+  dirección con ella. El agente entra con `vstack run -- <orden>`, que además la enciende si estaba parada.
+- Sin app en marcha se apaga al cabo de una hora.
+- Un agente nunca arranca la común, ni la migra, ni toca la base de otro worktree (`only_the_person`). No es una barrera:
+  un agente con acceso a Docker puede usarlo por su cuenta.
+- Hacer una base no ejecuta órdenes del proyecto. Migrarla sí, y esas las acepta la persona, como ahora.
+
+**Permiso para copiar: una vez por proyecto**, en «How it starts», y al principio está en «pregunta». Copiar no cambia
+datos y la pausa es corta, así que preguntar cada vez pararía a los agentes sin proteger más. Vuelve a preguntar si la
+común pasa a ser otro contenedor o si la pausa calculada supera 30 segundos. Sin permiso responde `copy_not_accepted`.
+La copia lleva los datos de la común: el permiso también es para que los agentes los lean.
+
+#### Lo que ya existe
+
+- Las bases hechas en el mismo servidor de Postgres siguen sirviendo y se borran como hasta ahora. Sus apuntes no llevan
+  contenedor; los nuevos, sí. «Make it again» la hace ya en Docker.
+- Las órdenes de la ficha se conservan y se usan si la común deja de estar en Docker.
+
+#### Sin saber qué base usa el proyecto
+
+Hoy un agente puede arrancar con `vstack try --database none`, y una app que migra sola cambiaría la común. Se corta en un
+sitio, `decide_database` (`src/board/database/choose.blood`), por donde pasan la terminal y `POST …/try/start`: si lo pide un
+agente y la ficha no dice qué base hay, responde `database_unknown` y pide que la persona elija. Tiene que mirarse
+también cuando hoy no se pregunta nada. Si la persona ya eligió para esa tarea, el agente puede volver a arrancarla.
+
+Para los proyectos sin base hace falta poder decirlo: `database: none` en la ficha, o «It has none» en la pantalla. Lo dice
+la persona, o lo propone un agente y ella lo acepta. Sin eso, sus agentes no podrían arrancar nunca.
+
+#### Por comprobar al construir
+
+- Que Docker no encuentra por puerto los contenedores parados y hay que mirar su configuración.
+- Que el vigilante quita la pausa al matar a quien copia, siempre con contenedores de prueba.
+- La copia desde una carpeta de Windows, y con MySQL, MariaDB, MongoDB y SQL Server.
+- Que la conexión abierta impide que WSL se apague en un PC con la configuración de fábrica.
 
 ## Quién decide qué se ejecuta
 
