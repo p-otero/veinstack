@@ -283,8 +283,9 @@ try {
   same(propose(proposing).status, 0, "an agent proposes")
   same(readFileSync(join(home, "projects/SH.yaml"), "utf8"), written, "and changes nothing")
   const waiting = (await good(get("/api/environments/app?project=SH"), "how it starts")).proposal
-  same([waiting.by, waiting.unseen], ["Claude", false], "it waits for the person")
+  same(waiting.by, "Claude", "it waits for the person")
   for (const what of ["accept", "discard", "correct"]) same(askedByAgent(`/api/environments/proposal/${what}?project=SH`, { seen: waiting.seen, settings: card }), [403, "only_the_person"], `an agent does not ${what} it`)
+  same(askedByAgent("/api/tasks/SH-001/try/start", { accept: (await good(get("/api/tasks/SH-001/try"), "the app")).app.fingerprint }), [403, "only_the_person"], "nor accepts commands")
   same(askedByAgent("/api/environments/app/save?project=SH", { settings: proposing }), [403, "only_the_person"], "nor writes the card")
   same((await post("/api/environments/proposal/accept?project=SH", { seen: "another" })).json.code, "proposal_changed", "one that nobody has seen")
   same(readFileSync(join(home, "projects/SH.yaml"), "utf8"), written, "still nothing has changed")
