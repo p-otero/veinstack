@@ -1,6 +1,6 @@
 ---
 name: vstack-setup
-description: Read how a project starts and propose it to VeinStack - its parts, commands, ports and how it reaches and migrates its database - for the person to accept. Use when VeinStack finds no app in a project, does not know its database or the person asks for the proposal. Never starts the app, migrates or changes product code.
+description: Read how a project starts and propose it to VeinStack - its parts, commands, ports, how it reaches and migrates its database and the services it needs beside it - for the person to accept. Use when VeinStack finds no app in a project, does not know its database or the person asks for the proposal. Never starts the app, migrates or changes product code.
 ---
 
 # VeinStack Setup
@@ -62,6 +62,25 @@ try:
 - `imagePort` and `imageData` only when the image does not declare its port and its data folder.
 - Take the version from what the project says of its server, such as its compose or deployment files. If you did not find it, say so.
 - It starts empty and runs every migration from the first one. If the history of the project is not whole, say so.
+
+## Services beside the app
+
+What the app needs next to it, such as its database, redis or a mailbox for tests, is in the Compose file of the project. VeinStack starts it once for every task, from the main checkout, after the person has read it.
+
+```yaml
+try:
+  services:
+    compose: compose.yaml       # from the root of the main checkout
+    needs: [db, redis]          # only those without which the app does not start or cannot be tried
+```
+
+- **The project has a Compose file:** name it. Do not write another one nor change it; if something in it is in the way, say so.
+- **It has none and needs one:** give its whole text in `composeFile`, beside `compose` and `needs`. VeinStack shows it to the person and writes it when they accept, never over another file.
+  - Exact versions, taken from what the project says of its servers, and ports only for this computer: `"127.0.0.1:5432:5432"`.
+  - A **named volume** for data, never a folder of the computer.
+  - A password only as `${NAME}`, with a name that is in the `.env` of the main checkout. Say in your answer which names are missing there.
+  - Only services: not the app, nor anything that builds it.
+- **It needs none:** leave `services` out.
 
 ## The variable of the database
 
