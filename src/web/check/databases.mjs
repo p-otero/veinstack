@@ -400,7 +400,7 @@ const onStart = async ({ base, shop, tree, vstack, told, ok, view, starts, refus
 }
 
 /** `vstack db`, whose is each thing, and what an agent may not do. */
-const limits = async ({ base, home, shop, tree, vstack, told, denied, ok, get, post, asAgent, good, view, stop, starts, answer, app, serve, sharedWords, ownWords, own, container, removeTree }) => {
+const limits = async ({ base, home, env, shop, tree, vstack, told, denied, ok, get, post, asAgent, good, view, stop, starts, answer, app, serve, sharedWords, ownWords, own, container, removeTree }) => {
   await serve()
   same([own("TDW-001").state, own("TDW-001").name], ["none", null], "nobody has made one")
   denied(tree("TDW-001"), ["db", "start"], "has no database of its own")
@@ -422,7 +422,14 @@ const limits = async ({ base, home, shop, tree, vstack, told, denied, ok, get, p
   for (const [name, value, why] of [["slow-size", "7000", "could not measure"], ["more-kb", "20000000", "stops it for"]]) {
     base.say(name, value)
     rmSync(join(home, "environments/docker.json"))
-    denied(tree("TDW-001"), ["db", "copy"], why, { more: AGENT })
+    // It takes seconds, and the stories that go at the same time are looking at what happens in theirs.
+    const said = await new Promise((done) => {
+      const child = spawn(exe, ["db", "copy"], { cwd: tree("TDW-001"), env: { ...env, ...AGENT }, stdio: ["ignore", "ignore", "pipe"] })
+      let words = ""
+      child.stderr.on("data", (data) => { words += data })
+      child.on("close", (code) => done([code !== 0, words]))
+    })
+    assert(said[0] && said[1].includes(why), `an agent does not copy: ${why}`, said)
     base.say(name, null)
   }
   rmSync(join(home, "environments/docker.json"))
@@ -801,8 +808,8 @@ const STORIES = [
   { name: "docker, command", shared: fakeShared, ...COMMAND },
   { name: "docker, on start", shared: fakeShared, ...ON_START },
   { name: "limits", shared: fakeShared, ...COMMAND, act: limits },
-  { name: "pauses", shared: slowFake, ...COMMAND, act: pauses },
-  { name: "moves", shared: slowFake, ...COMMAND, act: moves },
+  { name: "pauses", alone: true, shared: slowFake, ...COMMAND, act: pauses },
+  { name: "moves", alone: true, shared: slowFake, ...COMMAND, act: moves },
   { name: "services", shared: async (dir) => ({ ...await fakeShared(dir), make: null }), ...COMMAND, card: (own) => `${invented.harbourCard(own)}  services:\n    compose: compose.yaml\n    needs: [cache]\n`, act: beside },
   { name: "remote", shared: fakeShared, ...COMMAND, card: (own) => invented.harbourCard({ ...own, card: IMAGE_CARD }), act: remote },
 ]
@@ -864,4 +871,8 @@ if (process.argv.includes("--docker")) {
   if (!asked.length || asked.includes("postgres")) stories.push(...[["pauses", pauses], ["moves", moves]].map(([name, act]) => ({ name: `postgres, ${name}`, shared: slowReal("postgres", docker), ...COMMAND, act })))
   await together(stories, 1)
   same(left(), ["", ""], "nothing of it is left in Docker")
-} else await together(STORIES, 3)
+} else {
+  // The others stop this program for seconds, and these look at what lasts as much.
+  await together(STORIES.filter((one) => !one.alone), 3)
+  await together(STORIES.filter((one) => one.alone), 1)
+}
