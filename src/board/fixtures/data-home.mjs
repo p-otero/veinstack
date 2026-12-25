@@ -185,7 +185,7 @@ export async function dataHome(dir) {
   const at = "2026-12-01T12:00:00.000Z";
   await boardStore(home, dir, { size: { projects: 3, tasks: 36, attemptsPerTask: 3, reportsPerAttempt: 2, screensPerAttempt: 2, usagePerAttempt: 12, uiEvery: 3, liveEvery: 6 }, t3: state.db, at });
   const box = boxRepository(dir);
-  const env = { ...process.env, NF_OFFLINE: "1", NF_HOME: home, NF_T3_STATE: state.file, NF_PI_SESSIONS: join(dir, "absent-pi"), NF_PRICES: prices, NF_TAILSCALE_CLI: join(dir, "absent-tailscale"), NF_T3_CLI: join(dir, "fake-t3.cmd"), VSTACK_FAKE_T3_LOG: join(dir, "unused-t3.log"), VSTACK_FAKE_GH_DIR: join(dir, "gh"), VSTACK_FAKE_GH_LOG: join(dir, "unused-gh.log"), T3CODE_THREAD_ID: "coord-1", PATH: `${bin};${process.env.PATH ?? process.env.Path}` };
+  const env = { ...process.env, NF_OFFLINE: "1", NF_HOME: home, NF_T3_STATE: state.file, NF_PI_SESSIONS: join(dir, "absent-pi"), NF_PRICES: prices, NF_TAILSCALE_CLI: join(dir, "absent-tailscale"), VSTACK_DOCKER_CLI: join(dir, "absent-docker"), NF_T3_CLI: join(dir, "fake-t3.cmd"), VSTACK_FAKE_T3_LOG: join(dir, "unused-t3.log"), VSTACK_FAKE_GH_DIR: join(dir, "gh"), VSTACK_FAKE_GH_LOG: join(dir, "unused-gh.log"), T3CODE_THREAD_ID: "coord-1", PATH: `${bin};${process.env.PATH ?? process.env.Path}` };
   delete env.Path;
   delete env.T3CODE_CLI_PATH;
   // Named, the project costs no git process per command.

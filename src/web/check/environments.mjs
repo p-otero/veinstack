@@ -22,7 +22,7 @@ const put = (root, files) => {
 put(dir, { "home/config.yaml": "serve:\n  autoStart: false\n", "local/.keep": "", "pi/.keep": "", "bin/gh.cmd": "@exit /b 1\r\n" })
 const env = {
   ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"),
-  VSTACK_T3_CLI: join(dir, "bin/gh.cmd"), VSTACK_OFFLINE: "1", npm_config_cache: join(process.env.LOCALAPPDATA, "npm-cache"), PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
+  VSTACK_T3_CLI: join(dir, "bin/gh.cmd"), VSTACK_OFFLINE: "1", VSTACK_DOCKER_CLI: join(dir, "no-docker.exe"), npm_config_cache: join(process.env.LOCALAPPDATA, "npm-cache"), PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH}`,
 }
 delete env.PORT
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", ...args], { cwd, env, encoding: "utf8" })

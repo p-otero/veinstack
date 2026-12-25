@@ -16,7 +16,7 @@ const dir = mkdtempSync(join(tmpdir(), "vstack-phone-")), tailscale = fakeTailsc
 const home = join(dir, "home")
 for (const name of ["home", "local", "pi"]) mkdirSync(join(dir, name))
 const env = {
-  ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"),
+  ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"), VSTACK_DOCKER_CLI: join(dir, "no-docker.exe"),
 }
 const port = await new Promise((done) => {
   const probe = createServer().listen(0, "127.0.0.1", () => {
