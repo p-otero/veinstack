@@ -74,7 +74,7 @@ export const add = (text) => ask("INSERT INTO word (text) VALUES ($1)", [text])
 export const stay = enter
 `,
   mysql: `${CLIENT}const mysql = need("mysql2/promise")
-const enter = async () => { const db = await mysql.createConnection({ host: url.hostname, port: Number(url.port), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database: decodeURIComponent(url.pathname.slice(1)) }); db.on("error", () => {}); return db }
+const enter = async () => { const db = await mysql.createConnection({ host: url.hostname, port: Number(url.port), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database: decodeURIComponent(url.pathname.slice(1)), allowPublicKeyRetrieval: true }); db.on("error", () => {}); return db }
 const ask = async (sql, values) => { const db = await enter(); try { await db.query("CREATE TABLE IF NOT EXISTS word (at int auto_increment primary key, text text)"); return (await db.query(sql, values))[0] } finally { await db.end() } }
 export const rows = async () => (await ask("SELECT text FROM word ORDER BY at")).map((row) => row.text)
 export const add = (text) => ask("INSERT INTO word (text) VALUES (?)", [text])
