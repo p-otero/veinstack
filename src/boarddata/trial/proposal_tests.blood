@@ -65,6 +65,39 @@ test "a proposal changes nothing until the person accepts the one they read, who
     }
 }
 
+priv fn asking_services(file: Option<str>) -> vstack.contracts.TrySettings {
+    vstack.contracts.TrySettings { services: .Some(vstack.contracts.TryServices { compose: "dev/compose.yaml", needs: .Some(["cache"]), composeFile: file.clone() }) }
+}
+
+test "the Compose file of a proposal is written when it is accepted, and never over another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-propose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let Proposing { home, root } = shop_repo(dir.path())?
+                let text = "services:\n  cache:\n    image: redis:8\n"
+
+                let bare: Result<vstack.board.AppSetup, vstack.contracts.VstackError> = try propose_app(home, "T", asking_services(.None), .None)
+                assert bare is .Err(e) && e.code == "invalid_try_proposal" && e.message.contains("composeFile")
+                let view = propose_app(home, "T", asking_services(.Some(text.clone())), .Some("Codex"))?.proposal ?? { assert false; return }
+                let file = at_path(root, "dev/compose.yaml")
+                assert !vstack.sources.path_exists(file)
+                // Somebody writes another one meanwhile.
+                write_all(root, [["dev/compose.yaml", "services: {}\n"]])?
+                let taken: Result<(), vstack.contracts.VstackError> = try settle_proposal(home, "T", view.seen, .Accept)
+                assert refusal_code(taken) == "compose_exists" && std.sys.Fs.read_text(file)? == "services: {}\n"
+                assert app_settings(home, .Some("T"))? == vstack.contracts.TrySettings {}
+                let again: Result<vstack.board.AppSetup, vstack.contracts.VstackError> = try propose_app(home, "T", asking_services(.Some(text.clone())), .None)
+                assert again is .Err(late) && late.code == "compose_exists"
+                std.sys.Fs.remove(file)?
+                settle_proposal(home, "T", view.seen, .Accept)?
+                assert std.sys.Fs.read_text(file)? == text && app_settings(home, .Some("T"))? == asking_services(.None)
+            }
+        }
+    }
+}
+
 test "what would start no app is not proposed, commands for databases are accepted with the rest, and a discarded one is gone" {
     provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-propose")?
