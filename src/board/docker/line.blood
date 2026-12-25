@@ -1,0 +1,198 @@
+/// One connection with Docker. `docker system dial-stdio` joins its two streams to the engine, which speaks HTTP
+/// there: a single program for every question, and nothing of a container ever goes in a command line, where any
+/// program of the computer could read its passwords.
+namespace vstack.board
+
+/// What a program that speaks with Docker needs.
+pub bundle DockerWire = { std.sys.Clock, std.sys.Fs, std.sys.Process }
+
+/// Which Docker: a program of Windows, or the one inside a WSL distribution, reached through `wsl.exe`.
+@derive(std.Json, Eq, Show)
+pub struct DockerPlace {
+    pub program: str,
+    pub distro: Option<str> = .None,
+}
+
+priv fn docker_place_shape() -> vstack.contracts.Shape { .Fields([vstack.contracts.required("program", .Text), vstack.contracts.required("distro", or_null(.Text))]) }
+
+priv const DOCKER_ANSWER_MS: i64 = 30_000
+priv const DOCKER_READ_NS: u64 = 200_000_000
+/// More than this is no answer vstack asked for.
+priv const DOCKER_BODY: u64 = 64 * 1024 * 1024
+priv const DOCKER_HEAD: u64 = 256 * 1024
+
+pub const DOCKER_OFF: str = "Docker is not running"
+pub const DOCKER_MISSING: str = "Docker is not on this computer"
+
+pub struct DockerLine {
+    place: DockerPlace,
+    child: std.sys.IoChild,
+    /// Read and not used yet.
+    left: std.bytes.Bytes,
+    /// A label for everything vstack makes and the only containers it looks at, for tests beside the person's own.
+    mark: str,
+}
+
+/// How the answer that is being read ends.
+pub struct DockerBody {
+    status: i64,
+    framing: http.BodyFraming,
+    decoder: http.ChunkedDecoder,
+    got: u64 = 0,
+    over: bool = false,
+}
+
+pub struct DockerReply {
+    pub status: i64,
+    pub body: str,
+}
+
+pub fn DockerReply.is_fine(reply: DockerReply) -> bool { reply.status >= 200 && reply.status < 300 }
+
+/// The words that run a program of Docker there.
+pub fn DockerPlace.words(place: DockerPlace, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if place.distro is .Some(distro) { for word in ["-d", distro.clone(), "--exec", "docker"] { out.push(word.clone()) } }
+    for arg in args { out.push(arg.clone()) }
+    out
+}
+
+/// `wsl.exe` writes UTF-16 unless it is told otherwise.
+priv fn docker_env(env: Vec<EnvEntry>) -> Vec<EnvEntry> {
+    let out: Vec<EnvEntry> = [entry.clone() for entry in env if !same_name(entry.name, "WSL_UTF8") && !entry.name.starts_with("=")]
+    out.push(EnvEntry { name: "WSL_UTF8", value: "1" })
+    out
+}
+
+/// Opens the connection. Docker being off shows with the first question.
+priv fn dial_docker(place: DockerPlace, env: Vec<EnvEntry>) -> DockerLine needs { std.sys.Process } fails { vstack.contracts.VstackError } {
+    let command = std.sys.command(place.program)
+    command.args = place.words(["system", "dial-stdio"])
+    command.env = .Some(env_lines(docker_env(env)))
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Ok(child) => DockerLine { place: place.clone(), child: move child, left: std.bytes.Bytes.new(), mark: env_value(env, "VSTACK_DOCKER_LABEL") ?? "" },
+        .Err(_) => fail no("docker_missing", DOCKER_MISSING),
+    }
+}
+
+pub fn DockerLine.close(move line: DockerLine) needs { std.sys.Process } { line.child.abort() }
+
+/// Why the program that joins the streams ended, for the person.
+pub fn DockerLine.broken(mut line: DockerLine) -> vstack.contracts.VstackError {
+    let said = std.bytes.Bytes.new()
+    for _round in 0..20 {
+        let read: Result<u64, std.sys.IoError> = try line.child.read_stderr_within(mut said, DOCKER_READ_NS)
+        if read is .Ok(0) { break }
+        if read is .Err(e) && !(e.kind is .TimedOut) { break }
+    }
+    docker_silence(std.text.from_utf8_lossy(said.view_of()))
+}
+
+/// What a Docker that does not answer says of itself.
+priv fn docker_silence(said: str) -> vstack.contracts.VstackError {
+    let words = std.text.ascii_lower_str(said)
+    for sign in ["not found", "no such file", "is not recognized", "execvpe"] { if words.contains(sign) && !words.contains("docker.sock") && !words.contains("pipe") { return no("docker_missing", DOCKER_MISSING) } }
+    if words.contains("permission denied") { return no("docker_failed", "Docker does not let this user in: ${shortened(first_line(said), 300)}") }
+    no("docker_off", DOCKER_OFF)
+}
+
+/// Reads some more, or answers false after `until`.
+pub fn DockerLine.fill(mut line: DockerLine, until: i64) -> bool needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    loop {
+        let read: Result<u64, std.sys.IoError> = try line.child.read_stdout_within(mut line.left, DOCKER_READ_NS)
+        match read {
+            .Ok(0) => fail line.broken(),
+            .Ok(_) => return true,
+            .Err(e) => if !(e.kind is .TimedOut) { fail line.broken() },
+        }
+        if now_ms() >= until { return false }
+    }
+}
+
+/// Where the head of an answer ends, none while it is not whole.
+priv fn head_end(raw: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= raw.len {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+/// Asks and reads the head of the answer. Its body is read with `more`.
+pub fn DockerLine.ask(mut line: DockerLine, method: str, path: str, body: str, limit_ms: i64) -> DockerBody needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let until = now_ms() + limit_ms
+    let bytes: [u8] = body
+    let kind = if bytes.len == 0 { "" } else { "Content-Type: application/json\r\n" }
+    let sent: Result<(), std.sys.IoError> = try line.child.write_all("$method $path HTTP/1.1\r\nHost: docker\r\n${kind}Content-Length: ${bytes.len}\r\n\r\n$body")
+    if sent is .Err(_) { fail line.broken() }
+    loop {
+        if head_end(line.left.view_of()) is .Some(end) {
+            let parsed: Result<http.ReplyHead, http.BadReply> = try http.parse_reply_head(line.left.view_of(), method == "HEAD")
+            let .Ok(head) = parsed else { fail no("docker_failed", "Docker answered something vstack does not understand") }
+            line.left.consume(end)
+            return DockerBody { status: head.status.to_i64(), framing: head.framing, decoder: http.ChunkedDecoder.new() }
+        }
+        if line.left.len() > DOCKER_HEAD { fail no("docker_failed", "Docker answered something vstack does not understand") }
+        if !line.fill(until)? { fail no("docker_failed", "Docker did not answer in ${duration_text(limit_ms)}") }
+    }
+}
+
+/// Moves to `out` what has come of the body, waiting for something when nothing has. False once it is whole.
+pub fn DockerLine.more(mut line: DockerLine, mut body: DockerBody, mut out: std.bytes.Bytes, until: i64) -> bool needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    if body.over { return false }
+    match body.framing {
+        .Empty => body.over = true,
+        .Sized { len } => {
+            if body.got >= len { body.over = true; return false }
+            if line.left.is_empty() && !line.fill(until)? { fail no("docker_failed", "Docker stopped half way of an answer") }
+            let take = std.num.min(line.left.len(), len - body.got)
+            out.push_bytes(line.left.view_of()[0..take])
+            line.left.consume(take)
+            body.got += take
+        }
+        .Chunked => {
+            if body.decoder.is_done() { body.over = true; return false }
+            if line.left.is_empty() && !line.fill(until)? { fail no("docker_failed", "Docker stopped half way of an answer") }
+            let used: Result<u64, http.BadReply> = try body.decoder.feed(line.left.view_of(), mut out)
+            let .Ok(count) = used else { fail no("docker_failed", "Docker answered something vstack does not understand") }
+            if count == 0 && !body.decoder.is_done() && !line.fill(until)? { fail no("docker_failed", "Docker stopped half way of an answer") }
+            line.left.consume(count)
+        }
+        .UntilClose => fail no("docker_failed", "Docker answered without saying where it ends"),
+    }
+    !body.over
+}
+
+/// Asks one thing and reads the whole answer.
+pub fn DockerLine.call(mut line: DockerLine, method: str, path: str, body: str, limit_ms: i64) -> DockerReply needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let until = now_ms() + limit_ms
+    let answer = line.ask(method, path, body, limit_ms)?
+    let out = std.bytes.Bytes.new()
+    while line.more(mut answer, mut out, until)? { if out.len() > DOCKER_BODY { fail no("docker_failed", "Docker answered more than vstack can hold") } }
+    DockerReply { status: answer.status, body: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+/// What Docker says when it refuses.
+pub fn DockerReply.said(reply: DockerReply) -> str {
+    if vstack.contracts.parse_json(reply.body) is .Some(value) && member_text(value, "message") is .Some(message) { return shortened(message, 300) }
+    "it answered ${reply.status}"
+}
+
+pub fn DockerReply.fault(reply: DockerReply, what: str) -> vstack.contracts.VstackError { no("docker_failed", "$what: ${reply.said()}") }
+
+/// Asks for something that has to go well. `what` says what did not, when it does not.
+pub fn DockerLine.get(mut line: DockerLine, path: str, what: str) -> std.json.Value needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", path, "", DOCKER_ANSWER_MS)?
+    if !reply.is_fine() { fail reply.fault(what) }
+    vstack.contracts.parse_json(reply.body) ?? fail no("docker_failed", "$what: Docker answered something vstack does not understand")
+}
+
+/// The same for what changes something. `body` may be empty.
+pub fn DockerLine.post(mut line: DockerLine, path: str, body: str, what: str, limit_ms: i64) -> DockerReply needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("POST", path, body, limit_ms)?
+    // 304: it already was as asked.
+    if !reply.is_fine() && reply.status != 304 { fail reply.fault(what) }
+    reply
+}

@@ -21,7 +21,12 @@ export function buildFake(exe, source) {
   if (built.status !== 0) throw new Error(`csc: ${built.stdout}`);
 }
 /** A `gh.exe` that comes before the real one when `bin` opens the path. */
-export const buildFakeDocker = (bin) => buildFake(join(bin, "docker.exe"), join(import.meta.dirname, "fake-docker.cs"));
+export function buildFakeDocker(bin, name = "docker") {
+  const exe = join(bin, `${name}.exe`);
+  buildFake(exe, join(import.meta.dirname, "fake-docker.cs"));
+  writeFileSync(`${exe}.txt`, `${process.execPath}\n${join(import.meta.dirname, "fake-docker.mjs")}\n`);
+  return exe;
+}
 export const buildFakeGh = (bin) => buildFake(join(bin, "gh.exe"), join(import.meta.dirname, "fake-gh.cs"));
 
 let clock = Date.parse("2026-11-20T08:00:00Z") / 1000;

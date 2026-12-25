@@ -1,12 +1,12 @@
-// A `docker` with one container, for tests: it publishes the port in `$VSTACK_FAKE_DOCKER_PORT`, and what is run inside
-// runs on this machine with `$VSTACK_FAKE_DOCKER_SHELL`, which finds the programs in `$VSTACK_FAKE_DOCKER_PATH`.
+// A `docker.exe` or a `wsl.exe` for tests: vstack does not run a `.cmd`, so this one runs what the file beside it says,
+// Node and its script, with the same words and the same streams.
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.Reflection;
 using System.Text;
 
 class FakeDocker {
-  static string Env(string name) { return Environment.GetEnvironmentVariable(name) ?? ""; }
-
   static string Quoted(string arg) {
     StringBuilder text = new StringBuilder("\"");
     int slashes = 0;
@@ -19,15 +19,12 @@ class FakeDocker {
   }
 
   static int Main(string[] args) {
-    string command = string.Join(" ", args);
-    if (command == "ps --filter publish=" + Env("VSTACK_FAKE_DOCKER_PORT") + " --format {{.ID}}") { Console.Write("c0ffee\n"); return 0; }
-    if (!command.StartsWith("exec -e PGPASSWORD c0ffee sh ")) { Console.Error.Write("unexpected: " + command + "\n"); return 1; }
-    StringBuilder rest = new StringBuilder();
-    for (int i = 5; i < args.Length; i++) rest.Append(Quoted(args[i])).Append(' ');
-    ProcessStartInfo inside = new ProcessStartInfo(Env("VSTACK_FAKE_DOCKER_SHELL"), rest.ToString());
-    inside.UseShellExecute = false;
-    inside.EnvironmentVariables["PATH"] = Env("VSTACK_FAKE_DOCKER_PATH");
-    inside.EnvironmentVariables["PGPORT"] = Env("VSTACK_FAKE_DOCKER_PORT");
-    using (Process ran = Process.Start(inside)) { ran.WaitForExit(); return ran.ExitCode; }
+    string own = Assembly.GetExecutingAssembly().Location;
+    string[] words = File.ReadAllLines(own + ".txt");
+    StringBuilder rest = new StringBuilder(Quoted(words[1]) + " " + Path.GetFileNameWithoutExtension(own));
+    foreach (string arg in args) rest.Append(' ').Append(Quoted(arg));
+    ProcessStartInfo node = new ProcessStartInfo(words[0], rest.ToString());
+    node.UseShellExecute = false;
+    using (Process ran = Process.Start(node)) { ran.WaitForExit(); return ran.ExitCode; }
   }
 }

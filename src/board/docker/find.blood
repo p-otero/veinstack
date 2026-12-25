@@ -1,0 +1,169 @@
+/// Which Docker this computer has. Looking for it turns nothing on: a WSL distribution that is not running stays so.
+namespace vstack.board
+
+priv const LOOK_LIMIT_NS: u64 = 15_000_000_000
+
+/// Runs a program without a shell, so nothing of it is read as an order.
+priv fn run_program(program: str, args: Vec<str>, env: Vec<EnvEntry>, limit_ns: u64) -> Ran needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for arg in args { command.args.push(arg.clone()) }
+    command.env = .Some(env_lines(env))
+    command.timeout_ns = limit_ns
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command)
+    match done {
+        .Ok(output) => Ran {
+            exit_code: if output.timed_out { .None } else if output.status is .Code { code } { .Some(code) } else { .Some(255) },
+            stdout: output.stdout.clone(),
+            stderr: output.stderr.clone(),
+        },
+        .Err(e) => Ran { exit_code: .None, stderr: "$e" },
+    }
+}
+
+/// The Docker of Windows: the one a variable names, or the one in the `PATH`.
+priv fn docker_program(env: Vec<EnvEntry>) -> Option<str> needs { std.sys.Fs } {
+    let told = env_value(env, "VSTACK_DOCKER_CLI") ?? ""
+    if !told.is_empty() { return if exists(told) { .Some(told) } else { Option<str>.None } }
+    for folder in (env_value(env, "PATH") ?? "").split(if is_windows() { ";" } else { ":" }) {
+        let clean = vstack.domain.js_trim(folder).replace("\"", "")
+        if clean.is_empty() { continue }
+        let program = child_path(clean, if is_windows() { "docker.exe" } else { "docker" })
+        if exists(program) { return .Some(program) }
+    }
+    .None
+}
+
+priv fn wsl_program(env: Vec<EnvEntry>) -> Option<str> needs { std.sys.Fs } {
+    if env_value(env, "VSTACK_WSL_CLI") is .Some(told) && !told.is_empty() { return if exists(told) { .Some(told.clone()) } else { Option<str>.None } }
+    // Whoever says which Docker it is does not want another one looked for.
+    if !(env_value(env, "VSTACK_DOCKER_CLI") ?? "").is_empty() || !is_windows() { return .None }
+    let program = child_path(env_value(env, "SystemRoot") ?? return .None, "System32\\wsl.exe")
+    if exists(program) { .Some(program) } else { .None }
+}
+
+/// The distributions of WSL, the default one first; only the ones that run, if asked. Docker Desktop has some of its
+/// own, which hold no program for the person.
+priv fn wsl_distros(program: str, env: Vec<EnvEntry>, running: bool) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["--list", "--quiet"]
+    if running { args.push("--running") }
+    let out: Vec<str> = []
+    for line in run_program(program, args, docker_env(env), LOOK_LIMIT_NS).stdout.split("\n") {
+        let name = vstack.domain.js_trim(line.replace("\0", ""))
+        if !name.is_empty() && !name.starts_with("docker-desktop") && !name.contains(" ") { out.push(name) }
+    }
+    out
+}
+
+/// Every place where Docker may answer now, the likely one first.
+priv struct DockerPlaces {
+    places: Vec<DockerPlace>,
+    /// Distributions that are off, where nobody knows whether there is a Docker.
+    asleep: Vec<DockerPlace>,
+}
+
+priv fn docker_places(env: Vec<EnvEntry>) -> DockerPlaces needs { std.sys.Fs, std.sys.Process } {
+    let found = DockerPlaces { places: [], asleep: [] }
+    if docker_program(env) is .Some(program) { found.places.push(DockerPlace { program: program.clone() }) }
+    if wsl_program(env) is .Some(program) {
+        let running = wsl_distros(program, env, true)
+        for name in wsl_distros(program, env, false) {
+            let place = DockerPlace { program: program.clone(), distro: .Some(name.clone()) }
+            if running.contains(name) { found.places.push(place) } else { found.asleep.push(place) }
+        }
+    }
+    found
+}
+
+/// `<home>/environments/docker.json`: the Docker that answered last and how big its databases were.
+@derive(std.Json, Eq)
+priv struct DockerMemory {
+    place: Option<DockerPlace> = .None,
+    sizes: Vec<KnownSize> = [],
+    /// The databases of the projects that were in a container, as `127.0.0.1:5432`: with Docker off nothing else says it.
+    servers: Vec<KnownServer> = [],
+}
+
+@derive(std.Json, Eq)
+priv struct KnownSize {
+    container: str,
+    bytes: i64,
+    /// It is in a folder of Windows, which a container reads slowly.
+    slow: bool,
+    at: i64,
+}
+
+@derive(std.Json, Eq)
+priv struct KnownServer {
+    port: i64,
+    container: str,
+    image: str,
+}
+
+priv fn docker_memory_file(home: str) -> str { child_path(environments_dir(home), "docker.json") }
+
+/// What is not there or cannot be read is only looked for again.
+priv fn docker_memory(home: str) -> DockerMemory needs { std.sys.Fs } {
+    let shape = vstack.contracts.Shape.Fields([
+        vstack.contracts.required("place", or_null(docker_place_shape())),
+        vstack.contracts.required("sizes", .List([.Fields([vstack.contracts.required("container", .Text), vstack.contracts.required("bytes", .Int), vstack.contracts.required("slow", .Flag), vstack.contracts.required("at", .Int)])])),
+        vstack.contracts.required("servers", .List([.Fields([vstack.contracts.required("port", .Int), vstack.contracts.required("container", .Text), vstack.contracts.required("image", .Text)])])),
+    ])
+    decode_text<DockerMemory>(shape, read_file(docker_memory_file(home)) ?? "") ?? DockerMemory {}
+}
+
+priv fn keep_docker_memory(home: str, memory: DockerMemory) needs { std.sys.Clock, std.sys.Fs } {
+    if docker_memory(home) == memory { return }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(environments_dir(home))
+    if made is .Ok(_) { let _ = try replace_file(docker_memory_file(home), vstack.contracts.encode(memory)) }
+}
+
+/// Opens a Docker that answers, the one that did last first.
+pub fn open_docker(home: str, env: Vec<EnvEntry>) -> DockerLine needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let memory = docker_memory(home)
+    let last = memory.place.clone()
+    let found = docker_places(env)
+    if last is .Some(place) && found.places.contains(place) {
+        let others: Vec<DockerPlace> = [one.clone() for one in found.places if one != place]
+        found.places = [place.clone()]
+        for one in others { found.places.push(one.clone()) }
+    }
+    let off = !found.asleep.is_empty() && (last is .None || found.places.is_empty())
+    for place in found.places {
+        let opened: Result<DockerLine, vstack.contracts.VstackError> = try answering_docker(place, env)
+        match move opened {
+            .Ok(line) => {
+                memory.place = .Some(place.clone())
+                keep_docker_memory(home, memory)
+                return line
+            }
+            .Err(e) => {
+                if e.code == "docker_failed" { fail e }
+                if e.code == "docker_off" { off = true }
+            }
+        }
+    }
+    if off { fail no("docker_off", DOCKER_OFF) }
+    fail no("docker_missing", DOCKER_MISSING)
+}
+
+/// Opens that Docker, which made something, and no other.
+priv fn open_docker_at(place: DockerPlace, env: Vec<EnvEntry>) -> DockerLine needs { DockerWire } fails { vstack.contracts.VstackError } {
+    if place.distro is .Some(distro) && !wsl_distros(place.program, env, true).contains(distro) { fail no("docker_off", DOCKER_OFF) }
+    answering_docker(place, env)?
+}
+
+priv fn answering_docker(place: DockerPlace, env: Vec<EnvEntry>) -> DockerLine needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let line = dial_docker(place, env)?
+    let said: Result<DockerReply, vstack.contracts.VstackError> = try line.call("GET", "/version", "", DOCKER_ANSWER_MS)
+    match said {
+        .Ok(reply) => if !reply.is_fine() {
+            line.close()
+            fail reply.fault("Docker did not answer")
+        },
+        .Err(e) => {
+            line.close()
+            fail e
+        }
+    }
+    line
+}

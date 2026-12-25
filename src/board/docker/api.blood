@@ -1,0 +1,182 @@
+/// What vstack asks Docker about containers, volumes and images.
+namespace vstack.board
+
+/// What vstack puts in everything it makes, with the environment it is for. Nothing without it is ever deleted.
+pub const OWN_LABEL: str = "dev.veinstack.environment"
+/// Whose vstack made it: two homes on one computer do not touch each other's.
+pub const HOME_LABEL: str = "dev.veinstack.home"
+priv const PROJECT_LABEL: str = "com.docker.compose.project"
+priv const SERVICE_LABEL: str = "com.docker.compose.service"
+
+/// A port of the container that a port of the computer leads to.
+@derive(Eq, Show)
+pub struct PublishedPort {
+    /// The address it listens on, `0.0.0.0` for every network of the computer.
+    pub ip: str,
+    pub port: i64,
+    pub inner: i64,
+}
+
+@derive(Eq)
+pub struct SeenContainer {
+    pub id: str,
+    pub name: str,
+    /// As it was asked for, `postgres:17`.
+    pub image: str,
+    /// `running`, `paused`, `exited`, `created`, `restarting`, `removing` or `dead`.
+    pub state: str,
+    /// `Up 3 hours (healthy)`, for a person.
+    pub status: str,
+    pub ports: Vec<PublishedPort>,
+    pub labels: Vec<EnvPair>,
+}
+
+pub fn SeenContainer.label(one: SeenContainer, key: str) -> str { pair_value(one.labels, key) ?? "" }
+
+pub fn SeenContainer.is_on(one: SeenContainer) -> bool { one.state == "running" || one.state == "paused" }
+
+pub fn SeenContainer.publishes(one: SeenContainer, port: i64) -> bool {
+    for own in one.ports { if own.port == port { return true } }
+    false
+}
+
+priv fn seen_container(value: std.json.Value) -> SeenContainer {
+    let names = member_items(value, "Names")
+    let name = if names.is_empty() { "" } else { names[0].as_str() ?? "" }
+    let ports: Vec<PublishedPort> = []
+    for one in member_items(value, "Ports") {
+        let .Some(port) = member_number(one, "PublicPort") else { continue }
+        ports.push(PublishedPort { ip: member_text(one, "IP") ?? "", port, inner: member_number(one, "PrivatePort") ?? 0 })
+    }
+    SeenContainer {
+        id: member_text(value, "Id") ?? "", name: if name.starts_with("/") { "${name[1..]}" } else { name }, image: member_text(value, "Image") ?? "",
+        state: member_text(value, "State") ?? "", status: member_text(value, "Status") ?? "", ports, labels: member_texts(value, "Labels"),
+    }
+}
+
+/// `{"label":["a=b"]}` for a question, with the mark of a test when there is one.
+pub fn DockerLine.filters(line: DockerLine, labels: Vec<str>) -> str {
+    let all = labels.clone()
+    if !line.mark.is_empty() { all.push(line.mark.clone()) }
+    if all.is_empty() { "" } else { "&filters=${query_text(json_object([("label", json_texts(all))]).encode())}" }
+}
+
+/// Every container with those labels, on or not. What the list says is all that vstack looks at of those that are
+/// not of the project.
+pub fn DockerLine.containers(mut line: DockerLine, labels: Vec<str>) -> Vec<SeenContainer> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/containers/json?all=true${line.filters(labels)}", "", DOCKER_ANSWER_MS)?
+    if !reply.is_fine() { fail reply.fault("Docker did not say which containers there are") }
+    let wrapped = vstack.contracts.parse_json("{\"list\":${reply.body}}") ?? fail no("docker_failed", "Docker answered something vstack does not understand")
+    [seen_container(one) for one in member_items(wrapped, "list")]
+}
+
+/// The whole configuration of a container, with its passwords: it stays in memory. None when it is not there.
+pub fn DockerLine.inspect(mut line: DockerLine, id: str) -> Option<std.json.Value> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/containers/${query_text(id)}/json", "", DOCKER_ANSWER_MS)?
+    if reply.status == 404 { return .None }
+    if !reply.is_fine() { fail reply.fault("Docker did not say how the container is") }
+    .Some(vstack.contracts.parse_json(reply.body) ?? fail no("docker_failed", "Docker answered something vstack does not understand"))
+}
+
+/// The labels of something vstack makes for an environment.
+pub fn DockerLine.own_labels(line: DockerLine, home: str, environment: str) -> std.json.Value needs { std.sys.Fs } {
+    let labels: Vec<(str, std.json.Value)> = [(OWN_LABEL.clone(), json_text(environment)), (HOME_LABEL.clone(), json_text(environment_id(home)))]
+    if !line.mark.is_empty() { labels.push((line.mark.clone(), json_text(""))) }
+    json_object(labels)
+}
+
+pub fn DockerLine.create(mut line: DockerLine, name: str, body: std.json.Value) -> str needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.post("/containers/create?name=${query_text(name)}", vstack.contracts.encode(body), "Docker did not make the container", DOCKER_ANSWER_MS)?
+    let value = vstack.contracts.parse_json(reply.body) ?? .Null
+    member_text(value, "Id") ?? fail no("docker_failed", "Docker did not say which container it made")
+}
+
+pub fn DockerLine.start(mut line: DockerLine, id: str) needs { std.sys.Clock } fails { vstack.contracts.VstackError } { let _ = line.post("/containers/${query_text(id)}/start", "", "the container did not start", 60_000)? }
+
+/// Gives what runs in it `seconds` to end well.
+pub fn DockerLine.stop(mut line: DockerLine, id: str, seconds: i64) needs { std.sys.Clock } fails { vstack.contracts.VstackError } { let _ = line.post("/containers/${query_text(id)}/stop?t=$seconds", "", "the container did not stop", (seconds + 30) * 1000)? }
+
+pub fn DockerLine.pause(mut line: DockerLine, id: str) needs { std.sys.Clock } fails { vstack.contracts.VstackError } { let _ = line.post("/containers/${query_text(id)}/pause", "", "Docker did not pause the database", DOCKER_ANSWER_MS)? }
+
+/// Lets a container go on. One that is not paused, or not there, needs nothing.
+pub fn DockerLine.unpause(mut line: DockerLine, id: str) needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("POST", "/containers/${query_text(id)}/unpause", "", DOCKER_ANSWER_MS)?
+    if reply.is_fine() || reply.status == 404 { return }
+    let now = line.inspect(id)?
+    if now is .Some(value) && member_flag(member_of(value, "State") ?? .Null, "Paused") { fail reply.fault("Docker did not take the pause away") }
+}
+
+/// Deletes a container, not its named volumes.
+pub fn DockerLine.remove(mut line: DockerLine, id: str) needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("DELETE", "/containers/${query_text(id)}?force=true", "", 60_000)?
+    if !reply.is_fine() && reply.status != 404 { fail reply.fault("Docker did not delete the container") }
+}
+
+pub fn DockerLine.create_volume(mut line: DockerLine, name: str, labels: std.json.Value) needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let _ = line.post("/volumes/create", vstack.contracts.encode(json_object([("Name", json_text(name)), ("Labels", labels.clone())])), "Docker did not make the volume", DOCKER_ANSWER_MS)?
+}
+
+/// The labels of a volume, none when it is not there.
+pub fn DockerLine.volume_labels(mut line: DockerLine, name: str) -> Option<Vec<EnvPair>> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/volumes/${query_text(name)}", "", DOCKER_ANSWER_MS)?
+    if reply.status == 404 { return .None }
+    if !reply.is_fine() { fail reply.fault("Docker did not say how the volume is") }
+    .Some(member_texts(vstack.contracts.parse_json(reply.body) ?? .Null, "Labels"))
+}
+
+pub fn DockerLine.remove_volume(mut line: DockerLine, name: str) needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("DELETE", "/volumes/${query_text(name)}", "", 60_000)?
+    if !reply.is_fine() && reply.status != 404 { fail reply.fault("Docker did not delete the volume") }
+}
+
+/// An image that is on this computer, by its name or its id.
+pub fn DockerLine.image(mut line: DockerLine, name: str) -> Option<std.json.Value> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/images/$name/json", "", DOCKER_ANSWER_MS)?
+    if reply.status == 404 { return .None }
+    if !reply.is_fine() { fail reply.fault("Docker did not say whether it has the image") }
+    vstack.contracts.parse_json(reply.body)
+}
+
+/// Bytes of memory a container that runs uses, none when Docker does not say.
+pub fn DockerLine.memory(mut line: DockerLine, id: str) -> Option<i64> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/containers/${query_text(id)}/stats?stream=false&one-shot=true", "", DOCKER_ANSWER_MS)?
+    let stats = member_of(vstack.contracts.parse_json(reply.body) ?? return .None, "memory_stats") ?? return .None
+    let used = member_number(stats, "usage") ?? return .None
+    // What it only keeps of files it has read is not counted, as `docker stats` does.
+    let cache = member_number(member_of(stats, "stats") ?? .Null, "inactive_file") ?? 0
+    .Some(if cache < used { used - cache } else { used })
+}
+
+/// A piece of what a container has written.
+pub struct ContainerWords {
+    stderr: bool,
+    text: str,
+}
+
+/// The last `lines` of a container, or everything since a moment in seconds with nine decimals.
+pub fn DockerLine.words(mut line: DockerLine, id: str, tail: i64, since: str) -> Vec<ContainerWords> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let until = now_ms() + DOCKER_ANSWER_MS
+    let from = if since.is_empty() { "" } else { "&since=$since" }
+    let answer = line.ask("GET", "/containers/${query_text(id)}/logs?stdout=true&stderr=true&timestamps=true&tail=$tail$from", "", DOCKER_ANSWER_MS)?
+    let raw = std.bytes.Bytes.new()
+    while line.more(mut answer, mut raw, until)? {}
+    if answer.status == 404 { return [] }
+    if answer.status != 200 { fail no("docker_failed", "Docker did not give the log of the container") }
+    unframed(raw.view_of())
+}
+
+/// Docker puts eight bytes before each piece, with where it was written and how long it is, unless the container
+/// has a terminal and all is one text.
+priv fn unframed(raw: [u8]) -> Vec<ContainerWords> {
+    let out: Vec<ContainerWords> = []
+    let at: u64 = 0
+    while at + 8 <= raw.len {
+        if raw[at] > 2 || raw[at + 1] != 0 || raw[at + 2] != 0 || raw[at + 3] != 0 { break }
+        let size = raw[at + 4].to_u64() * 16_777_216 + raw[at + 5].to_u64() * 65_536 + raw[at + 6].to_u64() * 256 + raw[at + 7].to_u64()
+        let end = std.num.min(at + 8 + size, raw.len)
+        out.push(ContainerWords { stderr: raw[at] == 2, text: std.text.from_utf8_lossy(raw[at + 8..end]) })
+        at = end
+    }
+    if at < raw.len { out.push(ContainerWords { stderr: false, text: std.text.from_utf8_lossy(raw[at..]) }) }
+    out
+}
