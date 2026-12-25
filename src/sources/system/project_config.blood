@@ -139,13 +139,56 @@ priv fn try_part_issues(part: vstack.contracts.TryPart, at: str) -> Vec<str> {
     issues
 }
 
-priv fn database_issues(database: vstack.contracts.TryDatabase) -> Vec<str> {
+/// The words that say a variable holds a secret, which no card may give a value to.
+priv fn names_a_secret(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    for word in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASSPHRASE", "PRIVATE", "CREDENTIAL"] { if upper.contains(word) { return true } }
+    false
+}
+
+/// Whether an address with its password, like `postgres://me:this@host/db`, is written in it.
+priv fn has_password(text: str) -> bool {
+    for word in text.replace("\"", " ").replace("'", " ").split(" ") {
+        let scheme: Option<u64> = std.text.find_sub_in(word, 0, word.len(), "://")
+        let .Some(at) = scheme else { continue }
+        let end: Option<u64> = std.text.find_sub_in(word, at + 3, word.len(), "@")
+        if end is .Some(who) && word[at + 3..who].contains(":") { return true }
+    }
+    false
+}
+
+/// What is wrong with how the card says the database is reached. It never repeats what is written where a
+/// name goes: it may be an address with its password.
+priv fn connection_issues(database: vstack.contracts.TryDatabase) -> Vec<str> {
     let issues: Vec<str> = []
-    if database.variable is .Some(name) && !is_variable(name) { issues.push("try.database.variable: must be the name of a variable") }
+    let named = database.variables ?? vstack.contracts.TryVariables {}
+    for (path, name) in [("variable", database.variable.clone()), ("variables.host", named.host.clone()), ("variables.port", named.port.clone()), ("variables.user", named.user.clone()), ("variables.password", named.password.clone()), ("variables.name", named.name.clone())] {
+        if name is .Some(written) && !is_variable(written) { issues.push("try.database.$path: must be the name of a variable, never its value") }
+    }
+    if database.engine is .Some(engine) && engine != "postgres" && engine != "mysql" { issues.push("try.database.engine: must be postgres or mysql") }
+    if database.variable is .Some(_) {
+        if named.host.is_some() || named.port.is_some() || named.name.is_some() { issues.push("try.database.variables: with the whole address in 'variable', only user and password go here") }
+        if database.engine.is_some() { issues.push("try.database.engine: the address in 'variable' says it already") }
+    } else if database.variables is .Some(_) {
+        if named.name is .None { issues.push("try.database.variables.name: say the variable with the name of the database, or 'variable' for one with the whole address") }
+        if database.engine is .None { issues.push("try.database.engine: say postgres or mysql, which separate variables do not tell") }
+    }
+    issues
+}
+
+priv fn database_issues(database: vstack.contracts.TryDatabase) -> Vec<str> {
+    let issues = connection_issues(database)
     if database.folder is .Some(folder) && !is_folder_inside(folder) { issues.push("try.database.folder: must be a folder inside the project") }
+    if database.fileFolder is .Some(folder) && !is_folder_inside(folder) { issues.push("try.database.fileFolder: must be a folder inside the project") }
     for path in database.migrations ?? [] { if !is_folder_inside(path) { issues.push("try.database.migrations: '$path' must be inside the project") } }
     if database.migrate.is_some() && vstack.domain.opt_text(database.migrate) is .None { issues.push("try.database.migrate: must not be empty") }
     if database.seed.is_some() && vstack.domain.opt_text(database.seed) is .None { issues.push("try.database.seed: must not be empty") }
+    if database.migratesOnStart.is_some() && vstack.domain.opt_text(database.migratesOnStart) is .None { issues.push("try.database.migratesOnStart: must be the name of a part") }
+    if database.migratesOnStart.is_some() && database.migrate.is_some() { issues.push("try.database.migratesOnStart: a project migrates with 'migrate' or when a part starts, not both") }
+    for (path, text) in [("migrate", database.migrate.clone()), ("seed", database.seed.clone())] { if has_password(text ?? "") { issues.push("try.database.$path: the address goes in the .env files, and the command reads its variable") } }
+    add_lines(mut issues, variable_issues(database.withoutMigrating, "try.database.withoutMigrating"))
+    for (name, value) in (database.withoutMigrating ?? Map.new()).entries() { if names_a_secret(name) || has_password(value) { issues.push("try.database.withoutMigrating.$name: a secret does not go in the project's configuration") } }
+    if database.withoutMigrating.is_some() && database.migratesOnStart is .None { issues.push("try.database.withoutMigrating: only for a project that migrates when a part starts") }
     issues
 }
 
@@ -163,7 +206,10 @@ priv fn try_issues(app: vstack.contracts.TrySettings, document: std.json.Value) 
     }
     add_lines(mut issues, variable_issues(app.env, "try.env"))
     if app.database is .Some(database) {
-        if written is .Some(settings) { add_lines(mut issues, unknown_keys(vstack.domain.object_field(settings, "database"), vstack.contracts.try_database_keys(), "try.database.")) }
+        if written is .Some(settings) && vstack.domain.object_field(settings, "database") is .Some(card) {
+            add_lines(mut issues, unknown_keys(.Some(card.clone()), vstack.contracts.try_database_keys(), "try.database."))
+            add_lines(mut issues, unknown_keys(vstack.domain.object_field(card, "variables"), vstack.contracts.try_variables_keys(), "try.database.variables."))
+        }
         add_lines(mut issues, database_issues(database))
     }
     let parts = app.parts ?? []
