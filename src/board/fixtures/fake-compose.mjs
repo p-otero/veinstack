@@ -118,14 +118,14 @@ function computed(files) {
   const folder = process.cwd();
   const env = { ...(existsSync(join(folder, ".env")) ? envPairs(join(folder, ".env")) : {}), ...process.env };
   let whole = { services: {} };
-  const load = (file) => {
+  const load = (file, at = dirname(file)) => {
     const raw = filled(parseYaml(readFileSync(file, "utf8")), env);
-    for (const one of listed(raw.include)) for (const path of listed(one.path ?? one)) load(resolve(dirname(file), path));
-    const services = Object.fromEntries(Object.entries(raw.services ?? {}).map(([name, own]) => [name, ownService(own ?? {}, dirname(file), env)]));
+    for (const one of listed(raw.include)) for (const path of listed(one.path ?? one)) load(resolve(at, path));
+    const services = Object.fromEntries(Object.entries(raw.services ?? {}).map(([name, own]) => [name, ownService(own ?? {}, at, env)]));
     const { include: _, ...rest } = raw;
     whole = joined(whole, { ...rest, services });
   };
-  for (const file of files) load(resolve(folder, file));
+  for (const file of files) load(resolve(folder, inWsl() ? file.replace(/^\/mnt\/(\w)\//, "$1:/") : file), folder);
   const name = String(whole.name ?? env.COMPOSE_PROJECT_NAME ?? basename(folder).toLowerCase().replace(/[^a-z0-9_-]/g, ""));
   for (const [own, service] of Object.entries(whole.services)) if (!service.image && !service.build) throw new Wrong(`service "${own}" has neither an image nor a build context specified: invalid compose project`);
   return { ...whole, name };

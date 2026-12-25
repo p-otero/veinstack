@@ -54,6 +54,7 @@ priv fn container_lines(words: Vec<ContainerWords>) -> Vec<ContainerLine> {
 priv fn task_container(mut _line: DockerLine, _home: str, _project: str, _task: str) -> Option<SeenContainer> needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } { .None }
 
 /// The part of the log of `name`, a service or a task with a database, from `from`: 0, or the `next` of another part.
+/// That is a moment in microseconds: in nanoseconds it would not fit in a number of JSON.
 pub fn service_log(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, name: str, from: u64) -> LogPart needs { DockerWire, std.sys.Random } fails { vstack.contracts.VstackError } {
     let line = open_docker(home, env)?
     let out: Result<LogPart, vstack.contracts.VstackError> = try log_with(mut line, home, env, plan, name, from)
@@ -64,7 +65,7 @@ pub fn service_log(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, name: str,
 priv fn log_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: ServicesPlan, name: str, from: u64) -> LogPart needs { DockerWire, std.sys.Random } fails { vstack.contracts.VstackError } {
     let part = LogPart { run: .None, from, next: from, lines: [], more: false, dropped: false }
     let read = accepted_compose(read_services_record(home, plan.project)?, plan)
-    if read is .None && plan.compose is .Some(file) { read = look_at_compose(home, plan, file, .Some(line.place.clone()), env)? }
+    if read is .None && plan.compose is .Some(file) { read = look_at_compose(home, plan, file, .Some(line.place.clone()), env, .None)? }
     let all = ServiceContainers { own: [], elsewhere: .None }
     let known = false
     if read is .Some(own) {
@@ -78,16 +79,17 @@ priv fn log_with(mut line: DockerLine, home: str, env: Vec<EnvEntry>, plan: Serv
         fail no("unknown_service", "${plan.project} has no service called '$name'")
     }
     let limit = if from == 0 { FIRST_LINES } else { NEXT_LINES }
-    let words = container_lines(line.words(one.id, limit, if from == 0 { "" } else { docker_since(from.to_i64()) })?)
+    let words = container_lines(line.words(one.id, limit, if from == 0 { "" } else { docker_since(from.to_i64() * 1000) })?)
     let values = if plan.compose is .Some(file) { compose_values(plan, file) } else { Vec<EnvPair>.new() }
     for pair in container_values(mut line, one.id)? { values.push(pair.clone()) }
     let hidden = hidden_values(values, one.image)
     part.run = .Some("${one.id[0..std.num.min(12u64, one.id.len())]}")
     for own in words {
         // Docker counts the moment itself in.
-        if from != 0 && own.at != 0 && own.at.to_u64() < from { continue }
+        let at = (own.at / 1000).to_u64()
+        if from != 0 && at != 0 && at < from { continue }
         part.lines.push(LogLine { app: .None, stderr: own.stderr, text: without_secrets(own.text, hidden) })
-        if own.at.to_u64() + 1 > part.next { part.next = own.at.to_u64() + 1 }
+        if at + 1 > part.next { part.next = at + 1 }
     }
     part.dropped = from != 0 && words.len().to_i64() >= limit
     part

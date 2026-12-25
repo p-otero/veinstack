@@ -60,14 +60,17 @@ priv fn accepted_compose(record: ServicesRecord, plan: ServicesPlan) -> Option<C
     if record.accepted is .Some(own) && plan.compose == .Some(own.read.file.clone()) { .Some(own.read.clone()) } else { .None }
 }
 
-/// The file as it is now. None when that cannot be known without Docker.
-priv fn look_at_compose(home: str, plan: ServicesPlan, file: str, place: Option<DockerPlace>, env: Vec<EnvEntry>) -> Option<ComposeRead> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
+/// The file as it is now, or as `text` would leave it. None when that cannot be known without Docker.
+priv fn look_at_compose(home: str, plan: ServicesPlan, file: str, place: Option<DockerPlace>, env: Vec<EnvEntry>, text: Option<str>) -> Option<ComposeRead> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
     let record = read_services_record(home, plan.project)?
-    let files = service_files(plan.main, file)?
+    let files = service_files(plan.main, file, text)?
     let key = files_key(files, file, record.salt)
     for known in [record.accepted.clone(), record.looked.clone()] { if known is .Some(own) && own.key == key { return .Some(own.read.clone()) } }
     let .Some(there) = place else { return .None }
-    let read = compose_read(files, file, computed_compose(there, files, file, env)?, compose_hashes(there, files, env), record.salt)
+    let read = if text is .Some(own) {
+        try { std.sys.Fs.make_dir_all(services_dir(home))? } catch { e => fail io_failed(e) }
+        read_proposed(there, move files, own, child_path(services_dir(home), "${plan.project}.proposed.yaml"), file, record.salt, env)?
+    } else { compose_read(files, file, computed_compose(there, files, file, env)?, compose_hashes(there, files, env), record.salt) }
     record.looked = .Some(KnownCompose { key, at: now_ms(), read: read.clone() })
     write_services_record(home, plan.project, record)?
     .Some(read)
@@ -113,7 +116,7 @@ pub fn accept_services(home: str, env: Vec<EnvEntry>, plan: ServicesPlan, asker:
     let place = line.place.clone()
     line.close()
     let record = read_services_record(home, plan.project)?
-    let files = service_files(plan.main, file)?
+    let files = service_files(plan.main, file, .None)?
     let now = compose_read(files, file, computed_compose(place, files, file, env)?, compose_hashes(place, files, env), record.salt)
     if now.seen() != seen { fail no("compose_changed", "$file is not the one you were reading; read it again") }
     let needs = if plan.compose is .None { likely_needs(now) } else { plan.needs.clone() }

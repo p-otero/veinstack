@@ -1,0 +1,122 @@
+/// The services of a project, as the page asks for them.
+namespace vstack.board
+
+priv const SERVICES_API: str = "/api/environments/services"
+
+priv fn asker_of(site: Site, seat: Seat) -> ServiceAsker needs { PrivateAccess } { ServiceAsker { seat, agent: PrivateAccess.agent(site.port) } }
+
+@derive(std.Json)
+priv struct OrderBody {
+    action: ServiceAction,
+    names: Option<Vec<str>> = .None,
+    confirmed: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct SeenBody { seen: str }
+
+/// Nothing was done: `users` are the apps that would stay without what they use.
+@derive(std.Json)
+priv struct InUse { error: str, code: str, users: Vec<str> }
+
+priv fn services_reply(ask: Ask, site: Site, project: str, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Services } fails { SourceError, vstack.contracts.VstackError } {
+    reply_json(ask, 200, Services.view(BoardSource.services_plan(project)?, asker_of(site, seat))?)
+}
+
+priv fn services_order_reply(ask: Ask, site: Site, project: str, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Services } fails { SourceError, vstack.contracts.VstackError } {
+    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("action", vstack.contracts.literals<ServiceAction>()), vstack.contracts.optional("names", or_null(.List([.Text]))), vstack.contracts.optional("confirmed", or_null(.Flag))])
+    let .Some(body) = decode_text<OrderBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with action (start, stop, restart or update) and names") }
+    let done = Services.order(BoardSource.services_plan(project)?, asker_of(site, seat), ServicesOrder { action: body.action, names: body.names ?? [], confirmed: body.confirmed ?? false })?
+    if !done.users.is_empty() { return reply_json(ask, 409, InUse { error: "${and_list(done.users)} ${if done.users.len() == 1 { "is" } else { "are" }} using it now", code: "service_in_use", users: done.users.clone() }) }
+    services_reply(ask, site, project, seat)?
+}
+
+priv fn services_accept_reply(ask: Ask, site: Site, project: str, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Services } fails { SourceError, vstack.contracts.VstackError } {
+    let .Some(body) = decode_text<SeenBody>(.Fields([vstack.contracts.required("seen", .Text)]), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with seen") }
+    let plan = BoardSource.services_plan(project)?
+    let accepted = Services.accept(plan, asker_of(site, seat), body.seen)?
+    if plan.compose is .None { BoardSource.save_services(project, accepted)? }
+    services_reply(ask, site, project, seat)?
+}
+
+priv fn docker_start_reply(ask: Ask, site: Site, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Services } fails { SourceError, vstack.contracts.VstackError } {
+    Services.start_docker(BoardSource.phone_may_start()?, asker_of(site, seat))?
+    reply_encoded(ask, 200, "{\"started\":true}", [])
+}
+
+priv fn service_log_reply(ask: Ask, target: Target, project: str) -> Reply needs { BoardSource, Services } fails { SourceError, vstack.contracts.VstackError } {
+    let from: Option<u64> = try std.num.parse_u64(target.param("from") ?? "0")
+    let .Some(at) = from else { return reply_error(ask, 400, "from is a number") }
+    let name = target.param("name") ?? ""
+    if name.is_empty() { return reply_error(ask, 400, "name is a service, or the task of a database") }
+    reply_json(ask, 200, Services.log(BoardSource.services_plan(project)?, name, at)?)
+}
+
+/// What the person reads of the Compose file is part of what they accept with a proposal, so its mark goes with the
+/// other one. Without Docker it is not known, and then accepting the proposal does not accept the file.
+priv const SEEN_BETWEEN: str = "."
+
+priv fn offered_plan(plan: ServicesPlan, services: vstack.contracts.TryServices) -> ServicesPlan { ServicesPlan { project: plan.project.clone(), main: plan.main.clone(), compose: .Some(services.compose.clone()), needs: services.needs.clone() ?? [], database: plan.database, from_phone: plan.from_phone } }
+
+priv fn proposal_offer(project: str, setup: AppSetup) -> Option<ServicesOffer> needs { BoardSource, Services } fails { SourceError } {
+    let .Some(proposal) = setup.proposal else { return .None }
+    let .Some(services) = proposal.settings.services else { return .None }
+    if setup.settings.services == .Some(services.clone()) { return .None }
+    Services.offer(offered_plan(BoardSource.services_plan(project)?, services), services.composeFile, true)
+}
+
+/// How the app of a project starts, with what its Compose file does.
+priv fn app_with_services(project: str) -> AppSetup needs { BoardSource, Services } fails { SourceError } {
+    let out = BoardSource.app_setup(project)?
+    if out.settings.services is .Some(_) && Services.offer(BoardSource.services_plan(project)?, .None, false) is .Some(own) { out.compose = .Some(own.card.clone()) }
+    let offer = proposal_offer(project, out)?
+    if out.proposal is .Some(own) && offer is .Some(read) {
+        let proposal = own.clone()
+        proposal.compose = .Some(read.card.clone())
+        if !read.seen.is_empty() { proposal.seen = "${own.seen}$SEEN_BETWEEN${read.seen}" }
+        out.proposal = .Some(proposal)
+    }
+    out
+}
+
+/// Accepts a proposal, and the Compose file with it when the person has read what it does.
+priv fn accept_proposal(site: Site, project: str, seen: str) needs { BoardSource, PrivateAccess, Services } fails { SourceError, vstack.contracts.VstackError } {
+    let halves: Vec<str> = [half.clone() for half in seen.split(SEEN_BETWEEN)]
+    if halves.len() < 2 { BoardSource.settle_proposal(project, seen, .Accept)?; return }
+    let now = proposal_offer(project, BoardSource.app_setup(project)?)?
+    if !(if now is .Some(own) { own.seen == halves[1] } else { false }) { fail no("proposal_changed", "what the Compose file does has changed since you read it; read it again") }
+    BoardSource.settle_proposal(project, halves[0], .Accept)?
+    // If it cannot be now, the file waits in the services to be accepted there.
+    let _ = try Services.accept(BoardSource.services_plan(project)?, asker_of(site, .Here), halves[1])
+}
+
+/// What the page orders about services.
+@derive(Copy, Eq, Show)
+priv enum ServiceCall { Do, Accept, Docker }
+
+priv fn service_call(path: str) -> Option<ServiceCall> { if path == "$SERVICES_API/do" { .Some(.Do) } else if path == "$SERVICES_API/accept" { .Some(.Accept) } else if path == "$ENVIRONMENTS_API/docker/start" { .Some(.Docker) } else { .None } }
+
+priv fn service_write(ask: Ask, site: Site, target: Target, call: ServiceCall, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Services } fails { SourceError, vstack.contracts.VstackError } {
+    match call {
+        .Docker => docker_start_reply(ask, site, seat)?,
+        .Do => services_order_reply(ask, site, asked_project(target)?, seat)?,
+        .Accept => services_accept_reply(ask, site, asked_project(target)?, seat)?,
+    }
+}
+
+priv fn service_write_reply(ask: Ask, site: Site, target: Target, call: ServiceCall) -> Reply needs { BoardSource, PrivateAccess, Services } {
+    try { service_write(ask, site, target, call, seat_of(ask, site))? } catch {
+        vstack.contracts.VstackError { code, message } => try_failure(ask, no(code, message)),
+        e => source_failure(ask, e),
+    }
+}
+
+/// The reads of the services of a project; none for any other path.
+priv fn service_read_reply(ask: Ask, site: Site, target: Target) -> Option<Reply> needs { BoardSource, PrivateAccess, Services } {
+    let log = target.path == "$SERVICES_API/log"
+    if !log && target.path != SERVICES_API { return .None }
+    .Some(try { if log { service_log_reply(ask, target, asked_project(target)?)? } else { services_reply(ask, site, asked_project(target)?, seat_of(ask, site))? } } catch {
+        vstack.contracts.VstackError { code, message } => try_failure(ask, no(code, message)),
+        e => source_failure(ask, e),
+    })
+}

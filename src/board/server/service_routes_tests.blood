@@ -1,0 +1,45 @@
+namespace vstack.board
+
+priv fn asker_text(asker: ServiceAsker) -> str { "${if asker.seat is .Phone { "phone" } else { "here" }}${if asker.agent { " agent" } else { "" }}" }
+
+/// Says back what it was asked and by whom.
+pub layer Services.Echo: Services {
+    fn view(plan: ServicesPlan, asker: ServiceAsker) -> ServicesView fails { vstack.contracts.VstackError } { ServicesView { docker: "running", hints: ["${plan.project} ${asker_text(asker)}"] } }
+    fn log(_plan: ServicesPlan, name: str, from: u64) -> LogPart fails { vstack.contracts.VstackError } { LogPart { run: .Some(name.clone()), from, next: from + 1, lines: [], more: false, dropped: false } }
+    fn order(_plan: ServicesPlan, asker: ServiceAsker, order: ServicesOrder) -> ServicesDone fails { vstack.contracts.VstackError } {
+        if order.action is .Stop && !order.confirmed { return ServicesDone { users: ["BX-001", "bx-main"] } }
+        if order.action is .Update { fail no("only_the_person", "${asker_text(asker)} ${std.text.join(order.names, " ")}") }
+        ServicesDone { names: order.names.clone() }
+    }
+    fn accept(_plan: ServicesPlan, asker: ServiceAsker, seen: str) -> AcceptedServices fails { vstack.contracts.VstackError } {
+        if seen != "s1" { fail no("compose_changed", asker_text(asker)) }
+        AcceptedServices { compose: "compose.yaml", needs: [] }
+    }
+    fn offer(_plan: ServicesPlan, _text: Option<str>, _proposed: bool) -> Option<ServicesOffer> { .None }
+    fn start_docker(from_phone: bool, asker: ServiceAsker) fails { vstack.contracts.VstackError } { if asker.agent { fail no("docker_missing", "$from_phone") } }
+}
+
+test "the services of a project are seen, read and ordered, and who asks for it arrives with it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        assert tried(get("/api/environments/services?project=bx")).contains("\"hints\":[\"BX here\"]")
+        assert tried(from_phone(get("/api/environments/services?project=BX"))).contains("\"hints\":[\"BX phone\"]")
+        assert answered_to(get("/api/environments/services?project=BX"), true).contains("\"hints\":[\"BX here agent\"]")
+        assert tried(get("/api/environments/services?project=QQ")).starts_with("404 ")
+        assert tried(get("/api/environments/services/log?project=BX&name=db&from=1767323045123456")).contains("\"from\":1767323045123456,\"next\":1767323045123457,")
+        assert tried(get("/api/environments/services/log?project=BX&from=1")).starts_with("400 ")
+        let act = "/api/environments/services/do?project=BX"
+        assert tried(post(act, "{\"action\":\"start\",\"names\":[\"db\"]}")).starts_with("200 {\"docker\":\"running\"")
+        assert tried(post(act, "{\"action\":\"stop\",\"names\":[]}")) == "409 {\"error\":\"BX-001 and bx-main are using it now\",\"code\":\"service_in_use\",\"users\":[\"BX-001\",\"bx-main\"]}"
+        assert tried(post(act, "{\"action\":\"stop\",\"names\":[],\"confirmed\":true}")).starts_with("200 ")
+        assert answered_to(from_phone(post(act, "{\"action\":\"update\",\"names\":[\"db\",\"cache\"]}")), true) == "403 {\"error\":\"phone agent db cache\",\"code\":\"only_the_person\"}"
+        for body in ["{}", "{\"action\":\"down\"}", "{\"action\":\"start\",\"names\":\"db\"}"] { assert tried(post(act, body)).starts_with("400 ") }
+        assert tried(get(act)).starts_with("405 ")
+        assert tried(without(post(act, "{\"action\":\"start\"}"), "x-vstack-board-token")).starts_with("403 ")
+        let accept = "/api/environments/services/accept?project=BX"
+        assert tried(post(accept, "{\"seen\":\"s1\"}")).starts_with("200 ")
+        assert tried(post(accept, "{\"seen\":\"s2\"}")) == "409 {\"error\":\"here\",\"code\":\"compose_changed\"}"
+        assert tried(post(accept, "{}")).starts_with("400 ")
+        assert tried(post("/api/environments/docker/start", "{}")) == "200 {\"started\":true}"
+        assert answered_to(post("/api/environments/docker/start", "{}"), true).contains("docker_missing")
+    }
+}

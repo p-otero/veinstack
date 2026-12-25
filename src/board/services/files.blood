@@ -31,6 +31,8 @@ pub struct ServiceFiles {
     values: Vec<ServiceValues>,
     /// The `.env` beside the first one.
     own: Vec<EnvPair>,
+    /// The text of the first one while it is only proposed, and so not there.
+    proposed: Option<ServiceText> = .None,
 }
 
 priv fn yaml_field(doc: yaml.Doc, at: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
@@ -155,7 +157,8 @@ pub fn ServiceFiles.read(mut files: ServiceFiles, main: str, file: str) -> Vec<s
     let path = told_path(main, file)
     if files.has(path) { return [] }
     if files.texts.len() >= MAX_COMPOSE_FILES { fail no("invalid_compose", "$path takes its services from too many files") }
-    let text = small_text(file) ?? fail no("invalid_compose", "$path is not in the main checkout, or cannot be read")
+    let offered: Option<str> = if files.proposed is .Some(own) && own.path == path { .Some(own.text.clone()) } else { .None }
+    let text = offered ?? small_text(file) ?? fail no("invalid_compose", "$path is not in the main checkout, or cannot be read")
     let doc = try { yaml.parse_with(text.clone(), yaml.Options { validate_aliases: true })? } catch { e => fail no("invalid_compose", "$path is not well written: line ${e.line}, column ${e.col}") }
     let told: Vec<EnvPair> = []
     let root = doc.root_id() ?? fail no("invalid_compose", "$path is empty")
@@ -198,12 +201,13 @@ pub fn found_compose(main: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-/// Reads `compose`, from the root of the main checkout, with all it uses.
-priv fn service_files(main: str, compose: str) -> ServiceFiles needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// Reads `compose`, from the root of the main checkout, with all it uses. `text` is its own while it is only proposed.
+priv fn service_files(main: str, compose: str, text: Option<str>) -> ServiceFiles needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     let file = absolute_from(main, compose).replace("\\", "/")
     let folder = folder_of(file)
     let name = file_name(file)
     let files = ServiceFiles { folder: folder.clone(), names: [name.clone()], texts: [], values: [], own: pairs_of(read_file(child_path(folder, ".env")) ?? "") }
+    if text is .Some(own) { files.proposed = .Some(ServiceText { path: told_path(main, file), text: own.clone(), told: [] }) }
     let left: Vec<str> = [file]
     let usual = false
     for known in COMPOSE_NAMES { if known == name { usual = true } }
@@ -221,6 +225,17 @@ priv fn service_files(main: str, compose: str) -> ServiceFiles needs { std.sys.F
         for one in files.read(main, next.replace("\\", "/"))? { left.push(one.clone()) }
     }
     files
+}
+
+/// Whether the branch of a worktree has other services: the ones of the main checkout are used all the same.
+pub fn compose_differs(main: str, worktree: str, compose: str) -> bool needs { std.sys.Fs } {
+    let here: Result<ServiceFiles, vstack.contracts.VstackError> = try service_files(main, compose, .None)
+    let there: Result<ServiceFiles, vstack.contracts.VstackError> = try service_files(worktree, compose, .None)
+    let .Ok(own) = here else { return false }
+    let .Ok(other) = there else { return exists(absolute_from(worktree, compose)) }
+    if own.texts.len() != other.texts.len() { return true }
+    for i in 0..own.texts.len() { if own.texts[i].path != other.texts[i].path || own.texts[i].text.replace("\r", "") != other.texts[i].text.replace("\r", "") { return true } }
+    false
 }
 
 /// Whether a text says that name, and not only a longer one that has it inside.
