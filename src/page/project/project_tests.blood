@@ -66,7 +66,7 @@ priv fn Desk.hit(mut d: Desk, name: str) { assert d.click(d.called(name)) }
 test "it reads the project when it opens, says that it is reading, and tries again after a failure" {
     let d = Desk.open(1440.0, 900.0)
     d.send(.Go(.Environments))
-    assert d.wanted() == ["GET /api/environments?project=TDW", "GET /api/environments/app?project=TDW", "GET /api/environments/shared?project=TDW"]
+    assert d.wanted() == ["GET /api/environments?project=TDW", "GET /api/environments/app?project=TDW", "GET /api/environments/shared?project=TDW", "GET /api/environments/services?project=TDW"]
     assert d.says("Reading the worktrees…")
     d.tells("trees", 500, "{\"error\":\"the store is locked\"}")
     assert d.says("Could not load the worktrees")
@@ -152,23 +152,6 @@ test "Escape leaves the question where it was opened" {
 }
 
 priv const PROJECT_COMMANDS: str = "{\"state\":\"idle\",\"app\":{\"fingerprint\":\"f1\",\"prepare\":[{\"folder\":\".\",\"command\":\"bun install\",\"scripts\":[]}],\"parts\":[{\"folder\":\"apps/web\",\"command\":\"bun run dev\",\"scripts\":[{\"name\":\"dev\",\"text\":\"vite\"}]}]}}"
-
-priv fn project_order(command: str) -> str { "{\"folder\":\".\",\"command\":\"$command\",\"scripts\":[]}" }
-
-test "the commands that make, copy and delete databases are read whole, with what each is for, before they are accepted" {
-    let long = "harbour copy tidewater {database} --with-everything --and-its-layers --in-one-go --without-asking-anybody"
-    let database = "{\"migrate\":${project_order("harbour up")},\"seed\":null,\"commands\":{\"create\":${project_order("harbour new {database}")},\"copy\":${project_order(long)},\"drop\":${project_order("harbour drop {database}")}}}"
-    for w in [1440.0f32, 390.0] {
-        let d = Desk.environments(w, .Worktrees)
-        d.hit("Start fix/tide")
-        d.tells("start/t1", 409, "{\"error\":\"nobody has accepted these commands\",\"code\":\"command_not_accepted\"}")
-        d.tells("look/t1", 200, PROJECT_COMMANDS.replace("\"parts\"", "\"database\":$database,\"parts\""))
-        for text in ["harbour new {database}", "Makes a database for the task · The whole project", "$long", "Copies the shared one into it · The whole project", "harbour drop {database}", "Deletes one that VeinStack made · The whole project", "harbour up"] { assert d.says(text) }
-        let _ = d.wanted()
-        d.hit("Accept and start")
-        assert d.wanted() == ["POST /api/worktrees/t1/try/start {\"accept\":\"f1\"}"]
-    }
-}
 
 test "commands that nobody accepted are read before they run" {
     let d = Desk.environments(1440.0, .Worktrees)
@@ -402,23 +385,10 @@ test "what the person changes of a proposal goes to the proposal, and discarding
     assert !d.says("Codex proposes how this starts") && d.says("bun run db:migrate")
 }
 
-priv const PROJECT_ENGINE: str = "\"create\":\"harbour new {database}\",\"copy\":\"harbour copy tidewater {database} --with-everything --and-its-layers --in-one-go\",\"drop\":\"harbour drop {database}\""
-
-test "a proposal says whole the commands that make, copy and delete databases, and is accepted with them" {
-    for w in [1440.0f32, 1100.0, 390.0] {
-        let d = Desk.environments(w, .Start)
-        d.tells("setup", 200, project_proposed("p1", PROJECT_ENGINE))
-        for text in ["To make one", "harbour new {database}", "To copy the shared one", "harbour copy tidewater {database} --with-everything --and-its-layers --in-one-go", "To delete one", "harbour drop {database}", "Only the ones VeinStack made. Never yours."] { assert d.says(text) }
-        d.hit("Accept the proposal")
-        assert d.wanted().contains("POST /api/environments/proposal/accept?project=TDW {\"seen\":\"p1\"}")
-    }
-}
-
-test "a proposal that changes how a database is deleted says the command there was" {
-    let was = "{\"database\":{\"variable\":\"HARBOUR_DB\",\"migratesOnStart\":\"api\",\"create\":\"harbour new {database}\",\"drop\":\"harbour sink {database}\"}}"
-    let own = project_read("${project_setup(was, "").strip_suffix("}") ?? ""},\"proposal\":${project_proposal("p1", PROJECT_ENGINE)}}").shown()
-    let said = own.replaced()
-    assert said.contains("To delete one: harbour sink {database}") && !std.text.join(said, "\n").contains("harbour new")
+test "a proposal that changes the image of an empty database says the one there was" {
+    let was = "{\"database\":{\"variable\":\"HARBOUR_DB\",\"migratesOnStart\":\"api\",\"image\":\"harbour-db:3\"}}"
+    let own = project_read("${project_setup(was, "").strip_suffix("}") ?? ""},\"proposal\":${project_proposal("p1", "\"image\":\"harbour-db:4\"")}}").shown()
+    assert own.replaced().contains("An empty one: harbour-db:3")
 }
 
 test "a phone reads a proposal and does nothing with it" {
@@ -475,56 +445,13 @@ test "the database is written by hand with the names of its variables, never a v
     assert !gone[gone.len() - 1u64].contains("HARBOUR_DB")
 }
 
-test "a database in several variables is written back as it was read, with its own commands" {
-    let own = project_read(project_setup("{\"database\":{\"engine\":\"oracle\",\"variables\":{\"host\":\"DB_HOST\",\"name\":\"DB_NAME\"},\"migrate\":\"./run.sh migrate\",$PROJECT_ENGINE}}", ""))
+test "a database in several variables is written back as it was read" {
+    let own = project_read(project_setup("{\"database\":{\"engine\":\"oracle\",\"variables\":{\"host\":\"DB_HOST\",\"name\":\"DB_NAME\"},\"migrate\":\"./run.sh migrate\"}}", ""))
     let draft = vstack.page.project_database_form.Draft.of(own)
-    assert draft.apart && draft.engine == "oracle" && draft.own_commands && draft.wrong() is .None
+    assert draft.apart && draft.engine == "oracle" && draft.wrong() is .None
     assert draft.settings(own) == own.settings
     draft.write(.Name, "")
     assert draft.wrong() == .Some((vstack.page.project_database_form.Field.Name, "Write the variable with the name of the database."))
-}
-
-test "the commands that make databases are written together, each with the place of the name" {
-    let d = Desk.environments(1440.0, .Start)
-    d.tells("setup", 200, project_setup("{\"database\":{\"variable\":\"HARBOUR_URL\",\"migrate\":\"./run.sh migrate\"}}", ""))
-    d.hit("Edit the database")
-    assert !d.says("Command to make one") && !d.says("Command to delete one")
-    d.hit("Databases for tasks: VeinStack makes them")
-    d.hit("Your commands do")
-    assert d.s.environments.database.own_commands
-    for (field, text, wrong) in [
-        (vstack.page.project_database_form.Field.Create, "", "Write the command that makes one, with {database} where its name goes.")
-        (.Create, "harbour new {database}", "Write the command that deletes one, with {database} where its name goes. VeinStack has to delete what it makes.")
-        (.Drop, "harbour drop tidewater", "Write {database} where the name of the new one goes. Without it, the command would run on yours.")
-        (.Drop, "harbour drop {database}", "")
-    ] {
-        d.send(.Environments(.WriteDatabase(field, "$text")))
-        d.hit("Save")
-        assert d.s.environments.wrong == wrong
-    }
-    let sent = d.wanted()
-    assert sent.len() == 1u64 && sent[0].contains("\"create\":\"harbour new {database}\",\"drop\":\"harbour drop {database}\"") && !sent[0].contains("\"copy\"")
-    d.tells("save", 422, "{\"error\":\"no\",\"code\":\"x\"}")
-    // Back to VeinStack, none of them is left behind.
-    d.hit("Databases for tasks: Your commands do")
-    d.hit("VeinStack makes them")
-    d.hit("Save")
-    let plain = d.wanted()
-    assert plain.len() == 1u64 && !plain[0].contains("{database}")
-}
-
-test "what is wrong in a command takes the keyboard to its field, also with one column" {
-    for w in [1440.0f32, 390.0] {
-        let d = Desk.environments(w, .Start)
-        d.tells("setup", 200, project_setup("{\"database\":{\"variable\":\"HARBOUR_URL\",\"migrate\":\"./run.sh migrate\",$PROJECT_ENGINE}}", ""))
-        d.hit("Edit the database")
-        d.send(.Environments(.WriteDatabase(.Drop, "")))
-        d.hit("Save")
-        assert d.w.focused() == vstack.page.project_database_form.field_id(d.s.environments.database, w, .Drop)
-        assert d.name(d.w.focused()) == "With {database} where its name goes"
-        let said = d.w.rect_of(d.called("Write the command that deletes one, with {database} where its name goes. VeinStack has to delete what it makes."))
-        assert said is .Some(own) && own.y > 0.0 && own.y + own.h < 900.0
-    }
 }
 
 test "the request for an agent goes to the clipboard, and says that it runs nothing" {

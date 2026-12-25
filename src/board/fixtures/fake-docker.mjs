@@ -12,7 +12,6 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DIR = process.env.VSTACK_FAKE_DOCKER_DIR ?? "";
-const STATE = join(DIR, "state.json");
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const again = (work) => {
   for (let left = 200; ; left--) {
@@ -23,19 +22,19 @@ const again = (work) => {
 
 export const emptyDocker = (images = {}) => ({ containers: {}, volumes: {}, images });
 export const readDocker = (dir = DIR) => again(() => JSON.parse(readFileSync(join(dir, "state.json"), "utf8")));
-const change = (work) => {
-  const lock = join(DIR, "lock");
+export const change = (work, dir = DIR) => {
+  const lock = join(dir, "lock"), file = join(dir, "state.json");
   again(() => mkdirSync(lock));
   try {
-    const state = readDocker();
+    const state = readDocker(dir);
     const answer = work(state);
-    writeFileSync(`${STATE}.new`, JSON.stringify(state, null, 1));
-    again(() => renameSync(`${STATE}.new`, STATE));
+    writeFileSync(`${file}.new`, JSON.stringify(state, null, 1));
+    again(() => renameSync(`${file}.new`, file));
     return answer;
   } finally { rmSync(lock, { recursive: true, force: true }); }
 };
 const newId = () => randomBytes(32).toString("hex");
-const volumeDir = (name) => join(DIR, "volumes", name);
+const volumeDir = (name, dir = DIR) => join(dir, "volumes", name);
 const pausedFile = (id) => join(DIR, `paused-${id.slice(0, 12)}`);
 export const imageId = (name) => `sha256:${createHash("sha256").update(name).digest("hex")}`;
 const imageOf = (state, name) => Object.entries(state.images).find(([own]) => own === name || imageId(own) === name);
@@ -61,7 +60,7 @@ function listed(one) {
   };
 }
 
-export function makeContainer(state, name, body) {
+export function makeContainer(state, name, body, dir = DIR) {
   const found = imageOf(state, body.Image);
   if (!found) return [404, { message: `No such image: ${body.Image}` }];
   if (Object.values(state.containers).some((one) => one.Name === `/${name}`)) return [409, { message: `Conflict. The container name "/${name}" is already in use` }];
@@ -73,15 +72,22 @@ export function makeContainer(state, name, body) {
     const RW = !(at[3] ?? "").split(",").includes("ro");
     if (/^[a-zA-Z0-9][\w.-]*$/.test(from)) {
       state.volumes[from] ??= { Name: from, Labels: {} };
-      mkdirSync(volumeDir(from), { recursive: true });
+      mkdirSync(volumeDir(from, dir), { recursive: true });
       Mounts.push({ Type: "volume", Name: from, Source: `/var/lib/docker/volumes/${from}/_data`, Destination: at[2], RW });
     } else Mounts.push({ Type: "bind", Source: from, Destination: at[2], RW });
+  }
+  for (const mount of body.HostConfig?.Mounts ?? []) {
+    const Source = mount.Source;
+    if (mount.Type === "volume") {
+      if (!state.volumes[Source]) return [404, { message: `No such volume: ${Source}` }];
+      Mounts.push({ Type: "volume", Name: Source, Source: `/var/lib/docker/volumes/${Source}/_data`, Destination: mount.Target, RW: !mount.ReadOnly });
+    } else Mounts.push({ Type: "bind", Source, Destination: mount.Target, RW: !mount.ReadOnly });
   }
   for (const place of Object.keys(image.Volumes ?? {})) {
     if (Mounts.some((one) => one.Destination === place)) continue;
     const Name = newId();
     state.volumes[Name] = { Name, Labels: {} };
-    mkdirSync(volumeDir(Name), { recursive: true });
+    mkdirSync(volumeDir(Name, dir), { recursive: true });
     Mounts.push({ Type: "volume", Name, Source: `/var/lib/docker/volumes/${Name}/_data`, Destination: place, RW: true });
   }
   const Id = newId();
@@ -98,6 +104,8 @@ const folderAt = (one, path) => {
   if (!mount) return null;
   return join(mount.Type === "volume" ? volumeDir(mount.Name) : mount.Source, path.slice(mount.Destination.length));
 };
+/** What `sh` calls `/vstack/from/*`. */
+const foldersIn = (one, place) => one.Mounts.map((mount) => mount.Destination).filter((path) => path.startsWith(`${place}/`)).sort();
 const sizeOf = (path) => (statSync(path).isDirectory() ? readdirSync(path).reduce((sum, name) => sum + sizeOf(join(path, name)), 0) : statSync(path).size);
 
 /** What a container that only runs a line of `sh` does: vstack measures and copies with one. */
@@ -105,9 +113,15 @@ function runLine(one, script) {
   const slow = Number(readText(join(DIR, "slow-copy")) || 0);
   if (existsSync(join(DIR, "no-shell"))) return [127, 'exec: "sh": executable file not found in $PATH'];
   let out = "";
-  for (const line of script.split(/\n|;/)) {
+  for (const line of script.split(/\n|;|&&/)) {
     const words = line.trim().split(/\s+/);
-    if (words[0] === "du") for (const path of words.slice(2)) out += `${Math.ceil(sizeOf(folderAt(one, path)) / 1024) + Number(readText(join(DIR, "more-kb")) || 0)}\t${path}\n`;
+    const each = /^for i in (.*)\/\*$/.exec(line.trim());
+    if (each) {
+      for (const path of foldersIn(one, each[1])) {
+        const own = folderAt(one, path);
+        out += statSync(own).isDirectory() ? `${Math.ceil(sizeOf(own) / 1024) + Number(readText(join(DIR, "more-kb")) || 0)}\t${path}\n` : `file ${path}\n`;
+      }
+    }
     if (words[0] === "df") out += `Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 100000000 1 ${readText(join(DIR, "free-kb")) || "90000000"} 1% /\n`;
     if (words[0] === "cp") {
       for (let waited = 0; waited < slow && alive(one.pid ?? process.pid); waited += 50) pause(50);
@@ -227,7 +241,13 @@ async function answer(method, url, body) {
   if (method === "DELETE" && (found = asked(/^\/containers\/([^/]+)$/)) !== null) {
     if (!containerOf(readDocker(), found[1])) return [404, { message: "No such container" }];
     stopContainer(found[1]);
-    return change((state) => { delete state.containers[containerOf(state, found[1]).Id]; return [204, ""]; });
+    return change((state) => {
+      const own = containerOf(state, found[1]);
+      delete state.containers[own.Id];
+      // Those without a name go with it.
+      for (const { Name } of own.Mounts) if (/^[0-9a-f]{64}$/.test(Name ?? "")) { delete state.volumes[Name]; rmSync(volumeDir(Name), { recursive: true, force: true }); }
+      return [204, ""];
+    });
   }
   if (path === "/volumes/create") {
     const { Name, Labels } = JSON.parse(body);
@@ -298,7 +318,7 @@ function run(id) {
   const say = (text, stderr = false) => change((state) => { state.containers[one.Id]?.log.push({ at: new Date().toISOString().replace("Z", "000000Z"), text, stderr }); });
   const finish = (code) => { change((state) => { const own = state.containers[one.Id]; if (own) own.State = { ...own.State, Running: false, Status: "exited", ExitCode: code, FinishedAt: new Date().toISOString() }; }); process.exit(0); };
   if ((one.Config.Entrypoint ?? [])[0] === "sh") {
-    const [code, text] = runLine({ ...one, pid: process.pid }, [...one.Config.Entrypoint, ...(one.Config.Cmd ?? [])].join(" "));
+    const [code, text] = runLine({ ...one, pid: process.pid }, [...one.Config.Entrypoint, ...(one.Config.Cmd ?? [])].slice(2).join(" "));
     for (const line of text.split("\n")) if (line !== "") say(line, code !== 0);
     return finish(code);
   }
@@ -338,6 +358,7 @@ function run(id) {
 
 /** `docker` and `wsl` as vstack calls them. */
 async function main([name, ...args]) {
+  if (process.env.VSTACK_FAKE_DOCKER_LOG) writeFileSync(process.env.VSTACK_FAKE_DOCKER_LOG, `$ ${name} ${args.join(" ")}\n`, { flag: "a" });
   if (name === "wsl") {
     const distros = readText(join(DIR, "distros")).split("\n").filter(Boolean).map((line) => line.split(" "));
     if (args[0] === "--list") { process.stdout.write(distros.filter(([, state]) => !args.includes("--running") || state === "on").map(([own]) => `${own}\r\n`).join("")); return 0; }
@@ -355,6 +376,14 @@ async function main([name, ...args]) {
   if (command === "desktop version") return existsSync(join(DIR, "no-desktop")) ? 1 : 0;
   if (command === "desktop start") { rmSync(join(DIR, "off"), { force: true }); return 0; }
   if (existsSync(join(DIR, "off"))) { process.stderr.write("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"); return 1; }
+  if (["start", "stop"].includes(args[0])) { await answer("POST", `/containers/${args[1]}/${args[0]}`, ""); return 0; }
+  if (args[0] === "pull") {
+    const own = imageOf(readDocker(), args.at(-1));
+    for (let waited = 0; waited < Number(readText(join(DIR, "slow-pull")) || 0); waited += 50) pause(50);
+    if (!own) { process.stderr.write(`Error response from daemon: pull access denied for ${args.at(-1)}, repository does not exist or may require 'docker login'\n`); return 1; }
+    change((state) => { delete state.images[own[0]].away; });
+    return 0;
+  }
   if (command === "system dial-stdio") { await dial(); return 0; }
   if (args[0] === "compose") return (await import("./fake-compose.mjs")).compose(args.slice(1), { answer, change, readDocker, containerOf });
   process.stderr.write(`unexpected: ${command}\n`);

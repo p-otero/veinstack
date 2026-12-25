@@ -14,6 +14,8 @@ priv fn trial_bench(dir: str) -> TrialBench needs { std.sys.Env, std.sys.Fs } fa
     env.push(EnvEntry { name: "VSTACK_SECRET", value: "hidden" })
     env.push(EnvEntry { name: "T3CODE_THREAD_ID", value: "hidden" })
     env.push(EnvEntry { name: "TEMP", value: "$dir" })
+    // The Docker of whoever runs the tests is not theirs to look at.
+    env.push(EnvEntry { name: "VSTACK_DOCKER_CLI", value: child_path(dir, "no-docker.exe") })
     TrialBench { caller: Caller { home, cwd: "$dir", env, version: "0", program: "vstack" }, worktree }
 }
 
@@ -121,7 +123,7 @@ priv fn use_app(bench: TrialBench, wanted: TrialState, share: bool) -> Watched n
 priv fn with_keeper(bench: TrialBench, wanted: TrialState, share: bool) -> Watched needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
     let out = Watched {}
     scope {
-        let kept = fork { keep_app(bench.caller.home, "TT-1", bench.caller.env) }
+        let kept = fork { keep_app(bench.caller, "TT-1") }
         out = use_app(bench, wanted, share)
         let _ = std.tasks.Task.join(move kept)
     }
@@ -220,7 +222,7 @@ test "a desktop app is ready when it shows a window, and ends when it is closed"
         let opened = ""
         let phone = ""
         scope {
-            let kept = fork { keep_app(bench.caller.home, "TT-1", bench.caller.env) }
+            let kept = fork { keep_app(bench.caller, "TT-1") }
             ready = await_state(bench.caller.home, .Ready, 40_000)
             opened = match (try open_trial(bench.caller, "TT-1", .Here)) { .Ok(o) => o.kind.text(), .Err(e) => e.code.clone() }
             phone = match (try open_trial(bench.caller, "TT-1", .Phone)) { .Ok(o) => o.kind.text(), .Err(e) => e.code.clone() }
@@ -242,7 +244,7 @@ test "a command that fails says its code and its last lines, and never sees vsta
         let bench = port_bench(dir.path(), 9740)?
         let app = web_only("echo [%VSTACK_SECRET%%T3CODE_THREAD_ID%] %VSTACK_HOME%& echo boom 1>&2& exit 7")
         assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
-        keep_app(bench.caller.home, "TT-1", bench.caller.env)
+        keep_app(bench.caller, "TT-1")
         let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
         assert run.state == .Failed
         assert run.reason == .Some(TrialReason { code: "exit_code", message: "the command of 'web' ended with code 7", part: .Some("web") })
@@ -253,7 +255,7 @@ test "a command that fails says its code and its last lines, and never sees vsta
         forget_run(bench.caller.home)?
         app.prepare = [PrepareStep { command: "exit 3" }]
         assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
-        keep_app(bench.caller.home, "TT-1", bench.caller.env)
+        keep_app(bench.caller, "TT-1")
         let reason = (trial_run(bench.caller.home, "TT-1") ?? { assert false; return }).reason ?? { assert false; return }
         assert reason.code == "prepare_failed" && reason.message.contains("code 3")
     }
@@ -268,7 +270,7 @@ test "an app that never answers or listens somewhere else fails with what to do,
         bench.caller.env.push(EnvEntry { name: "VSTACK_TRY_READY_MS", value: "1500" })
         let app = web_only("ping -n 300 127.0.0.1")
         assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
-        keep_app(bench.caller.home, "TT-1", bench.caller.env)
+        keep_app(bench.caller, "TT-1")
         let reason = (trial_run(bench.caller.home, "TT-1") ?? { assert false; return }).reason ?? { assert false; return }
         assert reason.code == "not_ready"
         assert reason.message.contains("PORT variable")
@@ -277,7 +279,7 @@ test "an app that never answers or listens somewhere else fails with what to do,
         write_file(child_path(bench.worktree, "serve.ps1"), SERVER)?
         let stubborn = web_only("set PORT=0& ${run_script("serve.ps1")}")
         assert start_code(bench, one_app(bench, stubborn), accepting(stubborn)) == "ok"
-        keep_app(bench.caller.home, "TT-1", bench.caller.env)
+        keep_app(bench.caller, "TT-1")
         let wrong = (trial_run(bench.caller.home, "TT-1") ?? { assert false; return }).reason ?? { assert false; return }
         assert wrong.code == "wrong_port" && wrong.part == .Some("web")
     }
@@ -305,17 +307,17 @@ test "nothing runs that the person has not accepted, and the phone accepts nothi
         accept(home, "TT", app)?
         let changed = app_with(Part { scripts: [ScriptText { name: "dev", text: "evil" }], ..web_part("npm run dev") })
         assert start_code(bench, one_app(bench, changed), StartAsk {}) == "command_not_accepted"
-        let shown = (trial_view(home, one_app(bench, changed), .Here).app) ?? { assert false; return }
+        let shown = (trial_view(bench.caller, one_app(bench, changed), .Here).app) ?? { assert false; return }
         assert !shown.accepted
         assert (shown.acceptedBefore ?? [])[0].command == "npm run dev"
-        assert trial_view(home, plan, .Phone).mayStart == false
+        assert trial_view(bench.caller, plan, .Phone).mayStart == false
         write_file(child_path(bench.worktree, ".env.example"), "MAIL_KEY=ask-me\n")?
         assert start_code(bench, plan, StartAsk {}) == "env_missing"
-        let asked = (trial_view(home, phone, .Phone).app ?? { assert false; return }).missing
+        let asked = (trial_view(bench.caller, phone, .Phone).app ?? { assert false; return }).missing
         assert asked == [MissingKey { file: ".env", key: "MAIL_KEY", example: "" }]
         write_file(child_path(bench.worktree, ".env"), "MAIL_KEY=\n")?
         assert start_code(bench, phone, StartAsk { seat: .Phone }) == "ok"
-        assert trial_view(home, phone, .Phone).state == .Starting
+        assert trial_view(bench.caller, phone, .Phone).state == .Starting
         assert start_code(bench, TrialPlan { task: "TT-2", ..one_app(bench, app) }, StartAsk {}) == "worktree_busy"
         assert start_code(bench, TrialPlan { worktree: .None, setup: .None, ..one_app(bench, app) }, StartAsk {}) == "no_worktree"
         assert start_code(bench, TrialPlan { app: .None, ..one_app(bench, app) }, StartAsk {}) == "no_app"

@@ -8,11 +8,11 @@ priv const PAIRED: f32 = 400.0
 
 /// What is written by hand. The names are of variables.
 @derive(Copy, Eq, Show)
-pub enum Field { Variable, Host, Port, Name, User, Password, Without, Command, Folder, Migrations, Seed, Create, CopyOf, Drop }
+pub enum Field { Variable, Host, Port, Name, User, Password, Without, Command, Folder, Migrations, Seed, Image }
 
 /// The lists of the form.
 @derive(Copy, Eq, Show)
-pub enum Pick { Address, Engine, Way, Part, Makes }
+pub enum Pick { Address, Engine, Way, Part, Agents }
 
 /// The database as it is being written.
 @derive(Eq, Show)
@@ -24,8 +24,10 @@ pub struct Draft {
     /// The part that migrates it is not told by its command.
     pub on_start: bool = false
     pub part: str = ""
-    /// The databases for tasks are made with commands of the project, and not by VeinStack.
-    pub own_commands: bool = false
+    /// It is on a remote server, so an empty one for a task needs an image.
+    pub remote: bool = false
+    /// An agent copies the shared one without asking.
+    pub agents: bool = false
     pub texts: Vec<(Field, str)> = []
 }
 
@@ -45,10 +47,10 @@ pub fn Draft.of(setup: vstack.page.project_data.Setup) -> Draft {
     let own = setup.settings.database.clone() ?? vstack.contracts.TryDatabase {}
     let apart = own.variables.clone() ?? vstack.contracts.TryVariables {}
     let first = if setup.parts.is_empty() { "" } else { setup.parts[0].name.clone() }
-    let out = Draft { apart: own.variable is .None && own.variables is .Some(_), engine: own.engine.clone() ?? "postgres", on_start: own.migratesOnStart is .Some(_), part: own.migratesOnStart.clone() ?? first, own_commands: own.create is .Some(_) || own.copy is .Some(_) || own.drop is .Some(_) }
+    let out = Draft { apart: own.variable is .None && own.variables is .Some(_), engine: own.engine.clone() ?? "postgres", on_start: own.migratesOnStart is .Some(_), part: own.migratesOnStart.clone() ?? first, remote: setup.remote is .Some(_), agents: setup.agentsCopy }
     for (field, text) in [
         (Field.Variable, own.variable.clone()), (.Host, apart.host.clone()), (.Port, apart.port.clone()), (.Name, apart.name.clone()), (.User, apart.user.clone()), (.Password, apart.password.clone()), (.Command, own.migrate.clone())
-        (.Folder, own.folder.clone()), (.Seed, own.seed.clone()), (.Create, own.create.clone()), (.CopyOf, own.copy.clone()), (.Drop, own.drop.clone())
+        (.Folder, own.folder.clone()), (.Seed, own.seed.clone()), (.Image, .Some(setup.image.clone()))
     ] { if text is .Some(told) { out.texts.push((field, told.clone())) } }
     if own.withoutMigrating is .Some(list) { out.texts.push((.Without, pairs(list))) }
     if own.migrations is .Some(list) { out.texts.push((.Migrations, std.text.join(list, ", "))) }
@@ -78,15 +80,6 @@ pub fn Draft.wrong(d: Draft) -> Option<(Field, str)> {
     let names: Vec<Field> = if d.apart { [.Host, .Port, .Name, .User, .Password] } else { [.Variable, .User, .Password] }
     for field in names { if told(d.text(field)) is .Some(name) && !vstack.page.project_data.is_variable(name) { return .Some((field, "Write the name of a variable, never its value. It has only letters, digits and _.")) } }
     if d.on_start && variables(d.text(.Without)) is .None { return .Some((.Without, "Write each one as NAME=value, with commas between them.")) }
-    if d.own_commands { d.wrong_command() } else { .None }
-}
-
-/// What is wrong with the commands that make and delete the databases for tasks.
-priv fn Draft.wrong_command(d: Draft) -> Option<(Field, str)> {
-    if d.apart && d.engine == "postgres" { return .Some((.Create, "VeinStack makes and deletes the databases of Postgres by itself.")) }
-    if told(d.text(.Create)) is .None { return .Some((.Create, "Write the command that makes one, with {database} where its name goes.")) }
-    if told(d.text(.Drop)) is .None { return .Some((.Drop, "Write the command that deletes one, with {database} where its name goes. VeinStack has to delete what it makes.")) }
-    for field in [Field.Create, .CopyOf, .Drop] { if told(d.text(field)) is .Some(command) && !command.contains("{database}") { return .Some((field, "Write {database} where the name of the new one goes. Without it, the command would run on yours.")) } }
     .None
 }
 
@@ -119,9 +112,7 @@ pub fn Draft.settings(d: Draft, setup: vstack.page.project_data.Setup) -> vstack
     let places = listed(d.text(.Migrations))
     own.migrations = if places.is_empty() { .None } else { .Some(move places) }
     own.seed = told(d.text(.Seed))
-    own.create = if d.own_commands { told(d.text(.Create)) } else { .None }
-    own.copy = if d.own_commands { told(d.text(.CopyOf)) } else { .None }
-    own.drop = if d.own_commands { told(d.text(.Drop)) } else { .None }
+    if d.remote { own.image = told(d.text(.Image)) }
     vstack.contracts.TrySettings { database: .Some(move own), ..setup.settings.clone() }
 }
 
@@ -138,13 +129,12 @@ priv fn cells(d: Draft) -> Vec<Cell> {
     if d.on_start { out.push(.List(.Part)); out.push(.Line(.Without)) } else { out.push(.Line(.Command)); out.push(.Line(.Folder)) }
     out.push(.Line(.Migrations))
     out.push(.Line(.Seed))
-    out.push(.List(.Makes))
-    if d.own_commands { for field in [Field.Create, .CopyOf, .Drop] { out.push(.Line(field)) } }
+    if d.remote { out.push(.Line(.Image)) } else { out.push(.List(.Agents)) }
     move out
 }
 
 /// A command with addresses and names is long, so it has the whole line, as what says who runs it.
-priv fn is_whole(own: Cell) -> bool { own == Cell.List(.Makes) || own == Cell.Line(.Create) || own == Cell.Line(.CopyOf) || own == Cell.Line(.Drop) }
+priv fn is_whole(own: Cell) -> bool { own == Cell.List(.Agents) }
 
 /// The form in lines of up to `across` cells.
 priv fn rows_of(list: Vec<Cell>, across: u64) -> Vec<Vec<Cell>> {
@@ -165,7 +155,7 @@ pub fn label(field: Field, apart: bool) -> str {
         .User => if apart { "Its user" } else { "Its user, if it is apart" }
         .Password => if apart { "Its password" } else { "Its password, if it is apart" }
         .Without => "To start without migrating", .Command => "Command", .Folder => "Folder of the command", .Migrations => "Its migrations are in", .Seed => "Command for test data"
-        .Create => "Command to make one", .CopyOf => "Command to copy the shared one", .Drop => "Command to delete one"
+        .Image => "Image for an empty one"
     }
 }
 
@@ -176,7 +166,7 @@ priv fn hint(field: Field, apart: bool) -> str {
         .User => if apart { "Such as DB_USER" } else { "In the address" }
         .Password => if apart { "Such as DB_PASSWORD" } else { "In the address" }
         .Without => "Such as MIGRATE=off", .Command => "Such as npm run db:migrate", .Folder => "The whole project", .Migrations => "A folder, if you know it", .Seed => "None"
-        .Create => "With {database} where its name goes", .CopyOf => "None: Try it offers no copy", .Drop => "With {database} where its name goes"
+        .Image => "Such as mysql:8.4"
     }
 }
 
@@ -198,7 +188,9 @@ pub fn field_top(d: Draft, window: f32, field: Field, sp: vstack.kit.theme.Space
 /// The first thing to choose, where the keyboard enters.
 pub fn first_id() -> ui.Id { vstack.kit.select.trigger_id(grid_id().child("line").index(0u64), "Its address is in") }
 
-priv const MADE: str = "VeinStack makes them by itself in Postgres and SQLite. With your commands, it writes the name of the new one in {database}, and only deletes the ones it made."
+priv const MADE: str = "Yours is in Docker, so each task can have a server like it, empty or with a copy of what yours has."
+priv const FAR: str = "Yours is on a remote server. An empty one for a task starts in Docker with this image, and nothing is copied from yours."
+priv fn made(d: Draft) -> str { if d.remote { "$FAR" } else { "$MADE" } }
 priv const NAMES: str = "Write names of variables, never a password. VeinStack reads the values from your .env when it needs them, and does not show them."
 
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
@@ -217,11 +209,11 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     ] { buttons.push(own.clone()) }
     let frame = vstack.page.dialog.Frame {
         title: if known { "Edit the database" } else { "Add the database" }, about: "How the app reaches it and how it changes, the same in every worktree."
-        body: grid + sp.group + vstack.kit.prose.height(MADE, TEXT, REGULAR, room) + sp.group + vstack.kit.prose.height(NAMES, TEXT, REGULAR, room), wrong: s.environments.wrong.clone(), buttons
+        body: grid + sp.group + vstack.kit.prose.height(made(own), TEXT, REGULAR, room) + sp.group + vstack.kit.prose.height(NAMES, TEXT, REGULAR, room), wrong: s.environments.wrong.clone(), buttons
     }
     vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
         form(mut v, s, setup, own, rows, across, room, grid, t)
-        vstack.kit.prose.draw(mut v, "made", MADE, TEXT, REGULAR, t.quiet, room)
+        vstack.kit.prose.draw(mut v, "made", made(own), TEXT, REGULAR, t.quiet, room)
         vstack.kit.prose.draw(mut v, "names", NAMES, TEXT, REGULAR, t.quiet, room)
     }
 }
@@ -284,7 +276,7 @@ priv fn options(setup: vstack.page.project_data.Setup, own: Draft, what: Pick) -
         .Engine => ("What it is", [(name.clone(), Draft { engine: word.clone(), ..own.clone() }) for (word, name) in engines(own)]),
         .Way => ("It migrates", [("With a command", Draft { on_start: false, ..own.clone() }), ("By itself, when it starts", Draft { on_start: true, ..own.clone() })]),
         .Part => ("Which part does it", [(name.clone(), Draft { part: name.clone(), ..own.clone() }) for name in parts(setup, own)]),
-        .Makes => ("Databases for tasks", [("VeinStack makes them", Draft { own_commands: false, ..own.clone() }), ("Your commands do", Draft { own_commands: true, ..own.clone() })]),
+        .Agents => ("When an agent needs a copy of yours", [("It asks you first", Draft { agents: false, ..own.clone() }), ("It copies it by itself, and yours waits a few seconds", Draft { agents: true, ..own.clone() })]),
     }
 }
 

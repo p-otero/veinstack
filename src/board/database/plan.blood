@@ -42,8 +42,8 @@ pub struct DatabasePlan {
     pub on_start: Option<str> = .None,
     /// What makes that part start without migrating.
     pub without: Vec<EnvPair> = [],
-    /// How to make one of its own of an engine vstack does not know.
-    pub commands: Option<DatabaseCommands> = .None,
+    /// What an empty one is made with when the shared one is on a remote server.
+    pub image: Option<DatabaseImage> = .None,
     pub brought: Vec<BranchMigration> = [],
     /// Changes when any migration of the worktree does; empty when vstack does not know where they are.
     pub whole: str = "",
@@ -86,11 +86,6 @@ priv fn database_steps(app: TrialApp) -> Vec<PrepareStep> {
     let out: Vec<PrepareStep> = []
     let .Some(plan) = app.database else { return out }
     if !plan.asks() { return out }
-    if plan.commands is .Some(own) {
-        out.push(own.create.clone())
-        if own.copy is .Some(step) { out.push(step.clone()) }
-        out.push(own.drop.clone())
-    }
     if plan.migrate is .Some(step) { out.push(step.clone()) }
     if plan.seed is .Some(step) { out.push(step.clone()) }
     out
@@ -143,12 +138,10 @@ priv fn own_problem(setup: EnvSetup, plan: DatabasePlan, shared: SharedDatabase)
         if asks_each(setup, variable) { return .Some("the project's settings already give each worktree another $variable") }
         if setup.keep.contains(variable) { return .Some("the project's settings ask vstack to leave $variable as it is") }
     }
-    if !is_known_engine(shared.address.engine) && plan.commands is .None { return .Some("vstack makes them by itself for Postgres and SQLite, and this one is ${shared.address.engine.title()}; the project's settings can say how, in try.database.create") }
     if plan.migrate is .None && plan.on_start is .None { return .Some(NO_MIGRATE) }
     if shared.address.engine is .Sqlite { return .None }
-    let label = own.label()
-    let .Some(Reached { address, .. }) = common_address(setup.place.main, plan.folder, own) else { return .Some("the .env files of the main checkout do not say $label, and vstack needs it there to delete the database later") }
-    if !same_server(shared.address.host, shared.address.port, address) || address.name != shared.address.name { return .Some("this worktree already has a $label of its own") }
+    if own.variable is .None && own.port is .None { return .Some("the project's settings name no variable with the port of the database, in try.database.variables.port, so the app could not be told the one of its own") }
+    if common_address(setup.place.main, plan.folder, own) is .Some(common) && (!same_server(shared.address.host, shared.address.port, common.address) || common.address.name != shared.address.name) { return .Some("this worktree already has a ${own.label()} of its own") }
     .None
 }
 
@@ -162,12 +155,19 @@ priv struct DatabaseSwap {
     port: i64,
     base: str,
     name: str,
-    /// The variable that the project's settings say has its name.
-    name_key: Option<str> = .None,
+    /// The variables of the project's settings, for those that say only a piece.
+    connection: Connection = Connection {},
+    /// Its server, none for a file.
+    place: Option<OwnPlace> = .None,
     /// It is the worktree's own, and not the file of the shared one.
     own: bool = false,
 }
 
+/// The names many projects give to the pieces of an address, for those their settings do not name.
+priv const HOST_KEYS: [str; 5] = ["PGHOST", "POSTGRES_HOST", "MYSQL_HOST", "DB_HOST", "DATABASE_HOST"]
+priv const PORT_KEYS: [str; 5] = ["PGPORT", "POSTGRES_PORT", "MYSQL_PORT", "DB_PORT", "DATABASE_PORT"]
+priv const USER_KEYS: [str; 6] = ["PGUSER", "POSTGRES_USER", "MYSQL_USER", "DB_USER", "DB_USERNAME", "DATABASE_USER"]
+priv const PASSWORD_KEYS: [str; 5] = ["PGPASSWORD", "POSTGRES_PASSWORD", "MYSQL_PASSWORD", "DB_PASSWORD", "DATABASE_PASSWORD"]
 priv const NAME_KEYS: [str; 6] = ["PGDATABASE", "POSTGRES_DB", "POSTGRES_DATABASE", "DB_NAME", "DB_DATABASE", "DATABASE_NAME"]
 
 /// Whether the person chose to start this worktree without migrating.
@@ -179,7 +179,7 @@ priv fn database_swap(home: str, setup: EnvSetup, environment: str) -> Option<Da
     let .Some(chosen) = choice_of(notes, environment) else { return .None }
     if chosen.choice.is_own() {
         let .Some(made) = made_for(notes, environment) else { return .None }
-        return .Some(DatabaseSwap { engine: made.engine, host: made.host.clone(), port: made.port, base: made.base.clone(), name: made.name.clone(), name_key: made.connection.name.clone(), own: true })
+        return .Some(DatabaseSwap { engine: made.engine, host: made.host.clone(), port: made.port, base: made.base.clone(), name: made.name.clone(), connection: made.connection.clone(), place: if made.server is .Some(server) { .Some(OwnPlace { port: server.port, user: server.user.clone(), password: server.password.clone() }) } else { .None }, own: true })
     }
     // A relative path names another file in every worktree, and the shared one is that of the main checkout.
     if chosen.path is .Some(path) && !setup.is_main() { .Some(DatabaseSwap { engine: .Sqlite, host: "", port: 0, base: path.clone(), name: path.clone() }) } else { .None }
@@ -198,17 +198,64 @@ priv fn names_file(base: str, name: str) -> bool {
     path_key(base).ends_with("/${path_key(inner)}")
 }
 
+/// Which piece of an address a variable has, by the project's settings or by its name.
+@derive(Copy, Eq)
+priv enum Piece { Host, Port, User, Password, Name }
+
+priv fn piece_of(own: Connection, key: str) -> Option<Piece> {
+    for (name, piece) in [(own.host.clone(), Piece.Host), (own.port.clone(), .Port), (own.user.clone(), .User), (own.password.clone(), .Password), (own.name.clone(), .Name)] { if name == .Some(key.clone()) { return .Some(piece) } }
+    for one in HOST_KEYS { if key == one { return .Some(.Host) } }
+    for one in PORT_KEYS { if key == one { return .Some(.Port) } }
+    for one in USER_KEYS { if key == one { return .Some(.User) } }
+    for one in PASSWORD_KEYS { if key == one { return .Some(.Password) } }
+    for one in NAME_KEYS { if key == one { return .Some(.Name) } }
+    .None
+}
+
+/// Whether the pieces of that file make the address of the shared server.
+priv fn pieces_lead(swap: DatabaseSwap, pairs: Vec<EnvPair>) -> bool {
+    let host: Option<str> = .None
+    let port: Option<str> = .None
+    for pair in pairs {
+        match piece_of(swap.connection, pair.key) {
+            .Some(.Host) => if !pair.value.is_empty() { host = .Some(std.text.ascii_lower_str(pair.value)) },
+            .Some(.Port) => if !pair.value.is_empty() { port = .Some(pair.value.clone()) },
+            _ => {},
+        }
+    }
+    if host is .None && port is .None { return false }
+    let there = host ?? "localhost"
+    (there == swap.host || is_this_machine(there) && is_this_machine(swap.host)) && (port ?? "${swap.port}") == "${swap.port}"
+}
+
+/// A variable with a piece of the address, as the server of the worktree has it.
+priv fn swapped_piece(swap: DatabaseSwap, to: OwnPlace, key: str, value: str, pairs: Vec<EnvPair>) -> Option<str> {
+    let .Some(piece) = piece_of(swap.connection, key) else { return .None }
+    // The user and the password may go beside a whole address.
+    let beside = swap.connection.variable is .Some(_) && (swap.connection.user == .Some(key.clone()) || swap.connection.password == .Some(key.clone()))
+    if !beside && !pieces_lead(swap, pairs) { return .None }
+    match piece {
+        .Host => .Some("127.0.0.1"),
+        .Port => .Some("${to.port}"),
+        .User => if to.user.is_empty() { .None } else { .Some(to.user.clone()) },
+        .Password => if to.user.is_empty() { .None } else { .Some(to.password.clone()) },
+        .Name => if value == swap.base { .Some(swap.name.clone()) } else { .None },
+    }
+}
+
 /// The value with the database of the worktree, none for one that names something else.
 priv fn swapped(swap: DatabaseSwap, key: str, value: str, pairs: Vec<EnvPair>) -> Option<str> {
-    if !(swap.engine is .Sqlite) && value == swap.base {
-        if swap.name_key == .Some(key.clone()) { return .Some(swap.name.clone()) }
-        for name in NAME_KEYS { if key == name { return .Some(swap.name.clone()) } }
-    }
     let text = expanded(value, pairs)
-    let .Some(address) = parse_address(text) else { return .None }
-    if address.engine != swap.engine { return .None }
-    let same = if swap.engine is .Sqlite { names_file(swap.base, address.name) } else { address.name == swap.base && same_server(swap.host, swap.port, address) }
-    if same { .Some(address.with_name(text, swap.name.replace("\\", "/"))) } else { .None }
+    let whole = parse_address(text)
+    let .Some(to) = swap.place else {
+        let .Some(address) = whole else { return .None }
+        return if address.engine is .Sqlite && names_file(swap.base, address.name) { .Some(address.with_name(text, swap.name.replace("\\", "/"))) } else { .None }
+    }
+    let .Some(address) = whole else { return swapped_piece(swap, to, key, value, pairs) }
+    if address.engine is .Sqlite || !same_server(swap.host, swap.port, address) { return .None }
+    // Another database of a server that was copied whole is in the copy too. A remote one has more than this app uses.
+    if address.name == swap.base { return .Some(address.moved(text, to, swap.name)) }
+    if to.user.is_empty() { .Some(address.moved(text, to, encoded(address.name))) } else { .None }
 }
 
 /// Every variable that names the shared database names that of the worktree: a migration often asks for

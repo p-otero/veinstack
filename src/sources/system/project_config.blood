@@ -197,23 +197,38 @@ priv fn is_engine_word(text: str) -> bool {
     raw.len > 0 && raw.len <= 20 && !text.starts_with("sqlite")
 }
 
-/// The commands for an engine vstack does not know. One that says no `{database}` would run on the shared one.
-priv fn engine_issues(database: vstack.contracts.TryDatabase) -> Vec<str> {
+/// What fills in the variables of an image.
+pub const IMAGE_WORDS: [str; 3] = ["{user}", "{password}", "{name}"]
+
+priv fn image_issues(database: vstack.contracts.TryDatabase) -> Vec<str> {
     let issues: Vec<str> = []
-    if database.create is .None && database.copy is .None && database.drop is .None { return issues }
-    for (path, text) in [("create", database.create.clone()), ("copy", database.copy.clone()), ("drop", database.drop.clone())] {
-        if text is .Some(command) && !command.contains("{database}") { issues.push("try.database.$path: write {database} where the name of the new one goes; without it the command would run on the shared one") }
-        if has_password(text ?? "") { issues.push("try.database.$path: the address goes in the .env files, and the command reads its variable") }
-        if says_a_password(text ?? "") { issues.push("try.database.$path: a password goes in the .env files, and the command says its variable, such as %DB_PASSWORD%") }
+    if database.image is .Some(image) && !is_image(image) { issues.push("try.database.image: must be the name of an image with its version, such as postgres:17") }
+    if database.image is .None && (database.imageEnv.is_some() || database.imagePort.is_some() || database.imageData.is_some()) { issues.push("try.database.image: say the image that 'imageEnv', 'imagePort' and 'imageData' are for") }
+    if database.imagePort is .Some(port) && (port < 1 || port > 65535) { issues.push("try.database.imagePort: must be between 1 and 65535") }
+    if database.imageData is .Some(folder) && (!folder.starts_with("/") || folder.len() < 2 || folder.contains(":") || folder.contains("..")) { issues.push("try.database.imageData: must be a folder inside the image, starting with '/'") }
+    for (name, value) in (database.imageEnv ?? Map.new()).entries() {
+        if !is_variable(name) { issues.push("try.database.imageEnv: must be names of variables") } else if names_a_secret(name) && !value.contains("{password}") && !is_yes_or_no(value) || has_password(value) { issues.push("try.database.imageEnv.$name: a password does not go in the project's configuration; write {password} and vstack makes one up") }
     }
-    if database.create is .None || database.drop is .None { issues.push("try.database.create: 'create' and 'drop' go together, so that vstack can delete what it makes") }
-    if database.engine == .Some("postgres") { issues.push("try.database.create: vstack makes and deletes the databases of Postgres by itself") }
     issues
 }
 
+/// `MYSQL_RANDOM_ROOT_PASSWORD: yes` asks for a password and tells none.
+priv fn is_yes_or_no(value: str) -> bool {
+    for word in ["", "yes", "no", "true", "false", "1", "0"] { if vstack.domain.js_lower(value) == word { return true } }
+    false
+}
+
+/// `registry.example/harbour/db:1@sha256:…`: it goes in a question to Docker, so it has nothing else.
+priv fn is_image(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || std.text.is_ascii_digit(c) || c == '.' || c == '-' || c == '_' || c == '/' || c == ':' || c == '@') { return false } }
+    raw.len > 0 && raw.len <= 255 && !text.starts_with("/") && !text.starts_with("-") && !text.contains("..") && !text.contains("//")
+}
+
 priv fn database_issues(database: vstack.contracts.TryDatabase) -> Vec<str> {
+    if database.is_none() { return if database == (vstack.contracts.TryDatabase { none: .Some(true) }) { [] } else { ["try.database.none: a project without a database says nothing else of it"] } }
     let issues = connection_issues(database)
-    add_lines(mut issues, engine_issues(database))
+    add_lines(mut issues, image_issues(database))
     if database.folder is .Some(folder) && !is_folder_inside(folder) { issues.push("try.database.folder: must be a folder inside the project") }
     if database.fileFolder is .Some(folder) && !is_folder_inside(folder) { issues.push("try.database.fileFolder: must be a folder inside the project") }
     for path in database.migrations ?? [] { if !is_folder_inside(path) { issues.push("try.database.migrations: '$path' must be inside the project") } }
@@ -338,9 +353,22 @@ priv struct ReadConfig {
     config: vstack.contracts.ProjectConfig,
 }
 
+/// `database: none` as the settings have it.
+priv fn without_database_word(document: std.json.Value) -> std.json.Value {
+    let .Some(app) = vstack.domain.object_field(document, "try") else { return document.clone() }
+    if vstack.domain.text_field(app, "database") == .Some(vstack.contracts.NO_TRY_DATABASE.clone()) { with_member(document, "try", with_member(app, "database", vstack.contracts.parse_json("{\"none\":true}") ?? .Null)) } else { document.clone() }
+}
+
+priv fn with_member(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys.get(i), if keys.get(i) == name { value.clone() } else { values.get(i).clone() }) }
+    out.finish()
+}
+
 priv fn read_config(text: str) -> ReadConfig fails { Mistaken } {
     let read = try { parse_yaml(text)? } catch { e => fail Mistaken { issues: ["yaml: ${e.reason}"] } }
-    let document = if read.is_null() { std.json.object().finish() } else { read }
+    let document = if read.is_null() { std.json.object().finish() } else { without_database_word(read) }
     let config: vstack.contracts.ProjectConfig = try { vstack.contracts.decode_value(vstack.contracts.ProjectConfig.shape(), document)? } catch {
         e => fail Mistaken { issues: [e.line("")] }
     }

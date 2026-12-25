@@ -15,6 +15,8 @@ pub const KEEP: str = "Go on with what it has"
 pub const AGAIN: str = "Make it again"
 pub const ANYWAY: str = "Start anyway"
 
+priv const NO_COPY: str = "VeinStack does not copy data from a remote server."
+
 priv fn known(s: vstack.page.State) -> Option<vstack.page.trial_words.Database> {
     if s.trial.view is .Some(view) && view.app is .Some(app) { app.database.clone() } else { .None }
 }
@@ -31,21 +33,34 @@ priv fn width(k: vstack.page.trial_page.Look) -> f32 { if k.compact { k.w } else
 priv fn is_unknown(own: vstack.page.trial_words.Database) -> bool { own.variable is .None && own.onStart is .None }
 
 /// Whether the only way left is to start without knowing, which the person has to pick.
-pub fn is_open(s: vstack.page.State) -> bool { if known(s) is .Some(own) { is_unknown(own) } else { false } }
+pub fn is_open(s: vstack.page.State) -> bool { if known(s) is .Some(own) { is_unknown(own) || is_lost(own) } else { false } }
+
+/// Docker does not answer, so there is no database for a task.
+priv fn is_down(own: vstack.page.trial_words.Database) -> bool { docked(own) is .Off || docked(own) is .Missing }
+
+/// And the shared one is in it too.
+priv fn is_lost(own: vstack.page.trial_words.Database) -> bool { is_down(own) && own.far is .None }
+
+/// What goes to a server that other people use.
+priv fn is_remote(own: vstack.page.trial_words.Database, choice: vstack.page.trial_words.Where) -> bool { own.far is .Some(_) && choice is .Shared }
+
+/// How the container of the shared one is; one that is not in Docker needs nothing of it.
+priv fn docked(own: vstack.page.trial_words.Database) -> vstack.page.trial_words.Docked { if own.server is .Some(server) { server.state } else { .Running } }
 
 /// Why it cannot be picked here; a phone decides nothing about a database outside this network.
 priv fn closed(own: vstack.page.trial_words.Database, option: vstack.page.trial_words.Way, k: vstack.page.trial_page.Look) -> str {
     if is_unknown(own) && !(option.choice is .Unmigrated) { return "Once the database is in How it starts." }
+    if is_down(own) && (option.choice.is_own() || own.far is .None && !(option.choice is .Unmigrated)) { return if docked(own) is .Off { "Once Docker is running." } else { "It needs Docker." } }
     if option.choice is .Unmigrated && option.problem is .Some(_) && own.onStart is .Some(part) { return "$part always migrates when it starts. If there is a way to avoid it, write it in How it starts." }
     if option.problem is .Some(why) { return vstack.page.env_words.sentence(why) }
-    if own.far is .Some(host) && !k.here && !(option.choice is .Unmigrated) { "It is at $host, outside your network. Choose it on your PC." } else { "" }
+    if own.far is .Some(host) && !k.here && option.choice is .Shared { "It is at $host, and other people use it. Choose it on your PC." } else { "" }
 }
 
 /// The one that is picked: by the person, or the first that touches nothing of the others.
 pub fn picked(s: vstack.page.State, k: vstack.page.trial_page.Look) -> Option<vstack.page.trial_words.Where> {
     let .Some(own) = known(s) else { return .None }
     // The only way left could change the shared one: the person has to pick it.
-    if is_unknown(own) { return if s.trial.choice == .Some(vstack.page.trial_words.Where.Unmigrated) { s.trial.choice } else { .None } }
+    if is_unknown(own) || is_lost(own) { return if s.trial.choice == .Some(vstack.page.trial_words.Where.Unmigrated) { s.trial.choice } else { .None } }
     let before: Option<vstack.page.trial_words.Where> = if own.chosen is .Some(chosen) { .Some(chosen.choice) } else { .None }
     for wanted in [s.trial.choice, before, .Some(vstack.page.trial_words.Where.Copy), .Some(.Empty), .Some(.Unmigrated)] {
         for option in own.options { if wanted == .Some(option.choice) && closed(own, option, k) == "" { return wanted } }
@@ -60,6 +75,7 @@ priv fn option_words(own: vstack.page.trial_words.Database, choice: vstack.page.
     let shared = own.shared ?? "the shared one"
     let name = own.own ?? "a new one"
     let only = "Only this worktree uses it."
+    if own.server is .Some(server) { if docker_words(own, server, choice) is .Some(words) { return words.clone() } }
     match choice {
         .Copy => ("A copy of the shared one", if goes_on(own, choice) { "It is there already, in $name. $only" } else { "Creates $name with what $shared has now, and migrates it. $only" }),
         .Empty => {
@@ -72,6 +88,42 @@ priv fn option_words(own: vstack.page.trial_words.Database, choice: vstack.page.
             ("The shared one", "Migrates $shared$who. ${if count == 0u64 { "The change stays after this task." } else if count == 1u64 { "Its code does not know the change, and it stays after this task." } else { "Their code does not know the change, and it stays after this task." }}${if own.once { " Your answer is only for this start." } else { "" }}")
         }
         .Unmigrated => if is_unknown(own) { (ANYWAY.clone(), "VeinStack runs no migration, and what needs the change will fail. If the app migrates by itself, it changes the shared one.") } else { ("Start without migrating", "Uses the shared one as it is. What needs the change will fail.") },
+    }
+}
+
+/// The same for a shared one in Docker: the task gets a server of its own, and not one more database in it.
+priv fn docker_words(own: vstack.page.trial_words.Database, server: vstack.page.trial_words.Server, choice: vstack.page.trial_words.Where) -> Option<(str, str)> {
+    let only = "Only this worktree uses it."
+    if own.far is .Some(host) {
+        return match choice {
+            .Empty => {
+                if goes_on(own, choice) { return .Some(("An empty one", "It is there already, in Docker. $only")) }
+                let filled = if own.seed is .Some(seed) { ", and then ${seed.command} for the test data" } else { "" }
+                .Some(("An empty one", "Starts ${server.image} in Docker and runs every migration from the first$filled. $only"))
+            }
+            .Shared => .Some(("The remote one", "Migrates ${own.shared ?? "it"} at $host, which other people use. The change stays after this task."))
+            .Unmigrated => .Some(("Start without migrating", "Uses the remote one as it is. What needs the change will fail."))
+            .Copy => .None
+        }
+    }
+    match choice {
+        .Copy => {
+            if goes_on(own, choice) { return .Some(("A copy of the shared one", "It is there already, in Docker. $only")) }
+            let size = if server.size is .Some(size) { ", $size" } else { "" }
+            let wait = if server.state is .Stopped { "The shared one is stopped, so nobody waits." } else { "The shared one waits ${server.waits ?? "a few seconds"} meanwhile, and nobody is disconnected." }
+            .Some(("A copy of the shared one", "Copies all of its server$size, to a new one in Docker, and migrates the copy. $wait"))
+        }
+        .Empty => {
+            if goes_on(own, choice) { return .Some(("An empty one", "It is there already, in Docker. $only")) }
+            let filled = if own.seed is .Some(seed) { "Then ${seed.command} puts the test data in it." } else { "It starts with no data but what the migrations put in it." }
+            .Some(("An empty one", "Starts a new server like the shared one in Docker, and migrates it. $only $filled"))
+        }
+        .Shared => if server.state is .Stopped { .Some(("The shared one", "Starts it, and migrates it. The change stays after this task, and the code of the others does not know it.")) } else { .None },
+        .Unmigrated => match server.state {
+            .Running => .None,
+            .Stopped => .Some(("Start without migrating", "Starts the shared one and uses it as it is. What needs the change will fail.")),
+            .Off | .Missing => .Some(("Start without a database", "The app starts, and what needs the database fails until Docker runs.")),
+        },
     }
 }
 
@@ -88,6 +140,7 @@ pub fn choices(own: vstack.page.trial_words.Database, k: vstack.page.trial_page.
 /// What to do with the one it has.
 priv fn again(own: vstack.page.trial_words.Database, choice: vstack.page.trial_words.Where) -> Vec<vstack.kit.entry.Choice> {
     let name = own.own ?? ""
+    if own.server is .Some(_) { return [vstack.kit.entry.Choice { title: KEEP.clone(), note: "Runs only the migrations it lacks." }, vstack.kit.entry.Choice { title: AGAIN.clone(), note: if choice is .Copy { "Deletes it and copies the shared one again." } else { "Deletes it and starts from nothing." } }] }
     let anew = if choice is .Copy { "copies ${own.shared ?? "the shared one"} again" } else { "starts from nothing" }
     [vstack.kit.entry.Choice { title: KEEP.clone(), note: "Runs only the migrations it lacks." }, vstack.kit.entry.Choice { title: AGAIN.clone(), note: "Deletes $name and $anew." }]
 }
@@ -98,7 +151,7 @@ priv fn running(own: vstack.page.trial_words.Database) -> Vec<str> { [(user.task
 priv fn warnings(s: vstack.page.State, own: vstack.page.trial_words.Database, choice: vstack.page.trial_words.Where) -> Vec<vstack.page.marks.Callout> {
     let out: Vec<vstack.page.marks.Callout> = []
     let mark = vstack.kit.icon.TRIANGLE_ALERT.clone()
-    if choice is .Shared {
+    if choice is .Shared && (own.far is .None || !running(own).is_empty()) {
         let names = running(own)
         let verb = if names.len() == 1u64 { "is" } else { "are" }
         let title = if names.is_empty() { "VeinStack cannot undo a migration" } else { "${vstack.page.trial_words.listed(names)} $verb running on the shared one now" }
@@ -108,8 +161,8 @@ priv fn warnings(s: vstack.page.State, own: vstack.page.trial_words.Database, ch
     if own.ownReady && choice.is_own() && !goes_on(own, choice) {
         out.push(vstack.page.marks.Callout { tone: .Warning, mark: mark.clone(), title: "${own.own ?? "Its database"} is deleted first", text: "What this worktree saved in it goes with it.", small: true })
     }
-    if own.far is .Some(host) && !(choice is .Unmigrated) {
-        out.push(vstack.page.marks.Callout { tone: .Warning, mark: mark.clone(), title: "The shared one is at $host", text: "That is outside this computer and its network. Write its name to go on.", small: true })
+    if own.far is .Some(host) && choice is .Shared {
+        out.push(vstack.page.marks.Callout { tone: .Warning, mark: mark.clone(), title: "Other people use $host", text: "The change reaches all of them at once, and their code does not know it. VeinStack cannot undo a migration. Write the name of the server to go on.", small: true })
     }
     out
 }
@@ -122,15 +175,16 @@ pub fn choose_height(s: vstack.page.State, k: vstack.page.trial_page.Look, sp: v
     let .Some(own) = known(s) else { return 0.0 }
     let w = width(k)
     let h = heading(sp)
-    if is_unknown(own) { h += vstack.page.marks.callout_height(unknown(k), w, sp) + 2.0 * sp.items + (if k.here { sp.pressed(sp.control) + sp.items } else { 0.0 }) }
+    if said_first(own, k) is .Some((note, way)) { h += vstack.page.marks.callout_height(note, w, sp) + 2.0 * sp.items + (if way == "" { 0.0 } else { sp.pressed(sp.control) + sp.items }) }
     for (_, choice) in choices(own, k) { h += vstack.kit.entry.choice_height(choice, w, sp) + sp.items }
+    if own.far is .Some(_) { h += vstack.kit.prose.height(NO_COPY, SMALL, REGULAR, w) + sp.items }
     let .Some(choice) = picked(s, k) else { return h - sp.items }
     for note in warnings(s, own, choice) { h += vstack.page.marks.callout_height(note, w, sp) + sp.items }
     if goes_on(own, choice) {
         h += sp.items + heading(sp)
         for option in again(own, choice) { h += vstack.kit.entry.choice_height(option, w, sp) + sp.items }
     }
-    if own.far is .Some(_) && !(choice is .Unmigrated) { h += vstack.kit.entry.line_height(sp) + sp.items }
+    if is_remote(own, choice) { h += vstack.kit.entry.line_height(sp) + sp.items }
     h - sp.items
 }
 
@@ -138,6 +192,20 @@ priv const SAY: str = "Open How it starts"
 
 priv fn unknown(k: vstack.page.trial_page.Look) -> vstack.page.marks.Callout {
     vstack.page.marks.Callout { tone: .Warning, mark: vstack.kit.icon.TRIANGLE_ALERT, title: "VeinStack does not know this app's database", text: if k.here { "It cannot make a copy or migrate it. Say it once in How it starts, or ask an agent there." } else { "It cannot make a copy or migrate it. Say it once on your PC, in Environments." }, small: true }
+}
+
+priv const DOCKER: str = "Start Docker"
+
+/// What there is to know before choosing, and what the button under it does; no button on a phone that cannot do it.
+priv fn said_first(own: vstack.page.trial_words.Database, k: vstack.page.trial_page.Look) -> Option<(vstack.page.marks.Callout, str)> {
+    if is_unknown(own) { return .Some((unknown(k), if k.here { SAY } else { "" })) }
+    let .Some(server) = own.server else { return .None }
+    let mark = vstack.kit.icon.TRIANGLE_ALERT
+    match server.state {
+        .Running | .Stopped => .None,
+        .Off => .Some((vstack.page.marks.Callout { tone: .Warning, mark, title: "Docker is not running", text: if own.far is .Some(_) { "A database for this task alone needs it. The remote one does not." } else { "The shared database is in it, and so are the ones for tasks." }, small: true }, DOCKER)),
+        .Missing => .Some((vstack.page.marks.Callout { tone: .Warning, mark, title: "Docker is not on this computer", text: if own.far is .Some(_) { "A database for this task alone needs it. The remote one does not." } else { "The shared database needs it, and so do the ones for tasks." }, small: true }, "")),
+    }
 }
 
 /// The keyboard enters the options here.
@@ -148,11 +216,11 @@ pub fn choose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, k: vstack.p
     let sp = t.space
     let w = width(k)
     let here = picked(s, k)
-    if is_unknown(own) {
-        vstack.page.marks.callout(mut v, "unknown", unknown(k), w, t, t.page, sp)
-        if k.here {
+    if said_first(own, k) is .Some((note, way)) {
+        vstack.page.marks.callout(mut v, "unknown", note, w, t, t.page, sp)
+        if way != "" {
             vstack.kit.controls.gap_h(mut v, "unknown-way", sp.items)
-            vstack.page.project_database.button(mut v, "say", SAY, SAY, "", .Plain, .All([.Go(.Environments), .Environments(.Show(.Start))]), t)
+            vstack.page.project_database.button(mut v, "say", way, way, if way == SAY { "" } else { vstack.kit.icon.PLAY }, .Plain, if way == SAY { .All([.Go(.Environments), .Environments(.Show(.Start))]) } else { .Trial(.Again) }, t)
         }
         vstack.kit.controls.gap_h(mut v, "unknown-gap", 2.0 * sp.items)
     }
@@ -161,6 +229,10 @@ pub fn choose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, k: vstack.p
     for i in 0..list.len() {
         vstack.kit.controls.gap_h(mut v, "gap$i", sp.items)
         vstack.kit.entry.choice(mut v, list[i].1, here == .Some(list[i].0), w, t, t.page, vstack.page.Msg.Trial(.Choose(list[i].0)))
+    }
+    if own.far is .Some(_) {
+        vstack.kit.controls.gap_h(mut v, "no-copy-gap", sp.items)
+        vstack.kit.prose.draw(mut v, "no-copy", NO_COPY, SMALL, REGULAR, t.quiet, w)
     }
     let .Some(choice) = here else { return }
     let notes = warnings(s, own, choice)
@@ -177,7 +249,7 @@ pub fn choose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, k: vstack.p
             vstack.kit.entry.choice(mut v, ways[i], s.trial.fresh == (i == 1u64), w, t, t.page, vstack.page.Msg.Trial(.Fresh(i == 1u64)))
         }
     }
-    if own.far is .Some(_) && !(choice is .Unmigrated) {
+    if is_remote(own, choice) {
         vstack.kit.controls.gap_h(mut v, "server-gap", sp.items)
         vstack.kit.entry.line(mut v, server_line(s, own), w, t, t.page, vstack.page.Msg.Trial(.Start), { move text => .Trial(.Server(move text)) }, { mut v => nothing(mut v) })
     }
@@ -187,14 +259,15 @@ priv fn nothing(mut v: ui.View<vstack.page.Msg>) { let _ = v }
 
 /// What the button that starts it says.
 pub fn go_words(s: vstack.page.State, k: vstack.page.trial_page.Look) -> str {
-    if is_open(s) { return "$ANYWAY" }
-    match picked(s, k) { .Some(.Shared) => "Migrate the shared one and start", .Some(.Unmigrated) => "Start without migrating", _ => "Migrate and start" }
+    if is_open(s) { return if known(s) is .Some(own) && is_lost(own) { "Start without a database" } else { "$ANYWAY" } }
+    match picked(s, k) { .Some(.Shared) => if known(s) is .Some(own) && own.far is .Some(_) { "Migrate the remote one and start" } else { "Migrate the shared one and start" }, .Some(.Unmigrated) => "Start without migrating", _ => "Migrate and start" }
 }
 
 pub fn kept_words(s: vstack.page.State, k: vstack.page.trial_page.Look) -> str {
     if picked(s, k) == .Some(.Shared) && known(s) is .Some(database) && database.once { return "This answer is only for this start. VeinStack asks again before the next one, until the agent says what the branch brings." }
+    if known(s) is .Some(database) && is_lost(database) { return "This answer is only for this start." }
     let own = picked(s, k) is .Some(choice) && choice.is_own()
-    "This ${owner(s)} keeps your answer. You can change it before any start.${if own { " Its database is deleted with its worktree." } else { "" }}"
+    "This ${owner(s)} keeps your answer. You can change it before any start.${if own { if known(s) is .Some(database) && database.server is .Some(_) { " Its database stops with the app and is deleted with its worktree." } else { " Its database is deleted with its worktree." } } else { "" }}"
 }
 
 /// "0014_berth_layers and 0015_layer_order", or how many there are when nobody would read them all.
@@ -226,19 +299,20 @@ pub fn note(s: vstack.page.State) -> str {
 pub fn answer(s: vstack.page.State, k: vstack.page.trial_page.Look) -> Option<vstack.page.trial_words.Answer> {
     let .Some(own) = known(s) else { return .None }
     let .Some(choice) = picked(s, k) else { return .None }
-    let far: Option<str> = if own.far is .Some(_) && !(choice is .Unmigrated) { .Some(vstack.domain.js_trim(s.trial.server)) } else { .None }
+    let far: Option<str> = if is_remote(own, choice) { .Some(vstack.domain.js_trim(s.trial.server)) } else { .None }
     .Some(vstack.page.trial_words.Answer { choice, seen: own.seen.clone(), fresh: s.trial.fresh && goes_on(own, choice), far })
 }
 
 /// Which one the app uses and how its migrations went.
 priv fn row_words(s: vstack.page.State, own: vstack.page.trial_words.Database, chosen: vstack.page.trial_words.Chosen) -> (str, str, bool) {
     let shared = own.shared ?? "the shared one"
-    let which = match chosen.choice { .Copy | .Empty => "Its own, ${own.own ?? ""}", .Shared => "The shared one, $shared", .Unmigrated => if is_unknown(own) { "VeinStack does not know which one" } else { "$shared, without migrating it" } }
+    let which = match chosen.choice { .Copy | .Empty => if own.server is .Some(server) { if server.at is .Some(at) { "Its own, in Docker at $at" } else if server.size is .Some(size) && chosen.failure is .None { "Its own, in Docker, $size" } else { "Its own, in Docker" } } else { "Its own, ${own.own ?? ""}" }, .Shared => if own.far is .Some(host) { "The remote one, at $host" } else { "The shared one, $shared" }, .Unmigrated => if is_unknown(own) { "VeinStack does not know which one" } else { "$shared, without migrating it" } }
     let count = own.migrations.len()
     let ran = if count == 0u64 { "Migrated" } else if count == 1u64 { "1 migration ran" } else { "$count migrations ran" }
-    if chosen.failure is .Some(failure) { return (which, match failure.step { .Copy => "It could not be copied", .Create => "It could not be created", .Migrate => "The migrations failed", .Seed => "The test data failed" }, true) }
+    if chosen.failure is .Some(failure) { return (which, match failure.step { .Copy => "It could not be copied", .Create => "It could not be created", .Migrate => "The migrations failed", .Seed => "The test data failed", .Download => "It could not be downloaded", .Open => "It did not start", .Services => "A service did not start", .Ready => "It could not get ready" }, true) }
     if chosen.choice is .Unmigrated { return (which, "", false) }
     let .Some(at) = chosen.migratedAt else { return (which, "Nothing ran yet", false) }
+    if chosen.choice.is_own() && own.server is .Some(server) && server.at is .None { return (which, "Stopped, and its data is kept", false) }
     (which, "$ran ${vstack.view.format_day_clock_ms(at, s.now_ms, s.zone)}", false)
 }
 
@@ -271,7 +345,7 @@ priv fn kept_row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vst
         vstack.kit.lists.cell(mut v, "when", when, TEXT, REGULAR, ink, half)
     } else {
         v.col("words", ui.Box { w: .Fixed(room - sp.items), h: .Hug }) { mut v =>
-            vstack.kit.controls.clipped(mut v, "which", which, TEXT.size, MEDIUM, t.ink, TEXT.line, room - sp.items)
+            vstack.kit.controls.clipped(mut v, "which", if own.server is .Some(_) { which.replace("Its own, in Docker", "Its own database, in Docker") } else { which }, TEXT.size, MEDIUM, t.ink, TEXT.line, room - sp.items)
             vstack.kit.controls.clipped(mut v, "when", if when == "" { "Database" } else { when }, SMALL.size, REGULAR, ink, SMALL.line, room - sp.items)
         }
     }

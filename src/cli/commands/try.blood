@@ -13,7 +13,7 @@ priv fn kept_task(argv: Vec<str>) -> Option<str> {
 priv fn keep_app_of(task: str) -> u8 needs { System } {
     let home = vstack.sources.vstack_home()
     vstack.board.keep_crashes(home)
-    vstack.board.keep_app(home, task, vstack.board.read_env())
+    vstack.board.keep_app(board_caller(Cli { json: false, project: .None, home }, .None), task)
     0
 }
 
@@ -37,16 +37,9 @@ priv fn commands_text(commands: Vec<vstack.board.AcceptedCommand>) -> str {
     out
 }
 
-priv fn named_step(what: str, own: vstack.board.AcceptedCommand) -> vstack.board.AcceptedCommand { vstack.board.AcceptedCommand { part: .Some(what.clone()), ..own.clone() } }
-
 /// The commands as the person has to read them before accepting them.
 priv fn command_text(app: vstack.board.TrialAppView, worktree: str) -> str {
     let commands = app.prepare.clone()
-    if app.database is .Some(database) && database.commands is .Some(own) {
-        commands.push(named_step("makes a database", own.create))
-        if own.copy is .Some(copy) { commands.push(named_step("copies into it", copy)) }
-        commands.push(named_step("deletes one vstack made", own.drop))
-    }
     if app.database is .Some(database) { for one in [database.migrate.clone(), database.seed.clone()] { if one is .Some(command) { commands.push(command.clone()) } } }
     for part in app.parts { commands.push(vstack.board.AcceptedCommand { part: .Some(part.name.clone()), folder: part.folder.clone(), command: part.command.clone(), scripts: part.scripts.clone() }) }
     let before = if app.acceptedBefore is .Some(old) { "what you accepted before was:\n${commands_text(old)}" } else { "" }
@@ -74,14 +67,20 @@ priv fn choice_text(view: vstack.board.DatabaseView, choice: vstack.board.Databa
     let shared = view.shared ?? "the shared database"
     let own = view.own ?? "a new one"
     match choice {
-        .Copy => "$own, a copy of $shared for this worktree alone",
-        .Empty => "$own, empty${if view.seed is .Some(_) { " but for the project's test data" } else { "" }}, for this worktree alone",
+        .Copy => if view.server is .Some(server) { copy_text(shared, server) } else { "$own, a copy of $shared for this worktree alone" },
+        .Empty => "${if view.server is .Some(_) { "a new server in Docker" } else { own }}, empty${if view.seed is .Some(_) { " but for the project's test data" } else { "" }}, for this worktree alone",
         .Shared => {
             let others = view.users.len()
             "migrates $shared${if others == 0 { "" } else { ", which ${plural(others, "more worktree")} use" }}; vstack cannot undo it${if view.once { ", and the answer is only for this start" } else { "" }}"
         },
         .Unmigrated => if is_unknown(view) { "starts anyway; vstack runs no migration, but an app that migrates by itself changes the shared database" } else { "uses $shared as it is; whatever needs a change will fail" },
     }
+}
+
+/// A server is copied whole, with the other databases in it.
+priv fn copy_text(shared: str, server: vstack.board.ServerView) -> str {
+    let waits = if server.state is .Stopped { "the shared one is stopped, so nobody waits" } else { "the shared one waits ${server.waits ?? "a few seconds"} meanwhile" }
+    "a new server in Docker with all that the one of $shared has${if server.size is .Some(size) { ", $size" } else { "" }}, for this worktree alone; $waits"
 }
 
 priv fn sentence(text: str) -> str { "${std.text.ascii_upper_str("${text[0..1]}")}${text[1..]}" }
@@ -104,10 +103,10 @@ priv fn chosen_database(view: vstack.board.DatabaseView, wanted: Option<vstack.b
     let .Some(found) = choice else { fail vstack.contracts.VstackError { code: "not_chosen", message: "nothing was chosen; nothing was started" } }
     if found is .Shared {
         if !person { fail vstack.contracts.VstackError { code: "choose_database", message: "only a person migrates the shared database: on the board, or with vstack try in a terminal" } }
-        if !person_accepts("Migrating ${view.shared ?? "the shared database"} changes it for every worktree that uses it, and vstack cannot undo it. Go on? [y/N] ") { fail vstack.contracts.VstackError { code: "not_chosen", message: "nothing was changed and nothing was started" } }
+        if view.far is .None && !person_accepts("Migrating ${view.shared ?? "the shared database"} changes it for every worktree that uses it, and vstack cannot undo it. Go on? [y/N] ") { fail vstack.contracts.VstackError { code: "not_chosen", message: "nothing was changed and nothing was started" } }
     }
     let far: Option<str> = .None
-    if view.far is .Some(host) && !(found is .Unmigrated) && person { far = .Some(person_says("That database is at $host, outside this computer and its network. Type its name to go on: ")) }
+    if view.far is .Some(host) && found is .Shared { far = .Some(person_says("That database is at $host, a remote server that other people may use, and vstack cannot undo a migration. Type the name of the server to go on: ")) }
     vstack.board.DatabaseAsk { choice: found, seen: view.seen.clone(), fresh, far }
 }
 
@@ -121,8 +120,8 @@ priv struct TryWish {
 /// can answer.
 priv fn start_asking(cli: Cli, caller: vstack.board.Caller, plan: vstack.board.TrialPlan, wish: TryWish) needs { System } fails { vstack.contracts.VstackError } {
     let person = !cli.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
-    let ask = vstack.board.StartAsk { restart: wish.restart }
-    let app = vstack.board.trial_view(caller.home, plan, .Here).app
+    let ask = vstack.board.StartAsk { restart: wish.restart, by_agent: vstack.board.agent_name(caller.env) is .Some(_) }
+    let app = vstack.board.trial_view(caller, plan, .Here).app
     if app is .Some(found) && !found.accepted && plan.setup is .Some(_) {
         if !person { fail vstack.contracts.VstackError { code: "command_not_accepted", message: "the commands of '${found.name}' have not been accepted\nvstack: accept them on the board, or run vstack try in a terminal to be asked" } }
         let question = "vstack has not run these commands before, or the branch has changed them:\n${command_text(found, plan.worktree ?? "")}They run with your permissions. Run them? [y/N] "
@@ -146,9 +145,22 @@ priv fn line_text(line: vstack.board.LogLine, colours: bool) -> str {
 
 priv fn is_on(state: vstack.board.TrialState) -> bool { state is .Preparing || state is .Starting || state is .Ready }
 
+priv fn step_text(step: vstack.board.DatabaseStep) -> str {
+    match step {
+        .Services => "starting its services",
+        .Ready => "getting ready",
+        .Download => "downloading the image of its database",
+        .Copy => "copying the database",
+        .Create => "making its database",
+        .Open => "starting its database",
+        .Migrate => "running the migrations",
+        .Seed => "loading the test data",
+    }
+}
+
 priv fn run_text(run: vstack.board.TrialRun) -> str {
     let out = "${run.task} ${run.app}: ${run.state.text()}"
-    if run.databaseStep is .Some(step) { out.push(", ${match step { .Copy => "copying the database", .Create => "making its database", .Migrate => "running the migrations", .Seed => "loading the test data" }}") }
+    if run.databaseStep is .Some(step) { out.push(", ${step_text(step)}") }
     if is_on(run.state) && run.url is .Some(url) { out.push(" at $url") }
     if run.sharedUrl is .Some(url) { out.push(", on your phone at $url") }
     if run.reason is .Some(reason) { out.push("\n  ${reason.message}") }
@@ -225,7 +237,7 @@ priv fn try_status(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.Vs
         let human = if runs.is_empty() { "no app was tried yet" } else { std.text.join([run_text(run) for run in runs], "\n") }
         return emit(cli, TryRuns { runs }, human)
     }
-    let view = vstack.board.trial_view(caller.home, asked_plan(cli, a)?, .Here)
+    let view = vstack.board.trial_view(caller, asked_plan(cli, a)?, .Here)
     emit(cli, view, view_text(view))
 }
 

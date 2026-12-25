@@ -1,0 +1,144 @@
+/// Where the shared database is: in a container of this computer, on a remote server or in a file. Everything that
+/// no container here publishes counts as remote, a server installed on this computer too: vstack only connects to it.
+namespace vstack.board
+
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum SharedKind {
+    @std.Json(rename: "docker") Docker,
+    @std.Json(rename: "remote") Remote,
+    @std.Json(rename: "file") File,
+}
+
+/// How Docker is, or the container that was asked for.
+@derive(std.Json, Eq, Hash, Copy, Show)
+pub enum DockerState {
+    @std.Json(rename: "running") Running,
+    @std.Json(rename: "stopped") Stopped,
+    @std.Json(rename: "off") Off,
+    @std.Json(rename: "missing") Missing,
+}
+
+@derive(Eq)
+priv struct SharedSpot {
+    kind: SharedKind,
+    docker: DockerState = .Running,
+    /// The one it is in, when Docker says so.
+    container: Option<SeenContainer> = .None,
+    /// The port of the server inside it.
+    inner: i64 = 0,
+    /// Why nothing can be done with it.
+    problem: Option<str> = .None,
+}
+
+priv fn docker_state(e: vstack.contracts.VstackError) -> DockerState { if e.code == "docker_missing" { .Missing } else { .Off } }
+
+/// Remembers the container a port led to: with Docker off nothing else tells that the database is in it.
+priv fn remember_server(home: str, port: i64, one: SeenContainer) needs { std.sys.Clock, std.sys.Fs } {
+    let memory = docker_memory(home)
+    memory.servers = [known.clone() for known in memory.servers if known.port != port]
+    memory.servers.push(KnownServer { port, container: one.id.clone(), image: one.image.clone() })
+    keep_docker_memory(home, memory)
+}
+
+priv fn known_server(home: str, port: i64) -> Option<KnownServer> needs { std.sys.Fs } {
+    for one in docker_memory(home).servers { if one.port == port { return .Some(one.clone()) } }
+    .None
+}
+
+priv const NO_PORT: str = "the address of the shared database does not say its port, and vstack needs it to know where the database is; write it in the .env files"
+
+/// The port inside the container that leads to `port` of this computer, as its configuration says. A stopped one
+/// publishes nothing, so the list does not tell.
+priv fn bound_port(value: std.json.Value, port: i64) -> Option<i64> {
+    let host = member_of(value, "HostConfig") ?? return .None
+    for (inner, bindings) in member_pairs(host, "PortBindings") {
+        let .List { items } = bindings else { continue }
+        for i in 0..items.len() {
+            if member_text(items.get(i), "HostPort") != .Some("$port") { continue }
+            let number: Option<i64> = try std.num.parse_i64(inner.split("/")[0])
+            return number
+        }
+    }
+    .None
+}
+
+/// Looks for the container that has the port. Those vstack made are not shared, whatever they publish.
+priv fn find_shared(mut line: DockerLine, home: str, port: i64) -> SharedSpot needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = [one.clone() for one in line.containers([])? if one.label(OWN_LABEL).is_empty()]
+    for one in all {
+        if !one.is_on() || !one.publishes(port) { continue }
+        remember_server(home, port, one)
+        let inner: i64 = 0
+        for own in one.ports { if own.port == port { inner = own.inner } }
+        return SharedSpot { kind: .Docker, container: .Some(one.clone()), inner }
+    }
+    let known = if known_server(home, port) is .Some(last) { last.container.clone() } else { "" }
+    let found: Vec<(SeenContainer, i64)> = []
+    for one in all {
+        if one.is_on() { continue }
+        let .Some(value) = line.inspect(one.id)? else { continue }
+        if bound_port(value, port) is .Some(inner) { found.push((one.clone(), inner)) }
+    }
+    if found.is_empty() { return SharedSpot { kind: .Remote } }
+    let pick = if found.len() == 1 { Option<u64>.Some(0) } else { Option<u64>.None }
+    for i in 0..found.len() { if found[i].0.id == known { pick = .Some(i) } }
+    let .Some(at) = pick else {
+        return SharedSpot { kind: .Docker, docker: .Stopped, problem: .Some("${found.len()} stopped containers have the port $port of the shared database: ${std.text.join([one.0.name.clone() for one in found], ", ")}. Start the right one") }
+    }
+    remember_server(home, port, found[at].0)
+    SharedSpot { kind: .Docker, docker: .Stopped, container: .Some(found[at].0.clone()), inner: found[at].1 }
+}
+
+/// What is known of it while Docker does not answer.
+priv fn unseen_shared(home: str, address: DatabaseAddress, e: vstack.contracts.VstackError) -> SharedSpot needs { std.sys.Fs } {
+    let docker = docker_state(e)
+    let problem: Option<str> = if e.code == "docker_failed" { .Some(e.message.clone()) } else { .None }
+    if !is_this_machine(address.host) { return SharedSpot { kind: .Remote, docker, problem } }
+    // Without a Docker, what listens there is installed, unless it was in one the last time.
+    if docker is .Missing && known_server(home, address.port) is .None { return SharedSpot { kind: .Remote, docker, problem } }
+    SharedSpot { kind: .Docker, docker, problem }
+}
+
+/// What is known of the shared one, and of a copy of it, when a person or an agent has to choose.
+@derive(Eq)
+pub struct SharedLook {
+    place: SharedSpot,
+    size: Option<KnownSize> = .None,
+    /// Why its data cannot be copied, though it is in Docker.
+    no_copy: Option<str> = .None,
+}
+
+/// How long the shared one waits for a copy, none while nobody has measured it or when it does not wait.
+pub fn SharedLook.waits_ms(look: SharedLook) -> Option<i64> {
+    let .Some(size) = look.size else { return .None }
+    if look.place.docker is .Running { .Some(copy_ms(size.bytes, if size.slow { size.bytes } else { 0 })) } else { .None }
+}
+
+/// Asks Docker with a connection of its own.
+priv fn look_at_shared(home: str, environment: str, address: DatabaseAddress, env: Vec<EnvEntry>) -> SharedLook needs { DockerWire, std.sys.Random } {
+    if address.engine is .Sqlite { return SharedLook { place: SharedSpot { kind: .File } } }
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker(home, env)
+    match move opened {
+        .Err(e) => SharedLook { place: unseen_shared(home, address, e) },
+        .Ok(line) => {
+            let found: Result<SharedLook, vstack.contracts.VstackError> = try seen_shared(mut line, home, environment, address)
+            line.close()
+            match found { .Ok(look) => look.clone(), .Err(e) => SharedLook { place: unseen_shared(home, address, e) } }
+        }
+    }
+}
+
+priv fn seen_shared(mut line: DockerLine, home: str, environment: str, address: DatabaseAddress) -> SharedLook needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+    if !is_this_machine(address.host) { return SharedLook { place: SharedSpot { kind: .Remote } } }
+    if address.port == 0 { return SharedLook { place: SharedSpot { kind: .Docker, problem: .Some(NO_PORT) } } }
+    let place = find_shared(mut line, home, address.port)?
+    let .Some(own) = place.container else { return SharedLook { place } }
+    let plan: Result<ServerPlan, vstack.contracts.VstackError> = try plan_like(mut line, own.id, place.inner, false)
+    match plan {
+        .Err(_) => SharedLook { place },
+        .Ok(found) => {
+            if found.no_copy is .Some(why) { return SharedLook { place, no_copy: .Some(why.clone()) } }
+            SharedLook { size: known_size(mut line, home, environment, own.id, place.inner), place }
+        }
+    }
+}

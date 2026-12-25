@@ -1,0 +1,64 @@
+/// `vstack db`: the database of its own that a worktree has.
+namespace vstack
+
+/// The pause of the shared database this process watches: a copy starts it so, apart from itself.
+priv fn watched_pause(argv: Vec<str>) -> Option<str> {
+    if argv.len() != 2 || argv[0] != "db" { return .None }
+    let flag = "--${vstack.board.WATCH_FLAG}="
+    if argv[1].starts_with(flag) { .Some("${argv[1][flag.len()..]}") } else { .None }
+}
+
+priv fn watch_pause_of(token: str) -> u8 needs { System } {
+    vstack.board.watch_pause(vstack.sources.vstack_home(), token, vstack.board.read_env())
+    0
+}
+
+/// What a vstack that died left half way: the shared database stopped, or one of a worktree on for nobody.
+priv fn put_right(home: str) needs { System } {
+    let place = vstack.board.absolute_from(vstack.sources.resolve_path("."), home)
+    let env = vstack.board.read_env()
+    vstack.board.repair_pauses(place, env)
+    vstack.board.rest_databases(place, env)
+}
+
+priv fn plan_of(place: vstack.boarddata.Workplace) -> Option<vstack.board.DatabasePlan> { if place.app is .Some(app) { app.database.clone() } else { .None } }
+
+priv fn asked_place(cli: Cli, a: Args) -> vstack.boarddata.Workplace needs { Work } fails { vstack.contracts.VstackError } {
+    let home = board_caller(cli, .None).home
+    if a.positionals.is_empty() { vstack.boarddata.workplace_at(home, vstack.sources.resolve_path("."))? } else { vstack.boarddata.workplace_of_task(home, vstack.domain.js_upper(a.positionals[0]))? }
+}
+
+priv fn own_text(own: vstack.board.OwnDatabase) -> str {
+    let who = own.task ?? own.worktree
+    let kind = match own.kind { .Some(.Copy) => ", a copy of the shared one", .Some(.Empty) => ", made empty", _ => "" }
+    let out = match own.state {
+        .Absent => return "$who has no database of its own: it uses the shared one",
+        .File => "$who: ${own.name ?? ""}, a file$kind",
+        .Running => "$who: ${own.name ?? ""}, running in Docker$kind",
+        .Stopped => "$who: ${own.name ?? ""}, stopped in Docker with its data kept$kind",
+        .Unknown => "$who: ${own.name ?? ""}, in Docker$kind",
+    }
+    if own.size is .Some(size) { out.push(", $size") }
+    if own.at is .Some(at) { out.push("\n  at $at") }
+    if own.container is .Some(name) { out.push("\n  container $name") }
+    if !own.variables.is_empty() { out.push("\n  ${std.text.join(own.variables, ", ")} ${if own.variables.len() == 1 { "leads" } else { "lead" }} to it; vstack run -- <command> gives ${if own.variables.len() == 1 { "it" } else { "them" }} to a command") }
+    if own.problem is .Some(problem) { out.push("\n  $problem") }
+    out
+}
+
+priv fn db_status(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+    let own = vstack.board.own_database(board_caller(cli, .None), asked_place(cli, a)?.setup)?
+    emit(cli, own, own_text(own))
+}
+
+priv fn db_do(cli: Cli, a: Args, deed: vstack.board.DatabaseDeed) needs { Work } fails { vstack.contracts.VstackError } {
+    let caller = board_caller(cli, .None)
+    let place = asked_place(cli, a)?
+    let inside: Option<str> = .None
+    let here: Result<vstack.boarddata.Workplace, vstack.contracts.VstackError> = try vstack.boarddata.workplace_at(caller.home, vstack.sources.resolve_path("."))
+    if here is .Ok(own) { inside = .Some(vstack.board.environment_id(own.setup.place.worktree)) }
+    if !cli.json && (deed is .Copy || deed is .Create) { write_err("vstack: ${if deed is .Copy { "copying the shared database" } else { "making an empty database" }}\n") }
+    vstack.board.tend_database(caller, place.setup, plan_of(place), deed, vstack.board.DatabaseAsker { by_agent: vstack.board.agent_name(caller.env) is .Some(_), inside })?
+    let own = vstack.board.own_database(caller, asked_place(cli, a)?.setup)?
+    emit(cli, own, own_text(own))
+}

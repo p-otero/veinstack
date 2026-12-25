@@ -1,0 +1,189 @@
+/// How the container of a worktree is made: as the one of the shared database, with other volumes and another port,
+/// or from the image that the project's settings say when the shared one is on a remote server.
+namespace vstack.board
+
+/// What an empty one is made with when no container of this computer has the shared one.
+@derive(std.Json, Eq)
+pub struct DatabaseImage {
+    /// With its version, `postgres:17`.
+    pub name: str,
+    /// With `{user}`, `{password}` and `{name}`, which vstack makes up.
+    pub env: Vec<EnvPair> = [],
+    pub port: Option<i64> = .None,
+    pub folder: Option<str> = .None,
+}
+
+priv fn database_image_shape() -> vstack.contracts.Shape { .Fields([vstack.contracts.required("name", .Text), vstack.contracts.required("env", pairs_shape()), vstack.contracts.required("port", or_null(.Int)), vstack.contracts.required("folder", or_null(.Text))]) }
+
+/// A folder of the container that is not part of its image.
+@derive(Eq)
+priv struct ServerMount {
+    target: str,
+    /// The volume or the folder of the shared one; empty when there is none.
+    source: str,
+    is_volume: bool,
+    /// The task uses the same one, only to read it.
+    kept: bool,
+    /// A folder of Windows, which a container reads slowly.
+    slow: bool,
+}
+
+/// All that is needed to make one. It holds the passwords of the shared one: it stays in memory.
+@derive(Eq)
+priv struct ServerPlan {
+    /// What Docker is asked for, and how it is told to a person.
+    image: str,
+    name: str,
+    missing: bool,
+    config: Vec<(str, std.json.Value)>,
+    host: Vec<(str, std.json.Value)>,
+    mounts: Vec<ServerMount>,
+    inner: i64,
+    /// The state of the shared one, as Docker names it.
+    state: str,
+    /// Bytes it has written outside every volume.
+    loose: i64,
+    /// Why its data cannot be copied.
+    no_copy: Option<str>,
+}
+
+/// What a container keeps of the one it is like. Its labels stay behind: Compose would take it for its own.
+priv const CONFIG_KEPT: [str; 9] = ["Env", "Cmd", "Entrypoint", "User", "WorkingDir", "Healthcheck", "StopSignal", "StopTimeout", "Tty"]
+/// Nothing here gives it more of the computer than a container has by itself, nor starts it alone.
+priv const HOST_KEPT: [str; 21] = [
+    "ShmSize", "Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuShares", "CpuQuota", "CpuPeriod", "CpusetCpus", "CpusetMems", "CapAdd", "CapDrop", "SecurityOpt", "Ulimits", "Sysctls",
+    "Init", "Tmpfs", "ReadonlyRootfs", "GroupAdd", "PidsLimit", "OomScoreAdj",
+]
+
+priv const IN_ITSELF: str = "its data is inside the container and not in a volume, so vstack cannot copy it"
+priv const IN_MEMORY: str = "its data is in memory, so vstack cannot copy it"
+
+priv fn kept_members(value: std.json.Value, names: [str]) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for name in names { if member_of(value, name) is .Some(found) { out.push((name.clone(), found.clone())) } }
+    out
+}
+
+/// One of the two folders holds the other, or they are the same.
+priv fn overlap(one: str, other: str) -> bool { one == other || one.starts_with("$other/") || other.starts_with("$one/") }
+
+priv fn is_windows_folder(path: str) -> bool {
+    if path.len() > 2 && path.byte(1) == ':' || path.starts_with("/run/desktop/mnt/host/") { return true }
+    path.starts_with("/mnt/") && path.len() > 6 && path.byte(6) == '/'
+}
+
+priv fn declared_folders(config: std.json.Value) -> Vec<str> { [one.0.clone() for one in member_pairs(config, "Volumes")] }
+
+/// Reads the mounts of the shared one. What it may write gets a volume of its own, so two servers never have the
+/// same data; what it only reads is the same one.
+priv fn server_mounts(value: std.json.Value, declared: Vec<str>, copies: bool) -> Vec<ServerMount> {
+    let out: Vec<ServerMount> = []
+    for one in member_items(value, "Mounts") {
+        let kind = member_text(one, "Type") ?? ""
+        let target = member_text(one, "Destination") ?? ""
+        let source = member_text(one, if kind == "volume" { "Name" } else { "Source" }) ?? ""
+        if kind != "volume" && kind != "bind" || target.is_empty() || source.is_empty() || source.ends_with("docker.sock") { continue }
+        let holds_data = kind == "volume" || copies || declared.any({ folder => overlap(target, folder) })
+        out.push(ServerMount { target, source: source.clone(), is_volume: kind == "volume", kept: !member_flag(one, "RW") || !holds_data, slow: kind == "bind" && is_windows_folder(source) })
+    }
+    out
+}
+
+/// The folders of the container that are only in memory.
+priv fn memory_folders(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = [one.0.clone() for one in member_pairs(member_of(value, "HostConfig") ?? .Null, "Tmpfs")]
+    for one in member_items(value, "Mounts") { if member_text(one, "Type") == .Some("tmpfs") { out.push(member_text(one, "Destination") ?? "") } }
+    out
+}
+
+/// What the shared one is made with, to make another like it.
+priv fn plan_like(mut line: DockerLine, source: str, inner: i64, copies: bool) -> ServerPlan needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let reply = line.call("GET", "/containers/${query_text(source)}/json${if copies { "?size=true" } else { "" }}", "", DOCKER_ANSWER_MS)?
+    if reply.status == 404 { fail no("no_database", "the container of the shared database is no longer there") }
+    if !reply.is_fine() { fail reply.fault("Docker did not say how the shared database is") }
+    let value = vstack.contracts.parse_json(reply.body) ?? .Null
+    let config = member_of(value, "Config") ?? .Null
+    let host = member_of(value, "HostConfig") ?? .Null
+    let declared = declared_folders(config)
+    let mounts = server_mounts(value, declared, copies)
+    let no_copy: Option<str> = if mounts.all({ one => one.kept }) { .Some(IN_ITSELF) } else { .None }
+    for folder in memory_folders(value) { for own in declared { if overlap(folder, own) { no_copy = .Some(IN_MEMORY) } } }
+    let id = member_text(value, "Image") ?? ""
+    let name = member_text(config, "Image") ?? id
+    let missing = line.image(id)? is .None
+    // The same image by what it holds, and not whatever has its name today.
+    let digest = path_text(value, ["ImageManifestDescriptor", "digest"])
+    let again = if name.contains("@") || digest.is_empty() { name.clone() } else { "${name[0..tag_start(name)]}@$digest" }
+    ServerPlan {
+        image: if missing { again } else { id }, name, missing, config: kept_members(config, CONFIG_KEPT), host: kept_members(host, HOST_KEPT), mounts, inner,
+        state: path_text(value, ["State", "Status"]), loose: member_number(value, "SizeRw") ?? 0, no_copy,
+    }
+}
+
+/// Where the version starts in `registry:5000/harbour/db:17`.
+priv fn tag_start(name: str) -> u64 {
+    let last: Option<u64> = try std.text.rfind(name, "/")
+    let slash = last ?? 0
+    let colon: Option<u64> = try std.text.rfind(name, ":")
+    if colon is .Some(at) && at > slash { at } else { name.len() }
+}
+
+priv fn exposed_ports(config: std.json.Value) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for (name, _) in member_pairs(config, "ExposedPorts") {
+        let number: Option<i64> = try std.num.parse_i64(name.replace("/tcp", ""))
+        if number is .Some(port) { out.push(port) }
+    }
+    out
+}
+
+/// What the image of the project's settings needs. While it is not here, nobody knows its port nor its folders.
+priv fn plan_from_image(mut line: DockerLine, own: DatabaseImage, made: MadeDatabase, server: OwnServer) -> ServerPlan needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let env: Vec<str> = []
+    for pair in own.env { env.push("${pair.key}=${pair.value.replace("{user}", server.user).replace("{password}", server.password).replace("{name}", made.name)}") }
+    let plan = ServerPlan { image: own.name.clone(), name: own.name.clone(), missing: true, config: [("Env", json_texts(env))], host: [], mounts: [], inner: own.port ?? 0, state: "", loose: 0, no_copy: .Some("the shared database is on a remote server") }
+    let .Some(image) = line.image(own.name)? else { return plan }
+    plan.missing = false
+    let config = member_of(image, "Config") ?? .Null
+    let ports = exposed_ports(config)
+    if plan.inner == 0 && ports.contains(made.port) { plan.inner = made.port }
+    if plan.inner == 0 && ports.len() == 1 { plan.inner = ports[0] }
+    if plan.inner == 0 { fail no("database_failed", "${own.name} does not say the port of its server; say it in the project's settings, in try.database.imagePort") }
+    let folders: Vec<str> = if own.folder is .Some(told) { [told.clone()] } else { declared_folders(config) }
+    if folders.is_empty() { fail no("database_failed", "${own.name} does not say where its data goes; say it in the project's settings, in try.database.imageData") }
+    plan.mounts = [ServerMount { target: folder.clone(), source: "", is_volume: true, kept: false, slow: false } for folder in folders]
+    plan
+}
+
+priv fn mount_value(kind: str, source: str, target: str, read_only: bool) -> std.json.Value {
+    json_object([("Type", json_text(kind)), ("Source", json_text(source)), ("Target", json_text(target)), ("ReadOnly", .Bool { value: read_only })])
+}
+
+priv fn port_bindings(inner: i64, port: i64) -> std.json.Value { json_object([("$inner/tcp", json_list([json_object([("HostIp", json_text("127.0.0.1")), ("HostPort", json_text("$port"))])]))]) }
+
+/// What Docker is asked for the container of a worktree, whose volumes are there already.
+priv fn server_body(plan: ServerPlan, server: OwnServer, labels: std.json.Value) -> std.json.Value {
+    let mounts: Vec<std.json.Value> = [mount_value("volume", one.name, one.target, false) for one in server.volumes]
+    for one in plan.mounts { if one.kept && server.volumes.all({ own => own.target != one.target }) { mounts.push(mount_value(if one.is_volume { "volume" } else { "bind" }, one.source, one.target, true)) } }
+    let host = plan.host.clone()
+    host.push(("Mounts", json_list(move mounts)))
+    host.push(("PortBindings", port_bindings(server.inner, server.port)))
+    let body = plan.config.clone()
+    body.push(("Image", json_text(plan.image)))
+    body.push(("Labels", labels.clone()))
+    body.push(("ExposedPorts", json_object([("${server.inner}/tcp", json_object([]))])))
+    body.push(("HostConfig", json_object(host)))
+    json_object(body)
+}
+
+/// The same container again on another port of the computer, from what Docker says of it.
+priv fn body_moved(value: std.json.Value, inner: i64, port: i64) -> std.json.Value {
+    json_object([(one.0.clone(), if one.0 == "HostConfig" { with_member_value(one.1, "PortBindings", port_bindings(inner, port)) } else { one.1.clone() }) for one in moved_members(value)])
+}
+
+priv fn moved_members(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = [one.clone() for one in member_pairs(value, "Config") if one.0 != "Hostname" && one.0 != "Domainname" && one.0 != "Image"]
+    out.push(("Image", member_of(value, "Image") ?? .Null))
+    out.push(("HostConfig", member_of(value, "HostConfig") ?? .Null))
+    out
+}

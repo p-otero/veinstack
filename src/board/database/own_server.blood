@@ -1,0 +1,201 @@
+/// The container of a worktree and its volumes, from its first start until it is deleted. Only what has vstack's label
+/// and is noted besides is ever stopped or deleted.
+namespace vstack.board
+
+/// A folder of the container and the volume that keeps it.
+@derive(std.Json, Eq, Show)
+priv struct OwnVolume {
+    name: str,
+    target: str,
+}
+
+/// What is noted of it. The password is one that vstack made up, and only when the shared one is remote.
+@derive(std.Json, Eq)
+priv struct OwnServer {
+    place: DockerPlace,
+    container: str,
+    volumes: Vec<OwnVolume>,
+    /// The container of the shared one it is like, none when an image of the project's settings makes it.
+    source: Option<str>,
+    /// For a person.
+    image: str,
+    /// Its port here, on 127.0.0.1, and inside.
+    port: i64,
+    inner: i64,
+    user: str,
+    password: str,
+    /// Copied from the shared one.
+    bytes: Option<i64>,
+}
+
+priv fn own_server_shape() -> vstack.contracts.Shape {
+    .Fields([
+        vstack.contracts.required("place", docker_place_shape()),
+        vstack.contracts.required("container", .Text),
+        vstack.contracts.required("volumes", .List([.Fields([vstack.contracts.required("name", .Text), vstack.contracts.required("target", .Text)])])),
+        vstack.contracts.required("source", or_null(.Text)),
+        vstack.contracts.required("image", .Text),
+        vstack.contracts.required("port", .Int),
+        vstack.contracts.required("inner", .Int),
+        vstack.contracts.required("user", .Text),
+        vstack.contracts.required("password", .Text),
+        vstack.contracts.required("bytes", or_null(.Int)),
+    ])
+}
+
+priv const OWN_USER: str = "vstack"
+/// Time a server has to close its files well.
+priv const SERVER_STOP_S: i64 = 10
+/// How long one that was turned on without the app stays so.
+priv const AWAKE_MS: i64 = 60 * 60_000
+
+/// What nobody may read in a log.
+pub fn OwnServer.secrets(server: OwnServer) -> Vec<str> { if server.password.is_empty() { [] } else { [server.password.clone()] } }
+
+/// Where a program reaches it.
+priv fn own_address(made: MadeDatabase, server: OwnServer, shared: DatabaseAddress) -> DatabaseAddress {
+    let out = shared.clone()
+    out.host = "127.0.0.1"
+    out.port = server.port
+    out.name = made.name.clone()
+    if server.source is .None {
+        out.user = server.user.clone()
+        out.password = server.password.clone()
+        out.tls = .None
+    }
+    out
+}
+
+/// A container with that name that this vstack made, none for one that only has the name.
+priv fn own_container(mut line: DockerLine, home: str, name: str) -> Option<SeenContainer> needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for one in line.containers(["$HOME_LABEL=${environment_id(home)}"])? { if one.name == name && !one.label(OWN_LABEL).is_empty() { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn has_own_labels(labels: Vec<EnvPair>, home: str, environment: str) -> bool needs { std.sys.Fs } { pair_value(labels, OWN_LABEL) == .Some(environment.clone()) && pair_value(labels, HOME_LABEL) == .Some(environment_id(home)) }
+
+/// Deletes the container, what may be left of a copy, and the volumes. What lacks the label stays, whatever its name.
+priv fn delete_server(mut line: DockerLine, home: str, environment: str, server: OwnServer) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for name in [server.container.clone(), "${server.container}-copy", "${server.container}-measure"] {
+        if own_container(mut line, home, name)? is .Some(one) && has_own_labels(one.labels, home, environment) { line.remove(one.id)? }
+    }
+    for volume in server.volumes {
+        if line.volume_labels(volume.name)? is .Some(labels) && has_own_labels(labels, home, environment) { line.remove_volume(volume.name)? }
+    }
+}
+
+/// The plan of the container that was noted, looked up again in Docker.
+priv fn server_plan(mut line: DockerLine, made: MadeDatabase, server: OwnServer, image: Option<DatabaseImage>) -> ServerPlan needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    if server.source is .Some(source) { return plan_like(mut line, source, server.inner, made.kind is .Copy)? }
+    let .Some(own) = image else { fail no("database_failed", "the project's settings no longer say the image of an empty database, in try.database.image") }
+    plan_from_image(mut line, own, made, server)?
+}
+
+/// Brings the image, saying how far it is. `docker pull` knows the accounts of the person, and Docker itself does not.
+priv fn fetch_image(mut line: DockerLine, plan: ServerPlan, stop: str, env: Vec<EnvEntry>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let command = std.sys.command(line.place.program)
+    command.args = line.place.words(["pull", "--quiet", plan.image.clone()])
+    command.env = .Some(env_lines(docker_env(env)))
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Err(e) => fail no("database_failed", "docker pull could not be started: $e"),
+        .Ok(child) => {
+            let said = std.bytes.Bytes.new()
+            let code: Option<i64> = .None
+            loop {
+                let _: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut said, 200_000_000)
+                let ended: Option<Option<std.sys.Exit>> = try child.try_wait()
+                if ended is .Some(.Some(exit)) { code = .Some(exit_number(exit)); break }
+                if is_called_off(stop) { break }
+                pause_ms(50)
+            }
+            child.abort()
+            let .Some(number) = code else { fail no(CALLED_OFF, "somebody stopped it") }
+            if number != 0 { fail no("database_failed", "Docker could not download ${plan.name}: ${shortened(first_line(std.text.from_utf8_lossy(said.view_of())), 300)}") }
+        }
+    }
+}
+
+/// Makes the volumes, noted before they exist, once nothing is left of a try before.
+priv fn lay_volumes(mut line: DockerLine, home: str, made: MadeDatabase, before: OwnServer, plan: ServerPlan) -> MadeDatabase needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    delete_server(mut line, home, made.environment, before)?
+    let server = before.clone()
+    server.inner = plan.inner
+    server.volumes = []
+    for one in plan.mounts { if !one.kept { server.volumes.push(OwnVolume { name: "${server.container}-${server.volumes.len()}", target: one.target.clone() }) } }
+    let out = MadeDatabase { server: .Some(server.clone()), ready: false, ..made.clone() }
+    note_database(home, .Made(out.clone()))?
+    for one in server.volumes {
+        line.create_volume(one.name, line.own_labels(home, made.environment))?
+        let labels = line.volume_labels(one.name)? ?? []
+        if !has_own_labels(labels, home, made.environment) { fail no("not_ours", "there is already a volume ${one.name} that vstack did not make") }
+    }
+    out
+}
+
+/// Makes its volumes, with the data of the shared one when it is a copy, and its container. Nothing is on yet.
+priv fn build_server(mut line: DockerLine, caller: Caller, made: MadeDatabase, server: OwnServer, plan: ServerPlan, stop: str) -> MadeDatabase needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    let out = if made.kind is .Copy { fill_server(mut line, caller, made, server, plan, stop)? } else { lay_volumes(mut line, caller.home, made, server, plan)? }
+    create_server(mut line, caller.home, out, out.server ?? server.clone(), plan)?
+    out
+}
+
+/// Measures the shared one and copies it to volumes made for it. Answers the note with them.
+priv fn fill_server(mut line: DockerLine, caller: Caller, made: MadeDatabase, before: OwnServer, given: ServerPlan, stop: str) -> MadeDatabase needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    if given.no_copy is .Some(why) { fail no("database_unavailable", why) }
+    let plan = given.clone()
+    delete_server(mut line, caller.home, made.environment, before)?
+    let measured = measure_server(mut line, caller.home, made.environment, "${before.container}-measure", plan, MEASURE_MS)?
+    // One file alone is something it reads, and not its data.
+    for at in measured.files { plan.mounts[at].kept = true }
+    if plan.mounts.all({ one => one.kept }) { fail no("database_unavailable", IN_ITSELF) }
+    let laid = lay_volumes(mut line, caller.home, made, before, plan)?
+    let server = (laid.server ?? before.clone()).clone()
+    copy_server(mut line, caller, laid, server, plan, measured, stop)?
+    server.bytes = .Some(measured.bytes)
+    laid.server = .Some(server)
+    note_database(caller.home, .Made(laid.clone()))?
+    laid
+}
+
+/// Makes its container over the volumes it has.
+priv fn create_server(mut line: DockerLine, home: str, made: MadeDatabase, server: OwnServer, plan: ServerPlan) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if own_container(mut line, home, server.container)? is .Some(old) { line.remove(old.id)? }
+    let _ = line.create(server.container, server_body(plan, server, line.own_labels(home, made.environment)))?
+}
+
+/// Turns it on and waits until it can be used. `until` is when somebody else may turn it off, none while an app has it.
+priv fn raise_server(mut line: DockerLine, home: str, made: MadeDatabase, server: OwnServer, shared: DatabaseAddress, stop: str, env: Vec<EnvEntry>) -> MadeDatabase needs { Wire } fails { vstack.contracts.VstackError } {
+    let own = own_container(mut line, home, server.container)? ?? fail no("database_failed", "the container of this database is not there")
+    note_database(home, .Made(MadeDatabase { on: true, ..made.clone() }))?
+    line.start(own.id)?
+    await_server(mut line, own.id, own_address(made, server, shared), server.secrets(), stop, env)?
+    let out = MadeDatabase { on: true, ready: true, ..made.clone() }
+    note_database(home, .Made(out.clone()))?
+    out
+}
+
+/// Turns on one that was made before. If somebody deleted its container, or its port is another now, another one takes
+/// the same volumes.
+priv fn wake_server(mut line: DockerLine, home: str, made: MadeDatabase, server: OwnServer, image: Option<DatabaseImage>, shared: DatabaseAddress, stop: str, env: Vec<EnvEntry>) -> MadeDatabase needs { Wire } fails { vstack.contracts.VstackError } {
+    for one in server.volumes { if line.volume_labels(one.name)? is .None { fail no("database_failed", "somebody deleted the data of this database; make it again") } }
+    if own_container(mut line, home, server.container)? is .Some(own) {
+        let value = line.inspect(own.id)? ?? .Null
+        if bound_port(value, server.port) is .None {
+            if server.volumes.is_empty() { fail no("database_failed", "the port ${server.port} of this database is new, and its data is only in the container of the old one; make it again") }
+            if own.is_on() { line.stop(own.id, SERVER_STOP_S)? }
+            line.remove(own.id)?
+            let _ = line.create(server.container, body_moved(value, server.inner, server.port))?
+        }
+    } else {
+        if server.volumes.is_empty() { fail no("database_failed", "somebody deleted the container of this database, and its data with it; make it again") }
+        create_server(mut line, home, made, server, server_plan(mut line, MadeDatabase { kind: .Empty, ..made.clone() }, server, image)?)?
+    }
+    raise_server(mut line, home, made, server, shared, stop, env)?
+}
+
+/// Turns it off and keeps its data.
+priv fn sleep_server(mut line: DockerLine, home: str, made: MadeDatabase, server: OwnServer) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if own_container(mut line, home, server.container)? is .Some(own) && own.is_on() { line.stop(own.id, SERVER_STOP_S)? }
+    note_state(home, made.environment, made.token, false, .None)?
+}

@@ -5,6 +5,7 @@ namespace vstack.board
 pub const KEEPER_FLAG: str = "keeper"
 priv const PUMP_NS: u64 = 100_000_000
 priv const LOOK_MS: i64 = 200
+priv const SERVER_LOOK_MS: i64 = 2_000
 priv const ASK_EVERY_MS: i64 = 300
 priv const ASK_LIMIT_MS: i64 = 30_000
 priv const READY_MS: i64 = 10 * 60_000
@@ -162,6 +163,8 @@ priv struct Record {
     pending: bool = true,
     /// Its database still lacks its test data, so the app is not ready though its parts are.
     waits_for_seed: bool = false,
+    /// Why there is no connection with Docker, for a database that needs it.
+    docker_problem: str = "",
 }
 
 priv fn Record.save(mut record: Record) needs { std.sys.Clock, std.sys.Fs } {
@@ -454,9 +457,30 @@ priv fn Afterwards.begin(own: Afterwards, mut record: Record, mut log: LogWriter
     .None
 }
 
+/// The container of the worktree's own database, when this app has one.
+priv fn own_name_of(home: str, launch: Launch) -> Option<str> needs { std.sys.Fs } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    if launch.database is .Some(wanted) && wanted.choice.is_own() && read is .Ok(notes) && made_for(notes, launch.environment) is .Some(made) && made.server is .Some(server) { .Some(server.container.clone()) } else { .None }
+}
+
+/// The end of the app when its database is no longer there, as when one of its parts ends.
+priv fn fallen_server(mut line: DockerLine, home: str, name: str) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs } {
+    let seen: Result<Option<SeenContainer>, vstack.contracts.VstackError> = try own_container(mut line, home, name)
+    match seen {
+        .Err(e) => .Some(failed("database_failed", "${e.message}, and the database of this app was in it")),
+        .Ok(.None) => .Some(failed("database_failed", "somebody deleted the container of the database of this app")),
+        .Ok(.Some(own)) => {
+            if own.state == "running" || own.state == "paused" || own.state == "restarting" { return .None }
+            let said = last_words(mut line, own.id, [])
+            .Some(failed("database_failed", "the database of this app stopped${if said.is_empty() { "" } else { ": $said" }}"))
+        }
+    }
+}
+
 /// Watches the parts until one of them, or the person, ends the app. Nothing of it is alive afterwards.
-priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, afterwards: Option<Afterwards>, news: std.sync.Channel<News>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, afterwards: Option<Afterwards>, news: std.sync.Channel<News>, mut docker: Vec<DockerLine>, server: Option<str>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let looked: i64 = 0
+    let asked = now_ms()
     let end: TrialEnd = .Ended
     let begun = false
     loop {
@@ -476,6 +500,10 @@ priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWrite
             seen = own.begin(mut record, mut log, launch, mut running)
         }
         if seen is .None { seen = watch.look(mut running, mut record, launch) }
+        if seen is .None && server is .Some(name) && !docker.is_empty() && looked - asked >= SERVER_LOOK_MS {
+            asked = looked
+            seen = fallen_server(mut docker[0], record.home, name)
+        }
         record.save()
         if seen is .Some(found) {
             end = found.clone()
@@ -612,66 +640,121 @@ priv fn Record.doing(mut record: Record, step: DatabaseStep) needs { std.sys.Clo
     record.save()
 }
 
-/// Makes the worktree's own database with the commands of the project; none when all went well. One that was made
-/// and not filled is deleted and made again.
-priv fn make_by_command(record: Record, mut log: LogWriter, launch: Launch, chosen: ChosenDatabase, made: MadeDatabase, own: LaunchCommands, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+/// One more step, just before another, that nobody knew of at the beginning.
+priv fn Record.also(mut record: Record, step: DatabaseStep, before: DatabaseStep) {
+    if record.kept.steps.contains(step) { return }
+    let out: Vec<DatabaseStep> = []
+    for one in record.kept.steps {
+        if one == before { out.push(step) }
+        out.push(one)
+    }
+    record.kept.steps = out
+}
+
+/// Where making the worktree's own server failed.
+priv struct StepFault {
+    step: DatabaseStep,
+    message: str,
+}
+
+priv fn at_step(step: DatabaseStep, e: vstack.contracts.VstackError) -> StepFault { StepFault { step, message: e.message.clone() } }
+
+/// Leaves the worktree's own server ready to be used, made first when it is not there yet.
+priv fn open_own_server(mut record: Record, mut log: LogWriter, mut line: DockerLine, caller: Caller, wanted: LaunchDatabase, made: MadeDatabase, server: OwnServer, shared: DatabaseAddress) -> MadeDatabase needs { WindowsProcesses, DatabaseServers } fails { StepFault } {
     let home = record.home.clone()
-    let ours = made.clone()
-    if made.oid is .Some(_) && made.drop is .Some(how) {
-        let gone: Result<(), vstack.contracts.VstackError> = try drop_by_command(home, made, how, env)
-        if gone is .Err(e) { return .Some(database_stopped(home, chosen, .Create, e.message)) }
+    let stop = trial_file(home, record.task, .Stop)
+    let voice = Voice { part: .Some(DATABASE_NAME) }
+    if made.ready {
+        record.doing(.Open)
+        return try { wake_server(mut line, home, made, server, wanted.image, shared, stop, caller.env)? } catch { e => fail at_step(.Open, e) }
     }
-    if run_database_step(record, mut log, launch, own.create, env, passed) is .Some(end) {
-        if end is .Stopped { return .Some(.Stopped) }
-        return .Some(database_stopped(home, chosen, .Create, step_message(end, own.create, "its log says why. If it left ${made.name} half made, vstack does not delete it")))
+    let step: DatabaseStep = if made.kind is .Copy { .Copy } else { .Create }
+    let plan = try { server_plan(mut line, made, server, wanted.image)? } catch { e => fail at_step(step, e) }
+    if plan.missing {
+        record.also(.Download, step)
+        record.doing(.Download)
+        log.take(mut voice, "downloading ${plan.name}\n", false, now_ms())
+        try { fetch_image(mut line, plan, stop, caller.env)? } catch { e => fail at_step(.Download, e) }
+        plan = try { server_plan(mut line, made, server, wanted.image)? } catch { e => fail at_step(.Download, e) }
+        if plan.missing { fail StepFault { step: .Download, message: "Docker downloaded ${plan.name} and does not have it; try again" } }
     }
-    ours.oid = .Some("made")
-    let noted: Result<(), vstack.contracts.VstackError> = try note_database(home, .Made(ours.clone()))
-    if noted is .Err(e) { return .Some(failed("database_failed", e.message)) }
-    if own.copy is .Some(step) && run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
-        if end is .Stopped { return .Some(.Stopped) }
-        return .Some(database_stopped(home, chosen, .Copy, step_message(end, step, "its log says why")))
-    }
-    let _ = try note_database(home, .Made(MadeDatabase { ready: true, ..ours.clone() }))
-    .None
+    record.doing(step)
+    let whole = try { build_server(mut line, caller, made, server, plan, stop)? } catch { e => fail at_step(step, e) }
+    let own = whole.server ?? server.clone()
+    log.take(mut voice, "${if own.bytes is .Some(bytes) { "copied ${size_text(bytes)} of the shared database" } else { "made an empty one with ${plan.name}" }}\n", false, now_ms())
+    record.doing(.Open)
+    let out = try { raise_server(mut line, home, whole, own, shared, stop, caller.env)? } catch { e => fail at_step(.Open, e) }
+    log.take(mut voice, "its server answers at 127.0.0.1:${own.port}\n", false, now_ms())
+    log.settle(mut voice, .None)
+    out
+}
+
+/// Whether the command that migrates has to run.
+priv fn is_behind(chosen: ChosenDatabase, wanted: LaunchDatabase) -> bool {
+    if chosen.choice is .Unmigrated { return false }
+    // Without knowing where its migrations are, only their command can tell whether one is left.
+    if chosen.choice.is_own() { return wanted.whole.is_empty() || chosen.whole != .Some(wanted.whole.clone()) }
+    for mark in wanted.marks { if !chosen.migrated.contains(mark) { return true } }
+    false
+}
+
+/// All that a start goes through before its app, in order, as it is known at the beginning.
+priv fn launch_steps(home: str, launch: Launch) -> Vec<DatabaseStep> needs { std.sys.Fs } {
+    let out: Vec<DatabaseStep> = []
+    if !launch.prepare.is_empty() { out.push(.Ready) }
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    let .Ok(notes) = read else { return out }
+    let .Some(wanted) = launch.database else { return out }
+    let .Some(chosen) = choice_of(notes, launch.environment) else { return out }
+    let made = if chosen.choice.is_own() { made_for(notes, launch.environment) } else { Option<MadeDatabase>.None }
+    let fresh = if made is .Some(own) { !own.ready } else { false }
+    if fresh { out.push(if chosen.choice is .Copy { .Copy } else { .Create }) }
+    if made is .Some(own) && own.server is .Some(_) { out.push(.Open) }
+    if wanted.migrate is .Some(_) && (fresh || is_behind(chosen, wanted)) { out.push(.Migrate) }
+    if made is .Some(own) && chosen.choice is .Empty && wanted.seed is .Some(_) && (fresh || !own.seeded) { out.push(.Seed) }
+    out
 }
 
 /// Leaves the database as the person chose before the app starts; none when all went well. What is done
 /// for the same migrations is not done again.
-priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch, wanted: LaunchDatabase, values: LaunchValues, env: Vec<EnvEntry>) -> Option<TrialEnd> needs { DatabaseServers } {
+priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch, wanted: LaunchDatabase, values: LaunchValues, caller: Caller, mut docker: Vec<DockerLine>) -> Option<TrialEnd> needs { WindowsProcesses, DatabaseServers } {
     let home = record.home.clone()
+    let env = caller.env.clone()
     let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
     let notes = match read { .Ok(found) => found.clone(), .Err(e) => return .Some(failed("database_failed", e.message)) }
     let .Some(chosen) = choice_of(notes, launch.environment) else { return .Some(failed("database_failed", "vstack lost what was chosen for the database of this worktree; choose again")) }
     chosen.failure = .None
     let own = made_for(notes, launch.environment)
     let is_own = chosen.choice.is_own()
-    if is_own && own is .Some(made) && !made.ready {
-        let step: DatabaseStep = if made.kind is .Copy { .Copy } else { .Create }
-        record.doing(step)
-        if wanted.commands is .Some(own) {
-            if make_by_command(record, mut log, launch, chosen, made, own, env, app_environment(env, record.task, values.common)) is .Some(end) { return .Some(end) }
-        } else {
-            let .Some(address) = parse_address(values.shared ?? "") else { return .Some(database_stopped(home, chosen, step, "vstack no longer finds the address of the shared database in ${wanted.variable}")) }
-            let done: Result<Vec<str>, vstack.contracts.VstackError> = try make_database(home, made, address, env)
+    if is_own && own is .Some(made) {
+        if made.server is .Some(server) {
+            let .Some(address) = parse_address(values.shared ?? "") else { return .Some(database_stopped(home, chosen, .Open, "vstack no longer finds the address of the shared database in ${wanted.variable}")) }
+            if docker.is_empty() { return .Some(database_stopped(home, chosen, .Open, record.docker_problem)) }
+            let done: Result<MadeDatabase, StepFault> = try open_own_server(mut record, mut log, mut docker[0], caller, wanted, made, server, address)
+            if done is .Err(e) {
+                let stopped = database_stopped(home, chosen, e.step, e.message)
+                return .Some(if record.is_stopped() { TrialEnd.Stopped } else { stopped })
+            }
+        } else if !made.ready {
+            let step: DatabaseStep = if made.kind is .Copy { .Copy } else { .Create }
+            record.doing(step)
+            let done: Result<str, vstack.contracts.VstackError> = try make_file(home, made)
             match done {
                 .Err(e) => return .Some(database_stopped(home, chosen, step, e.message)),
                 .Ok(said) => {
                     let voice = Voice { part: .Some(DATABASE_NAME) }
-                    for line in said { log.take(mut voice, "$line\n", false, now_ms()) }
+                    log.take(mut voice, "$said\n", false, now_ms())
                     log.settle(mut voice, .None)
                 }
             }
         }
-        chosen.migrated = []
-        chosen.whole = .None
+        if !made.ready {
+            chosen.migrated = []
+            chosen.whole = .None
+        }
     }
     let passed = app_environment(env, record.task, values.database)
-    let known = true
-    for mark in wanted.marks { if !chosen.migrated.contains(mark) { known = false } }
-    // Without knowing where its migrations are, only their command can tell whether one is left.
-    let pending = if is_own { wanted.whole.is_empty() || chosen.whole != .Some(wanted.whole.clone()) } else { !known }
-    if wanted.migrate is .Some(step) && pending && !(chosen.choice is .Unmigrated) {
+    if wanted.migrate is .Some(step) && is_behind(chosen, wanted) {
         record.doing(.Migrate)
         if run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
             let after = if is_own { "its log says why. The shared database was not touched" } else { "its log says why. The shared database may have some of the changes" }
@@ -741,12 +824,14 @@ priv fn name_for_phone(launch: Launch, env: Vec<EnvEntry>) -> Option<str> needs 
 }
 
 /// With the app's processes in their job: everything between the first command and the last one.
-priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, env: Vec<EnvEntry>, job: u64) -> TrialEnd needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
+priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, caller: Caller, mut docker: Vec<DockerLine>, job: u64) -> TrialEnd needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
     let (home, task) = (record.home.clone(), record.task.clone())
+    let env = caller.env.clone()
     let own = record.kept.keeper.pid
     let log = LogWriter { dir: trial_dir(home, task), secrets: values.secrets.clone() }
+    if !launch.prepare.is_empty() { record.doing(.Ready) }
     let early = prepare_app(record, mut log, launch, env, app_environment(env, task, values.prepare))
-    if early is .None && launch.database is .Some(wanted) { early = prepare_database(mut record, mut log, launch, wanted, values, env) }
+    if early is .None && launch.database is .Some(wanted) { early = prepare_database(mut record, mut log, launch, wanted, values, caller, mut docker) }
     if early is .Some(end) {
         let _ = take_down(job, own, [])
         return end.clone()
@@ -757,6 +842,7 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
         }
     }
     record.kept.state = .Starting
+    record.kept.databaseStep = .None
     record.pending = true
     record.save()
     let running: Vec<Running> = []
@@ -780,7 +866,7 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
     let end: TrialEnd = .Ended
     scope {
         let looking = fork { outlook.run(news, leaving) }
-        end = attend(move running, mut record, mut log, launch, move watch, afterwards, news)
+        end = attend(move running, mut record, mut log, launch, move watch, afterwards, news, mut docker, own_name_of(home, launch))
         leaving.close()
         let _ = std.tasks.Task.join(move looking)
     }
@@ -789,20 +875,44 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
     end
 }
 
+/// Opens Docker for a database that is in it, and says why when it cannot. The program that keeps the connection has to
+/// be there before the job of the app: it is not one of the app's, and it is needed once they are gone.
+priv fn docker_of(home: str, launch: Launch, env: Vec<EnvEntry>) -> Result<DockerLine, vstack.contracts.VstackError> needs { DockerWire } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    if launch.database is .Some(wanted) && wanted.choice.is_own() && read is .Ok(notes) && made_for(notes, launch.environment) is .Some(made) && made.server is .Some(server) { return try open_docker_at(server.place, env) }
+    .Err(no("docker_unused", ""))
+}
+
+/// Turns off the worktree's own database, unless somebody asked for it apart from the app.
+priv fn rest_own_server(mut line: DockerLine, home: str, environment: str) needs { std.sys.Clock, std.sys.Fs } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    if read is .Ok(notes) && made_for(notes, environment) is .Some(made) && made.on && made.server is .Some(server) && (made.awake ?? 0) <= now_ms() {
+        if (try sleep_server(mut line, home, made, server)) is .Err(e) { log_line(home, "the database of ${made.label} could not be stopped: ${e.message}") }
+    }
+}
+
 /// The whole life of a keeper: it answers when the app is over and nothing of it is left.
-pub fn keep_app(home: str, task: str, env: Vec<EnvEntry>) needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
+pub fn keep_app(caller: Caller, task: str) needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
+    let home = caller.home.clone()
     if !is_trial_key(task) { return }
     let .Some(launch) = read_launch(home, task) else { return }
     if read_kept(home, task, launch.run) is .Some(_) { return }
     let .Some(own) = born_now(own_pid()) else { return }
     let first: TrialState = if launch.prepare.is_empty() && launch.database is .None { .Starting } else { .Preparing }
-    let record = Record { home: home.clone(), task: task.clone(), kept: Kept { run: launch.run.clone(), state: first, keeper: own, parts: [KeptPart { name: part.name.clone(), state: .Starting } for part in launch.parts] } }
+    let record = Record { home: home.clone(), task: task.clone(), kept: Kept { run: launch.run.clone(), state: first, keeper: own, steps: launch_steps(home, launch), parts: [KeptPart { name: part.name.clone(), state: .Starting } for part in launch.parts] } }
     record.save()
     let .Some(values) = take_values(home, task) else { return record.finish(failed("cannot_start", "the variables of this start are not on disk; start the app again")) }
+    let docker: Vec<DockerLine> = []
+    match move docker_of(home, launch, caller.env) { .Ok(line) => docker.push(move line), .Err(e) => record.docker_problem = e.message.clone() }
     let job = enter_own_job(job_name(launch.run))
-    if job == 0 { return record.finish(failed("cannot_start", "Windows did not let vstack group the app's processes, so vstack could not promise to stop them all")) }
-    let end = run_app(mut record, launch, values, env, job)
-    record.kept.sharedHost = .None
-    record.finish(end)
-    let _ = unshare_ports(home, task, env)
+    if job == 0 { record.finish(failed("cannot_start", "Windows did not let vstack group the app's processes, so vstack could not promise to stop them all")) } else {
+        let end = run_app(mut record, launch, move values, caller, mut docker, job)
+        record.kept.sharedHost = .None
+        record.finish(end)
+        let _ = unshare_ports(home, task, caller.env)
+    }
+    for line in move docker {
+        rest_own_server(mut line, home, launch.environment)
+        line.close()
+    }
 }

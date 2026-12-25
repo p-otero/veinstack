@@ -1,0 +1,146 @@
+/// Stopping the shared database for the seconds a copy takes, and never leaving it stopped. The pause is noted before
+/// it starts; another process of vstack answers that it is watching before it starts too, and takes it away if whoever
+/// copies dies or takes too long; and if both die, any vstack that runs later does.
+namespace vstack.board
+
+pub const WATCH_FLAG: str = "watch-pause"
+priv const WATCHER_ANSWER_MS: i64 = 30_000
+priv const WATCH_LOOK_MS: i64 = 100
+/// How long whoever has to take the pause away is left alone before another one does.
+priv const PAUSE_GRACE_MS: i64 = 15_000
+/// A Docker that does not come back in this time has its containers stopped, and not paused.
+priv const WATCHER_LIFE_MS: i64 = 10 * 60_000
+
+@derive(std.Json, Eq, Show)
+priv struct PauseNote {
+    place: DockerPlace,
+    /// The container that waits and the one that copies meanwhile.
+    container: str,
+    helper: str,
+    copier: Born,
+    until: i64,
+}
+
+priv fn pause_shape() -> vstack.contracts.Shape {
+    .Fields([
+        vstack.contracts.required("place", docker_place_shape()), vstack.contracts.required("container", .Text), vstack.contracts.required("helper", .Text),
+        vstack.contracts.required("copier", born_shape()), vstack.contracts.required("until", .Int),
+    ])
+}
+
+priv fn born_shape() -> vstack.contracts.Shape { .Fields([vstack.contracts.required("pid", .Int), vstack.contracts.required("at", .Int)]) }
+
+priv fn pause_file(home: str, token: str) -> str { child_path(environments_dir(home), "pause-$token.json") }
+
+/// Who watches it, written by that process.
+priv fn watcher_file(home: str, token: str) -> str { child_path(environments_dir(home), "pause-$token.watcher") }
+
+priv fn read_pause(home: str, token: str) -> Option<PauseNote> needs { std.sys.Fs } { decode_text<PauseNote>(pause_shape(), read_file(pause_file(home, token)) ?? "") }
+
+priv fn watcher_of(home: str, token: str) -> Option<Born> needs { std.sys.Fs } { decode_text<Born>(born_shape(), read_file(watcher_file(home, token)) ?? "") }
+
+/// Only what vstack writes itself goes in the name of a file.
+priv fn is_pause_token(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if !(std.text.is_ascii_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_') { return false } }
+    raw.len >= 8 && raw.len <= 64
+}
+
+/// Notes the pause, waits until somebody watches it and stops the container.
+priv fn begin_pause(mut line: DockerLine, caller: Caller, token: str, container: str, helper: str, limit_ms: i64) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    let own = born_now(own_pid()) ?? fail no("unsupported", "vstack copies databases only on Windows for now")
+    replace_file(pause_file(caller.home, token), vstack.contracts.encode(PauseNote { place: line.place.clone(), container: container.clone(), helper: helper.clone(), copier: own, until: now_ms() + WATCHER_ANSWER_MS + limit_ms }))?
+    let env = [entry.clone() for entry in server_environment(caller.cwd, caller.env) if !same_name(entry.name, "VSTACK_HOME")]
+    env.push(EnvEntry { name: "VSTACK_HOME", value: caller.home.clone() })
+    let args: Vec<str> = ["db", "--$WATCH_FLAG=$token"]
+    let started = create_outside_job(caller.program, args, caller.home, env) is .Some(_) || spawn_detached(caller.program, args, caller.home, env, .Null) is .Some(_)
+    let until = now_ms() + WATCHER_ANSWER_MS
+    while started && now_ms() < until {
+        if watcher_of(caller.home, token) is .Some(who) && still_lives(who) {
+            replace_file(pause_file(caller.home, token), vstack.contracts.encode(PauseNote { place: line.place.clone(), container: container.clone(), helper: helper.clone(), copier: own, until: now_ms() + limit_ms }))?
+            return line.pause(container)?
+        }
+        pause_ms(20)
+    }
+    fail no("copy_failed", "vstack could not start the process that lets the shared database go on if something fails, so it did not stop it")
+}
+
+/// Lets it go on. The note goes away only once it does.
+priv fn end_pause(mut line: DockerLine, home: str, token: str, container: str) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    line.unpause(container)?
+    forget_pause(home, token)
+}
+
+priv fn forget_pause(home: str, token: str) needs { std.sys.Fs } {
+    let _ = try remove_file(pause_file(home, token))
+    let _ = try remove_file(watcher_file(home, token))
+}
+
+/// Ends a copy that nobody will finish: first the shared one goes on, and then what copied goes away.
+priv fn lift_pause(mut line: DockerLine, home: str, token: str, note: PauseNote) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    line.unpause(note.container)?
+    if own_container(mut line, home, note.helper)? is .Some(helper) { line.remove(helper.id)? }
+    forget_pause(home, token)
+}
+
+/// The life of the process that watches a pause.
+pub fn watch_pause(home: str, token: str, env: Vec<EnvEntry>) needs { WindowsProcesses, DockerWire } {
+    if !is_pause_token(token) { return }
+    let .Some(note) = read_pause(home, token) else { return }
+    let .Some(own) = born_now(own_pid()) else { return }
+    let opened: Result<DockerLine, vstack.contracts.VstackError> = try open_docker_at(note.place, env)
+    match move opened {
+        .Err(_) => {},
+        .Ok(line) => {
+            // Only one that reaches Docker says that it is watching.
+            let _ = try write_file(watcher_file(home, token), vstack.contracts.encode(own))
+            watch_noted(mut line, home, token)
+            line.close()
+        }
+    }
+    // What it could not do with that connection is tried with others.
+    let until = now_ms() + WATCHER_LIFE_MS
+    while read_pause(home, token) is .Some(left) && now_ms() < until {
+        if !still_lives(left.copier) || now_ms() >= left.until { let _ = try lift_noted(home, token, left, env) }
+        pause_ms(1_000)
+    }
+    let _ = try remove_file(watcher_file(home, token))
+}
+
+/// Looks until the pause is over or has to be ended by it.
+priv fn watch_noted(mut line: DockerLine, home: str, token: str) needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let .Some(note) = read_pause(home, token) else {
+            // A note that is being replaced is not a pause that is over.
+            pause_ms(WATCH_LOOK_MS)
+            if read_pause(home, token) is .None { return }
+            continue
+        }
+        if !still_lives(note.copier) || now_ms() >= note.until {
+            let _ = try lift_pause(mut line, home, token, note)
+            return
+        }
+        pause_ms(WATCH_LOOK_MS)
+    }
+}
+
+priv fn lift_noted(home: str, token: str, note: PauseNote, env: Vec<EnvEntry>) needs { DockerWire } fails { vstack.contracts.VstackError } {
+    let line = open_docker_at(note.place, env)?
+    let done: Result<(), vstack.contracts.VstackError> = try lift_pause(mut line, home, token, note)
+    line.close()
+    done?
+}
+
+/// Takes away the pauses that nobody watches any more. Without one it only reads a folder.
+pub fn repair_pauses(home: str, env: Vec<EnvEntry>) needs { WindowsProcesses, DockerWire } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(environments_dir(home))
+    for entry in listed ?? [] {
+        if !entry.name.starts_with("pause-") || !entry.name.ends_with(".json") { continue }
+        let token = "${entry.name[6..entry.name.len() - 5]}"
+        let .Some(note) = read_pause(home, token) else { continue }
+        let late = now_ms() >= note.until + PAUSE_GRACE_MS
+        let watched = watcher_of(home, token) is .Some(who) && still_lives(who)
+        if (watched || still_lives(note.copier)) && !late { continue }
+        if (try lift_noted(home, token, note, env)) is .Ok(_) { log_line(home, "a copy of the shared database ended half way; vstack let the database go on") }
+    }
+}

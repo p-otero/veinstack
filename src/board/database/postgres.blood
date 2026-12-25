@@ -1,20 +1,13 @@
-/// What vstack asks of a Postgres server. Every order goes in a connection of its own, to a database nobody
-/// works in, and nothing here ends the session of anybody.
+/// What vstack asks of a Postgres server that it made: whether it answers yet.
 namespace vstack.board
 
 /// What reaches the databases of a project.
 pub bundle DatabaseServers = { vstack.sqlite.Sys, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots }
 
 /// What a server is reached through.
-priv bundle Wire = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+priv bundle Wire = { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 
 priv const SERVER_MS: u64 = 5_000
-/// How long a session that is closing may keep a database from being deleted.
-priv const DROP_WAIT_MS: i64 = 6_000
-/// Codes of Postgres vstack does something about.
-priv const IN_USE: str = "55006"
-priv const NOT_ALLOWED: str = "42501"
-priv const NAME_TAKEN: str = "42P04"
 priv const NO_DATABASE: str = "3D000"
 
 /// Why a server did not do something. `code` is Postgres's own, or `unreachable`.
@@ -65,94 +58,5 @@ priv fn ask_in(address: DatabaseAddress, database: str, order: str) -> Vec<Vec<s
             if results.is_empty() { return [] }
             [[cell_text(cell) for cell in row] for row in results[results.len() - 1].rows]
         }
-    }
-}
-
-/// The same from a database that is not the project's, since being inside it is using it.
-priv fn ask_server(address: DatabaseAddress, order: str) -> Vec<Vec<str>> needs { Wire } fails { Fault } {
-    let first: Result<Vec<Vec<str>>, Fault> = try ask_in(address, "postgres", order)
-    match move first {
-        .Ok(rows) => rows,
-        .Err(e) => if e.code == NO_DATABASE { ask_in(address, "template1", order)? } else { fail e },
-    }
-}
-
-priv fn pg_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
-
-priv fn pg_text(text: str) -> str { "'${text.replace("'", "''")}'" }
-
-/// What vstack needs to know of a server before it makes anything there.
-@derive(Eq, Show)
-priv struct ServerLook {
-    may_create: bool,
-    /// `17` of 17.2.
-    version: i64,
-    names: Vec<str>,
-    identity: str,
-}
-
-priv fn look_at_server(address: DatabaseAddress) -> ServerLook needs { Wire } fails { Fault } {
-    let own = ask_server(address, "SELECT rolcreatedb OR rolsuper, current_setting('server_version_num')::int / 10000 FROM pg_roles WHERE rolname = current_user")?
-    let names = ask_server(address, "SELECT datname FROM pg_database")?
-    ServerLook {
-        may_create: !own.is_empty() && own[0][0] == "t",
-        version: if own.is_empty() { 0 } else { std.num.parse_i64(own[0][1]) ?? 0 },
-        names: [row[0].clone() for row in names],
-        identity: server_identity(address),
-    }
-}
-
-/// Some servers keep it to themselves, and then it says nothing.
-priv fn server_identity(address: DatabaseAddress) -> str needs { Wire } {
-    let said: Result<Vec<Vec<str>>, Fault> = try ask_server(address, "SELECT system_identifier FROM pg_control_system()")
-    if said is .Ok(rows) && !rows.is_empty() { rows[0][0].clone() } else { "" }
-}
-
-/// Copies the database inside the server, which only does it while nobody is in the original.
-priv fn copy_inside(address: DatabaseAddress, staging: str) needs { Wire } fails { Fault } {
-    let _ = ask_server(address, "CREATE DATABASE ${pg_name(staging)} TEMPLATE ${pg_name(address.name)}")?
-}
-
-/// Makes it with the letters and the order of the shared one.
-priv fn create_like(address: DatabaseAddress, staging: str) needs { Wire } fails { Fault } {
-    let like = ask_server(address, "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname = ${pg_text(address.name)}")?
-    let plain = "CREATE DATABASE ${pg_name(staging)} TEMPLATE template0"
-    if !like.is_empty() {
-        let same: Result<Vec<Vec<str>>, Fault> = try ask_server(address, "$plain ENCODING ${pg_text(like[0][0])} LC_COLLATE ${pg_text(like[0][1])} LC_CTYPE ${pg_text(like[0][2])}")
-        if same is .Ok(_) { return }
-        if same is .Err(e) && (e.code == NOT_ALLOWED || e.code == "unreachable") { fail e.clone() }
-    }
-    let _ = ask_server(address, plain)?
-}
-
-/// The number the server knows a database by, none when it has no such name.
-priv fn oid_of(address: DatabaseAddress, name: str) -> Option<str> needs { Wire } fails { Fault } {
-    let rows = ask_server(address, "SELECT oid FROM pg_database WHERE datname = ${pg_text(name)}")?
-    if rows.is_empty() { .None } else { .Some(rows[0][0].clone()) }
-}
-
-priv fn rename_database(address: DatabaseAddress, from: str, to: str) needs { Wire } fails { Fault } {
-    let _ = ask_server(address, "ALTER DATABASE ${pg_name(from)} RENAME TO ${pg_name(to)}")?
-}
-
-/// The name in the server of a database vstack made, none when it is no longer there. Its name alone proves
-/// nothing: somebody may have made another one with it.
-priv fn name_now(address: DatabaseAddress, made: MadeDatabase) -> Option<str> needs { Wire } fails { Fault } {
-    let by_staging = oid_of(address, made.staging)?
-    if by_staging is .Some(_) { return .Some(made.staging.clone()) }
-    let .Some(oid) = made.oid else { return .None }
-    if oid_of(address, made.name)? != .Some(oid.clone()) || server_identity(address) != made.server { return .None }
-    .Some(made.name.clone())
-}
-
-/// Deletes a database vstack made. Whoever is in it is waited for and never sent away.
-priv fn drop_made(address: DatabaseAddress, made: MadeDatabase) needs { Wire } fails { Fault } {
-    let .Some(name) = name_now(address, made)? else { return }
-    let until = now_ms() + DROP_WAIT_MS
-    loop {
-        let done: Result<Vec<Vec<str>>, Fault> = try ask_server(address, "DROP DATABASE ${pg_name(name)}")
-        let .Err(e) = done else { return }
-        if e.code != IN_USE || now_ms() >= until { fail e.clone() }
-        pause_ms(250)
     }
 }

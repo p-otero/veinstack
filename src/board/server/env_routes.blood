@@ -9,12 +9,12 @@ priv enum EnvCall { Change, Reveal, Seen }
 
 /// What it orders about a whole project.
 @derive(Copy, Eq, Show)
-priv enum ProjectCall { App, Port, Accept, Discard, Correct }
+priv enum ProjectCall { App, Port, AgentsCopy, Accept, Discard, Correct }
 
 priv fn env_call(name: str) -> Option<EnvCall> { match name { "change" => .Some(.Change), "reveal" => .Some(.Reveal), "seen" => .Some(.Seen), _ => .None } }
 
 priv fn project_call(path: str) -> Option<ProjectCall> {
-    for (own, call) in [("app/save", ProjectCall.App), ("port", ProjectCall.Port), ("proposal/accept", ProjectCall.Accept), ("proposal/discard", ProjectCall.Discard), ("proposal/correct", ProjectCall.Correct)] { if path == "$ENVIRONMENTS_API/$own" { return .Some(call) } }
+    for (own, call) in [("app/save", ProjectCall.App), ("port", ProjectCall.Port), ("agents-copy", ProjectCall.AgentsCopy), ("proposal/accept", ProjectCall.Accept), ("proposal/discard", ProjectCall.Discard), ("proposal/correct", ProjectCall.Correct)] { if path == "$ENVIRONMENTS_API/$own" { return .Some(call) } }
     .None
 }
 
@@ -47,6 +47,12 @@ priv struct RevealReport {
 @derive(std.Json)
 priv struct AppBody {
     settings: vstack.contracts.TrySettings,
+}
+
+/// Whether agents copy the shared database by themselves.
+@derive(std.Json)
+priv struct CopyBody {
+    allow: bool,
 }
 
 @derive(std.Json)
@@ -199,7 +205,10 @@ priv fn project_write(ask: Ask, site: Site, target: Target, call: ProjectCall, s
     let project = asked_project(target)?
     if call is .Port { return port_reply(ask, project)? }
     by_the_person(site)?
-    if call is .App {
+    if call is .AgentsCopy {
+        let .Some(body) = decode_text<CopyBody>(vstack.contracts.Shape.Fields([vstack.contracts.required("allow", .Flag)]), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with allow") }
+        Trials.let_copy(BoardSource.main_place(project)?, body.allow)?
+    } else if call is .App {
         let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("settings", vstack.contracts.TrySettings.shape())])
         let .Some(body) = decode_text<AppBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with settings, as the project's vstack configuration has them under try") }
         BoardSource.save_app(project, body.settings)?
@@ -209,7 +218,14 @@ priv fn project_write(ask: Ask, site: Site, target: Target, call: ProjectCall, s
         let .Some(act) = proposal_act(call, body) else { return reply_error(ask, 400, "expected the settings that correct the proposal") }
         if act is .Accept { accept_proposal(site, project, body.seen)? } else { BoardSource.settle_proposal(project, body.seen.split(SEEN_BETWEEN)[0], act)? }
     }
-    reply_json(ask, 200, app_with_services(project)?)
+    setup_reply(ask, project)?
+}
+
+priv fn setup_reply(ask: Ask, project: str) -> Reply needs { BoardSource, Services, Trials } fails { SourceError, vstack.contracts.VstackError } {
+    let setup = BoardSource.app_setup(project)?
+    let main: Result<MainPlace, SourceError> = try BoardSource.main_place(project)
+    let whole: Option<AppSetup> = if main is .Ok(place) { try Trials.located(setup, place) } else { .None }
+    reply_json(ask, 200, app_with_services(project, whole ?? setup.clone())?)
 }
 
 priv fn project_write_reply(ask: Ask, site: Site, target: Target, call: ProjectCall, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Services, Trials } {
@@ -222,9 +238,9 @@ priv fn project_write_reply(ask: Ask, site: Site, target: Target, call: ProjectC
 priv fn project_read(ask: Ask, target: Target, seat: Seat) -> Reply needs { BoardSource, Services, Trials } fails { SourceError, vstack.contracts.VstackError } {
     let project = asked_project(target)?
     if target.path == ENVIRONMENTS_API { return reply_json(ask, 200, Trials.project(project, BoardSource.place_plans(project)?)?) }
-    if target.path == "$ENVIRONMENTS_API/app" { return reply_json(ask, 200, app_with_services(project)?) }
+    if target.path == "$ENVIRONMENTS_API/app" { return setup_reply(ask, project)? }
     at_computer(seat)?
-    reply_json(ask, 200, Trials.shared(BoardSource.main_setup(project)?)?)
+    reply_json(ask, 200, Trials.shared(BoardSource.main_place(project)?.setup)?)
 }
 
 /// The reads of a project's environments and of a worktree's variables; none for any other path.

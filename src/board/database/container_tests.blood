@@ -1,0 +1,45 @@
+namespace vstack.board
+
+priv const SHARED_CONTAINER: str = r#"{"Id":"c0","Image":"sha256:aa","State":{"Status":"running"},"Config":{"Image":"registry:5000/harbourdb:1","Env":["DB_PASSWORD=private-word"],"Cmd":["serve"],"Labels":{"com.docker.compose.project":"harbour"},"Hostname":"c0","ExposedPorts":{"9000/tcp":{}},"Volumes":{"/data":{}}},
+"HostConfig":{"PortBindings":{"9000/tcp":[{"HostIp":"","HostPort":"4400"}]},"RestartPolicy":{"Name":"always"},"ShmSize":1024,"Privileged":true},
+"Mounts":[{"Type":"volume","Name":"harbour_data","Source":"/var/lib/docker/volumes/harbour_data/_data","Destination":"/data","RW":true},{"Type":"bind","Source":"/mnt/c/shop/conf","Destination":"/conf","RW":false},{"Type":"bind","Source":"/mnt/c/shop/out","Destination":"/out","RW":true},{"Type":"bind","Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","RW":true}]}"#
+
+priv fn shared_json() -> std.json.Value { vstack.contracts.parse_json(SHARED_CONTAINER) ?? .Null }
+
+priv fn mounts_text(copies: bool) -> Vec<str> { ["${one.target} ${one.kept} ${one.slow}" for one in server_mounts(shared_json(), ["/data"], copies)] }
+
+test "what the shared one writes is copied, and what an empty one does not need is only read" {
+    assert mounts_text(true) == ["/data false false", "/conf true true", "/out false true"]
+    assert mounts_text(false) == ["/data false false", "/conf true true", "/out true true"]
+    assert bound_port(shared_json(), 4400) == .Some(9000)
+    assert bound_port(shared_json(), 4401) is .None
+    assert memory_folders(vstack.contracts.parse_json(r#"{"HostConfig":{"Tmpfs":{"/data":""}},"Mounts":[{"Type":"tmpfs","Destination":"/cache"}]}"#) ?? .Null) == ["/data", "/cache"]
+}
+
+test "the container of a worktree is like the shared one, on its own port and with nothing of Compose nor more power" {
+    let value = shared_json()
+    let plan = ServerPlan { image: "sha256:aa", name: "harbourdb:1", missing: false, config: kept_members(member_of(value, "Config") ?? .Null, CONFIG_KEPT), host: kept_members(member_of(value, "HostConfig") ?? .Null, HOST_KEPT), mounts: server_mounts(value, ["/data"], false), inner: 9000, state: "running", loose: 0, no_copy: .None }
+    let server = OwnServer { place: DockerPlace { program: "docker" }, container: "vstack-tt-1-aa", volumes: [OwnVolume { name: "vstack-tt-1-aa-0", target: "/data" }], source: .Some("c0"), image: "harbourdb:1", port: 4312, inner: 9000, user: "", password: "", bytes: .None }
+    let body = server_body(plan, server, json_object([(OWN_LABEL.clone(), json_text("e1"))]))
+    let host = member_of(body, "HostConfig") ?? .Null
+    assert member_of(host, "Privileged") is .None && member_of(host, "RestartPolicy") is .None && member_number(host, "ShmSize") == .Some(1024)
+    assert [one.key.clone() for one in member_texts(body, "Labels")] == [OWN_LABEL.clone()]
+    assert bound_port(body, 4312) == .Some(9000)
+    assert [member_text(one, "Source") ?? "" for one in member_items(host, "Mounts")] == ["vstack-tt-1-aa-0", "/mnt/c/shop/conf", "/mnt/c/shop/out"]
+    assert [member_flag(one, "ReadOnly") for one in member_items(host, "Mounts")] == [false, true, true]
+    let moved = body_moved(shared_json(), 9000, 4313)
+    assert bound_port(moved, 4313) == .Some(9000) && member_text(moved, "Image") == .Some("sha256:aa") && member_of(moved, "Hostname") is .None
+}
+
+test "a copy is measured, told and limited by its size" {
+    let plan = ServerPlan { image: "", name: "", missing: false, config: [], host: [], mounts: server_mounts(shared_json(), ["/data"], true), inner: 0, state: "running", loose: 0, no_copy: .None }
+    let found = read_measure(plan, "2026-01-01T00:00:00Z 1000\t/vstack/from/0\n2026-01-01T00:00:00Z file /vstack/from/2\n2026-01-01T00:00:00Z Filesystem 1024-blocks Used Available Capacity Mounted on\n2026-01-01T00:00:00Z overlay 900 100 800 12% /\n")
+    assert found == (Measured { bytes: 1_024_000, slow_bytes: 0, free: 819_200, files: [2] })
+    assert [size_text(bytes) for bytes in [900i64, 19_400_000, 1_240_000_000, 25_000_000_000]] == ["less than 1 MB", "19 MB", "1.2 GB", "25 GB"]
+    assert wait_text(copy_ms(1_200_000_000, 0)) == "about 6 seconds" && wait_text(copy_ms(4_000_000_000, 4_000_000_000)) == "about 4 minutes"
+    assert copy_limit_ms(1_000, 0) == 60_000 && copy_limit_ms(900_000_000_000, 0) == 600_000
+}
+
+test "the version of an image is found after the port of its registry" {
+    assert ["${name[0..tag_start(name)]}" for name in ["harbourdb:1", "registry:5000/harbourdb:1", "registry:5000/harbourdb"]] == ["harbourdb", "registry:5000/harbourdb", "registry:5000/harbourdb"]
+}

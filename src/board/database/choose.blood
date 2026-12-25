@@ -74,7 +74,7 @@ pub struct DatabaseView {
     pub shared: Option<str>,
     /// Its server, none for a file.
     pub place: Option<str>,
-    /// The server when it is outside this network: choosing it asks for its name.
+    /// The server when no container of this computer has it: migrating it asks for its name.
     pub far: Option<str>,
     /// The one of its own, that there is or that there would be.
     pub own: Option<str>,
@@ -84,10 +84,25 @@ pub struct DatabaseView {
     pub chosen: Option<DatabaseChosen>,
     pub migrate: Option<AcceptedCommand>,
     pub seed: Option<AcceptedCommand>,
-    /// What makes and deletes one of its own, for an engine vstack does not know.
-    pub commands: Option<DatabaseCommandsView>,
+    /// Where the shared one is, none while nobody knows which one it is.
+    pub kind: Option<SharedKind>,
+    /// The Docker of the databases for tasks, none for one in a file.
+    pub server: Option<ServerView>,
     /// Why vstack does not know which one is the shared one.
     pub problem: Option<str>,
+}
+
+/// The container that the shared one is in, and the one of the worktree.
+@derive(std.Json, Eq, Show)
+pub struct ServerView {
+    pub state: DockerState,
+    /// With which the one of a task is made; empty when nobody has said it.
+    pub image: str,
+    /// What a copy takes and how long the shared one waits for it, for a person; none while nobody has measured it.
+    pub size: Option<str>,
+    pub waits: Option<str>,
+    /// Where the worktree's own one is reached, while it runs.
+    pub at: Option<str>,
 }
 
 priv fn step_command(step: Option<PrepareStep>) -> Option<AcceptedCommand> {
@@ -96,20 +111,37 @@ priv fn step_command(step: Option<PrepareStep>) -> Option<AcceptedCommand> {
 
 priv fn accepted_step(step: PrepareStep) -> AcceptedCommand { AcceptedCommand { part: .None, folder: step.folder.clone(), command: step.command.clone(), scripts: step.scripts.clone() } }
 
-priv fn commands_view(commands: Option<DatabaseCommands>) -> Option<DatabaseCommandsView> {
-    let .Some(own) = commands else { return .None }
-    .Some(DatabaseCommandsView { create: accepted_step(own.create), copy: step_command(own.copy), drop: accepted_step(own.drop) })
-}
-
 priv fn found_shared(setup: EnvSetup, settled: SettledEnv, plan: DatabasePlan) -> Result<SharedDatabase, NoShared> needs { std.sys.Fs } { try shared_database(setup, settled, plan) }
 
+priv const NO_REMOTE_COPY: str = "vstack does not copy data from a remote server"
+priv const NO_IMAGE: str = "the shared database is on a remote server, and the project's settings do not say the image of an empty one, in try.database.image"
+
+priv fn docker_words(state: DockerState) -> str { if state is .Missing { DOCKER_MISSING } else { DOCKER_OFF } }
+
+/// Why the server of the shared one, or the Docker of this computer, does not let that choice be.
+priv fn server_problem(plan: DatabasePlan, look: SharedLook, choice: DatabaseChoice) -> Option<str> {
+    let place = look.place
+    if place.kind is .File { return .None }
+    if place.kind is .Remote {
+        if choice is .Copy { return .Some(NO_REMOTE_COPY) }
+        if choice is .Shared { return .None }
+        if plan.image is .None { return .Some(NO_IMAGE) }
+    }
+    if place.problem is .Some(why) { return .Some(why.clone()) }
+    if place.docker is .Off || place.docker is .Missing { return .Some(docker_words(place.docker)) }
+    if choice is .Copy { look.no_copy.clone() } else { .None }
+}
+
 /// Why each choice cannot be made.
-priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<SharedDatabase, NoShared>, choice: DatabaseChoice) -> Option<str> needs { std.sys.Fs } {
+priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<SharedDatabase, NoShared>, look: SharedLook, choice: DatabaseChoice) -> Option<str> needs { std.sys.Fs } {
     if choice is .Unmigrated {
         let .Some(part) = plan.on_start else { return .None }
+        // Nobody migrates a database that is off.
+        if look.place.kind is .Docker && (look.place.docker is .Off || look.place.docker is .Missing) { return .None }
         return if plan.without.is_empty() { .Some("'$part' migrates the database each time it starts, and the project's settings do not say how to stop it, in try.database.withoutMigrating") } else { Option<str>.None }
     }
     if choice is .Shared {
+        if shared is .Ok(_) && server_problem(plan, look, choice) is .Some(why) { return .Some(why.clone()) }
         if plan.on_start is .Some(_) { return .None }
         return if plan.migrate is .None { .Some(NO_MIGRATE) } else if plan.connection is .None { .Some(NO_CONNECTION) } else { Option<str>.None }
     }
@@ -117,7 +149,7 @@ priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<Share
         .Err(e) => .Some(e.why.clone()),
         .Ok(found) => {
             if own_problem(setup, plan, found) is .Some(why) { return .Some(why.clone()) }
-            if choice is .Copy && !is_known_engine(found.address.engine) && plan.commands is .Some(own) && own.copy is .None { return .Some("the project's settings do not say how to copy it, in try.database.copy") }
+            if server_problem(plan, look, choice) is .Some(why) { return .Some(why.clone()) }
             if choice is .Copy && found.address.engine is .Sqlite && !exists(found.base) { .Some("there is no ${file_name(found.base)} in the main checkout yet") } else { .None }
         }
     }
@@ -126,6 +158,7 @@ priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<Share
 /// Whether what was chosen answers for the migrations there are now. The shared one is chosen for one start
 /// alone while the next one could bring migrations that nobody has told.
 priv fn covers(chosen: ChosenDatabase, plan: DatabasePlan) -> bool {
+    if chosen.once { return false }
     for mark in plan.marks() { if !chosen.covered.contains(mark) { return false } }
     !(chosen.choice is .Shared && is_blind(plan))
 }
@@ -149,7 +182,7 @@ priv fn shared_users(home: str, setup: EnvSetup, environment: Environment) -> Ve
 /// The name an own database would have, as a person reads it.
 priv fn own_label(engine: Engine, base: str, environment: Environment, turn: i64) -> str {
     let word = task_word(environment)
-    match engine { .Sqlite => "${own_name(file_stem(base), word, turn)}.db", .Postgres => own_name(base, word, turn), _ => command_database(base, environment, turn) }
+    if engine is .Sqlite { "${own_name(file_stem(base), word, turn)}.db" } else { own_name(base, word, turn) }
 }
 
 priv fn file_stem(path: str) -> str {
@@ -158,17 +191,36 @@ priv fn file_stem(path: str) -> str {
     if at is .Some(end) && end > 0 { "${name[0..end]}" } else { name }
 }
 
-pub fn database_view(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan) -> DatabaseView needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// Looks at the server of a shared one that is known.
+priv fn look_for(home: str, environment: Environment, shared: Result<SharedDatabase, NoShared>, env: Vec<EnvEntry>) -> SharedLook needs { DatabaseServers } {
+    match shared { .Ok(found) => look_at_shared(home, environment.id, found.address, env), .Err(_) => SharedLook { place: SharedSpot { kind: .File } } }
+}
+
+priv fn server_view(plan: DatabasePlan, look: SharedLook, made: Option<MadeDatabase>) -> Option<ServerView> {
+    let place = look.place
+    if place.kind is .File { return .None }
+    let at: Option<str> = .None
+    let image = if place.container is .Some(own) { own.image.clone() } else if plan.image is .Some(own) { own.name.clone() } else { "" }
+    if made is .Some(there) && there.server is .Some(server) {
+        if there.on && place.docker is .Running | .Stopped { at = .Some("127.0.0.1:${server.port}") }
+        if image.is_empty() { image = server.image.clone() }
+    }
+    let size: Option<str> = if look.size is .Some(known) { .Some(size_text(known.bytes)) } else { .None }
+    .Some(ServerView { state: place.docker, image, size, waits: if look.waits_ms() is .Some(ms) { .Some(wait_text(ms)) } else { .None }, at })
+}
+
+pub fn database_view(home: str, env: Vec<EnvEntry>, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan) -> DatabaseView needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
     let shared = found_shared(setup, settled, plan)
     let notes = read_notes(home)?
     let chosen = choice_of(notes, environment.id)
     let made = made_for(notes, environment.id)
+    let look = look_for(home, environment, shared, env)
     let view = DatabaseView {
         engine: .None, variable: if plan.connection is .Some(own) { .Some(own.label()) } else { .None }, onStart: plan.on_start.clone(),
         migrations: plan.names(),
         seen: plan.seen(), pending: true, marked: plan.said.marked, delivered: plan.said.delivered, once: is_blind(plan), shared: .None, place: .None, far: .None, own: .None, ownReady: false,
-        options: [DatabaseOption { choice, problem: option_problem(setup, plan, shared, choice) } for choice in [DatabaseChoice.Copy, .Empty, .Shared, .Unmigrated]],
-        users: shared_users(home, setup, environment)?, chosen: .None, migrate: step_command(plan.migrate), seed: step_command(plan.seed), commands: commands_view(plan.commands), problem: .None,
+        options: [DatabaseOption { choice, problem: option_problem(setup, plan, shared, look, choice) } for choice in [DatabaseChoice.Copy, .Empty, .Shared, .Unmigrated]],
+        users: shared_users(home, setup, environment)?, chosen: .None, migrate: step_command(plan.migrate), seed: step_command(plan.seed), kind: .None, server: .None, problem: .None,
     }
     if chosen is .Some(own) {
         view.pending = !covers(own, plan)
@@ -181,8 +233,10 @@ pub fn database_view(home: str, setup: EnvSetup, environment: Environment, settl
             view.shared = .Some(if found.address.engine is .Sqlite { file_name(found.base) } else { found.base.clone() })
             if !(found.address.engine is .Sqlite) {
                 view.place = .Some(found.address.place())
-                if !is_near(found.address.host) { view.far = .Some(found.address.host.clone()) }
+                if look.place.kind is .Remote { view.far = .Some(found.address.host.clone()) }
             }
+            view.kind = .Some(look.place.kind)
+            view.server = server_view(plan, look, made)
             if own_problem(setup, plan, found) is .None { view.own = .Some(own_label(found.address.engine, found.base, environment, 1)) }
         }
     }
@@ -201,26 +255,54 @@ priv struct DatabaseDecision {
     make: Option<MadeDatabase> = .None,
 }
 
-/// The first name of its own that nobody has.
-priv fn free_database(home: str, notes: DatabaseNotes, environment: Environment, shared: SharedDatabase, names: Vec<str>) -> str needs { std.sys.Fs } {
+/// The first name of a file of its own that nobody has.
+priv fn free_file(home: str, notes: DatabaseNotes, environment: Environment, base: str) -> str needs { std.sys.Fs } {
     let turn: i64 = 1
     loop {
-        let label = own_label(shared.address.engine, shared.base, environment, turn)
-        let name = if shared.address.engine is .Sqlite { child_path(databases_dir(home, environment.id), label) } else { label }
-        let taken = names.contains(name) || exists(name)
+        let name = child_path(databases_dir(home, environment.id), own_label(.Sqlite, base, environment, turn))
+        let taken = exists(name)
         for one in notes.made { if one.name == name { taken = true } }
         if !taken { return name }
         turn += 1
     }
 }
 
-/// Looks at the server before anything is stopped or started: what is wrong there is said at once.
-priv fn check_server(shared: SharedDatabase, choice: DatabaseChoice) -> ServerLook needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+/// The part of the ports of a worktree that is of its database.
+pub const DATABASE_PART: str = "@database"
+
+/// What is noted of one that has to be made. Its volumes come later, before they exist.
+priv fn new_made(home: str, setup: EnvSetup, environment: Environment, plan: DatabasePlan, shared: SharedDatabase, look: SharedLook, choice: DatabaseChoice, by_agent: bool) -> MadeDatabase needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let token = new_token()?
     let address = shared.address
-    let look = try { look_at_server(address)? } catch { e => fail fault_error(address, e) }
-    if !look.may_create { fail no("database_not_allowed", "'${address.user}' may not create databases at ${address.place()}; whoever runs that server can allow it with ALTER ROLE ${pg_name(address.user)} CREATEDB, or choose the shared one") }
-    if choice is .Copy && !look.names.contains(address.name) { fail no("no_database", "there is no database '${address.name}' at ${address.place()} yet; start with an empty one") }
-    look
+    let made = MadeDatabase {
+        environment: environment.id.clone(), worktree: setup.place.worktree.clone(), label: environment.name.clone(), main: setup.place.main.clone(), engine: address.engine, kind: choice, host: address.host.clone(), port: address.port,
+        base: shared.base.clone(), name: address.name.clone(), token: token.clone(), server: .None, ready: false, seeded: false, connection: (plan.connection ?? Connection {}).clone(), folder: plan.folder.clone(), at: now_ms(), byAgent: by_agent,
+    }
+    if address.engine is .Sqlite {
+        made.name = free_file(home, read_notes(home)?, environment, shared.base)
+        return made
+    }
+    let place = docker_memory(home).place ?? fail no("docker_off", DOCKER_OFF)
+    let port = reserve_environment(home, setup.place, with_database_port(setup))?.port_of(DATABASE_PART) ?? fail no("no_port", "vstack has no port for the database of this worktree")
+    let server = OwnServer { place: place.clone(), container: "vstack-${environment.name}-${sha256_hex(token)[0..8]}", volumes: [], source: .None, image: "", port, inner: look.place.inner, user: "", password: "", bytes: .None }
+    if look.place.container is .Some(own) {
+        server.source = .Some(own.id.clone())
+        server.image = own.image.clone()
+    } else if plan.image is .Some(own) {
+        made.name = own_name(shared.base, task_word(environment), 1)
+        server.image = own.name.clone()
+        server.user = OWN_USER.clone()
+        server.password = "${sha256_hex("${new_token()?}|${new_token()?}")[0..32]}"
+    }
+    made.server = .Some(server)
+    made
+}
+
+/// The parts of the app that have a port, and its database.
+priv fn with_database_port(setup: EnvSetup) -> Vec<str> {
+    let out = port_names(setup.parts)
+    out.push(DATABASE_PART.clone())
+    out
 }
 
 /// A database made for the same thing serves again, whatever the migrations are now.
@@ -231,23 +313,42 @@ priv fn serves(made: MadeDatabase, choice: DatabaseChoice, shared: SharedDatabas
 /// Why the app has to wait for a choice, for a terminal.
 pub fn DatabaseView.why(view: DatabaseView) -> str { asking_words(view.migrations, view.marked, view.onStart) }
 
+/// A copy the shared one waits longer than this for is asked about each time.
+priv const QUICK_COPY_MS: i64 = 30_000
+
+/// An agent copies the shared one only where the person said so, and while it is the same one.
+priv fn agent_may_copy(notes: DatabaseNotes, setup: EnvSetup, shared: SharedDatabase, look: SharedLook) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if !may_copy(notes, setup.place.main, shared_source(shared, look)) { fail no("copy_not_accepted", "the person has not let agents copy the shared database of this project; ask them to allow it in 'How it starts', or start with an empty one") }
+    if (look.waits_ms() ?? 0) > QUICK_COPY_MS { fail no("copy_not_accepted", "copying the shared database stops it for ${wait_text(look.waits_ms() ?? 0)}, so the person has to do it; an empty one stops nobody") }
+}
+
+priv fn refused_choice(look: SharedLook, why: str) -> vstack.contracts.VstackError {
+    let docker = look.place.docker
+    no(if why == DOCKER_OFF && docker is .Off { "docker_off" } else if why == DOCKER_MISSING && docker is .Missing { "docker_missing" } else { "database_unavailable" }, why)
+}
+
 /// The gate every start of a branch with migrations passes: nothing runs without a choice for them.
-priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan, ask: Option<DatabaseAsk>, seat: Seat) -> Option<DatabaseDecision> needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+priv fn decide_database(caller: Caller, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan, ask: StartAsk) -> Option<DatabaseDecision> needs { DatabaseServers } fails { vstack.contracts.VstackError } {
+    let home = caller.home.clone()
     let notes = read_notes(home)?
     let before = choice_of(notes, environment.id)
-    let .Some(asked) = ask else {
+    let .Some(asked) = ask.database else {
         if before is .Some(old) && covers(old, plan) { return .None }
         if !plan.asks() { return .None }
         fail no("choose_database", "${asking_words(plan.names(), plan.said.marked, plan.on_start)}, and vstack changes no database until you choose where: in Try it, on the page of its task, or with vstack try in its folder")
     }
     if !plan.asks() { fail no("no_migrations", "this branch brings no migration, so there is nothing to choose") }
     if asked.seen != plan.seen() { fail no("database_changed", "the migrations of the branch have changed since you looked; look at them again") }
+    if ask.by_agent && asked.choice is .Shared { fail no("only_the_person", "only the person migrates the shared database; choose a copy or an empty one") }
     let shared = found_shared(setup, settled, plan)
-    if option_problem(setup, plan, shared, asked.choice) is .Some(why) { fail no("database_unavailable", why) }
-    if shared is .Ok(found) && !(asked.choice is .Unmigrated) && !(found.address.engine is .Sqlite) && !is_near(found.address.host) {
+    let look = look_for(home, environment, shared, caller.env)
+    if option_problem(setup, plan, shared, look, asked.choice) is .Some(why) {
+        fail refused_choice(look, why)
+    }
+    if shared is .Ok(found) && asked.choice is .Shared && look.place.kind is .Remote {
         let host = found.address.host.clone()
-        if seat is .Phone { fail no("accept_on_computer", "the database is at $host, outside your network; choose it on the computer") }
-        if asked.far != .Some(host.clone()) { fail no("database_far", "the database is at $host, which is not on this computer or its network; say its name to go on") }
+        if ask.seat is .Phone { fail no("accept_on_computer", "the database is at $host, and other people may use it; choose it on the computer") }
+        if asked.far != .Some(host.clone()) { fail no("database_far", "the database is at $host, a remote server that other people may use, and vstack cannot undo a migration; say its name to go on") }
     }
     let kept = if before is .Some(old) { old.choice == asked.choice && !asked.fresh } else { false }
     let chosen = ChosenDatabase { environment: environment.id.clone(), choice: asked.choice, covered: plan.marks(), at: now_ms(), migrated: [], whole: .None, migratedAt: .None, failure: .None }
@@ -259,31 +360,23 @@ priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, se
     let .Ok(found) = shared else { return .Some(DatabaseDecision { chosen }) }
     if !asked.choice.is_own() {
         if found.address.engine is .Sqlite { chosen.path = .Some(found.base.clone()) }
+        // Without Docker the app starts with no database at all, which nobody wants twice without being asked.
+        chosen.once = asked.choice is .Unmigrated && look.place.kind is .Docker && (look.place.docker is .Off || look.place.docker is .Missing)
         return .Some(DatabaseDecision { chosen })
     }
-    let look = ServerLook { may_create: true, version: 0, names: [], identity: "" }
-    if found.address.engine is .Postgres { look = check_server(found, asked.choice)? }
-    let made = made_for(notes, environment.id)
-    if made is .Some(there) && !asked.fresh && serves(there, asked.choice, found) { return .Some(DatabaseDecision { chosen }) }
-    chosen.migrated = []
-    chosen.whole = .None
-    chosen.migratedAt = .None
-    // One its command never said it made could be there all the same: its name is not asked for again.
-    let names = look.names.clone()
-    let named: Option<str> = .None
-    let drop: Option<NotedDrop> = .None
-    if !is_known_engine(found.address.engine) && plan.commands is .Some(own) {
-        if made is .Some(old) && old.oid is .None { names.push(old.name.clone()) }
-        if made is .Some(old) && old.oid is .Some(_) && old.base == found.base { named = .Some(old.name.clone()) }
-        drop = .Some(NotedDrop { project: setup.place.project.clone(), folder: own.drop.folder.clone(), command: own.drop.command.clone() })
-    }
-    let make = MadeDatabase {
-        environment: environment.id.clone(), worktree: setup.place.worktree.clone(), label: environment.name.clone(), main: setup.place.main.clone(),
-        engine: found.address.engine, kind: asked.choice, host: found.address.host.clone(), port: found.address.port, base: found.base.clone(),
-        name: if named is .Some(same) { same.clone() } else { free_database(home, notes, environment, found, names) }, staging: new_staging()?, server: look.identity, oid: .None, ready: false, seeded: false,
-        connection: (plan.connection ?? Connection {}).clone(), folder: plan.folder.clone(), at: now_ms(), drop,
-    }
-    .Some(DatabaseDecision { chosen, drop: made, make: .Some(make) })
+    if made_for(notes, environment.id) is .Some(there) && !asked.fresh && serves(there, asked.choice, found) { return .Some(DatabaseDecision { chosen }) }
+    .Some(own_decision(home, setup, environment, plan, found, look, asked.choice, ask.by_agent)?)
+}
+
+/// One made for this worktree alone, instead of any that it had.
+priv fn own_decision(home: str, setup: EnvSetup, environment: Environment, plan: DatabasePlan, shared: SharedDatabase, look: SharedLook, choice: DatabaseChoice, by_agent: bool) -> DatabaseDecision needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let notes = read_notes(home)?
+    let old = made_for(notes, environment.id)
+    if by_agent && choice is .Copy { agent_may_copy(notes, setup, shared, look)? }
+    if by_agent && old is .Some(there) && !there.byAgent { fail no("only_the_person", "the person made the database of this worktree, so only they delete it to make another") }
+    let make = new_made(home, setup, environment, plan, shared, look, choice, by_agent)?
+    let chosen = ChosenDatabase { environment: environment.id.clone(), choice, covered: plan.marks(), at: now_ms(), migrated: [], whole: .None, migratedAt: .None, failure: .None }
+    DatabaseDecision { chosen, drop: old, make: .Some(make) }
 }
 
 /// Notes what was decided, with the app of the worktree already stopped. Its old database goes first, so

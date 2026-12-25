@@ -24,7 +24,7 @@ priv fn seen_of(app: TrialApp) -> str { if app.database is .Some(plan) { plan.se
 priv fn choosing(app: TrialApp, choice: DatabaseChoice, fresh: bool = false) -> StartAsk { StartAsk { accept: .Some(fingerprint(app)), database: .Some(DatabaseAsk { choice, seen: seen_of(app), fresh }) } }
 
 priv fn database_seen(bench: TrialBench, app: TrialApp) -> DatabaseView needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
-    let view = trial_view(bench.caller.home, one_app(bench, app), .Here)
+    let view = trial_view(bench.caller, one_app(bench, app), .Here)
     let .Some(found) = view.app else { fail no("bad", "no app") }
     found.database ?? fail no("bad", "no database")
 }
@@ -69,7 +69,7 @@ test "nothing changes a database until the person chooses, and what fails is tol
         assert first.pending && first.shared == .Some("dev.db") && first.own == .Some("dev_tt_1.db") && !first.ownReady
         assert options_of(first) == [true, true, true, true]
         // The commands of the database are told apart from those of every start.
-        let told = trial_view(bench.caller.home, one_app(bench, app), .Here).app ?? fail no("bad", "it has no app")
+        let told = trial_view(bench.caller, one_app(bench, app), .Here).app ?? fail no("bad", "it has no app")
         assert told.prepare.is_empty() && first.migrate is .Some(_) && first.seed is .Some(_)
         assert moves(bench).is_empty()
 
@@ -117,7 +117,7 @@ test "a branch without migrations is asked nothing, and cannot choose" {
         write_file(child_path(dir.path(), ".env"), "DATABASE_URL=file:./dev.db\n")?
         let app = database_app([])
         assert app_commands(app).len() == 1
-        let view = trial_view(bench.caller.home, one_app(bench, app), .Here)
+        let view = trial_view(bench.caller, one_app(bench, app), .Here)
         assert view.app is .Some(found) && found.database is .None
         assert start_code(bench, one_app(bench, app), choosing(app, .Copy)) == "no_migrations"
         assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
@@ -135,7 +135,7 @@ test "a database far away is only for whoever says its name at the computer, and
         let app = database_app(["0014_layers"])
         let plan = TrialPlan { from_phone: true, ..one_app(bench, app) }
         let view = database_seen(bench, app)?
-        assert view.far == .Some("db.example.com") && view.place == .Some("db.example.com:5432") && view.own == .Some("shop_tt_1")
+        assert view.far == .Some("db.example.com") && view.place == .Some("db.example.com:5432") && view.own == .Some("shop_tt_1") && view.kind == .Some(.Remote)
         assert !vstack.contracts.encode(view).contains("private-word")
         assert start_code(bench, plan, choosing(app, .Shared)) == "database_far"
         accept(bench.caller.home, "TT", app)?
@@ -193,18 +193,26 @@ test "the worktrees that use the shared database are told, and those with their 
     }
 }
 
-test "every way a variable names the shared database gets the worktree's own, and no other does" {
-    let swap = DatabaseSwap { engine: .Postgres, host: "localhost", port: 5432, base: "shop", name: "shop_tt_1" }
-    let pairs: Vec<EnvPair> = [
-        EnvPair { key: "DATABASE_URL", value: "postgres://me:x@127.0.0.1/shop?schema=public" },
-        EnvPair { key: "SHADOW", value: "postgres://me:x@localhost/shop_shadow" },
-        EnvPair { key: "REMOTE", value: "postgres://me:x@db.example.com/shop" },
-        EnvPair { key: "JDBC", value: "jdbc:postgresql://localhost:5432/shop" },
-        EnvPair { key: "PGDATABASE", value: "shop" },
-        EnvPair { key: "TITLE", value: "shop" },
-        EnvPair { key: "SHOP_BASE", value: "shop" },
+/// The variables of a project with a server, as the worktree gets them.
+priv fn swapped_values(swap: DatabaseSwap, pairs: Vec<[str; 2]>) -> Vec<str> {
+    let given: Vec<EnvPair> = [EnvPair { key: pair[0].clone(), value: pair[1].clone() } for pair in pairs]
+    swap_pairs(mut given, .Some(swap.clone()))
+    [one.value.clone() for one in given]
+}
+
+test "every way a variable names the shared server gets the worktree's own, and no other does" {
+    let swap = DatabaseSwap { engine: .Postgres, host: "localhost", port: 5432, base: "shop", name: "shop", place: .Some(OwnPlace { port: 4312, user: "", password: "" }), connection: Connection { host: .Some("SHOP_AT") }, own: true }
+    assert swapped_values(swap, [["DATABASE_URL", "postgres://me:x%40@127.0.0.1/shop?schema=public&sslmode=disable"], ["SHADOW", "postgres://me:x@localhost/shop_shadow"], ["REMOTE", "postgres://me:x@db.example.com/shop"], ["JDBC", "jdbc:postgresql://localhost:5432/shop?user=me"], ["TITLE", "shop"]]) == [
+        "postgres://me:x%40@127.0.0.1:4312/shop?schema=public&sslmode=disable", "postgres://me:x@127.0.0.1:4312/shop_shadow", "postgres://me:x@db.example.com/shop", "jdbc:postgresql://127.0.0.1:4312/shop?user=me", "shop",
     ]
-    swap.name_key = .Some("SHOP_BASE")
-    swap_pairs(mut pairs, .Some(swap))
-    assert [one.value.clone() for one in pairs] == ["postgres://me:x@127.0.0.1/shop_tt_1?schema=public", "postgres://me:x@localhost/shop_shadow", "postgres://me:x@db.example.com/shop", "jdbc:postgresql://localhost:5432/shop_tt_1", "shop_tt_1", "shop", "shop_tt_1"]
+    assert swapped_values(swap, [["SHOP_AT", "localhost"], ["DB_PORT", "5432"], ["DB_NAME", "shop"], ["DB_USER", "me"], ["REDIS_PORT", "6379"]]) == ["127.0.0.1", "4312", "shop", "me", "6379"]
+    assert swapped_values(swap, [["DB_HOST", "localhost"], ["DB_PORT", "5555"], ["DB_NAME", "shop"]]) == ["localhost", "5555", "shop"]
+}
+
+test "for a remote server the user, the password and the name change too, and its TLS words go" {
+    let swap = DatabaseSwap { engine: .Other, host: "db.example.com", port: 27017, base: "shop", name: "shop_tt_1", place: .Some(OwnPlace { port: 4312, user: "vstack", password: "made" }), connection: Connection { variable: .Some("URL"), user: .Some("SHOP_USER") }, own: true }
+    assert swapped_values(swap, [["URL", "mongodb+srv://me:x@db.example.com:27017/shop?tls=true&replicaSet=rs0&authSource=admin"], ["OTHER", "mongodb://me:x@db.example.com:27017/bills"], ["SHOP_USER", "me"]]) == ["mongodb://vstack:made@127.0.0.1:4312/shop_tt_1?authSource=admin", "mongodb://me:x@db.example.com:27017/bills", "vstack"]
+    assert swapped_values(swap, [["DB_HOST", "db.example.com"], ["DB_PORT", "27017"], ["DB_USERNAME", "me"], ["DB_PASSWORD", "x"], ["DB_NAME", "shop"]]) == ["127.0.0.1", "4312", "vstack", "made", "shop_tt_1"]
+    let query = "jdbc:mysql://db.example.com:27017/shop?user=me&password=x&useSSL=true&zone=UTC"
+    assert swapped_values(swap, [["JDBC", query]]) == ["jdbc:mysql://127.0.0.1:4312/shop_tt_1?user=vstack&password=made&zone=UTC"]
 }

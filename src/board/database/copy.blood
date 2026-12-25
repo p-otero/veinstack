@@ -1,0 +1,191 @@
+/// Copying the data of the shared database, file by file and without knowing its engine. A container of the same image,
+/// without a network, reads its volumes and writes the new ones while the server waits. The new server starts as after
+/// a power cut, with what there was at that moment.
+namespace vstack.board
+
+/// Bytes in a millisecond that a copy moves at least, and the same from a folder of Windows.
+priv const COPY_SPEED: i64 = 250_000
+priv const SLOW_COPY_SPEED: i64 = 20_000
+priv const MEASURE_MS: i64 = 120_000
+/// Room left in Docker after a copy.
+priv const SPARE_BYTES: i64 = 512 * 1024 * 1024
+
+@derive(Eq, Show)
+priv struct Measured {
+    bytes: i64,
+    /// What of it is in folders of Windows.
+    slow_bytes: i64,
+    free: i64,
+    /// Which mounts are one file alone.
+    files: Vec<u64>,
+}
+
+/// How long the shared one waits, at most.
+priv fn copy_ms(bytes: i64, slow_bytes: i64) -> i64 { 1_000 + (bytes - slow_bytes) / COPY_SPEED + slow_bytes / SLOW_COPY_SPEED }
+
+/// After this a copy is given up: three times what it should take, between one minute and ten.
+priv fn copy_limit_ms(bytes: i64, slow_bytes: i64) -> i64 { std.num.max(60_000, std.num.min(600_000, 3 * copy_ms(bytes, slow_bytes))) }
+
+/// `1.2 GB`, as Docker counts them.
+pub fn size_text(bytes: i64) -> str {
+    if bytes < 1_000_000 { return "less than 1 MB" }
+    if bytes < 1_000_000_000 { return "${bytes / 1_000_000} MB" }
+    let tenths = bytes / 100_000_000
+    if tenths >= 100 { "${tenths / 10} GB" } else { "${tenths / 10}.${tenths % 10} GB" }
+}
+
+priv fn wait_text(ms: i64) -> str {
+    let seconds = (ms + 999) / 1000
+    if seconds <= 1 { "about a second" } else if seconds < 90 { "about $seconds seconds" } else { "about ${(seconds + 59) / 60} minutes" }
+}
+
+/// A container of that image that runs one line and has no network.
+priv fn helper_body(plan: ServerPlan, script: str, mounts: Vec<std.json.Value>, labels: std.json.Value) -> std.json.Value {
+    let binds = mounts.clone()
+    json_object([
+        ("Image", json_text(plan.image)), ("Entrypoint", json_texts(["sh", "-c", script.clone()])), ("Cmd", json_list([])), ("User", json_text("0:0")), ("WorkingDir", json_text("/")),
+        ("Healthcheck", json_object([("Test", json_texts(["NONE"]))])), ("Labels", labels.clone()),
+        ("HostConfig", json_object([("NetworkMode", json_text("none")), ("Mounts", json_list(move binds))])),
+    ])
+}
+
+priv fn source_mounts(plan: ServerPlan) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..plan.mounts.len() {
+        let one = plan.mounts[i].clone()
+        if !one.kept { out.push(mount_value(if one.is_volume { "volume" } else { "bind" }, one.source, "/vstack/from/$i", true)) }
+    }
+    out
+}
+
+priv const NO_TOOLS: str = "its image has no 'sh' and 'cp', so vstack cannot copy it"
+
+/// Whether Docker says that the image lacks the program it was asked to run.
+priv fn lacks_program(e: vstack.contracts.VstackError) -> bool { e.message.contains("executable file") || e.message.contains("no such file") || e.message.contains("OCI runtime") }
+
+priv fn start_helper(mut line: DockerLine, id: str) needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let started: Result<(), vstack.contracts.VstackError> = try line.start(id)
+    if started is .Err(e) { fail if lacks_program(e) { no("database_unavailable", NO_TOOLS) } else { e.clone() } }
+}
+
+/// The code a container ended with, none while it runs. One that is gone was taken away by whoever watches.
+priv fn ended_code(mut line: DockerLine, id: str) -> Option<i64> needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let value = line.inspect(id)? ?? fail no("copy_failed", "the copy took too long, and vstack gave it up")
+    let state = member_of(value, "State") ?? .Null
+    let word = member_text(state, "Status") ?? ""
+    if word == "exited" || word == "dead" { .Some(member_number(state, "ExitCode") ?? 1) } else { .None }
+}
+
+/// Looks how much there is to copy and the room there is, without stopping anybody.
+priv fn measure_server(mut line: DockerLine, home: str, environment: str, name: str, plan: ServerPlan, limit_ms: i64) -> Measured needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let script = "for i in /vstack/from/*; do if [ -d \"$$i\" ]; then du -sk \"$$i\"; else echo \"file $$i\"; fi; done; df -Pk /"
+    let id = line.create(name, helper_body(plan, script, source_mounts(plan), line.own_labels(home, environment)))?
+    let said: Result<str, vstack.contracts.VstackError> = try helper_output(mut line, id, limit_ms)
+    let _ = try line.remove(id)
+    read_measure(plan, said?)
+}
+
+priv fn helper_output(mut line: DockerLine, id: str, limit_ms: i64) -> str needs { std.sys.Clock } fails { vstack.contracts.VstackError } {
+    start_helper(mut line, id)?
+    let until = now_ms() + limit_ms
+    loop {
+        if ended_code(mut line, id)? is .Some(code) {
+            if code == 126 || code == 127 { fail no("database_unavailable", NO_TOOLS) }
+            break
+        }
+        if now_ms() >= until { fail no("copy_failed", "vstack could not measure the shared database in ${duration_text(limit_ms)}") }
+        pause_ms(50)
+    }
+    let out = ""
+    for piece in line.words(id, 1_000, "")? { if !piece.stderr { out.push(piece.text) } }
+    out
+}
+
+/// `2026-…Z 1234	/vstack/from/0` for each folder, and the lines of `df`.
+priv fn read_measure(plan: ServerPlan, said: str) -> Measured {
+    let out = Measured { bytes: 0, slow_bytes: 0, free: 0, files: [] }
+    for text in said.split("\n") {
+        let words = [word.clone() for word in text.replace("\t", " ").split(" ") if !word.is_empty()]
+        if words.len() < 3 { continue }
+        let at: Option<u64> = .None
+        for i in 0..plan.mounts.len() { if words[words.len() - 1] == "/vstack/from/$i" { at = .Some(i) } }
+        if at is .Some(i) {
+            if words[1] == "file" { out.files.push(i); continue }
+            let bytes = (std.num.parse_i64(words[1]) ?? 0) * 1024
+            out.bytes += bytes
+            if plan.mounts[i].slow { out.slow_bytes += bytes }
+        } else if words.len() >= 7 && words[words.len() - 1] == "/" { out.free = (std.num.parse_i64(words[4]) ?? 0) * 1024 }
+    }
+    out
+}
+
+/// What a copy of the shared one takes, for a person, kept for a while: it is asked each time somebody looks.
+priv fn known_size(mut line: DockerLine, home: str, environment: str, source: str, inner: i64) -> Option<KnownSize> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let memory = docker_memory(home)
+    for one in memory.sizes { if one.container == source && now_ms() - one.at < SIZE_LASTS_MS { return .Some(one.clone()) } }
+    let measured: Result<Measured, vstack.contracts.VstackError> = try measured_now(mut line, home, environment, source, inner)
+    let .Ok(found) = measured else { return .None }
+    let size = KnownSize { container: source.clone(), bytes: found.bytes, slow: found.slow_bytes > 0, at: now_ms() }
+    memory.sizes = [one.clone() for one in memory.sizes if one.container != source]
+    memory.sizes.push(size.clone())
+    keep_docker_memory(home, memory)
+    .Some(size)
+}
+
+priv const SIZE_LASTS_MS: i64 = 10 * 60_000
+/// Whoever looks at a page does not wait longer for a number.
+priv const LOOK_SIZE_MS: i64 = 6_000
+
+priv fn measured_now(mut line: DockerLine, home: str, environment: str, source: str, inner: i64) -> Measured needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+    let plan = plan_like(mut line, source, inner, true)?
+    if plan.missing || plan.no_copy is .Some(_) { fail no("database_unavailable", plan.no_copy ?? "its image is not here") }
+    measure_server(mut line, home, environment, "vstack-size-${new_token()?[0..12]}", plan, LOOK_SIZE_MS)?
+}
+
+/// Copies everything the shared one keeps to the volumes of the new one, in the same order as the mounts of the plan.
+priv fn copy_server(mut line: DockerLine, caller: Caller, made: MadeDatabase, server: OwnServer, plan: ServerPlan, measured: Measured, stop: str) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    if plan.loose > measured.bytes + SPARE_BYTES { fail no("database_unavailable", IN_ITSELF) }
+    if measured.free > 0 && measured.free < measured.bytes + SPARE_BYTES { fail no("no_space", "a copy takes ${size_text(measured.bytes)} and Docker has ${size_text(measured.free)} left; make room, or choose an empty one") }
+    let mounts = source_mounts(plan)
+    let orders: Vec<str> = []
+    let next: u64 = 0
+    for i in 0..plan.mounts.len() {
+        if plan.mounts[i].kept { continue }
+        mounts.push(mount_value("volume", server.volumes[next].name, "/vstack/to/$i", false))
+        orders.push("cp -a /vstack/from/$i/. /vstack/to/$i")
+        next += 1
+    }
+    let name = "${server.container}-copy"
+    let helper = line.create(name, helper_body(plan, std.text.join(orders, " && "), mounts, line.own_labels(caller.home, made.environment)))?
+    let source = server.source ?? ""
+    let limit = copy_limit_ms(measured.bytes, measured.slow_bytes)
+    // One that the person has paused is copied and left as it is.
+    let waits = plan.state == "running"
+    let done: Result<(), vstack.contracts.VstackError> = try copied_waiting(mut line, caller, made.token, source, name, helper, waits, limit, stop)
+    let lifted: Result<(), vstack.contracts.VstackError> = if waits { try end_pause(mut line, caller.home, made.token, source) } else { .Ok(()) }
+    // With this connection broken, another one is tried at once and not when the time is over.
+    if lifted is .Err(_) && read_pause(caller.home, made.token) is .Some(left) { lifted = try lift_noted(caller.home, made.token, left, caller.env) }
+    let _ = try line.remove(helper)
+    done?
+    lifted?
+    if !waits && plan.state != "paused" && line.inspect(source)? is .Some(now) && path_text(now, ["State", "Status"]) == "running" { fail no("copy_failed", "the shared database started while it was being copied; try again") }
+}
+
+priv fn copied_waiting(mut line: DockerLine, caller: Caller, token: str, source: str, name: str, helper: str, waits: bool, limit: i64, stop: str) needs { WindowsProcesses, DockerWire } fails { vstack.contracts.VstackError } {
+    if waits { begin_pause(mut line, caller, token, source, name, limit)? }
+    copied_by(mut line, helper, now_ms() + limit, stop)?
+}
+
+priv fn copied_by(mut line: DockerLine, helper: str, until: i64, stop: str) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    start_helper(mut line, helper)?
+    loop {
+        if ended_code(mut line, helper)? is .Some(code) {
+            if code == 0 { return }
+            if code == 127 { fail no("database_unavailable", NO_TOOLS) }
+            fail no("copy_failed", "the copy ended with code $code: ${last_words(mut line, helper, [])}")
+        }
+        if is_called_off(stop) { fail no(CALLED_OFF, "somebody stopped it") }
+        if now_ms() >= until { fail no("copy_failed", "the copy took too long, and vstack gave it up") }
+        pause_ms(100)
+    }
+}

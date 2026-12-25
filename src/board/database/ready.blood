@@ -1,0 +1,99 @@
+/// When the server of a worktree can be used. Postgres accepts connections before it is, so it is asked; of any other
+/// vstack knows what its image checks or, without that, whether its port keeps a connection open.
+namespace vstack.board
+
+priv const SERVER_READY_MS: i64 = 3 * 60_000
+/// A connection that nobody closes for this long has a server behind it. Docker accepts by itself and closes at once
+/// while nothing listens inside.
+priv const HELD_MS: i64 = 700
+priv const LAST_WORDS: i64 = 6
+
+/// What one connection to the port shows.
+priv fn port_holds(port: i64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let limit = std.os.Timespec { sec: 0, nsec: CONNECT_MS * 1_000_000 }
+    let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(loopback(port), .Some(limit))
+    match move dialled {
+        .Err(_) => false,
+        .Ok(fd) => {
+            let held: Result<bool, std.sys.IoError> = try stays_open(fd)
+            std.sys.Net.close_quiet(move fd)
+            held.ok() ?? false
+        }
+    }
+}
+
+/// True for a server that greets, and for one that waits to be spoken to.
+priv fn stays_open(fd: std.os.Fd) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let received = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let until = now_ms() + HELD_MS
+    while now_ms() < until {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))?
+        if events.is_empty() { continue }
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut received, 1024)
+        match read {
+            .Ok(0) => return false,
+            .Ok(_) => return true,
+            .Err(e) => if !(e.kind is .WouldBlock) { return false },
+        }
+    }
+    true
+}
+
+/// The last lines a container wrote, without what nobody may read.
+priv fn last_words(mut line: DockerLine, id: str, secrets: Vec<str>) -> str needs { std.sys.Clock } {
+    let read: Result<Vec<ContainerWords>, vstack.contracts.VstackError> = try line.words(id, LAST_WORDS, "")
+    let .Ok(words) = read else { return "" }
+    let out: Vec<str> = []
+    for one in words {
+        for text in one.text.split("\n") {
+            // Docker writes the moment before each line.
+            let cut: Option<u64> = std.text.find_sub_in(text, 0, text.len(), " ")
+            let said = vstack.domain.js_trim(if cut is .Some(at) { "${text[at + 1..]}" } else { text.clone() })
+            if !said.is_empty() { out.push(shortened(without_secrets(said, secrets), 300)) }
+        }
+    }
+    std.text.join(out, " | ")
+}
+
+/// Waits until it can be used. `stop` is a file that somebody leaves to end the wait.
+priv fn await_server(mut line: DockerLine, id: str, address: DatabaseAddress, secrets: Vec<str>, stop: str, env: Vec<EnvEntry>) needs { Wire } fails { vstack.contracts.VstackError } {
+    let limit = override_ms(env_value(env, "VSTACK_DATABASE_READY_MS"), 1) ?? SERVER_READY_MS
+    let until = now_ms() + limit
+    let held: u64 = 0
+    let why = ""
+    loop {
+        if is_called_off(stop) { fail no(CALLED_OFF, "somebody stopped it") }
+        let value = line.inspect(id)? ?? fail no("database_failed", "somebody deleted the container of this database while it started")
+        let state = member_of(value, "State") ?? .Null
+        if !member_flag(state, "Running") {
+            let said = last_words(mut line, id, secrets)
+            fail no("database_failed", "its server ended with code ${member_number(state, "ExitCode") ?? 0}${if said.is_empty() { "" } else { ": $said" }}")
+        }
+        let health = path_text(state, ["Health", "Status"])
+        if address.engine is .Postgres {
+            let asked: Result<Vec<Vec<str>>, Fault> = try ask_in(address, address.name, "SELECT 1")
+            match asked {
+                .Ok(_) => return,
+                .Err(e) => {
+                    if e.code == "auth" || e.code == "28P01" || e.code == "28000" || e.code == NO_DATABASE { fail no("database_refused", "the new server does not have the user or the database of the shared one (${e.message}). Somebody made them by hand after it started the first time; a copy has them") }
+                    why = e.message.clone()
+                }
+            }
+        } else if health == "healthy" { return } else if health == "unhealthy" { fail no("database_failed", "its image says that the server is not well") } else if health.is_empty() || health == "none" {
+            held = if port_holds(address.port) { held + 1 } else { 0 }
+            if held == 2 { return }
+        }
+        if now_ms() >= until { fail no("database_failed", "its server did not answer in ${duration_text(limit)}${if why.is_empty() { "" } else { " ($why)" }}") }
+        pause_ms(300)
+    }
+}
+
+priv const CALLED_OFF: str = "called_off"
+
+/// Whether somebody has asked to end what is being done.
+priv fn is_called_off(stop: str) -> bool needs { std.sys.Fs } { !stop.is_empty() && exists(stop) }
