@@ -1,5 +1,6 @@
-// node --no-warnings src/web/check/databases.mjs VSTACK_EXE [--postgres ADDRESS] [--only sqlite|postgres|docker] : where the migrations of a branch run, against the real
-// program and with an invented harbour, a fake Tailscale and a home and ports of its own. Always with SQLite; with Postgres too when
+// node --no-warnings src/web/check/databases.mjs VSTACK_EXE [--postgres ADDRESS] [--only sqlite|postgres|docker] [--part command|start] : where the migrations of a branch run, against the real
+// program and with an invented harbour, a fake Tailscale and a home and ports of its own: once with a command that migrates, and once with
+// a backend that migrates by itself when it starts. Always with SQLite; with Postgres too when
 // ADDRESS is one of its servers, whose role may create databases, and its programs are on PATH: once with them, and once as if they were
 // only in a container of Docker, which is a fake one. It makes and deletes the database `tidewater`.
 import { execFileSync, spawnSync } from "node:child_process"
@@ -36,10 +37,10 @@ const MIGRATE = `import { readdirSync, readFileSync } from "node:fs"
 import { ask } from "./db.mjs"
 ask("CREATE TABLE IF NOT EXISTS migrated (name text)")
 const done = ask("SELECT name FROM migrated")
-for (const name of readdirSync("drizzle").filter((name) => name.endsWith(".sql")).sort()) {
+for (const name of readdirSync("changes").filter((name) => name.endsWith(".sql")).sort()) {
   if (done.includes(name)) continue
   console.log("applying " + name)
-  try { ask(readFileSync("drizzle/" + name, "utf8")) } catch (error) {
+  try { ask(readFileSync("changes/" + name, "utf8")) } catch (error) {
     if (error.code?.startsWith("ERR_")) console.error(error.message)
     process.exit(1)
   }
@@ -62,16 +63,48 @@ createServer((request, response) => {
 const HARBOUR = {
   ".gitignore": "node_modules\n.env\n*.db\n*.db-*\n",
   "package.json": JSON.stringify({ name: "tidewater", private: true, type: "module", scripts: { dev: "node app.mjs", "db:migrate": "node --env-file-if-exists=.env migrate.mjs", "db:seed": "node --env-file-if-exists=.env seed.mjs" } }),
-  "drizzle.config.ts": "export default { out: './drizzle', dbCredentials: { url: process.env.DATABASE_URL } }\n",
-  "drizzle/0013_berths.sql": "CREATE TABLE berth (name text)",
+  "changes/0013_berths.sql": "CREATE TABLE berth (name text)",
   "db.mjs": DB, "migrate.mjs": MIGRATE, "seed.mjs": SEED, "app.mjs": APP,
 }
-const LAYERS = { "drizzle/0014_berth_layers.sql": "ALTER TABLE berth ADD COLUMN layer text", "drizzle/0015_layer_order.sql": "UPDATE berth SET layer = 'pontoon'" }
+const CARD = `    variable: DATABASE_URL
+    migrations: [changes]
+    migrate: npm run db:migrate
+    seed: npm run db:seed
+`
+const LAYERS = { "changes/0014_berth_layers.sql": "ALTER TABLE berth ADD COLUMN layer text", "changes/0015_layer_order.sql": "UPDATE berth SET layer = 'pontoon'" }
 const TASKS = [
   ["TDW-001", "Harbour map with berth layers", "The map tells free, taken and closed berths apart. Press a free one to book it.", "feat/harbour-map-layers", LAYERS],
   ["TDW-002", "Hold a berth for late arrivals", "Whoever arrives late keeps the berth until midnight.", "feat/late-arrivals", { "late.txt": "late\n" }],
-  ["TDW-003", "Waiting list for full weekends", "Whoever finds no berth joins a list and gets a message when one is free.", "feat/waiting-list", { "drizzle/0014_waiting.sql": "ALTER TABLE berth ADD COLUMN waiting int" }],
+  ["TDW-003", "Waiting list for full weekends", "Whoever finds no berth joins a list and gets a message when one is free.", "feat/waiting-list", { "changes/0014_waiting.sql": "ALTER TABLE berth ADD COLUMN waiting int" }],
 ]
+
+/** A backend that migrates by itself each time it starts, unless a variable says no. With Postgres its user and password are apart from
+ *  its address, which is the one of another language. */
+const BACKEND = {
+  ".gitignore": HARBOUR[".gitignore"],
+  "package.json": JSON.stringify({ name: "tidewater", private: true, type: "module" }),
+  "changes/0013_berths.sql": HARBOUR["changes/0013_berths.sql"],
+  "db.mjs": `const { HARBOUR_ADDRESS: whole, HARBOUR_USER: user, HARBOUR_PASSWORD: password } = process.env
+if (whole.startsWith("jdbc:")) {
+  const url = new URL(whole.slice(5))
+  url.username = encodeURIComponent(user)
+  url.password = encodeURIComponent(password)
+  process.env.DATABASE_URL = url.href
+} else process.env.DATABASE_URL = whole
+${DB.replace("import {", 'const {').replace('} from "node:child_process"', '} = await import("node:child_process")')}`,
+  "migrate.mjs": MIGRATE, "seed.mjs": SEED,
+  "app.mjs": `if (process.env.HARBOUR_MIGRATE !== "off") await import("./migrate.mjs")\n${APP.replace(/^import (.*) from (.*)$/gm, "const $1 = await import($2)")}`,
+}
+const backendCard = (engine) => `    variable: HARBOUR_ADDRESS
+${engine === "Postgres" ? "    variables: { user: HARBOUR_USER, password: HARBOUR_PASSWORD }\n" : ""}    migratesOnStart: web
+    withoutMigrating: { HARBOUR_MIGRATE: "off" }
+    seed: node --env-file-if-exists=.env seed.mjs
+`
+const backendValues = ({ engine, url }) => {
+  if (engine !== "Postgres") return `HARBOUR_ADDRESS=${url}\n`
+  const { host, pathname, username, password } = new URL(url)
+  return `HARBOUR_ADDRESS=jdbc:postgresql://${host}${pathname}\nHARBOUR_USER=${decodeURIComponent(username)}\nHARBOUR_PASSWORD=${decodeURIComponent(password)}\n`
+}
 
 const put = (root, files) => {
   for (const [name, text] of Object.entries(files)) {
@@ -111,7 +144,7 @@ const sqlite = (shop) => {
   }
 }
 
-const walk = async (engineOf, inDocker = false) => {
+const walk = async (engineOf, story, inDocker = false) => {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-db-"))), tailscale = fakeTailscale(), port = await freePort()
   const home = join(dir, "home"), shop = join(dir, "tidewater"), tree = (key) => join(dir, "wt", key.toLowerCase())
   put(dir, { "home/config.yaml": "serve:\n  autoStart: false\n", "local/.keep": "", "pi/.keep": "", "bin/gh.cmd": "@exit /b 1\r\n" })
@@ -171,7 +204,7 @@ const walk = async (engineOf, inDocker = false) => {
   }
   const logOf = async (key) => (await good(get(`/api/tasks/${key}/try/log?from=0`), "the log")).lines.map((line) => line.text)
 
-  let chrome = null, page = null
+  let chrome = null
   const base = engineOf(shop), engine = inDocker ? `${base.engine} in Docker` : base.engine
   const ok = (what) => console.log(`ok   ${engine}: ${what}`)
   const wide = { width: 1440, height: 900, scale: 1 }, narrow = { width: 390, height: 844, scale: 2, touch: true }
@@ -201,15 +234,15 @@ const walk = async (engineOf, inDocker = false) => {
   const pick = async (name) => { for (const { page } of pages) await hit(page, name) }
 
   try {
-    put(shop, HARBOUR)
+    put(shop, story.files)
     git(shop, "init", "-q", "-b", "main")
     git(shop, "add", "-A")
     git(shop, "commit", "-qm", "A harbour")
     base.make()
-    put(shop, { ".env": `DATABASE_URL=${base.url}\n` })
+    put(shop, { ".env": story.values(base) })
     told(shop, ["init", "--name", "Tidewater", "--prefix", "TDW"])
-    put(home, { "projects/TDW.yaml": "try:\n  parts:\n    - name: web\n      kind: web\n      folder: .\n      command: node --env-file-if-exists=.env app.mjs\n" })
-    for (const [key, title, goal, branch, files] of TASKS) {
+    put(home, { "projects/TDW.yaml": "try:\n  parts:\n    - name: web\n      kind: web\n      folder: .\n      command: node --env-file-if-exists=.env app.mjs\n  database:\n" + story.card(base.engine) })
+    for (const [key, title, goal, branch, files] of story.tasks) {
       git(shop, "worktree", "add", "-q", "-b", branch, tree(key))
       put(tree(key), files)
       git(tree(key), "add", "-A")
@@ -218,113 +251,13 @@ const walk = async (engineOf, inDocker = false) => {
       told(shop, ["attempt", "start", key, "--kind", "implementation", "--mechanism", "direct", "--provider", "codex", "--model", "some", "--override", "--reason", "a check"])
       told(shop, ["attempt", "update", `${key}-A1`, "--worktree", tree(key), "--branch", branch])
     }
-    const quiet = vstack(tree("TDW-003"), ["attempt", "report", "TDW-003-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen"], "The waiting list is there.")
-    assert(quiet.status === 0 && quiet.stderr.includes("0014_waiting"), "whoever reports without saying so is told", quiet.stderr)
-    const loud = vstack(tree("TDW-001"), ["attempt", "report", "TDW-001-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen", "--migrations", "0014_berth_layers, 0015_layer_order"], "The map now tells free, taken and closed berths apart. Press a free one to book it.")
-    same([loud.status, loud.stderr.includes("migrations")], [0, false], "and who says so is not")
-    for (const key of ["TDW-001", "TDW-003"]) {
-      told(shop, ["task", "check", key, "--item", "2", "--result", "pass", "--evidence", "A test"])
-      told(shop, ["attempt", "finish", `${key}-A1`, "--status", "succeeded", "--override", "--reason", "somebody has to look at it"])
-    }
-
-    await start(exe, ["serve", "--port", String(port)], { cwd: dir, env })
-    token = /"token":"([^"]+)"/.exec((await get("/")).text)[1]
-    const brought = async (key) => { const own = await good(get(`/api/tasks/${key}/migrations`), "its migrations"); return [own.tool, own.migrations.map((one) => one.name), own.marked] }
-    same(await brought("TDW-001"), ["Drizzle", ["0014_berth_layers", "0015_layer_order"], true], "the review of one that says so")
-    same(await brought("TDW-003"), ["Drizzle", ["0014_waiting"], false], "of one that does not")
-    same((await brought("TDW-002"))[1], [], "and of one without migrations")
-    ok("the review knows what each branch brings, and whether the agent said so")
-
-    const first = await view("TDW-001")
-    same([first.app.database.migrate.command, first.app.database.seed.command, first.app.accepted], ["npm run db:migrate", "npm run db:seed", false], "the commands to read")
-    await refused("TDW-001", {}, "command_not_accepted")
-    const agent = vstack(tree("TDW-001"), ["try", "--no-open"])
-    assert(agent.status !== 0, "nor from a terminal without a person", agent.stderr)
-
-    same((await view("TDW-002")).app.database, null, "a task without migrations is asked nothing")
-    await starts("TDW-002", { accept: (await view("TDW-002")).app.fingerprint })
-    const plain = await app("TDW-002")
-    if (base.engine === "Postgres") same(plain, { name: "tidewater", berths: 3, layers: null }, "it uses the shared one")
-    ok("a task without migrations starts on the shared one as before")
-
-    chrome = await launch("chrome")
-    if (!chrome) throw Error("this check needs Chrome")
-    await visit("TDW-001", "review")
-    await picture("review-marked", "Brings 2 database migrations")
-    await visit("TDW-003", "review")
-    await picture("review-unmarked", "Changes 1 migration file")
-    page = await visit("TDW-001")
-    await picture("try-accept", "npm run db:migrate")
-    await hit(page, "Accept")
-    await shows(page, "This branch brings 2 migrations")
-    await refused("TDW-001", {}, "choose_database")
-    const waiting = vstack(tree("TDW-001"), ["try", "--no-open"])
-    assert(waiting.status !== 0 && waiting.stderr.includes("0014_berth_layers"), "a terminal without a person does not choose", waiting.stderr)
-    same([base.has("layer"), (await view("TDW-001")).state], [false, "idle"], "nothing ran")
-    ok("nothing migrates until the person accepts the commands and chooses")
-    page = await visit("TDW-001")
-    await picture("try-copy", "A copy of the shared one")
-    await pick("An empty one")
-    await picture("try-empty", "An empty one")
-    await pick("The shared one")
-    await picture("try-shared", "TDW-002 is running on the shared one now")
-    await pick("A copy of the shared one")
-    await hit(page, "Migrate and start")
-    const copied = await app("TDW-001")
-    same([copied.berths, copied.layers, copied.name === base.shared], [3, 3, false], "its copy has the data and the change")
-    same([base.has("layer"), (await app("TDW-002")).layers], [false, null], "the shared one has not, though somebody was in it")
-    await shows(page, "Running")
-    await picture("try-running", "Running")
-    assert((await logOf("TDW-001")).some((line) => line.includes("applying 0014_berth_layers")), "the log says what ran", await logOf("TDW-001"))
-    ok("a copy of the shared one, with somebody in it, leaves the shared one as it was")
-
-    const [again, both] = [await answer("TDW-003", "empty"), await answer("TDW-001", "copy", { fresh: true })]
-    await stop("TDW-001")
-    await Promise.all([starts("TDW-003", again), starts("TDW-001", both)])
-    const [empty, remade] = await Promise.all([app("TDW-003"), app("TDW-001")])
-    same([empty.berths, remade.berths, empty.name === remade.name], [2, 3, false], "each one its own")
-    ok("two tasks at once, one empty with test data and one made again")
-
-    await stop("TDW-001")
-    page = await visit("TDW-001")
-    await picture("try-migrated", "2 migrations ran")
-    put(tree("TDW-001"), { "drizzle/0016_broken.sql": "ALTER TABLE nowhere ADD COLUMN x int" })
-    await refused("TDW-001", {}, "choose_database")
-    page = await visit("TDW-001")
-    await picture("try-again", "This branch brings 3 migrations")
-    await hit(page, "Migrate and start")
-    const broken = await settled("TDW-001", "failed")
-    same([broken.reason.code, (await view("TDW-001")).app.database.chosen.failure.step, base.has("layer")], ["database_failed", "migrate", false], "it says where it failed")
-    await picture("try-failed", "The migrations failed")
-    put(tree("TDW-001"), { "drizzle/0016_broken.sql": "ALTER TABLE berth ADD COLUMN x int" })
-    const seenNow = (await view("TDW-001")).app.database
-    await starts("TDW-001", seenNow.pending ? await answer("TDW-001", "copy") : {})
-    same((await app("TDW-001")).berths, 3, "trying again goes on with its copy")
-    ok("one more migration asks again; one that fails says so, and trying again goes on")
-
-    mkdirSync(join(home, "serve"), { recursive: true })
-    writeFileSync(join(home, "serve/server.json"), JSON.stringify({ port, pid: 0, version: "0.0.0" }))
-    await good(post("/api/phone/on", {}), "the way in from the phone")
-    await stop("TDW-003")
-    await starts("TDW-003", await answer("TDW-003", "shared"), "phone")
-    same([(await app("TDW-003")).berths, base.has("waiting"), base.has("layer")], [3, true, false], "the shared one, from the phone")
-    await stop("TDW-003")
-    await starts("TDW-003", await answer("TDW-003", "none"))
-    same((await app("TDW-003")).berths, 3, "without migrating")
-    ok("the shared one is migrated only when the person says so, also from the phone")
-
-    same(page.errors, [], "errors of the page")
-    await stop("TDW-001")
-    const madeBefore = base.names()
-    // Windows takes a moment to let go of the folder of a program that ended.
-    await until("the folder to be free", () => { try { rmSync(tree("TDW-001"), { recursive: true, force: true }); return true } catch { return false } })
-    git(shop, "worktree", "prune")
-    const gone = vstack(shop, ["try", "status"])
-    same(gone.status, 0, "vstack try status")
-    if (madeBefore) same([madeBefore.some((name) => name.includes("001")), base.names().some((name) => name.includes("001")), base.names().includes("tidewater")], [true, false, true], "the databases left")
-    same(base.has("waiting"), true, "the shared one goes on")
-    ok("a removed worktree takes its database with it, and never the shared one")
-
+    await story.act({ base, shop, home, tree, git, vstack, told, ok, get, post, good, view, starts, refused, stop, answer, settled, app, logOf, visit, shows, picture, pick, serve: async () => {
+      await start(exe, ["serve", "--port", String(port)], { cwd: dir, env })
+      token = /"token":"([^"]+)"/.exec((await get("/")).text)[1]
+      chrome = await launch("chrome")
+      if (!chrome) throw Error("this check needs Chrome")
+    }, port })
+    for (const { page } of pages) same(page.errors, [], "errors of the page")
     if (base.secret) {
       assert(!said.some((text) => text.includes(base.secret)), "the password is in an answer", said.find((text) => text.includes(base.secret))?.slice(0, 300))
       const files = readdirSync(home, { recursive: true }).map((name) => join(home, name)).filter((name) => statSync(name).isFile())
@@ -338,7 +271,7 @@ const walk = async (engineOf, inDocker = false) => {
   } finally {
     await chrome?.close()
     if (process.exitCode && option("--keep")) console.log(dir)
-    for (const [key] of TASKS) vstack(shop, ["try", "stop", key])
+    for (const [key] of story.tasks) vstack(shop, ["try", "stop", key])
     await stopAll()
     base.close()
     if (!(process.exitCode && option("--keep"))) {
@@ -352,8 +285,179 @@ const walk = async (engineOf, inDocker = false) => {
   }
 }
 
-const only = option("--only")
-if (!only || only === "sqlite") await walk(sqlite)
-if (server && (!only || only === "postgres")) await walk(postgres)
-if (server && (!only || only === "docker")) await walk(postgres, true)
+/** A project whose card has a command that migrates and the folder of its migrations. */
+const withCommand = async ({ base, shop, home, tree, git, vstack, told, ok, get, post, good, view, starts, refused, stop, answer, settled, app, logOf, visit, shows, picture, pick, serve, port }) => {
+  let page = null
+  const quiet = vstack(tree("TDW-003"), ["attempt", "report", "TDW-003-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen"], "The waiting list is there.")
+  assert(quiet.status === 0 && quiet.stderr.includes("--migrations"), "whoever reports without saying so is told", quiet.stderr)
+  const loud = vstack(tree("TDW-001"), ["attempt", "report", "TDW-001-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen", "--migrations", "0014_berth_layers, 0015_layer_order"], "The map now tells free, taken and closed berths apart. Press a free one to book it.")
+  same([loud.status, loud.stderr.includes("migrations")], [0, false], "and who says so is not")
+  for (const key of ["TDW-001", "TDW-003"]) {
+    told(shop, ["task", "check", key, "--item", "2", "--result", "pass", "--evidence", "A test"])
+    told(shop, ["attempt", "finish", `${key}-A1`, "--status", "succeeded", "--override", "--reason", "somebody has to look at it"])
+  }
+
+  await serve()
+  const brought = async (key) => { const own = await good(get(`/api/tasks/${key}/migrations`), "its migrations"); return [own.migrations.map((one) => one.name), own.marked, own.delivered] }
+  same(await brought("TDW-001"), [["0014_berth_layers", "0015_layer_order"], true, true], "the review of one that says so")
+  same(await brought("TDW-003"), [["0014_waiting"], null, true], "of one that does not")
+  same((await brought("TDW-002"))[0], [], "and of one without migrations")
+  ok("the review knows what each branch brings, and whether the agent said so")
+
+  const first = await view("TDW-001")
+  same([first.app.database.migrate.command, first.app.database.seed.command, first.app.accepted], ["npm run db:migrate", "npm run db:seed", false], "the commands to read")
+  await refused("TDW-001", {}, "command_not_accepted")
+  const agent = vstack(tree("TDW-001"), ["try", "--no-open"])
+  assert(agent.status !== 0, "nor from a terminal without a person", agent.stderr)
+
+  same((await view("TDW-002")).app.database, null, "a task without migrations is asked nothing")
+  await starts("TDW-002", { accept: (await view("TDW-002")).app.fingerprint })
+  const plain = await app("TDW-002")
+  if (base.engine === "Postgres") same(plain, { name: "tidewater", berths: 3, layers: null }, "it uses the shared one")
+  ok("a task without migrations starts on the shared one as before")
+
+  await visit("TDW-001", "review")
+  await picture("review-marked", "Brings 2 database migrations")
+  await visit("TDW-003", "review")
+  await picture("review-unmarked", "Changes 1 migration file")
+  page = await visit("TDW-001")
+  await picture("try-accept", "npm run db:migrate")
+  await hit(page, "Accept")
+  await shows(page, "This branch brings 2 migrations")
+  await refused("TDW-001", {}, "choose_database")
+  const waiting = vstack(tree("TDW-001"), ["try", "--no-open"])
+  assert(waiting.status !== 0 && waiting.stderr.includes("0014_berth_layers"), "a terminal without a person does not choose", waiting.stderr)
+  same([base.has("layer"), (await view("TDW-001")).state], [false, "idle"], "nothing ran")
+  ok("nothing migrates until the person accepts the commands and chooses")
+  page = await visit("TDW-001")
+  await picture("try-copy", "A copy of the shared one")
+  await pick("An empty one")
+  await picture("try-empty", "An empty one")
+  await pick("The shared one")
+  await picture("try-shared", "TDW-002 is running on the shared one now")
+  await pick("A copy of the shared one")
+  await hit(page, "Migrate and start")
+  const copied = await app("TDW-001")
+  same([copied.berths, copied.layers, copied.name === base.shared], [3, 3, false], "its copy has the data and the change")
+  same([base.has("layer"), (await app("TDW-002")).layers], [false, null], "the shared one has not, though somebody was in it")
+  await shows(page, "Running")
+  await picture("try-running", "Running")
+  assert((await logOf("TDW-001")).some((line) => line.includes("applying 0014_berth_layers")), "the log says what ran", await logOf("TDW-001"))
+  ok("a copy of the shared one, with somebody in it, leaves the shared one as it was")
+
+  const [again, both] = [await answer("TDW-003", "empty"), await answer("TDW-001", "copy", { fresh: true })]
+  await stop("TDW-001")
+  await Promise.all([starts("TDW-003", again), starts("TDW-001", both)])
+  const [empty, remade] = await Promise.all([app("TDW-003"), app("TDW-001")])
+  same([empty.berths, remade.berths, empty.name === remade.name], [2, 3, false], "each one its own")
+  ok("two tasks at once, one empty with test data and one made again")
+
+  await stop("TDW-001")
+  page = await visit("TDW-001")
+  await picture("try-migrated", "2 migrations ran")
+  put(tree("TDW-001"), { "changes/0016_broken.sql": "ALTER TABLE nowhere ADD COLUMN x int" })
+  await refused("TDW-001", {}, "choose_database")
+  page = await visit("TDW-001")
+  await picture("try-again", "This branch brings 3 migrations")
+  await hit(page, "Migrate and start")
+  const broken = await settled("TDW-001", "failed")
+  same([broken.reason.code, (await view("TDW-001")).app.database.chosen.failure.step, base.has("layer")], ["database_failed", "migrate", false], "it says where it failed")
+  await picture("try-failed", "The migrations failed")
+  put(tree("TDW-001"), { "changes/0016_broken.sql": "ALTER TABLE berth ADD COLUMN x int" })
+  const seenNow = (await view("TDW-001")).app.database
+  await starts("TDW-001", seenNow.pending ? await answer("TDW-001", "copy") : {})
+  same((await app("TDW-001")).berths, 3, "trying again goes on with its copy")
+  ok("one more migration asks again; one that fails says so, and trying again goes on")
+
+  mkdirSync(join(home, "serve"), { recursive: true })
+  writeFileSync(join(home, "serve/server.json"), JSON.stringify({ port, pid: 0, version: "0.0.0" }))
+  await good(post("/api/phone/on", {}), "the way in from the phone")
+  await stop("TDW-003")
+  await starts("TDW-003", await answer("TDW-003", "shared"), "phone")
+  same([(await app("TDW-003")).berths, base.has("waiting"), base.has("layer")], [3, true, false], "the shared one, from the phone")
+  await stop("TDW-003")
+  await starts("TDW-003", await answer("TDW-003", "none"))
+  same((await app("TDW-003")).berths, 3, "without migrating")
+  ok("the shared one is migrated only when the person says so, also from the phone")
+
+  await stop("TDW-001")
+  const madeBefore = base.names()
+  // Windows takes a moment to let go of the folder of a program that ended.
+  await until("the folder to be free", () => { try { rmSync(tree("TDW-001"), { recursive: true, force: true }); return true } catch { return false } })
+  git(shop, "worktree", "prune")
+  const gone = vstack(shop, ["try", "status"])
+  same(gone.status, 0, "vstack try status")
+  if (madeBefore) same([madeBefore.some((name) => name.includes("001")), base.names().some((name) => name.includes("001")), base.names().includes("tidewater")], [true, false, true], "the databases left")
+  same(base.has("waiting"), true, "the shared one goes on")
+  ok("a removed worktree takes its database with it, and never the shared one")
+}
+
+/** A backend that migrates when it starts, whose card has no folder of migrations: only the word of the agent says what a branch brings. */
+const onStart = async ({ base, shop, tree, vstack, told, ok, view, starts, refused, stop, answer, app, visit, shows, picture, serve }) => {
+  const report = (key, migrations) => {
+    const ran = vstack(tree(key), ["attempt", "report", `${key}-A1`, "--kind", "result", "--check", "1=seen", "--check", "2=seen", ...migrations], "It is there.")
+    assert(ran.status === 0, `the result of ${key}`, ran.stderr)
+    for (const item of ["1", "2"]) told(shop, ["task", "check", key, "--item", item, "--result", "pass", "--evidence", "A test"])
+    told(shop, ["attempt", "finish", `${key}-A1`, "--status", "succeeded", "--override", "--reason", "somebody has to look at it"])
+  }
+  report("TDW-001", ["--migrations", "0014_berth_layers, 0015_layer_order"])
+  report("TDW-002", ["--migrations", "none"])
+  await serve()
+  const accept = async (key) => ({ accept: (await view(key)).app.fingerprint })
+
+  await starts("TDW-002", await accept("TDW-002"))
+  const plain = await app("TDW-002")
+  same((await view("TDW-002")).app.database, null, "a branch whose agent says none is asked nothing")
+  if (base.engine === "Postgres") same([plain.name, plain.berths], [base.shared, 3], "and it uses the shared one")
+  ok("on start: the agent says none, and the app starts without asking")
+
+  const marked = (await view("TDW-001")).app.database
+  same([marked.pending, marked.marked, marked.migrations.map((one) => one.name), marked.onStart, marked.migrate], [true, true, ["0014_berth_layers", "0015_layer_order"], "web", null], "the word of the agent is enough to ask")
+  same(marked.options.map((one) => [one.choice, one.problem ?? null]), ["copy", "empty", "shared", "none"].map((choice) => [choice, null]), "the four of always")
+  await refused("TDW-001", {}, "command_not_accepted")
+  const page = await visit("TDW-001")
+  await hit(page, "Accept")
+  await shows(page, "This branch brings 2 migrations")
+  await visit("TDW-001")
+  await picture("start-marked", "This branch brings 2 migrations")
+  await refused("TDW-001", {}, "choose_database")
+  same([base.has("layer"), (await view("TDW-001")).state], [false, "idle"], "nothing ran")
+
+  await starts("TDW-001", await answer("TDW-001", "copy"))
+  const copied = await app("TDW-001")
+  same([copied.berths, copied.layers, copied.name === base.shared, base.has("layer")], [3, 3, false, false], "a copy, and the shared one as it was")
+  ok("on start: the mark of the agent asks, and a copy leaves the shared one as it was")
+
+  await stop("TDW-001")
+  await starts("TDW-001", await answer("TDW-001", "empty"))
+  const empty = await app("TDW-001")
+  same([empty.berths, base.has("layer")], [2, false], "an empty one with test data")
+  await stop("TDW-001")
+  await starts("TDW-001", await answer("TDW-001", "none"))
+  same([(await app("TDW-001")).berths, base.has("layer")], [3, false], "the variables of the card stop it from migrating the shared one")
+  ok("on start: an empty one gets its test data, and without migrating the shared one is not touched")
+
+  const silent = (await view("TDW-003")).app.database
+  same([silent.pending, silent.marked, silent.delivered, silent.migrations], [true, null, false, []], "nobody has said yet")
+  await refused("TDW-003", {}, "choose_database")
+  await visit("TDW-003")
+  await picture("start-unsaid", "This may change the database")
+  report("TDW-003", [])
+  const mute = (await view("TDW-003")).app.database
+  same([mute.pending, mute.marked, mute.delivered], [true, null, true], "nor does the result say it")
+  same(base.has("waiting"), false, "nothing ran")
+  await starts("TDW-003", await answer("TDW-003", "shared"))
+  same([(await app("TDW-003")).berths, base.has("waiting"), base.has("layer")], [3, true, false], "the shared one, only when it was chosen")
+  ok("on start: without a word it asks too, and migrates the shared one only if chosen")
+}
+const COMMAND = { files: HARBOUR, tasks: TASKS, values: ({ url }) => `DATABASE_URL=${url}\n`, card: () => CARD, act: withCommand }
+const ON_START = { files: BACKEND, tasks: TASKS, values: backendValues, card: backendCard, act: onStart }
+
+const only = option("--only"), part = option("--part")
+const stories = [["command", COMMAND], ["start", ON_START]].filter(([name]) => !part || part === name).map(([, story]) => story)
+for (const story of stories) {
+  if (!only || only === "sqlite") await walk(sqlite, story)
+  if (server && (!only || only === "postgres")) await walk(postgres, story)
+}
+if (server && (!only || only === "docker") && part !== "start") await walk(postgres, COMMAND, true)
 if (!server) console.log("--   Postgres: no --postgres ADDRESS, so only SQLite was tried")
