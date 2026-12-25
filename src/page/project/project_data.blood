@@ -101,6 +101,102 @@ pub struct Setup {
     pub prepare: Vec<Step>
     pub parts: Vec<Part>
     pub problem: Option<str> = .None
+    /// The parts that start as an agent proposed and the person accepted.
+    pub accepted: Vec<str> = []
+    pub proposal: Option<Proposal> = .None
+    /// How it starts now, while what is above is the proposal.
+    pub now: Option<Now> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Now {
+    pub settings: vstack.contracts.TrySettings
+    pub prepare: Vec<Step>
+    pub parts: Vec<Part>
+}
+
+/// Where the variable of the database leads in the main checkout, without its value.
+@derive(std.Json, Eq, Show)
+pub struct Found {
+    pub name: Option<str> = .None
+    pub place: Option<str> = .None
+    pub file: Option<str> = .None
+    pub problem: Option<str> = .None
+    /// Other variables there with the address of a database.
+    pub others: Vec<str> = []
+}
+
+/// How an agent proposes that it starts, which changes nothing until the person accepts it.
+@derive(std.Json, Eq, Show)
+pub struct Proposal {
+    pub by: Option<str> = .None
+    /// Sent back with what the person does: an answer to another one is refused.
+    pub seen: str
+    pub settings: vstack.contracts.TrySettings
+    pub prepare: Vec<Step>
+    pub parts: Vec<Part>
+    pub problem: Option<str> = .None
+    pub database: Option<Found> = .None
+    /// It has commands that this page does not show, so it cannot be accepted.
+    pub unseen: bool = false
+}
+
+/// The setup with what is proposed in its place, which is what the person reads and corrects.
+pub fn Setup.shown(s: Setup) -> Setup {
+    let .Some(own) = s.proposal else { return s.clone() }
+    Setup {
+        settings: own.settings.clone(), prepare: own.prepare.clone(), parts: own.parts.clone(), problem: own.problem.clone(), accepted: s.accepted.clone(), proposal: s.proposal.clone()
+        now: .Some(Now { settings: s.settings.clone(), prepare: s.prepare.clone(), parts: s.parts.clone() })
+    }
+}
+
+priv fn Now.part(n: Now, name: str) -> Option<Part> {
+    for own in n.parts { if own.name == name { return .Some(own.clone()) } }
+    .None
+}
+
+/// Whether a part would start in another way than now.
+pub fn Setup.is_proposed(s: Setup, part: Part) -> bool {
+    let .Some(now) = s.now else { return false }
+    let .Some(old) = now.part(part.name) else { return true }
+    old.command != part.command || old.folder != part.folder || old.port_words() != part.port_words() || old.fixedPort != part.fixedPort
+}
+
+pub fn Setup.is_proposed_step(s: Setup, step: Step) -> bool {
+    let .Some(now) = s.now else { return false }
+    for own in now.prepare { if own.command == step.command && own.folder == step.folder { return false } }
+    true
+}
+
+pub fn Setup.is_proposed_database(s: Setup) -> bool { if s.now is .Some(now) { now.settings.database != s.settings.database } else { false } }
+
+priv fn at_folder(command: str, folder: str) -> str { if folder == "." { "$command" } else { "$command in $folder" } }
+
+/// How the database is reached, in few words.
+priv fn reached(own: vstack.contracts.TryDatabase) -> str {
+    let name = if own.variable is .Some(variable) { variable.clone() } else if own.variables is .Some(apart) { apart.name.clone() ?? "" } else { "" }
+    let how = if own.migratesOnStart is .Some(part) { "$part migrates it when it starts" } else if own.migrate is .Some(command) { "it migrates with $command" } else { "" }
+    let words: Vec<str> = [text.clone() for text in ["its address is in $name", how] if text != "its address is in " && text != ""]
+    std.text.join(words, " and ")
+}
+
+/// What there is now where the proposal says something else, one line for each thing. Empty when it only adds.
+pub fn Setup.replaced(s: Setup) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(now) = s.now else { return out }
+    let steps = [at_folder(own.command, own.folder) for own in now.prepare]
+    let kept = [at_folder(own.command, own.folder) for own in s.prepare]
+    for own in steps { if !kept.contains(own) { out.push("First: $own") } }
+    for old in now.parts {
+        let there = false
+        let changes = false
+        for part in s.parts { if part.name == old.name { there = true; changes = s.is_proposed(part) } }
+        if there && !changes { continue }
+        let port = if old.fixedPort is .Some(own) { ", on port $own" } else { "" }
+        out.push("${old.name}: ${at_folder(old.command, old.folder)}$port${if there { "" } else { ". It would no longer start" }}")
+    }
+    if s.is_proposed_database() && now.settings.database is .Some(own) { out.push("The database: ${reached(own)}") }
+    move out
 }
 
 /// What a worktree is called: by its task, or by its branch.
@@ -174,6 +270,8 @@ pub fn Setup.is_changed(s: Setup, name: str) -> bool {
 
 /// Who said a part, in the row that already says its folder.
 pub fn Setup.source_words(s: Setup, part: Part) -> str {
+    if s.is_proposed(part) { return "Proposed" }
+    if s.accepted.contains(part.name) { return "Accepted by you" }
     let .Some(file) = part.source else { return "Added by you" }
     if s.is_changed(part.name) { "Changed by you" } else if file.starts_with("${part.folder}/") { file[part.folder.len + 1u64..file.len].clone() } else { "$file" }
 }
@@ -205,7 +303,7 @@ pub fn PartDraft.of(s: Setup, part: Part) -> PartDraft {
     }
 }
 
-fn is_variable(name: str) -> bool {
+pub fn is_variable(name: str) -> bool {
     for i in 0..name.len {
         let c = name.byte(i)
         let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'

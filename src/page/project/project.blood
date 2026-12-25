@@ -18,6 +18,7 @@ pub enum Dialog {
     Accept { tree: str, app: vstack.page.project_accept.App }
     Part
     Step
+    Database
 }
 
 /// Something that did not go as asked, over the list.
@@ -31,7 +32,7 @@ pub struct Notice {
 
 /// The list of a dialog that is open.
 @derive(Copy, Eq, Show)
-pub enum Pick { Kind, Way }
+pub enum Pick { Kind, Way, Database(vstack.page.project_database_form.Pick) }
 
 priv fn unread<T>() -> vstack.view.Fetched<T> { vstack.view.Fetched { data: .None, error: .None } }
 
@@ -49,6 +50,7 @@ pub struct State {
     pub dialog: Dialog = .None
     pub part: vstack.page.project_data.PartDraft = vstack.page.project_data.PartDraft {}
     pub step: vstack.page.project_data.StepDraft = vstack.page.project_data.StepDraft {}
+    pub database: vstack.page.project_database_form.Draft = vstack.page.project_database_form.Draft {}
     pub open: Option<Pick> = .None
     /// The dialog waits for its answer.
     pub waits: bool = false
@@ -58,6 +60,8 @@ pub struct State {
     pub busy: Vec<str> = []
     /// How the app starts is being read again because the person asked.
     pub looking: bool = false
+    /// What the person said of the proposal is on its way.
+    pub settling: bool = false
     saving: bool = false
     /// What it changed to while it was being saved.
     next: Option<vstack.contracts.TrySettings> = .None
@@ -99,6 +103,12 @@ pub enum Msg {
     RestoreSteps
     MovePart(u64, bool)
     MoveStep(u64, bool)
+    EditDatabase(ui.Id)
+    WriteDatabase(vstack.page.project_database_form.Field, str)
+    /// The database with what was picked in a list of its form.
+    Draft(vstack.page.project_database_form.Draft)
+    AcceptProposal
+    DiscardProposal
 }
 
 /// The scroll area of the screen.
@@ -164,7 +174,11 @@ priv fn poll(mut s: vstack.page.State, turn: u64, mut cmds: ui.Cmds<vstack.page.
     arm(s, mut cmds)
     if s.hidden || s.detail.task != "" { return }
     s.environments.beats += 1u64
-    if s.environments.beats % WHOLE == 0u64 { read(mut s, "trees") } else { call(mut s, "runs", "/api/try") }
+    if s.environments.beats % WHOLE == 0u64 {
+        read(mut s, "trees")
+        // An agent may have proposed how it starts.
+        if s.environments.tab is .Start && s.overlay is .None { read(mut s, "setup") }
+    } else { call(mut s, "runs", "/api/try") }
 }
 
 @derive(std.Json)
@@ -262,7 +276,44 @@ priv fn ask_accept(mut s: vstack.page.State, id: str, body: str, mut cmds: ui.Cm
 priv fn save(mut s: vstack.page.State, move settings: vstack.contracts.TrySettings) {
     if s.environments.saving { s.environments.next = .Some(move settings); return }
     s.environments.saving = true
-    call(mut s, "save", "$API/app/save?project=${s.environments.prefix}", "{\"settings\":${std.json.encode(settings)}}")
+    let written = "\"settings\":${std.json.encode(settings)}"
+    let query = "?project=${s.environments.prefix}"
+    if seen(s) is .Some(own) { call(mut s, "save", "$API/proposal/correct$query", "{\"seen\":${std.json.encode(own)},$written}") } else { call(mut s, "save", "$API/app/save$query", "{$written}") }
+}
+
+/// The proposal in view: what the person changes then is of it.
+priv fn seen(s: vstack.page.State) -> Option<str> {
+    let .Some(setup) = s.environments.setup.data else { return .None }
+    if setup.proposal is .Some(own) { .Some(own.seen.clone()) } else { .None }
+}
+
+priv fn read_setup(s: vstack.page.State, status: i64, body: str) -> vstack.view.Fetched<vstack.page.project_data.Setup> {
+    let told = fetched<vstack.page.project_data.Setup>(.None, status, body)
+    if told.data is .Some(own) { return vstack.view.Fetched { data: .Some(own.shown()) } }
+    vstack.view.Fetched { data: s.environments.setup.data.clone(), error: told.error.clone() }
+}
+
+/// Accepts or discards the proposal that is in view.
+priv fn settle(mut s: vstack.page.State, what: str) {
+    let .Some(own) = seen(s) else { return }
+    if s.environments.settling || s.environments.saving { return }
+    s.environments.settling = true
+    s.environments.notice = .None
+    call(mut s, what, "$API/proposal/$what?project=${s.environments.prefix}", "{\"seen\":${std.json.encode(own)}}")
+}
+
+priv fn settled(mut s: vstack.page.State, accepted: bool, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.environments.settling = false
+    if status != 200 {
+        notice(mut s, if accepted { "VeinStack did not accept the proposal" } else { "VeinStack did not discard the proposal" }, refusal(status, body).error, "")
+        read(mut s, "setup")
+        return
+    }
+    s.environments.setup = read_setup(s, status, body)
+    s.asks.push(.Say(if accepted { "Accepted. Every worktree starts like this" } else { "Discarded. Nothing has changed" }))
+    // Its buttons are gone.
+    if s.overlay is .None { cmds.focus(vstack.page.project_page.tab_id(s, s.environments.tab)) }
+    read(mut s, "trees")
 }
 
 priv fn saved(mut s: vstack.page.State, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
@@ -276,16 +327,19 @@ priv fn saved(mut s: vstack.page.State, status: i64, body: str, mut cmds: ui.Cmd
         read(mut s, "setup")
         return
     }
+    let of_proposal = seen(s) is .Some(_)
     if s.environments.next.clone() is .Some(next) {
         s.environments.next = .None
+        // What is in view goes ahead of the answer, but the proposal is another one now.
+        if read_setup(s, status, body).data is .Some(told) && s.environments.setup.data.clone() is .Some(here) { here.proposal = told.proposal.clone(); s.environments.setup.data = .Some(here) }
         save(mut s, move next)
         return
     }
-    s.environments.setup = fetched(s.environments.setup.data.clone(), status, body)
+    s.environments.setup = read_setup(s, status, body)
     s.environments.waits = false
     if mine {
         vstack.page.close(mut s, mut cmds)
-        s.asks.push(.Say("Saved how the app starts"))
+        s.asks.push(.Say(if of_proposal { "Changed the proposal. Nothing has run" } else { "Saved how the app starts" }))
     }
     read(mut s, "trees")
 }
@@ -326,8 +380,9 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         }
         "setup" => {
             s.environments.looking = false
-            if s.environments.saving { return }
-            s.environments.setup = fetched(s.environments.setup.data.clone(), status, body)
+            // A form that is open is of what it began with.
+            if s.environments.saving || s.environments.settling || s.overlay is .Screen && s.environments.setup.data is .Some(_) { return }
+            s.environments.setup = read_setup(s, status, body)
         }
         "shared" => {
             s.environments.phone = status == 403 && refusal(status, body).code == "env_on_computer"
@@ -336,6 +391,7 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         "names" => s.environments.names = fetched(s.environments.names.data.clone(), status, body),
         "port" => port_told(mut s, status, body, mut cmds),
         "save" => saved(mut s, status, body, mut cmds),
+        "accept" | "discard" => settled(mut s, what == "accept", status, body, mut cmds),
         _ => {},
     }
 }
@@ -376,6 +432,15 @@ priv fn confirm(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
             if s.environments.step.at is .Some(at) { if setup.prepare[at].command == next.command && setup.prepare[at].folder == next.folder { vstack.page.close(mut s, mut cmds); return } }
             send(mut s, vstack.page.project_data.with_steps(setup, vstack.page.project_data.changed_steps(setup, s.environments.step.at, .Some(next))))
         }
+        .Database => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            if s.environments.database.wrong() is .Some(found) {
+                s.environments.wrong = found.1.clone()
+                cmds.focus(vstack.page.project_database_form.field_id(s.environments.database, s.width, found.0))
+                return
+            }
+            send(mut s, s.environments.database.settings(setup))
+        }
     }
 }
 
@@ -391,6 +456,7 @@ priv fn undo(mut s: vstack.page.State) {
     if s.environments.waits { return }
     if s.environments.dialog is .Part { send(mut s, vstack.page.project_data.without_part(setup, s.environments.part.was)) }
     if s.environments.dialog is .Step { send(mut s, vstack.page.project_data.with_steps(setup, vstack.page.project_data.changed_steps(setup, s.environments.step.at, .None))) }
+    if s.environments.dialog is .Database { send(mut s, vstack.contracts.TrySettings { database: .None, ..setup.settings.clone() }) }
 }
 
 priv fn move_one(mut s: vstack.page.State, part: bool, at: u64, down: bool, mut cmds: ui.Cmds<vstack.page.Msg>) {
@@ -473,5 +539,14 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .RestoreSteps => if s.environments.setup.data.clone() is .Some(setup) { restore(mut s, vstack.contracts.TrySettings { install: .None, ..setup.settings.clone() }) },
         .MovePart(at, down) => move_one(mut s, true, at, down, mut cmds),
         .MoveStep(at, down) => move_one(mut s, false, at, down, mut cmds),
+        .EditDatabase(opener) => {
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            s.environments.database = vstack.page.project_database_form.Draft.of(setup)
+            open(mut s, .Database, vstack.page.project_database_form.field_id(s.environments.database, s.width, if s.environments.database.apart { .Host } else { .Variable }), opener, mut cmds)
+        }
+        .WriteDatabase(field, text) => { s.environments.wrong = ""; s.environments.database.write(field, move text) }
+        .Draft(next) => { s.environments.wrong = ""; s.environments.database = move next }
+        .AcceptProposal => settle(mut s, "accept"),
+        .DiscardProposal => settle(mut s, "discard"),
     }
 }

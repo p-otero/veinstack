@@ -304,7 +304,7 @@ test "parts change places from the keyboard, and what is moved meanwhile goes af
 test "without an app it says where VeinStack looks and lets a part be written" {
     let d = Desk.environments(1440.0, .Start)
     d.tells("setup", 200, "{\"settings\":{},\"prepare\":[],\"parts\":[]}")
-    assert d.says("VeinStack found no app to start here")
+    assert d.says("VeinStack found no app here")
     d.hit("Look again")
     assert d.wanted().contains("GET /api/environments/app?project=TDW")
     d.hit("Add a part")
@@ -328,4 +328,143 @@ test "a phone sees names, and neither values nor anything to change" {
     d.send(.Environments(.Show(.Start)))
     assert !d.says("Edit web")
     assert !d.says("Add a part")
+}
+
+priv const PROPOSED_DATABASE: str = "\"database\":{\"variable\":\"HARBOUR_DB\",\"migratesOnStart\":\"api\",\"withoutMigrating\":{\"MIGRATE\":\"off\"},\"migrations\":[\"apps/api/changes\"]}"
+
+/// How an agent proposes that the project of [[project_known]] starts: another command for its API, and its database.
+priv fn project_proposal(seen: str, more: str) -> str {
+    let settings = "{\"parts\":[{\"name\":\"api\",\"command\":\"./run.sh serve\"},{\"name\":\"web\",\"port\":3000}],${if more == "" { "$PROPOSED_DATABASE" } else { "$PROPOSED_DATABASE".replace("\"migratesOnStart\"", "$more,\"migratesOnStart\"") }}}"
+    let api = project_part("api", "api", ",\"portArguments\":\"\"").replace("bun run dev", "./run.sh serve")
+    let web = project_part("web", "web", ",\"portArguments\":\"--port {port} --strictPort\",\"fixedPort\":3000")
+    let found = "{\"name\":\"harbour\",\"place\":\"localhost:5432\",\"file\":\"apps/api/.env\",\"problem\":null,\"others\":[\"REPORTS_DB\"]}"
+    "{\"by\":\"Codex\",\"at\":1,\"seen\":\"$seen\",\"settings\":$settings,\"prepare\":[$PROJECT_INSTALL],\"parts\":[$api,$web],\"problem\":null,\"database\":$found,\"unseen\":${more != ""}}"
+}
+
+priv fn project_proposed(seen: str, more: str = "") -> str { "${project_known().strip_suffix("}") ?? ""},\"proposal\":${project_proposal(seen, more)}}" }
+
+test "a proposal is read beside what there is now, with the variable of its database to check, and accepted as it was seen" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("setup", 200, project_proposed("p1"))
+    for text in [
+        "Codex proposes how this starts", "./run.sh serve", "What it would change. Now:\nFirst: bun run db:migrate in apps/api\napi: bun run dev in apps/api", "Check that api reads its database from HARBOUR_DB"
+        "If it reads another variable, starting it changes your shared database, even when you choose a copy. Your apps/api/.env leads it to harbour at localhost:5432. REPORTS_DB has the address of a database too."
+    ] { assert d.says(text) }
+    d.hit("Accept the proposal")
+    assert d.wanted() == ["POST /api/environments/proposal/accept?project=TDW {\"seen\":\"p1\"}"]
+    // A second press while the answer is on its way does nothing.
+    d.send(.Environments(.AcceptProposal))
+    assert d.wanted().is_empty()
+    assert !d.says("Discard the proposal")
+    d.tells("accept", 409, "{\"error\":\"the proposal changed\",\"code\":\"proposal_changed\"}")
+    assert d.says("VeinStack did not accept the proposal")
+    assert d.wanted() == ["GET /api/environments/app?project=TDW"]
+    d.tells("setup", 200, project_proposed("p2"))
+    d.hit("Accept the proposal")
+    assert d.wanted() == ["POST /api/environments/proposal/accept?project=TDW {\"seen\":\"p2\"}"]
+    d.tells("accept", 200, "${project_known().strip_suffix("}") ?? ""},\"accepted\":[\"api\"]}")
+    assert !d.says("Codex proposes how this starts")
+    assert d.says("Accepted by you")
+    assert d.w.focused() == vstack.page.project_page.tab_id(d.s, .Start)
+}
+
+test "what the person changes of a proposal goes to the proposal, and discarding it leaves what there was" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("setup", 200, project_proposed("p1"))
+    d.hit("Edit api")
+    d.send(.Environments(.Write(.Command, "./run.sh all")))
+    d.hit("Save")
+    let sent = d.wanted()
+    assert sent.len() == 1u64 && sent[0].starts_with("POST /api/environments/proposal/correct?project=TDW {\"seen\":\"p1\",\"settings\":{")
+    assert sent[0].contains("./run.sh all") && sent[0].contains("HARBOUR_DB")
+    d.tells("save", 200, project_proposed("p2"))
+    assert d.s.overlay is .None
+    d.hit("Discard the proposal")
+    assert d.wanted().contains("POST /api/environments/proposal/discard?project=TDW {\"seen\":\"p2\"}")
+    d.tells("discard", 200, project_known())
+    assert !d.says("Codex proposes how this starts") && d.says("bun run db:migrate")
+}
+
+test "a proposal with commands that the page does not show says so, and cannot be accepted" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("setup", 200, project_proposed("p1", "\"create\":\"harbour new {database}\",\"copy\":\"harbour copy {database}\",\"drop\":\"harbour drop {database}\""))
+    assert d.says("This cannot be accepted yet")
+    assert d.says("It has commands of its own to make, copy and delete databases, and VeinStack does not show them here yet. No command runs without you reading it first, so nothing of this proposal can start until then.")
+    assert !d.says("Accept the proposal")
+    d.hit("Discard the proposal")
+    assert d.wanted().contains("POST /api/environments/proposal/discard?project=TDW {\"seen\":\"p1\"}")
+}
+
+test "a phone reads a proposal and does nothing with it" {
+    let d = Desk.environments(390.0, .Start)
+    d.tells("shared", 403, "{\"error\":\"the variables are seen on the computer\",\"code\":\"env_on_computer\"}")
+    d.tells("setup", 200, project_proposed("p1"))
+    assert d.says("Codex proposes how this starts") && d.says("Nothing has run. Read it here, and accept it on your PC.")
+    assert d.says("Check that api reads its database from HARBOUR_DB")
+    for name in ["Accept the proposal", "Discard the proposal", "Edit api", "Edit the database", "Copy the request"] { assert !d.says(name) }
+}
+
+test "a proposal that arrives while the page is open shows on its own, but not under a form" {
+    let d = Desk.environments(1440.0, .Start)
+    for beat in 0u64..13u64 { d.wait(5100u64) }
+    assert d.wanted().contains("GET /api/environments/app?project=TDW")
+    d.hit("Edit web")
+    d.tells("setup", 200, project_proposed("p1"))
+    assert !d.says("Codex proposes how this starts")
+    d.send(.Close)
+    d.tells("setup", 200, project_proposed("p1"))
+    assert d.says("Codex proposes how this starts")
+}
+
+test "the database is written by hand with the names of its variables, never a value" {
+    let d = Desk.environments(1440.0, .Start)
+    assert d.says(vstack.page.project_database.UNKNOWN)
+    let opener = d.called("Add the database")
+    d.hit("Add the database")
+    d.hit("Add it")
+    assert d.says("Write the variable that has its address.")
+    d.send(.Environments(.WriteDatabase(.Variable, "postgres://me:secret@localhost/harbour")))
+    d.hit("Add it")
+    assert d.wanted().is_empty()
+    assert d.says("Write the name of a variable, never its value. It has only letters, digits and _.")
+    d.send(.Environments(.WriteDatabase(.Variable, "HARBOUR_DB")))
+    d.hit("It migrates: With a command")
+    d.hit("By itself, when it starts")
+    assert d.s.environments.database.on_start && d.name(d.w.focused()) == "It migrates: By itself, when it starts"
+    d.send(.Environments(.WriteDatabase(.Without, "MIGRATE")))
+    d.hit("Add it")
+    assert d.wanted().is_empty() && d.says("Write each one as NAME=value, with commas between them.")
+    d.send(.Environments(.WriteDatabase(.Without, "MIGRATE=off")))
+    d.send(.Environments(.WriteDatabase(.Migrations, "apps/api/changes")))
+    d.hit("Add it")
+    let sent = d.wanted()
+    assert sent.len() == 1u64 && sent[0].starts_with("POST /api/environments/app/save?project=TDW ") && sent[0].contains("$PROPOSED_DATABASE")
+    d.tells("save", 200, project_setup("{$PROJECT_BEFORE,$PROPOSED_DATABASE}", PROJECT_MIGRATE))
+    assert d.s.overlay is .None && d.w.focused() == opener
+    assert d.says("Edit the database") && d.says("MIGRATE=off")
+    d.hit("Edit the database")
+    d.hit("Remove it")
+    let gone = d.wanted()
+    assert gone.len() == 2u64 || gone.len() == 1u64
+    assert !gone[gone.len() - 1u64].contains("HARBOUR_DB")
+}
+
+test "a database in several variables keeps the commands that the form does not show" {
+    let own = project_read(project_setup("{\"database\":{\"engine\":\"oracle\",\"variables\":{\"host\":\"DB_HOST\",\"name\":\"DB_NAME\"},\"migrate\":\"./run.sh migrate\",\"create\":\"harbour new {database}\"}}", ""))
+    let draft = vstack.page.project_database_form.Draft.of(own)
+    assert draft.apart && draft.engine == "oracle" && draft.wrong() is .None
+    assert draft.settings(own) == own.settings
+    draft.write(.Name, "")
+    assert draft.wrong() == .Some((vstack.page.project_database_form.Field.Name, "Write the variable with the name of the database."))
+}
+
+test "the request for an agent goes to the clipboard, and says that it runs nothing" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("setup", 200, "{\"settings\":{},\"prepare\":[],\"parts\":[]}")
+    assert d.says(vstack.page.project_proposal.REQUEST)
+    assert vstack.page.project_proposal.REQUEST.ends_with("Do not run or change anything.")
+    d.hit("Copy the request")
+    let copied = false
+    for ask in d.s.take_asks() { if ask is .Copy(text) { copied = text == vstack.page.project_proposal.REQUEST } }
+    assert copied || d.says("Copied")
 }
