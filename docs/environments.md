@@ -132,7 +132,7 @@ try:
   order: [api, web]
   env: { DATABASE_URL: "postgres://localhost/tienda_{task}" }
   keep: [PUBLIC_SITE_URL]
-  database: { seed: npm run db:seed }   # ver «La base de datos y las migraciones»
+  database: { … }                 # ver «La base de datos y las migraciones»
 ```
 
 **Aviso:** solo VeinStack entiende `try`. NF, la versión en TypeScript, rechaza las claves que no conoce, así que escribirla
@@ -150,7 +150,7 @@ Hay una base común para todas las tareas: la que nombran los `.env` comunes. Si
 | Opción | Qué hace |
 |---|---|
 | Una copia de la común | Crea una base propia con lo que la común tiene ahora, y la migra |
-| Una vacía | Crea una base propia, la migra y, si se sabe con qué orden, le pone datos de prueba |
+| Una vacía | Crea una base propia, la migra y, si la ficha dice con qué orden, le pone datos de prueba |
 | La común | La migra. Avisa de qué worktrees la usan y cuáles están en marcha; una migración no se deshace |
 | Sin migrar | Arranca con la común tal como está |
 
@@ -159,26 +159,75 @@ Hay una base común para todas las tareas: la que nombran los `.env` comunes. Si
   de nuevo. Cambiar de copia a vacía, o al revés, borra la anterior, y lo dice antes.
 - También se elige desde el móvil, salvo con un servidor de fuera de la red local.
 
-**Qué es una migración de la rama:** un fichero de migración que la rama añade o cambia respecto de aquella en la que
-acaba, esté o no en un commit. VeinStack reconoce Prisma, Drizzle, Knex, Alembic, Flyway y las carpetas `migrations`
-habituales, en la raíz y en cada paquete. De la herramienta saca la variable con la dirección y la orden que migra; un
-script del proyecto que haga lo mismo (`db:migrate`) va antes. Una orden de `prepare` que migra deja de correr en cada
-arranque y pasa a ser esa orden. Lo que no acierte se corrige en `try.database`:
+### La ficha del proyecto
+
+VeinStack no reconoce ninguna herramienta de migraciones. Lo que sabe está en `try.database`, la parte de la base de la
+ficha del proyecto: la escribe un agente y la acepta la persona. Si el proyecto migra con un script, el agente pone esa
+orden. Lo que la ficha no dice, no se adivina.
 
 ```yaml
 try:
   database:
-    variable: DATABASE_URL        # la que lleva la dirección
-    folder: packages/db           # dónde corren sus órdenes
-    migrations: [packages/db/sql] # ficheros o carpetas; [] apaga todo esto
+    variable: DATABASE_URL          # la que lleva la dirección entera
+    folder: packages/db             # dónde corren sus órdenes
     migrate: npm run db:migrate
-    seed: npm run db:seed         # datos de prueba, solo para una vacía
+    migrations: [packages/db/sql]   # opcional: ficheros o carpetas
+    seed: npm run db:seed           # opcional: datos de prueba, solo para una vacía
 ```
 
-Las dos órdenes se aceptan con las demás de la app. La pantalla del proyecto conserva este bloque, pero no lo edita.
+Un backend que migra solo al arrancar, con el usuario y la contraseña aparte:
 
-**El agente lo marca** al entregar: `vstack attempt report … --migrations "0014_berth_layers"`, o `none`. Quien revisa
-la tarea ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
+```yaml
+try:
+  database:
+    variable: SPRING_DATASOURCE_URL     # vale con `jdbc:`
+    variables: { user: SPRING_DATASOURCE_USERNAME, password: SPRING_DATASOURCE_PASSWORD }
+    migratesOnStart: api                # la parte que migra; en vez de `migrate`
+    withoutMigrating: { SPRING_FLYWAY_ENABLED: "false" }
+```
+
+| Clave | Qué es |
+|---|---|
+| `variable` | La variable con la dirección entera |
+| `variables` | `host`, `port`, `user`, `password` y `name`, si van por separado. Junto a `variable`, solo `user` y `password` |
+| `engine` | `postgres` o `mysql`. Solo hace falta sin `variable` |
+| `migrate` o `migratesOnStart` | La orden que migra, o la parte que migra cada vez que arranca. Una de las dos |
+| `withoutMigrating` | Variables con las que esa parte arranca sin migrar. Sin ellas no se ofrece «sin migrar», y se dice por qué |
+| `migrations` | Dónde están los ficheros. Sirve para verlos sin esperar al agente |
+| `fileFolder` | Desde dónde cuenta la ruta relativa de una base SQLite, si no es `folder` |
+
+La ficha lleva **nombres** de variables, nunca una contraseña: VeinStack rechaza una dirección que la lleve, sin
+repetirla. Las órdenes se aceptan con las demás de la app. La pantalla del proyecto conserva este bloque, pero todavía
+no lo edita.
+
+### Cuándo pregunta
+
+**El agente lo marca** al entregar: `vstack attempt report … --migrations "0014_berth_layers"`, o `none`.
+
+| El agente dice | «Try it» |
+|---|---|
+| Trae migraciones | Pregunta siempre, aunque la ficha no tenga carpeta o no haya ficha |
+| Ninguna | Arranca. Si la ficha tiene carpeta y la rama la toca, pregunta |
+| Nada, o aún no ha entregado | Pregunta si el proyecto migra al arrancar o si la rama toca la carpeta. Si no, solo avisa |
+
+- Sin base en la ficha también pregunta, pero solo se puede arrancar sin migrar: VeinStack no sabe qué orden migra ni qué
+  variable cambiar. Si la ficha dice que migra al arrancar, pero no la conexión, también se puede elegir la común.
+- **Qué es otra migración:** un fichero de la carpeta que cambia o, sin carpeta, otra entrega que nombra migraciones. Lo
+  ya elegido deja de valer y se pregunta otra vez.
+- Si migra al arrancar y no se sabe qué trae, elegir la común vale para un solo arranque: la rama puede cambiar sin que
+  VeinStack lo vea.
+- Quien revisa la tarea ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no bloquea.
+
+**Lo que no puede evitar:** si la ficha nombra mal la variable, la app no usa la base que VeinStack le da. Con una orden
+que migra no llega a correr nada: comprueba antes que la variable llega (`database_not_connected`). Una parte que migra
+al arrancar y saca la dirección de otro sitio migraría la común.
+
+### Qué falta
+
+Está dibujado y espera el visto bueno de Pablo: que el agente proponga la ficha (`vstack try setup`), que la persona la
+acepte o la corrija en «How it starts», y las órdenes para crear, copiar y borrar bases de otros motores.
+
+### Las bases propias
 
 **Cómo se hace la copia.** En SQLite, con su propia copia de seguridad: sirve aunque alguien esté escribiendo. En Postgres:
 
@@ -186,8 +235,8 @@ la tarea ve cuántas trae y, si el agente no lo dijo, también eso. Avisa y no b
 2. Si alguien la usa, `pg_dump` y `pg_restore` de este PC, de una versión igual o posterior a la del servidor.
 3. Si no están, los del contenedor de Docker que publica ese puerto.
 
-VeinStack nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. MySQL se
-reconoce, pero solo con la común o sin migrar.
+VeinStack nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. Con MySQL solo
+se puede elegir la común o sin migrar.
 
 **Dónde está cada una.** En Postgres, en el mismo servidor y con otro nombre: `tienda_tdw_005`. En SQLite, en
 `~/.veinstack/environments/databases/<id>/`. El worktree recibe su dirección como un valor de VeinStack (`vstack`) en
@@ -294,7 +343,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | `vstack try status`, `vstack try stop`, `vstack try logs [--from <cursor>]` | Estado, parar y registros |
 | `vstack env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `vstack run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
-| `vstack attempt report … --migrations "<nombres>"` | El agente dice que su resultado cambia la base, o `none` |
+| `vstack attempt report … --migrations "<nombres>"` | El agente dice qué migraciones trae su resultado, o `none` |
 | `vstack clean [--yes]` | Entre otras cosas, las bases de worktrees que ya no existen |
 
 ## La pantalla del proyecto
@@ -321,7 +370,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `GET …/try` | `{task, state, worktree, name, problem, app, run, mayStart, mayAccept}` |
 | `GET …/try/log?from=<cursor>` | Líneas y el cursor siguiente |
 | `POST …/try/start` `{accept?, restart?, database?}` | La vista. `accept` es la `fingerprint` que se enseñó. `database` es `{choice, seen, fresh?, far?}`: `choice` es `copy`, `empty`, `shared` o `none`; `seen`, el de `app.database`; `far`, el nombre del servidor si está fuera de la red |
-| `GET /api/tasks/<TAREA>/migrations` | `{tool, migrations: [{name, changed}], marked}` para quien revisa. `marked`: si el agente lo dijo; `null` si aún no ha entregado |
+| `GET /api/tasks/<TAREA>/migrations` | `{migrations: [{name, changed}], marked, delivered}` para quien revisa. `marked`: lo que dijo el agente; `null` si no ha dicho nada. `delivered`: si ya ha entregado |
 | `POST …/try/stop`, `…/try/open` | La vista; al abrir, `{kind, url, shown}` |
 | `GET …/env` | `{id, name, addresses, files, missing, …}` |
 | `POST …/env/change` `{changes: [{file, key, scope, action, value?}]}` | `{behind, environment}`. `scope`: `worktree` o `all`. `action`: `set`, `remove` o `reset` (volver al común) |
@@ -335,8 +384,9 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 
 - **`app`**: `fingerprint`, `accepted`, `acceptedBefore`, `prepare`, `parts` (con `command`, `scripts`, `port`, `fixedPort`,
   `hasFixedPort`, `url`, `phoneNote`), `missing`, `phoneProblem` y `database`.
-- **`app.database`**: `null` si la rama no trae migraciones. Lleva `tool`, `engine`, `variable`, `migrations`, `seen`,
-  `pending` (falta elegir), `marked`, `shared`, `place`, `far`, `own`, `ownReady`, `options` (`choice` y `problem`, que dice
+- **`app.databaseNote`**: el aviso, si no pregunta y nadie ha dicho si la rama trae migraciones.
+- **`app.database`**: `null` si no hay que preguntar. Lleva `engine`, `variable`, `onStart` (la parte que migra al arrancar),
+  `migrations`, `seen`, `pending` (falta elegir), `marked`, `delivered`, `once` (la común vale para un solo arranque), `shared`, `place`, `far`, `own`, `ownReady`, `options` (`choice` y `problem`, que dice
   por qué no se puede), `users` (`name`, `task`, `running`), `chosen` (`choice`, `at`, `migratedAt`, `failure`), `migrate`,
   `seed` y `problem`.
 - **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated` y `changedKeys` (falta reiniciar),
