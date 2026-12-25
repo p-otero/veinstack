@@ -319,8 +319,10 @@ async function withWindows(ok) {
     ok("the phone starts and stops what is accepted, if the settings let it")
 
     // What is lost, one that fails, and a container of somebody else.
-    put(shop, { "compose.yaml": composeText(ports, "  keeps:\n    image: keeps:1\n  broken:\n    image: broken:1\n    environment:\n      SALT: ${HARBOUR_SALT}\n") })
-    await good(accept((await view()).change.seen), "another file")
+    put(shop, { "compose.yaml": composeText(ports, "  keeps:\n    image: keeps:1\n  broken:\n    image: broken:1\n    environment:\n      SALT: ${HARBOUR_SALT}\n      ROPE_KEY: ${ROPE_KEY:-another-rope-43}\n  quay:\n    build: quay\n"), "quay/Dockerfile": `FROM tides:7\nENV QUAY_LEVEL=high QUAY_TOKEN=${SALT}\nRUN MAIL_PASSWORD="${PASSWORD}" ./build\n` })
+    const recipe = (await view()).change
+    for (const text of ["ENV QUAY_LEVEL=high QUAY_TOKEN=", "RUN MAIL_PASSWORD="]) assert(recipe.lines.some((line) => line.text.startsWith(text)), `the recipe is read: ${text}`, recipe.lines)
+    await good(accept(recipe.seen), "another file")
     const failed = await act("start", ["broken"])
     same(failed.json.code, "service_failed", "it says that it did not start")
     assert(failed.json.error.includes("cannot reach the harbour with") && !failed.text.includes(SALT), "with its last words and no value", failed.text)

@@ -1,0 +1,70 @@
+namespace vstack.board
+
+/// Everything the person reads of a Compose file and of its recipe.
+priv fn shown_lines(compose: str, recipe: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("vstack-told")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.write_text(child_path(dir.path(), "compose.yaml"), compose)?
+    std.sys.write_text(child_path(dir.path(), "Dockerfile"), recipe)?
+    let files = service_files(dir.path(), "compose.yaml", .None)?
+    std.text.join([std.text.join(one.lines(), "\n") for one in files.texts], "\n")
+}
+
+priv const BUILT: str = "services:\n  web: { build: . }\n"
+
+test "the secrets a recipe says are covered, and the rest of it stays" {
+    provide { std.sys.Host } {
+        let shown = shown_lines(BUILT, r##"# syntax=docker/dockerfile:1
+FROM tool:1
+ENV DB_PASSWORD=hidden-1 TIDE_LEVEL=high MAIL_TOKEN="hidden 2"
+ENV SMTP_PASSWORD hidden-3 with spaces
+ENV LAMP_SECRET \
+  hidden-4
+ARG npm_token=hidden-5
+ARG PRIVATE_KEY
+ENV COOKIE_SALT="hidden-6 \
+  hidden-7"
+RUN export API_TOKEN='hidden-8$x' && ./build --level=2
+RUN ["sh", "-c", "AUTH_TOKEN=hidden-9 ./build"]
+RUN --mount=type=secret,id=NPM_TOKEN,env=NPM_TOKEN ./build postgres://me:hidden-10@far/shop
+ENV DB_PASSWORD=${OTHER_PASSWORD} CACHE_KEY=${CACHE_KEY:-hidden-11} DB_PASSWORD_FILE=/run/word USE_AUTH=yes
+"##)?
+        assert !shown.contains("hidden")
+        for part in ["FROM tool:1", "TIDE_LEVEL=high", "DB_PASSWORD=$COVERED TIDE", "ARG PRIVATE_KEY", "&& ./build --level=2", "id=NPM_TOKEN,env=NPM_TOKEN ./build postgres://me:$COVERED@far/shop", "DB_PASSWORD=$${OTHER_PASSWORD}", "DB_PASSWORD_FILE=/run/word USE_AUTH=yes"] { assert shown.contains(part) }
+    }
+}
+
+test "a secret of a Compose file is covered however it is written" {
+    provide { std.sys.Host } {
+        let shown = shown_lines(r##"services:
+  web:
+    image: hidden-shop
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD:-hidden-1}
+      SOURCE: "db://me:${WORD:-hidden-2}@far/shop"
+      MAIL_TOKEN:
+        hidden-3
+      PRIVATE_KEY: |
+        hidden-4
+        hidden-5
+      LAMP_SECRET: "hid\x64en-6"
+      TIDE_KEY: hidden$$7
+      CACHE_KEY: ${CACHE_KEY}
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM tool:1
+        ENV API_TOKEN=hidden-8
+        RUN ./build
+"##.replace("hidden-shop", "shop:1"), "")?
+        assert !shown.contains("hid")
+        for part in ["DB_PASSWORD: $${DB_PASSWORD:-$COVERED}", "image: shop:1", "CACHE_KEY: $${CACHE_KEY}", "ENV API_TOKEN=$COVERED", "RUN ./build", "context: ."] { assert shown.contains(part) }
+    }
+}
+
+test "of two secrets with the same name, the one inside the other leaves nothing" {
+    provide { std.sys.Host } {
+        let shown = shown_lines("services:\n  a: { image: x, environment: { DB_PASSWORD: tide } }\n  b: { image: x, environment: { DB_PASSWORD: tide-and-rope } }\n", "")?
+        assert !shown.contains("rope")
+    }
+}

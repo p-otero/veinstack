@@ -1,0 +1,204 @@
+/// The secrets that a Compose file or a recipe says itself, and its lines without them.
+namespace vstack.board
+
+/// A file of services or a `Dockerfile`, whose lines the person reads.
+pub struct ServiceText {
+    /// From the main checkout, or whole for one outside it.
+    path: str,
+    text: str,
+    /// Secrets it says itself, by what goes before them.
+    told: Vec<EnvPair>,
+}
+
+priv fn is_yes_or_no(text: str) -> bool {
+    let known: Vec<str> = ["", "true", "false", "yes", "no", "0", "1"]
+    known.contains(std.text.ascii_lower_str(text))
+}
+
+/// Whether it takes a value from somewhere else. An escaped sign is only a sign.
+priv fn has_reference(text: str) -> bool { text.replace("$$$$", "").replace("\\$$", "").contains("$$") }
+
+/// What `${NAME:-this}` says for when NAME has no value.
+priv fn told_defaults(text: str, secret: bool, mut out: Vec<EnvPair>) {
+    let from: u64 = 0
+    loop {
+        let found: Option<u64> = std.text.find_sub_in(text, from, text.len(), "$${")
+        let .Some(at) = found else { return }
+        let closed: Option<u64> = std.text.find_sub_in(text, at, text.len(), "}")
+        let .Some(end) = closed else { return }
+        from = at + 2
+        let own = "${text[at + 2..end]}"
+        let sign: Option<u64> = std.text.find_sub_in(own, 0, own.len(), "-")
+        let .Some(dash) = sign else { continue }
+        let name = "${own[0..dash]}".replace(":", "")
+        let value = "${own[dash + 1..]}"
+        if is_env_key(name) && (secret || is_secret_name(name)) && !has_reference(value) && !is_yes_or_no(value) { out.push(EnvPair { key: name, value }) }
+    }
+}
+
+priv fn is_secret_name(key: str) -> bool { is_env_key(key) && names_a_secret(key) && !key.ends_with("_FILE") }
+
+/// What `text` says of a secret when it is under `key`: itself, the password of its address, or what it says for when
+/// a variable has no value. `whole`: a sign of money in it is only that.
+priv fn told_under(key: str, text: str, named: bool, whole: bool, mut out: Vec<EnvPair>) {
+    let password = password_of(text) ?? ""
+    if has_reference(text) && !whole { return told_defaults(text, named || has_reference(password), mut out) }
+    if !password.is_empty() { out.push(EnvPair { key: key.clone(), value: password }) } else if named && !is_yes_or_no(text) { out.push(EnvPair { key: key.clone(), value: text.clone() }) }
+}
+
+/// Values a file says itself under a name of a secret, and the password of an address.
+priv fn told_values(doc: yaml.Doc, at: yaml.NodeId, name: str, mut out: Vec<EnvPair>) {
+    let kind = doc.kind(at)
+    if kind == .Map { for (key, value) in yaml_pairs(doc, at) { told_values(doc, value, key, mut out) } }
+    if kind == .Seq { for one in yaml_items(doc, at) { told_values(doc, one, name, mut out) } }
+    if kind != .Scalar { return }
+    let text = doc.as_str(at) ?? ""
+    if name == "dockerfile_inline" {
+        for one in recipe_told(text) { out.push(one.clone()) }
+        return
+    }
+    let key = name.clone()
+    let sign: Option<u64> = std.text.find_sub_in(text, 0, text.len(), "=")
+    if sign is .Some(equals) && is_env_key("${text[0..equals]}") {
+        key = "${text[0..equals]}"
+        text = "${text[equals + 1..]}"
+    }
+    told_under(key, text, key == std.text.ascii_upper_str(key) && is_secret_name(key), false, mut out)
+}
+
+/// The end of a value of a recipe: its quote, the first space that nothing escapes when `quote` is one, or the end of
+/// its line. None when it goes on below.
+priv fn recipe_value_end(raw: [u8], from: u64, quote: u8) -> Option<u64> {
+    let at = from
+    while at < raw.len {
+        if raw[at] == '\\' && quote != '\'' {
+            if at + 1 >= raw.len { return .None }
+            at += 2
+            continue
+        }
+        if quote == ' ' && (raw[at] == ' ' || raw[at] == '\t' || raw[at] == '"' || raw[at] == '\'') || quote != ' ' && raw[at] == quote { return .Some(at) }
+        at += 1
+    }
+    if quote == ' ' || quote == '\n' { .Some(raw.len) } else { .None }
+}
+
+/// Every `NAME=value` of a recipe, wherever it is, and the older `ENV NAME value`.
+priv fn recipe_told(text: str) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = []
+    // Inside an `ENV` or an `ARG`, where any name is one of a variable.
+    let naming = false
+    let goes_on = false
+    let open: Option<(str, u8)> = .None
+    for full in text.replace("\r", "").split("\n") {
+        let raw: [u8] = full
+        let at: u64 = 0
+        if open is .Some((key, quote)) {
+            let end = recipe_value_end(raw, 0, quote)
+            let part = vstack.domain.js_trim("${full[0..end ?? raw.len]}")
+            told_under(key, without_tail(part), true, quote == '\'', mut out)
+            at = end ?? raw.len
+            if end is .Some(_) { open = .None }
+        } else if !goes_on {
+            let line = vstack.domain.js_trim(full)
+            let words = [word.clone() for word in line.replace("\t", " ").split(" ") if !word.is_empty()]
+            let first = if words.is_empty() { "" } else { std.text.ascii_lower_str(words[0]) }
+            naming = first == "env" || first == "arg"
+            if first == "env" && words.len() > 2 && !words[1].contains("=") {
+                let found: Option<u64> = std.text.find_sub_in(line, 0, line.len(), words[1])
+                let rest = vstack.domain.js_trim("${line[(found ?? 0) + words[1].len()..]}")
+                told_under(words[1], without_tail(rest), is_secret_name(words[1]), false, mut out)
+                if is_secret_name(words[1]) && rest.ends_with("\\") { open = .Some((words[1].clone(), '\n')) }
+                at = raw.len
+            }
+        }
+        while at < raw.len {
+            let found: Option<u64> = std.text.find_sub_in(full, at, raw.len, "=")
+            let .Some(equals) = found else { break }
+            let start = equals
+            while start > at && is_key_byte(raw[start - 1], false) { start -= 1 }
+            let key = "${full[start..equals]}"
+            at = equals + 1
+            if !is_env_key(key) || at >= raw.len { continue }
+            let quote: u8 = if raw[at] == '"' || raw[at] == '\'' { raw[at] } else { ' ' }
+            let from = if quote == ' ' { at } else { at + 1 }
+            let end = recipe_value_end(raw, from, quote)
+            let named = is_secret_name(key) && (naming || key == std.text.ascii_upper_str(key))
+            told_under(key, without_tail("${full[from..end ?? raw.len]}"), named, quote == '\'', mut out)
+            if end is .None && named { open = .Some((key, quote)) }
+            at = end ?? raw.len
+        }
+        for word in full.replace("\t", " ").split(" ") { if word.contains("://") && !word.contains("=") { told_under("://", word, false, false, mut out) } }
+        let line = vstack.domain.js_trim(full)
+        if !(goes_on && (line.is_empty() || line.starts_with("#"))) { goes_on = line.ends_with("\\") }
+        if !goes_on { open = .None }
+    }
+    out
+}
+
+priv fn without_tail(text: str) -> str { if text.ends_with("\\") { vstack.domain.js_trim("${text[0..text.len() - 1]}") } else { text.clone() } }
+
+/// Where `line` begins to say what is under `key`.
+priv fn after_key(line: str, key: str) -> Option<u64> {
+    let at: Option<u64> = std.text.find_sub_in(line, 0, line.len(), key)
+    if at is .Some(there) { .Some(there + key.len()) } else if line.contains("://") { .Some(0) } else { .None }
+}
+
+priv fn indent_of(line: str) -> u64 {
+    let raw: [u8] = line
+    let at: u64 = 0
+    while at < raw.len && (raw[at] == ' ' || raw[at] == '\t') { at += 1 }
+    at
+}
+
+/// Covers all that is written under `key`: its value is not there as it is, for its escapes or for being below.
+priv fn cover_under(lines: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside: Option<u64> = .None
+    let tail = false
+    for line in lines {
+        let at = indent_of(line)
+        if inside is .Some(column) && (tail || at > column || line.is_empty()) {
+            tail = line.ends_with("\\")
+            out.push(if line.is_empty() { "" } else { "${line[0..at]}$COVERED" })
+            continue
+        }
+        inside = .None
+        let found: Option<u64> = std.text.find_sub_in(line, 0, line.len(), key)
+        let .Some(there) = found else {
+            out.push(line.clone())
+            continue
+        }
+        let raw: [u8] = line
+        let from = there + key.len()
+        while from < raw.len && (raw[from] == ' ' || raw[from] == ':' || raw[from] == '=' || raw[from] == '"' || raw[from] == '\'') { from += 1 }
+        if !says_name(line, key) || has_reference("${line[from..]}") {
+            out.push(line.clone())
+            continue
+        }
+        inside = .Some(at)
+        tail = line.ends_with("\\")
+        out.push(if from < raw.len { "${line[0..from]}$COVERED" } else { line.clone() })
+    }
+    out
+}
+
+/// Every line, without the secrets it says itself. The rest stays: the person has to read what the file does.
+pub fn ServiceText.lines(one: ServiceText) -> Vec<str> {
+    let written = one.text.replace("\r", "").split("\n")
+    let out = [line.clone() for line in written]
+    let told: Vec<EnvPair> = []
+    for pair in one.told { if !told.contains(pair) { told.push(pair.clone()) } }
+    // A longer one may have a shorter one inside.
+    told.sort_by { a, b => b.value.len().cmp(a.value.len()) }
+    for pair in told {
+        let seen = false
+        for line in written { if after_key(line, pair.key) is .Some(from) && "${line[from..]}".contains(pair.value) { seen = true } }
+        if !seen {
+            out = cover_under(out, pair.key)
+            continue
+        }
+        for i in 0..out.len() { if after_key(out[i], pair.key) is .Some(from) { out[i] = "${out[i][0..from]}${"${out[i][from..]}".replace(pair.value, COVERED)}" } }
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
