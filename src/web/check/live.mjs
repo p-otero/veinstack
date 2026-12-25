@@ -774,7 +774,7 @@ const CASES = {
   "a project where nothing was found is written by hand": async (open, server, shot) => {
     const project = inventProject(server, { parts: [], install: null, settings: {} })
     const page = await open({ query: "?project=TDW&view=environments&tab=start" })
-    await shows(page, "VeinStack found no app to start here")
+    await shows(page, "VeinStack found no app here")
     await shot(page, "nothing")
     await hit(page, "Add a part")
     await say(page, "site")

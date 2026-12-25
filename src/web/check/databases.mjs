@@ -198,6 +198,12 @@ const walk = async (engineOf, story, inDocker = false) => {
     assert(!run || run.state === state || !["ready", "failed", "ended", "stopped"].includes(run.state), `${key} ended`, run)
     return run?.state === state && run
   }, 60_000)
+  /** Starts it on the page, and waits for the new run: the one before, which ended, is still there for a moment. */
+  const startOn = async (page, key, name) => {
+    const before = (await view(key)).run?.run
+    await hit(page, name)
+    await until(`${key} to start again`, async () => (await view(key)).run?.run !== before, 20_000)
+  }
   const app = async (key) => {
     const { url } = await settled(key), at = new URL(url)
     return (await send(Number(at.port), "GET", "/", { host: at.host })).json
@@ -251,7 +257,7 @@ const walk = async (engineOf, story, inDocker = false) => {
       told(shop, ["attempt", "start", key, "--kind", "implementation", "--mechanism", "direct", "--provider", "codex", "--model", "some", "--override", "--reason", "a check"])
       told(shop, ["attempt", "update", `${key}-A1`, "--worktree", tree(key), "--branch", branch])
     }
-    await story.act({ base, shop, home, tree, git, vstack, told, ok, get, post, good, view, starts, refused, stop, answer, settled, app, logOf, visit, shows, picture, pick, serve: async () => {
+    await story.act({ base, shop, home, tree, git, vstack, told, ok, get, post, good, view, starts, refused, stop, answer, settled, startOn, app, logOf, visit, shows, picture, pick, serve: async () => {
       await start(exe, ["serve", "--port", String(port)], { cwd: dir, env })
       token = /"token":"([^"]+)"/.exec((await get("/")).text)[1]
       chrome = await launch("chrome")
@@ -286,7 +292,7 @@ const walk = async (engineOf, story, inDocker = false) => {
 }
 
 /** A project whose card has a command that migrates and the folder of its migrations. */
-const withCommand = async ({ base, shop, home, tree, git, vstack, told, ok, get, post, good, view, starts, refused, stop, answer, settled, app, logOf, visit, shows, picture, pick, serve, port }) => {
+const withCommand = async ({ base, shop, home, tree, git, vstack, told, ok, get, post, good, view, starts, refused, stop, answer, settled, startOn, app, logOf, visit, shows, picture, pick, serve, port }) => {
   let page = null
   const quiet = vstack(tree("TDW-003"), ["attempt", "report", "TDW-003-A1", "--kind", "result", "--check", "1=seen", "--check", "2=seen"], "The waiting list is there.")
   assert(quiet.status === 0 && quiet.stderr.includes("--migrations"), "whoever reports without saying so is told", quiet.stderr)
@@ -336,7 +342,7 @@ const withCommand = async ({ base, shop, home, tree, git, vstack, told, ok, get,
   await pick("The shared one")
   await picture("try-shared", "TDW-002 is running on the shared one now")
   await pick("A copy of the shared one")
-  await hit(page, "Migrate and start")
+  await startOn(page, "TDW-001", "Migrate and start")
   const copied = await app("TDW-001")
   same([copied.berths, copied.layers, copied.name === base.shared], [3, 3, false], "its copy has the data and the change")
   same([base.has("layer"), (await app("TDW-002")).layers], [false, null], "the shared one has not, though somebody was in it")
@@ -359,7 +365,7 @@ const withCommand = async ({ base, shop, home, tree, git, vstack, told, ok, get,
   await refused("TDW-001", {}, "choose_database")
   page = await visit("TDW-001")
   await picture("try-again", "This branch brings 3 migrations")
-  await hit(page, "Migrate and start")
+  await startOn(page, "TDW-001", "Migrate and start")
   const broken = await settled("TDW-001", "failed")
   same([broken.reason.code, (await view("TDW-001")).app.database.chosen.failure.step, base.has("layer")], ["database_failed", "migrate", false], "it says where it failed")
   await picture("try-failed", "The migrations failed")
