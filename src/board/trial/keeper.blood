@@ -160,6 +160,8 @@ priv struct Record {
     task: str,
     kept: Kept,
     pending: bool = true,
+    /// Its database still lacks its test data, so the app is not ready though its parts are.
+    waits_for_seed: bool = false,
 }
 
 priv fn Record.save(mut record: Record) needs { std.sys.Clock, std.sys.Fs } {
@@ -195,13 +197,15 @@ priv fn Record.is_ready(record: Record, name: str) -> bool {
     false
 }
 
-/// The app is ready when all its parts are.
+/// The app is ready when all its parts are, and its database with them.
 priv fn Record.part_is_ready(mut record: Record, name: str) needs { std.sys.Clock } {
-    let all = true
-    for part in mut record.kept.parts {
-        if part.name == name { part.state = .Ready }
-        if !(part.state is .Ready) { all = false }
-    }
+    for part in mut record.kept.parts { if part.name == name { part.state = .Ready } }
+    record.settle()
+}
+
+priv fn Record.settle(mut record: Record) needs { std.sys.Clock } {
+    let all = !record.waits_for_seed
+    for part in record.kept.parts { if !(part.state is .Ready) { all = false } }
     if all && !(record.kept.state is .Ready) {
         record.kept.state = .Ready
         record.kept.readyAt = .Some(now_ms())
@@ -312,6 +316,8 @@ priv struct Running {
     exit: Option<i64> = .None,
     exited_at: i64 = 0,
     gone_since: Option<i64> = .None,
+    /// It is no part: it puts the test data in the database that a part has just migrated.
+    is_seed: bool = false,
 }
 
 priv fn Running.pump(mut one: Running, mut log: LogWriter, wait_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
@@ -380,6 +386,16 @@ priv fn Watch.look(mut watch: Watch, mut running: Vec<Running>, mut record: Reco
     let alive = app_processes(watch.job, record.kept.keeper.pid)
     for one in mut running {
         one.look(now)
+        if one.is_seed {
+            let .Some(code) = one.exit else { continue }
+            if !record.waits_for_seed { continue }
+            if code != 0 { return .Some(seed_failed(record, launch, .Code { code }, one.part.command)) }
+            note_seeded(record.home, launch.environment)
+            record.waits_for_seed = false
+            record.kept.databaseStep = .None
+            record.settle()
+            continue
+        }
         let desktop = one.part.kind is .Desktop
         let shows = desktop && window_of(alive) != 0
         if shows && !record.is_ready(one.part.name) { record.part_is_ready(one.part.name) }
@@ -406,12 +422,45 @@ priv fn abort_all(move running: Vec<Running>) needs { std.sys.Process } {
     for one in move running { one.child.abort() }
 }
 
+/// What to do with the database once the part that migrates it by itself is ready.
+priv struct Afterwards {
+    part: str,
+    seed: Option<LaunchStep>,
+    env: Vec<EnvEntry>,
+    passed: Vec<EnvEntry>,
+}
+
+priv fn seed_failed(record: Record, launch: Launch, end: StepEnd, command: str) -> TrialEnd needs { std.sys.Clock, std.sys.Fs } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(record.home)
+    let message = step_message(end, LaunchStep { command: command.clone(), folder: ".", lockFile: .None }, "its log says why. The database may have part of its test data")
+    if read is .Ok(notes) && choice_of(notes, launch.environment) is .Some(chosen) { database_stopped(record.home, chosen, .Seed, message) } else { failed("database_failed", message) }
+}
+
+/// The part has migrated the database: notes it and starts what puts its test data, when there is any to put.
+priv fn Afterwards.begin(own: Afterwards, mut record: Record, mut log: LogWriter, launch: Launch, mut running: Vec<Running>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(record.home)
+    if launch.database is .Some(wanted) && read is .Ok(notes) && choice_of(notes, launch.environment) is .Some(chosen) && !(chosen.choice is .Unmigrated) {
+        let _ = try note_database(record.home, .Choice(ChosenDatabase { migrated: wanted.marks.clone(), migratedAt: .Some(now_ms()), failure: .None, ..chosen.clone() }))
+    }
+    let .Some(step) = own.seed else { return .None }
+    let voice = Voice { part: .Some(DATABASE_NAME) }
+    log.take(mut voice, "> ${step.command}\n", false, now_ms())
+    record.doing(.Seed)
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, child_path(launch.worktree, step.folder), own.env, own.passed)
+    match move started {
+        .Err(e) => return .Some(seed_failed(record, launch, .Unstarted { why: "$e" }, step.command)),
+        .Ok(child) => running.push(Running { part: LaunchPart { name: DATABASE_NAME, kind: .Api, folder: step.folder.clone(), command: step.command.clone(), port: .None, path: "/", ready: .None, vite: false }, child: move child, voice: move voice, is_seed: true }),
+    }
+    .None
+}
+
 /// Watches the parts until one of them, or the person, ends the app. Nothing of it is alive afterwards.
-priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, news: std.sync.Channel<News>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
+priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWriter, launch: Launch, move watch: Watch, afterwards: Option<Afterwards>, news: std.sync.Channel<News>) -> TrialEnd needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let looked: i64 = 0
     let end: TrialEnd = .Ended
-    let wait = PUMP_NS / running.len()
+    let begun = false
     loop {
+        let wait = PUMP_NS / running.len()
         let heard = false
         for one in mut running {
             if one.pump(mut log, wait) { heard = true }
@@ -421,7 +470,12 @@ priv fn attend(move running: Vec<Running>, mut record: Record, mut log: LogWrite
         if now_ms() - looked < LOOK_MS { continue }
         looked = now_ms()
         record.hear(news)
-        let seen = watch.look(mut running, mut record, launch)
+        let seen: Option<TrialEnd> = .None
+        if !begun && afterwards is .Some(own) && record.is_ready(own.part) {
+            begun = true
+            seen = own.begin(mut record, mut log, launch, mut running)
+        }
+        if seen is .None { seen = watch.look(mut running, mut record, launch) }
         record.save()
         if seen is .Some(found) {
             end = found.clone()
@@ -587,7 +641,8 @@ priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch,
     let passed = app_environment(env, record.task, values.database)
     let known = true
     for mark in wanted.marks { if !chosen.migrated.contains(mark) { known = false } }
-    let pending = if is_own { chosen.whole != .Some(wanted.whole.clone()) } else { !known }
+    // Without knowing where its migrations are, only their command can tell whether one is left.
+    let pending = if is_own { wanted.whole.is_empty() || chosen.whole != .Some(wanted.whole.clone()) } else { !known }
     if wanted.migrate is .Some(step) && pending && !(chosen.choice is .Unmigrated) {
         record.doing(.Migrate)
         if run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
@@ -600,7 +655,7 @@ priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch,
         chosen.migratedAt = .Some(now_ms())
         let _ = try note_database(home, .Choice(chosen.clone()))
     }
-    if chosen.choice is .Empty && wanted.seed is .Some(step) && own is .Some(made) && !made.seeded {
+    if wanted.onStart is .None && chosen.choice is .Empty && wanted.seed is .Some(step) && own is .Some(made) && !made.seeded {
         record.doing(.Seed)
         if run_database_step(record, mut log, launch, step, env, passed) is .Some(end) {
             let stopped = database_stopped(home, chosen, .Seed, step_message(end, step, "its log says why. The database may have part of its test data"))
@@ -611,6 +666,15 @@ priv fn prepare_database(mut record: Record, mut log: LogWriter, launch: Launch,
     let _ = try note_database(home, .Choice(chosen))
     record.kept.databaseStep = .None
     .None
+}
+
+/// What is left for when the part that migrates by itself is ready, none when no part does.
+priv fn afterwards_of(home: str, launch: Launch, values: LaunchValues, env: Vec<EnvEntry>, task: str) -> Option<Afterwards> needs { std.sys.Fs } {
+    let .Some(wanted) = launch.database else { return .None }
+    let .Some(part) = wanted.onStart else { return .None }
+    let read: Result<DatabaseNotes, vstack.contracts.VstackError> = try read_notes(home)
+    let empty = wanted.choice is .Empty && read is .Ok(notes) && made_for(notes, launch.environment) is .Some(made) && !made.seeded
+    .Some(Afterwards { part: part.clone(), seed: if empty { wanted.seed.clone() } else { .None }, env: env.clone(), passed: app_environment(env, task, values.database) })
 }
 
 /// With the note as it is now: making the database has changed it since.
@@ -680,13 +744,15 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, e
         limit_ms: override_ms(env_value(env, "VSTACK_TRY_READY_MS"), 1) ?? READY_MS,
         wrong_port_ms: override_ms(env_value(env, "VSTACK_TRY_PORT_MS"), 1) ?? WRONG_PORT_MS,
     }
+    let afterwards = afterwards_of(home, launch, values, env, task)
+    if afterwards is .Some(own) { record.waits_for_seed = own.seed is .Some(_) }
     let news: std.sync.Channel<News> = std.sync.Channel.new(0)
     let leaving: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let outlook = Outlook { home: home.clone(), task: task.clone(), env: env.clone(), launch: launch.clone() }
     let end: TrialEnd = .Ended
     scope {
         let looking = fork { outlook.run(news, leaving) }
-        end = attend(move running, mut record, mut log, launch, move watch, news)
+        end = attend(move running, mut record, mut log, launch, move watch, afterwards, news)
         leaving.close()
         let _ = std.tasks.Task.join(move looking)
     }

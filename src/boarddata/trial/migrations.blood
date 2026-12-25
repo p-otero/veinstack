@@ -1,71 +1,5 @@
-/// Which tool changes the database of a project, with which commands, and which of its migrations a branch
-/// brings.
+/// The database of a project as its settings describe it, and which of its migrations a branch brings.
 namespace vstack.boarddata
-
-/// A tool of migrations as the files of the branch show it.
-priv struct Migrator {
-    tool: Option<str>,
-    /// Where its commands run, inside the worktree.
-    folder: str,
-    /// From where it finds a database in a file.
-    file_folder: str,
-    /// Its migrations, files or folders inside the worktree.
-    places: Vec<str>,
-    variable: Option<str> = .None,
-    migrate: Option<str> = .None,
-    seed: Option<str> = .None,
-    /// The file with an address written in it.
-    written_in: Option<str> = .None,
-}
-
-/// What runs a program of the packages of a folder.
-priv fn runner_of(worktree: str, folder: str) -> str needs { std.sys.Fs } {
-    let manager = manager_of(worktree, folder, .None)
-    if manager is .Npm { manager = manager_of(worktree, ".", .None) }
-    match manager { .Npm => "npx", .Pnpm => "pnpm exec", .Yarn => "yarn", .Bun => "bunx" }
-}
-
-/// What is between the quotes right after `word`, which may have `:`, `=`, `(` or spaces between.
-priv fn quoted_after(text: str, word: str) -> Option<str> {
-    let raw: [u8] = text
-    let from: u64 = 0
-    while std.text.find_sub_in(text, from, text.len(), word) is .Some(found) {
-        from = found + word.len()
-        if found > 0 && is_name_byte(raw[found - 1]) { continue }
-        let at = from
-        while at < raw.len && (raw[at] == ' ' || raw[at] == '\t' || raw[at] == ':' || raw[at] == '=' || raw[at] == '(' || raw[at] == '[' || raw[at] == '"' && at == from) { at += 1 }
-        if at >= raw.len || raw[at] != '"' && raw[at] != 39 && raw[at] != '`' { continue }
-        let end = at + 1
-        while end < raw.len && raw[end] != raw[at] && raw[end] != '\n' { end += 1 }
-        return .Some("${text[at + 1..end]}")
-    }
-    .None
-}
-
-/// The variable a configuration reads its address from: the one that sounds like it, or the first.
-priv fn variable_read(text: str) -> Option<str> {
-    let raw: [u8] = text
-    let names: Vec<str> = []
-    for mark in ["process.env.", "Bun.env.", "env.", "process.env[", "os.environ[", "environ.get(", "os.getenv(", "getenv(", "env("] {
-        let from: u64 = 0
-        while std.text.find_sub_in(text, from, text.len(), mark) is .Some(found) {
-            from = found + mark.len()
-            let at = from
-            while at < raw.len && (raw[at] == '"' || raw[at] == 39) { at += 1 }
-            let end = at
-            while end < raw.len && is_name_byte(raw[end]) { end += 1 }
-            let name = "${text[at..end]}"
-            if !name.is_empty() && name == std.text.ascii_upper_str(name) && !names.contains(name) { names.push(name) }
-        }
-    }
-    for name in names { if name.contains("DATABASE") || name.contains("DB_URL") || name.contains("POSTGRES") { return .Some(name.clone()) } }
-    if names.is_empty() { .None } else { .Some(names[0].clone()) }
-}
-
-priv fn has_address(text: str) -> bool {
-    for word in ["postgres://", "postgresql://", "mysql://", "file:./", "sqlite:///"] { if text.contains(word) { return true } }
-    false
-}
 
 /// `./drizzle` of a folder, inside the worktree.
 priv fn place_in(folder: str, path: str) -> str {
@@ -77,210 +11,81 @@ priv fn place_in(folder: str, path: str) -> str {
 
 priv fn is_there(worktree: str, path: str) -> bool needs { std.sys.Fs } { vstack.sources.path_exists(folder_path(worktree, path)) }
 
-priv fn find_prisma(worktree: str, folder: str) -> Option<Migrator> needs { std.sys.Fs } {
-    let config = config_text(worktree, folder, "prisma.config") ?? ""
-    let document: Option<std.json.Value> = .None
-    if text_of(worktree, folder, "package.json") is .Some(text) { document = vstack.contracts.parse_json(text) }
-    let settings: Option<std.json.Value> = if document is .Some(found) { vstack.domain.object_field(found, "prisma") } else { .None }
-    let told: Option<str> = if settings is .Some(found) { vstack.domain.text_field(found, "schema") } else { .None }
-    let schema: Option<str> = .None
-    for path in [told ?? "", quoted_after(config, "schema") ?? "", "prisma/schema.prisma", "schema.prisma", "prisma/schema"] {
-        if schema is .None && !path.is_empty() && is_there(worktree, place_in(folder, path)) { schema = .Some(place_in(folder, path)) }
-    }
-    let .Some(place) = schema else { return .None }
-    let is_file = place.ends_with(".prisma")
-    let home = if is_file { vstack.board.folder_of(place) } else { place.clone() }
-    let text = if is_file { text_of(worktree, ".", place) ?? "" } else { text_of(worktree, place, "schema.prisma") ?? "" }
-    let address = "$text\n$config"
-    let variable = if quoted_after(text, "url") is .Some(literal) && has_address(literal) { Option<str>.None } else { variable_read(address) }
-    let seeds = config.contains("seed:") || (if settings is .Some(found) { vstack.domain.text_field(found, "seed") is .Some(_) } else { false })
-    let migrations = place_in(folder, quoted_after(config, "path") ?? "")
-    if !config.contains("migrations") || migrations == folder { migrations = in_folder(home, "migrations") }
-    let run = runner_of(worktree, folder)
-    .Some(Migrator {
-        tool: .Some("Prisma"), folder: folder.clone(), file_folder: if config.is_empty() { home } else { folder.clone() }, places: [migrations], variable: variable.clone(),
-        migrate: .Some("$run prisma migrate deploy"), seed: if seeds { .Some("$run prisma db seed") } else { .None },
-        written_in: if variable is .None && has_address(address) { .Some(if is_file { place.clone() } else { in_folder(place, "schema.prisma") }) } else { .None },
+/// Where the settings say the migrations are.
+priv fn migration_places(settings: vstack.contracts.TrySettings) -> Vec<str> {
+    let card = settings.database ?? vstack.contracts.TryDatabase {}
+    [place_in(".", path) for path in card.migrations ?? []]
+}
+
+/// How the settings say the database is reached, none when they do not.
+priv fn connection_of(card: vstack.contracts.TryDatabase) -> Option<vstack.board.Connection> {
+    let named = card.variables ?? vstack.contracts.TryVariables {}
+    if card.variable is .None && named.name is .None { return .None }
+    .Some(vstack.board.Connection {
+        variable: card.variable.clone(), host: named.host.clone(), port: named.port.clone(), user: named.user.clone(), password: named.password.clone(), name: named.name.clone(),
+        engine: if card.engine is .Some(engine) { vstack.contracts.parse<vstack.board.Engine>(engine) } else { .None },
     })
 }
 
-/// The name of the configuration file there is, with what it says.
-priv fn config_file(worktree: str, folder: str, base: str) -> Option<vstack.board.ScriptText> needs { std.sys.Fs } {
-    for extension in ["ts", "mts", "js", "mjs", "cjs", "json"] {
-        if text_of(worktree, folder, "$base.$extension") is .Some(text) { return .Some(vstack.board.ScriptText { name: in_folder(folder, "$base.$extension"), text: text.clone() }) }
-    }
-    .None
-}
-
-/// One whose configuration says where its migrations are.
-priv fn find_configured(worktree: str, folder: str, base: str, tool: str, word: str, usual: str, migrate: str, seed: Option<str>) -> Option<Migrator> needs { std.sys.Fs } {
-    let .Some(config) = config_file(worktree, folder, base) else { return .None }
-    let variable = variable_read(config.text)
-    let run = runner_of(worktree, folder)
-    let seeded = seed is .Some(_) && has_file(worktree, folder, "seeds")
-    .Some(Migrator {
-        tool: .Some(tool.clone()), folder: folder.clone(), file_folder: folder.clone(), places: [place_in(folder, quoted_after(config.text, word) ?? usual)], variable: variable.clone(),
-        migrate: .Some("$run $migrate"), seed: if seeded { .Some("$run ${seed ?? ""}") } else { .None },
-        written_in: if variable is .None && has_address(config.text) { .Some(config.name.clone()) } else { .None },
-    })
-}
-
-/// `key = value` of an `.ini` or a `.conf`, none for one that is commented.
-priv fn setting_of(text: str, key: str) -> Option<str> {
-    for raw in text.replace("\r", "").split("\n") {
-        let line = vstack.domain.js_trim(raw)
-        if !line.starts_with(key) { continue }
-        let rest = vstack.domain.js_trim(line[key.len()..])
-        if rest.starts_with("=") { return .Some(vstack.domain.js_trim(rest[1..]).replace("\"", "")) }
-    }
-    .None
-}
-
-priv fn find_alembic(worktree: str, folder: str) -> Option<Migrator> needs { std.sys.Fs } {
-    let .Some(text) = text_of(worktree, folder, "alembic.ini") else { return .None }
-    let scripts = place_in(folder, (setting_of(text, "script_location") ?? "alembic").replace("%(here)s/", "").replace("%(here)s", ""))
-    let code = text_of(worktree, scripts, "env.py") ?? ""
-    let variable = variable_read(code)
-    let address = setting_of(text, "sqlalchemy.url") ?? ""
-    let run = if has_file(worktree, folder, "uv.lock") { "uv run " } else if has_file(worktree, folder, "poetry.lock") { "poetry run " } else { "" }
-    .Some(Migrator {
-        tool: .Some("Alembic"), folder: folder.clone(), file_folder: folder.clone(), places: [in_folder(scripts, "versions")], variable: variable.clone(),
-        migrate: .Some("${run}alembic upgrade head"),
-        written_in: if variable is .None && has_address(address) && !code.contains("settings") { .Some(in_folder(folder, "alembic.ini")) } else { .None },
-    })
-}
-
-priv fn find_flyway(worktree: str, folder: str) -> Option<Migrator> needs { std.sys.Fs } {
-    let name = if has_file(worktree, folder, "flyway.toml") { "flyway.toml" } else { "flyway.conf" }
-    let text = text_of(worktree, folder, name)
-    let usual = ""
-    for path in ["src/main/resources/db/migration", "db/migration", "sql"] { if usual.is_empty() && is_there(worktree, place_in(folder, path)) { usual = path.clone() } }
-    if text is .None && (usual.is_empty() || usual == "sql") { return .None }
-    let said = text ?? ""
-    let told = (setting_of(said, "flyway.locations") ?? quoted_after(said, "locations") ?? "").split(",")[0].replace("filesystem:", "").replace("classpath:", "src/main/resources/")
-    let address = setting_of(said, "flyway.url") ?? quoted_after(said, "url") ?? ""
-    .Some(Migrator {
-        tool: .Some("Flyway"), folder: folder.clone(), file_folder: folder.clone(), places: [place_in(folder, if told.is_empty() { if usual.is_empty() { "sql" } else { usual } } else { told })],
-        variable: .Some("FLYWAY_URL"), migrate: if text is .Some(_) { .Some("flyway migrate") } else { .None },
-        written_in: if address.contains("://") && !address.contains("$${") { .Some(in_folder(folder, name)) } else { .None },
-    })
-}
-
-priv fn find_plain(worktree: str, folder: str) -> Option<Migrator> needs { std.sys.Fs } {
-    for path in ["migrations", "db/migrations", "database/migrations", "supabase/migrations", "db/migrate", "src/migrations", "src/db/migrations"] {
-        if is_there(worktree, place_in(folder, path)) { return .Some(Migrator { tool: .None, folder: folder.clone(), file_folder: folder.clone(), places: [place_in(folder, path)] }) }
-    }
-    .None
-}
-
-/// The first tool there is, the ones with a configuration before a folder that only has the name.
-priv fn find_migrator(worktree: str, packages: Vec<Package>) -> Option<Migrator> needs { std.sys.Fs } {
-    let folders: Vec<str> = ["."]
-    for package in packages { if !folders.contains(package.folder) { folders.push(package.folder.clone()) } }
-    for folder in child_folders(worktree, ".") { if !folders.contains(folder) { folders.push(folder.clone()) } }
-    for folder in folders {
-        if find_prisma(worktree, folder) is .Some(found) { return .Some(found) }
-        if find_configured(worktree, folder, "drizzle.config", "Drizzle", "out", "drizzle", "drizzle-kit migrate", .None) is .Some(found) { return .Some(found) }
-        if find_configured(worktree, folder, "knexfile", "Knex", "directory", "migrations", "knex migrate:latest", .Some("knex seed:run")) is .Some(found) { return .Some(found) }
-        if find_alembic(worktree, folder) is .Some(found) { return .Some(found) }
-        if find_flyway(worktree, folder) is .Some(found) { return .Some(found) }
-    }
-    for folder in folders { if find_plain(worktree, folder) is .Some(found) { return .Some(found) } }
-    .None
-}
-
-/// A script of the project with that job, which does nothing else that would write migrations or lose data.
-priv fn project_script(worktree: str, packages: Vec<Package>, folder: str, names: Vec<str>) -> Option<vstack.board.PrepareStep> needs { std.sys.Fs } {
-    for place in [folder.clone(), "."] {
-        for package in packages {
-            if package.folder != place { continue }
-            for name in names {
-                let .Some(text) = script_named(package, name) else { continue }
-                let safe = true
-                for word in ["generate", "push", "reset", "migrate dev", "drop", "rollback", "make:"] { if text.contains(word) { safe = false } }
-                if !safe { continue }
-                let command = "${manager_text(manager_of(worktree, place, package.manager))} run $name"
-                return .Some(vstack.board.PrepareStep { command, folder: place.clone(), scripts: reached_scripts(folder_path(worktree, place), command) })
-            }
-        }
-    }
-    .None
-}
-
-priv const MIGRATING: [str; 12] = ["prisma migrate", "prisma db push", "drizzle-kit migrate", "drizzle-kit push", "knex migrate", "migrate:latest", "alembic upgrade", "flyway migrate", "migration:run", "typeorm migration", "sequelize db:migrate", "sequelize-cli db:migrate"]
-
-priv fn migrates(command: str, scripts: Vec<vstack.board.ScriptText>) -> bool {
-    for word in MIGRATING {
-        if command.contains(word) { return true }
-        for script in scripts { if script.text.contains(word) { return true } }
-    }
-    false
+/// What a person has to give for the database to be reached.
+priv fn wanted_keys(plan: vstack.board.DatabasePlan) -> Vec<vstack.board.WantedKey> {
+    let .Some(own) = plan.connection else { return [] }
+    let out: Vec<vstack.board.WantedKey> = []
+    for (name, about, filled) in [
+        (own.variable.clone(), "The address of the project's database.", true), (own.host.clone(), "The server of the project's database.", true), (own.name.clone(), "The name of the project's database.", true),
+        (own.user.clone(), "The user of the project's database.", false), (own.password.clone(), "The password of the project's database.", false),
+    ] { if name is .Some(key) { out.push(vstack.board.WantedKey { key: key.clone(), folder: plan.folder.clone(), about: "$about", filled }) } }
+    out
 }
 
 priv fn is_same_step(one: vstack.board.PrepareStep, other: Option<vstack.board.PrepareStep>) -> bool { if other is .Some(step) { one.command == step.command && one.folder == step.folder } else { false } }
 
-/// The database of the app and what runs before it. A step that migrates stops being one of those: it
+/// The database of the app and what runs before it. The command that migrates is not one of those: it
 /// waits for the person to say where.
 priv struct Migrating {
     database: Option<vstack.board.DatabasePlan>,
     prepare: Vec<vstack.board.PrepareStep>,
+    problem: Option<str> = .None,
 }
 
-priv fn step_of(worktree: str, folder: str, command: str) -> vstack.board.PrepareStep needs { std.sys.Fs } { vstack.board.PrepareStep { command: command.clone(), folder: folder.clone(), scripts: reached_scripts(folder_path(worktree, folder), command) } }
-
-/// The tool of the branch with what the project's settings correct.
-priv fn migrator_of(worktree: str, packages: Vec<Package>, settings: vstack.contracts.TrySettings) -> Option<Migrator> needs { std.sys.Fs } {
-    let told = settings.database ?? vstack.contracts.TryDatabase {}
-    if told.migrations is .Some(paths) && paths.is_empty() { return .None }
-    let found = find_migrator(worktree, packages)
-    if found is .None && told.migrations is .None { return .None }
-    let out = found ?? Migrator { tool: .None, folder: ".", file_folder: ".", places: [] }
-    if told.folder is .Some(folder) { out.folder = clean_folder(folder) }
-    if told.migrations is .Some(paths) { out.places = [place_in(".", path) for path in paths] }
-    if told.variable is .Some(name) {
-        out.variable = .Some(name.clone())
-        out.written_in = .None
-    }
-    .Some(out)
+priv fn step_of(worktree: str, folder: str, command: Option<str>) -> Option<vstack.board.PrepareStep> needs { std.sys.Fs } {
+    let .Some(line) = command else { return .None }
+    .Some(vstack.board.PrepareStep { command: line.clone(), folder: folder.clone(), scripts: reached_scripts(folder_path(worktree, folder), line) })
 }
 
-priv fn database_of(worktree: str, landing: Option<str>, packages: Vec<Package>, parts: Vec<vstack.board.Part>, prepare: Vec<vstack.board.PrepareStep>, settings: vstack.contracts.TrySettings) -> Migrating needs { vstack.sources.Git, std.sys.Fs } {
+priv fn database_of(worktree: str, landing: Option<str>, parts: Vec<vstack.board.Part>, prepare: Vec<vstack.board.PrepareStep>, settings: vstack.contracts.TrySettings, said: vstack.board.AgentWord) -> Migrating needs { vstack.sources.Git, std.sys.Fs } {
     let untouched = Migrating { database: .None, prepare: prepare.clone() }
-    let .Some(tool) = migrator_of(worktree, packages, settings) else { return untouched }
-    let told = settings.database ?? vstack.contracts.TryDatabase {}
-    let variable = tool.variable ?? "DATABASE_URL"
-    // A project that already names one for each worktree needs nobody to choose.
-    if (settings.env ?? Map.new()).lookup(variable) is .Some(value) && (value.contains("{task}") || value.contains("{branch}")) { return untouched }
-    let migrate: Option<vstack.board.PrepareStep> = .None
-    let seed: Option<vstack.board.PrepareStep> = .None
-    if told.migrate is .Some(command) {
-        migrate = .Some(step_of(worktree, tool.folder, command))
-    } else {
-        if tool.tool != .Some("Prisma") { migrate = project_script(worktree, packages, tool.folder, ["db:migrate:deploy", "migrate:deploy", "db:migrate", "migrate", "migrate:latest", "migrate:up", "migration:run", "migrations:run", "database:migrate"]) }
-        if migrate is .None && tool.migrate is .Some(command) { migrate = .Some(step_of(worktree, tool.folder, command)) }
+    if settings.database is .None && said.marked != .Some(true) { return untouched }
+    let card = settings.database ?? vstack.contracts.TryDatabase {}
+    let connection = connection_of(card)
+    if connection is .Some(own) {
+        // A project that already names one for each worktree needs nobody to choose.
+        for variable in own.variables() { if (settings.env ?? Map.new()).lookup(variable) is .Some(value) && (value.contains("{task}") || value.contains("{branch}")) { return untouched } }
     }
-    if told.seed is .Some(command) {
-        seed = .Some(step_of(worktree, tool.folder, command))
-    } else {
-        if tool.seed is .Some(command) { seed = .Some(step_of(worktree, tool.folder, command)) } else { seed = project_script(worktree, packages, tool.folder, ["db:seed", "seed", "database:seed"]) }
+    let on_start = card.migratesOnStart.clone()
+    let problem: Option<str> = .None
+    let folder = "."
+    if card.migratesOnStart is .Some(name) {
+        problem = .Some("try.database.migratesOnStart of the project's settings is '$name', and the app has no part with that name")
+        for part in parts {
+            if part.name != name && !part.aliases.contains(name) { continue }
+            on_start = .Some(part.name.clone())
+            folder = part.folder.clone()
+            problem = .None
+        }
     }
-    let rest: Vec<vstack.board.PrepareStep> = []
-    for step in prepare {
-        if is_same_step(step, migrate) || migrates(step.command, step.scripts) {
-            if told.migrate is .None { migrate = .Some(step.clone()) }
-        } else { rest.push(step.clone()) }
-    }
-    let migrating_part: Option<str> = .None
-    for part in parts { if migrates(part.command, part.scripts) { migrating_part = .Some(part.name.clone()) } }
-    let there: Vec<str> = [place.clone() for place in tool.places if is_there(worktree, place)]
+    if card.folder is .Some(told) { folder = clean_folder(told) }
+    let migrate = step_of(worktree, folder, card.migrate)
+    let places = migration_places(settings)
+    let there: Vec<str> = [place.clone() for place in places if is_there(worktree, place)]
     let files = if there.is_empty() { [] } else { git_names(worktree, ["ls-files", "-s"], there) }
-    let brought = brought_migrations(worktree, landing, tool.places)
+    let brought = if places.is_empty() { [] } else { brought_migrations(worktree, landing, places) }
+    let whole = if places.is_empty() { "" } else { "${vstack.board.sha256_hex("${std.text.join(files, "\n")}\n${std.text.join([one.mark() for one in brought], "\n")}")[0..24]}" }
     let plan = vstack.board.DatabasePlan {
-        tool: tool.tool.clone(), variable, folder: tool.folder.clone(), file_folder: tool.file_folder.clone(), migrate, seed, brought,
-        whole: "", written_in: tool.written_in.clone(), migrating_part,
+        connection, folder: folder.clone(), file_folder: if card.fileFolder is .Some(told) { clean_folder(told) } else { folder.clone() }, migrate: migrate.clone(), seed: step_of(worktree, folder, card.seed),
+        on_start, without: pairs(card.withoutMigrating ?? Map.new()), brought, whole, said: said.clone(),
     }
-    plan.whole = "${vstack.board.sha256_hex("${std.text.join(files, "\n")}\n${std.text.join(plan.marks(), "\n")}")[0..24]}"
-    Migrating { database: .Some(plan), prepare: rest }
+    Migrating { database: .Some(plan), prepare: [step.clone() for step in prepare if !is_same_step(step, migrate)], problem }
 }
 
 /// A changed file of the migrations.
@@ -314,13 +119,13 @@ priv fn touched_between(root: str, range: Vec<str>, places: Vec<str>) -> Vec<Tou
     out
 }
 
-/// What the tools keep beside the migrations.
+/// What is kept beside the migrations and is none.
 priv fn is_beside(path: str) -> bool {
     let name = path.split("/")
     let last = name[name.len() - 1].clone()
     for piece in name { if piece == "meta" || piece == "__pycache__" { return true } }
     if last.starts_with(".") || last.starts_with("_") || last.starts_with("README") { return true }
-    for end in [".lock", ".toml", ".md", ".json", ".pyc", ".mako", ".snap"] { if last.ends_with(end) { return true } }
+    for end in [".lock", ".toml", ".md", ".pyc", ".mako", ".snap"] { if last.ends_with(end) { return true } }
     false
 }
 

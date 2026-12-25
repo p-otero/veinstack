@@ -8,81 +8,92 @@ priv fn committed(root: str, files: Vec<[str; 2]>) needs { vstack.sources.Git, s
     say(root, ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "commit", "-q", "-m", "x"])?
 }
 
+/// The settings of a project whose migrations are in `db`.
+priv fn carded(card: vstack.contracts.TryDatabase) -> vstack.contracts.TrySettings { vstack.contracts.TrySettings { database: .Some(card.clone()) } }
+
+priv fn one_pair(key: str, value: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert(key.clone(), value.clone())
+    out
+}
+
+priv fn in_db() -> vstack.contracts.TrySettings { carded(vstack.contracts.TryDatabase { variable: .Some("SHOP_DB"), migrate: .Some("npm run move"), migrations: .Some(["db"]) }) }
+
 priv fn plan_in(root: str, settings: vstack.contracts.TrySettings) -> vstack.board.DatabasePlan needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
     app_at(root, settings)?.database ?? fail vstack.contracts.VstackError { code: "no_database", message: "none" }
 }
 
 priv fn command_of(step: Option<vstack.board.PrepareStep>) -> str { if step is .Some(own) { "${own.folder}: ${own.command}" } else { "none" } }
 
-test "only what the branch adds or changes is a migration of it, committed or not" {
+priv const WEB: str = r##"{"scripts":{"dev":"vite","move":"node move.mjs"},"devDependencies":{"vite":"8"}}"##
+
+test "only what the branch adds or changes in the folder of the settings is a migration of it, committed or not" {
     provide { std.sys.Host } {
         provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
             let dir = std.r#test.TempDir.with_prefix("vstack-migrations")?
             defer std.r#test.TempDir.close_quiet(move dir)
             let root = dir.path().clone()
             say(root, ["init", "-q", "-b", "main"])?
-            committed(root, [
-                ["package.json", r##"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"8"},"prisma":{"seed":"node seed.js"}}"##],
-                ["prisma/schema.prisma", "datasource db {\n  provider = \"postgresql\"\n  url = env(\"SHOP_DB\")\n  directUrl = env(\"DIRECT_URL\")\n}\n"],
-                ["prisma/migrations/0001_first/migration.sql", "one"],
-                ["prisma/migrations/migration_lock.toml", "x"],
-            ])?
-            let plan = plan_in(root, vstack.contracts.TrySettings {})?
-            assert (plan.tool.clone() ?? "", plan.variable.clone(), plan.folder.clone(), plan.file_folder.clone()) == ("Prisma", "SHOP_DB", ".", "prisma")
-            assert (command_of(plan.migrate), command_of(plan.seed)) == (".: npx prisma migrate deploy", ".: npx prisma db seed")
-            assert !plan.asks() && plan.written_in is .None
+            committed(root, [["package.json", WEB], ["db/0001_first/up.sql", "one"], ["db/lock.toml", "x"]])?
+            let plan = plan_in(root, in_db())?
+            assert (command_of(plan.migrate), command_of(plan.seed), plan.asks()) == (".: npm run move", "none", false)
             say(root, ["checkout", "-q", "-b", "work"])?
-            committed(root, [["prisma/migrations/0002_layers/migration.sql", "two"], ["prisma/migrations/0001_first/migration.sql", "one more"]])?
-            write_all(root, [["prisma/migrations/0003_order/migration.sql", "three"], ["prisma/migrations/README.md", "x"]])?
-            let ours = plan_in(root, vstack.contracts.TrySettings {})?
-            assert ["${one.name} ${one.changed}" for one in ours.brought] == ["0001_first true", "0002_layers false", "0003_order false"]
-            write_all(root, [["prisma/migrations/0003_order/migration.sql", "three, another way"]])?
-            let later = plan_in(root, vstack.contracts.TrySettings {})?
+            committed(root, [["db/0002_layers/up.sql", "two"], ["db/0001_first/up.sql", "one more"]])?
+            write_all(root, [["db/0003_order.json", "three"], ["db/README.md", "x"]])?
+            let ours = plan_in(root, in_db())?
+            assert ["${one.name} ${one.changed}" for one in ours.names()] == ["0001_first true", "0002_layers false", "0003_order false"]
+            write_all(root, [["db/0003_order.json", "three, another way"]])?
+            let later = plan_in(root, in_db())?
             assert later.seen() != ours.seen() && later.whole != ours.whole
-            let off = vstack.contracts.TrySettings { database: .Some(vstack.contracts.TryDatabase { migrations: .Some([]) }) }
-            assert app_at(root, off)?.database is .None
         }
     }
 }
 
-test "each tool is known by its files, and the project's settings correct it" {
+test "the database is only what the settings say: no tool and no folder is recognised" {
     provide { std.sys.Host } {
         provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
             let dir = std.r#test.TempDir.with_prefix("vstack-migrations")?
             defer std.r#test.TempDir.close_quiet(move dir)
-            let web: [str; 2] = ["package.json", r##"{"scripts":{"dev":"vite","db:migrate":"drizzle-kit migrate","db:seed":"tsx seed.ts"},"devDependencies":{"vite":"8"}}"##]
-            let bare: [str; 2] = ["package.json", r##"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"##]
-            let drizzle = at_path(dir.path(), "drizzle")
-            write_all(drizzle, [web, ["bun.lock", ""], ["drizzle.config.ts", "export default defineConfig({ schema: './src/schema.ts', out: './db/out', dbCredentials: { url: process.env.POSTGRES_URL! } })"], ["db/out/0001_a.sql", "x"]])?
-            let first = plan_in(drizzle, vstack.contracts.TrySettings {})?
-            assert (first.tool.clone() ?? "", first.variable.clone(), command_of(first.migrate), command_of(first.seed)) == ("Drizzle", "POSTGRES_URL", ".: bun run db:migrate", ".: bun run db:seed")
-            let knex = at_path(dir.path(), "knex")
-            write_all(knex, [bare.clone(), ["knexfile.js", "module.exports = { client: 'pg', connection: 'postgres://me:x@localhost/shop', migrations: { directory: './db' } }"]])?
-            let second = plan_in(knex, vstack.contracts.TrySettings {})?
-            assert (second.written_in.clone() ?? "", command_of(second.migrate)) == ("knexfile.js", ".: npx knex migrate:latest")
-            let alembic = at_path(dir.path(), "alembic")
-            write_all(alembic, [bare.clone(), ["api/alembic.ini", "[alembic]\nscript_location = %(here)s/moves\nsqlalchemy.url = driver://user:pass@localhost/dbname\n"], ["api/moves/env.py", "url = os.environ[\"API_DB\"]"], ["api/uv.lock", ""]])?
-            let third = plan_in(alembic, vstack.contracts.TrySettings {})?
-            assert (third.tool.clone() ?? "", third.variable.clone(), command_of(third.migrate)) == ("Alembic", "API_DB", "api: uv run alembic upgrade head")
-            let plain = at_path(dir.path(), "plain")
-            write_all(plain, [bare.clone(), ["db/migrations/1.sql", "x"]])?
-            assert command_of(plan_in(plain, vstack.contracts.TrySettings {})?.migrate) == "none"
-            let told = vstack.contracts.TrySettings {
-                prepare: .Some([vstack.contracts.TryStep { command: "tool up" }, vstack.contracts.TryStep { command: "make types" }]),
-                database: .Some(vstack.contracts.TryDatabase { variable: .Some("MAIN_DB"), migrate: .Some("tool up"), seed: .Some("tool fill") }),
-            }
-            let fourth = plan_in(plain, told)?
-            assert (fourth.variable.clone(), command_of(fourth.migrate), command_of(fourth.seed)) == ("MAIN_DB", ".: tool up", ".: tool fill")
-            assert [step.command.clone() for step in app_at(plain, told)?.prepare] == ["npm install", "make types"]
+            let root = dir.path().clone()
+            write_all(root, [
+                ["package.json", WEB.replace("{\"scripts\"", "{\"workspaces\":[\"web\",\"api\"],\"scripts\"")], ["web/package.json", WEB], ["migrations/0001.sql", "x"], ["db/migrations/0001.sql", "x"],
+                ["api/package.json", r##"{"name":"@shop/api","scripts":{"dev":"node server.js"}}"##], ["api/server.js", "server.listen(process.env.PORT)"],
+            ])?
+            assert app_at(root, vstack.contracts.TrySettings {})?.database is .None
+            let told = carded(vstack.contracts.TryDatabase { variable: .Some("MAIN_DB"), migrate: .Some("tool up"), seed: .Some("tool fill") })
+            told.prepare = .Some([vstack.contracts.TryStep { command: "tool up" }, vstack.contracts.TryStep { command: "make types" }])
+            let app = app_at(root, told)?
+            let plan = app.database ?? vstack.board.DatabasePlan {}
+            assert (command_of(plan.migrate), command_of(plan.seed), plan.whole.clone()) == (".: tool up", ".: tool fill", "")
+            assert [step.command.clone() for step in app.prepare] == ["npm install", "make types"]
+            // Its commands and its .env are those of the part that migrates.
+            let alone = plan_in(root, carded(vstack.contracts.TryDatabase { variable: .Some("API_DB"), migratesOnStart: .Some("@shop/api"), withoutMigrating: .Some(one_pair("NO_MOVE", "true")) }))?
+            assert (alone.on_start ?? "", alone.folder.clone(), alone.without[0].key.clone()) == ("api", "api", "NO_MOVE")
+            let each = carded(vstack.contracts.TryDatabase { variable: .Some("MAIN_DB") })
+            each.env = .Some(one_pair("MAIN_DB", "postgres://localhost/shop_{task}"))
+            assert app_at(root, each)?.database is .None
+            let lost = find_app(root, root, "SHOP", carded(vstack.contracts.TryDatabase { migratesOnStart: .Some("server") }), .None, vstack.board.AgentWord {})
+            assert (lost.problem ?? "").contains("no part with that name")
+            // Nobody described the database, and the agent says that it changes it.
+            let marked = find_app(root, root, "SHOP", vstack.contracts.TrySettings {}, .None, vstack.board.AgentWord { marked: .Some(true), told: [vstack.board.BranchMigration { name: "V2", print: "r1" }] })
+            assert marked.app is .Some(own) && own.database is .Some(bare) && bare.asks() && bare.connection is .None
         }
     }
 }
 
 test "names come from the folder or the file, and what the tools keep beside them is none" {
     let places: Vec<str> = ["db/m"]
-    let files: Vec<TouchedFile> = [TouchedFile { path: "db/m/0002_b/migration.sql", added: true }, TouchedFile { path: "db/m/0001_a.up.sql", added: true }, TouchedFile { path: "db/m/0001_a.down.sql", added: false }, TouchedFile { path: "db/m/meta/_journal.json", added: false }, TouchedFile { path: "db/m/__init__.py", added: true }]
+    let files: Vec<TouchedFile> = [TouchedFile { path: "db/m/0002_b/migration.sql", added: true }, TouchedFile { path: "db/m/0001_a.up.sql", added: true }, TouchedFile { path: "db/m/0001_a.down.sql", added: false }, TouchedFile { path: "db/m/_journal.json", added: false }, TouchedFile { path: "db/m/__init__.py", added: true }]
     assert ["${one.name} ${one.added} ${one.paths.len()}" for one in grouped(files, places)] == ["0001_a false 2", "0002_b true 1"]
 }
+
+/// What a task tells through its reports: `yes 0014|0015 delivered`.
+priv fn word_text(word: vstack.board.AgentWord) -> str {
+    let marked: str = if word.marked is .Some(yes) { if yes { "yes" } else { "no" } } else { "silent" }
+    "$marked ${std.text.join([one.name.clone() for one in word.told], "|")}${if word.open { " open" } else { "" }}${if word.delivered { " delivered" } else { "" }}"
+}
+
+priv fn word_of(project: str, task: str) -> vstack.board.AgentWord needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } { agent_word(project, vstack.store.list_attempts(project, task)?)? }
 
 test "whoever reviews a task sees its migrations and whether the agent said so, with the worktree or without it" {
     provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
@@ -92,12 +103,13 @@ test "whoever reviews a task sees its migrations and whether the agent said so, 
         let root = at_path(home, "repo")
         let tree = at_path(home, "tree")
         std.sys.Fs.make_dir_all(root)?
+        vstack.sources.save_try_settings(home, "T", in_db())?
         provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
             say(root, ["init", "-q", "-b", "main"])?
-            committed(root, [["prisma/schema.prisma", "url = env(\"DATABASE_URL\")"], ["prisma/migrations/0001_first/migration.sql", "one"]])?
+            committed(root, [["db/0001_first/up.sql", "one"]])?
             let base = git(root, ["rev-parse", "HEAD"])?
             say(root, ["worktree", "add", "-q", "-b", "feat/task", tree.clone()])?
-            committed(tree, [["prisma/migrations/0002_layers/migration.sql", "two"]])?
+            committed(tree, [["db/0002_layers/up.sql", "two"]])?
             let head = git(tree, ["rev-parse", "HEAD"])?
             provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
                 provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
@@ -107,15 +119,57 @@ test "whoever reviews a task sees its migrations and whether the agent said so, 
                     let attempt = vstack.store.start_attempt(project, task, vstack.store.StartAttemptInput { kind: "implementation", mechanism: "direct", provider: .Some("codex"), model: .Some("model-x"), reason: .Some("test"), base_commit: .Some(vstack.domain.js_trim(base)) })?
                     let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some(tree.clone())), branch: .Some(.Some("feat/task")), add_commits: [vstack.domain.js_trim(head)] })?
                     let first = task_migrations(home, task)?
-                    assert [one.name.clone() for one in first.migrations] == ["0002_layers"] && first.marked is .None && first.tool == .Some("Prisma")
-                    let _ = vstack.store.add_report(project, attempt.key, "result", "RESULT: SUCCEEDED")?
-                    assert task_migrations(home, task)?.marked == .Some(false)
+                    assert [one.name.clone() for one in first.migrations] == ["0002_layers"] && first.marked is .None
                     let _ = vstack.store.add_report(project, attempt.key, "result", "RESULT: SUCCEEDED\n\nMIGRATIONS: 0002_layers")?
                     assert task_migrations(home, task)?.marked == .Some(true)
-                    assert migrations_at(home, "T", tree)? == ["0002_layers"]
+                    assert migrations_at(home, "T", tree)? == .Some(["0002_layers"])
                     say(root, ["worktree", "remove", "--force", tree.clone()])?
                     let gone = task_migrations(home, task)?
                     assert ["${one.name} ${one.changed}" for one in gone.migrations] == ["0002_layers false"]
+                }
+            }
+        }
+    }
+}
+
+test "the word of the agent lasts while nobody goes on with its work, and another delivery is another migration" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-word")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let root = at_path(home, "repo")
+        let tree = at_path(home, "tree")
+        std.sys.Fs.make_dir_all(root)?
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            say(root, ["init", "-q", "-b", "main"])?
+            committed(root, [["package.json", WEB]])?
+            say(root, ["worktree", "add", "-q", "-b", "feat/task", tree.clone()])?
+            provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+                provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                    let project = new_project(root)?
+                    let task = new_task(project, "A task", false)?
+                    assert word_text(word_of(project, task)?) == "silent  open"
+                    let first = vstack.store.start_attempt(project, task, vstack.store.StartAttemptInput { kind: "implementation", mechanism: "direct", provider: .Some("codex"), model: .Some("model-x"), reason: .Some("test") })?
+                    let _ = vstack.store.update_attempt(project, first.key, vstack.store.AttemptPatch { worktree: .Some(.Some(tree.clone())), branch: .Some(.Some("feat/task")) })?
+                    let _ = vstack.store.add_report(project, first.key, "checkpoint", "MIGRATIONS: 0014_early")?
+                    assert word_text(word_of(project, task)?) == "silent  open"
+                    let _ = vstack.store.add_report(project, first.key, "result", "RESULT: SUCCEEDED")?
+                    assert word_text(word_of(project, task)?) == "silent  open delivered"
+                    // Without a word of the project's settings, a silent agent leaves nothing to ask.
+                    assert (workplace_of_task(home, task)?.app ?? fail vstack.contracts.VstackError { code: "bad", message: "no app" }).database is .None
+                    let _ = vstack.store.add_report(project, first.key, "result", "MIGRATIONS: none")?
+                    assert word_text(word_of(project, task)?) == "no  delivered"
+                    let _ = vstack.store.add_report(project, first.key, "result", "MIGRATIONS: 0014_layers, 0015_order")?
+                    assert word_text(word_of(project, task)?) == "yes 0014_layers|0015_order delivered"
+                    let marks = [one.mark() for one in word_of(project, task)?.told]
+                    let _ = vstack.store.add_report(project, first.key, "result", "The same, better told")?
+                    assert [one.mark() for one in word_of(project, task)?.told] == marks
+                    let _ = vstack.store.add_report(project, first.key, "result", "MIGRATIONS: 0014_layers, 0015_order")?
+                    assert word_text(word_of(project, task)?) == "yes 0014_layers|0015_order delivered" && [one.mark() for one in word_of(project, task)?.told] != marks
+                    let there = trial_plan(home, task)?
+                    assert there.app is .Some(app) && app.database is .Some(plan) && plan.asks() && plan.names().len() == 2
+                    let by_folder = workplace_at(home, tree)?
+                    assert by_folder.app is .Some(same) && same.database is .Some(own) && own.asks()
                 }
             }
         }

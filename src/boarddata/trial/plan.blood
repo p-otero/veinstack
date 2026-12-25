@@ -50,15 +50,18 @@ priv fn landing_branch(home: str, prefix: Option<str>) -> Option<str> needs { st
     if prefix is .Some(known) { vstack.sources.load_project_config(home, known)?.default_branch } else { .None }
 }
 
-/// Looks at a worktree of the project. `task` is the one that works in it, when that is known.
-priv fn read_workplace(home: str, prefix: Option<str>, worktree: str, main: str, task: Option<str>) -> Workplace needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// Looks at a worktree of the project. `task` is the one that works in it, when that is known, and `said` what
+/// its agent has told of the database.
+priv fn read_workplace(home: str, prefix: Option<str>, worktree: str, main: str, task: Option<str>, said: vstack.board.AgentWord) -> Workplace needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let project = prefix.clone() ?? place_name(main)
     let settings = app_settings(home, prefix)?
-    let Found { app, keep, problem } = find_app(worktree, main, project, settings, landing_branch(home, prefix)?)
+    let Found { app, keep, problem } = find_app(worktree, main, project, settings, landing_branch(home, prefix)?, said)
     let folders: Vec<str> = ["."]
     let parts: Vec<vstack.board.Part> = if app is .Some(found) { found.parts.clone() } else { [] }
     for part in parts { if !folders.contains(part.folder) { folders.push(part.folder.clone()) } }
     let branch = vstack.sources.Git.plain(worktree, ["symbolic-ref", "--short", "-q", "HEAD"])
+    let database = if app is .Some(found) { found.database ?? vstack.board.DatabasePlan {} } else { vstack.board.DatabasePlan {} }
+    let asks = database.asks()
     let setup = vstack.board.EnvSetup {
         place: vstack.board.Place { worktree: worktree.clone(), main: main.clone(), project, task: task.clone(), branch },
         files: env_plans(worktree, main, folders),
@@ -66,6 +69,8 @@ priv fn read_workplace(home: str, prefix: Option<str>, worktree: str, main: str,
         parts,
         env: if app is .Some(found) { found.env.clone() } else { pairs(settings.env ?? Map.new()) },
         keep,
+        wanted: if asks { wanted_keys(database) } else { [] },
+        without: if asks { database.without.clone() } else { [] },
     }
     Workplace { setup, app, problem }
 }
@@ -102,8 +107,8 @@ pub fn trial_plan(home: str, key: str) -> vstack.board.TrialPlan needs { vstack.
     let TaskPlace { task, project, worktree, problem } = place_of_task(key)?
     let plan = vstack.board.TrialPlan { task: task.key.clone(), project: project.prefix.clone(), worktree: worktree.clone(), problem, from_phone: may_start_from_phone(home)? }
     let .Some(path) = worktree else { return plan }
-    let place = read_workplace(home, .Some(project.prefix.clone()), path, main_checkout(path) ?? path.clone(), .Some(task.key.clone()))?
-    if place.app is .Some(app) && app.database is .Some(database) && database.asks() { place.app = .Some(vstack.board.TrialApp { database: .Some(vstack.board.DatabasePlan { marked: agent_marked(project.id, vstack.store.list_attempts(project.id, task.key)?)?, ..database.clone() }), ..app.clone() }) }
+    let said = agent_word(project.id, vstack.store.list_attempts(project.id, task.key)?)?
+    let place = read_workplace(home, .Some(project.prefix.clone()), path, main_checkout(path) ?? path.clone(), .Some(task.key.clone()), said)?
     with_place(plan, place)
 }
 
@@ -117,7 +122,7 @@ priv fn worktree_plan(home: str, id: str) -> vstack.board.TrialPlan needs { vsta
     if !vstack.sources.path_exists(found.worktree) { fail vstack.contracts.VstackError { code: "no_worktree", message: "that worktree is no longer at ${found.worktree}" } }
     let prefix = prefix_at(found.main)?
     let plan = vstack.board.TrialPlan { task: found.task.clone() ?? id, project: prefix.clone() ?? found.project, worktree: .Some(found.worktree.clone()), from_phone: may_start_from_phone(home)? }
-    with_place(plan, read_workplace(home, prefix, found.worktree, found.main, found.task)?)
+    with_place(plan, read_workplace(home, prefix, found.worktree, found.main, found.task, word_at(found.main, found.worktree, found.task)?)?)
 }
 
 /// The project whose main checkout is that one.
@@ -139,7 +144,8 @@ priv fn known_task(home: str, main: str, worktree: str) -> Option<str> needs { s
 pub fn workplace_at(home: str, folder: str) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let .Some(top) = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) else { fail vstack.contracts.VstackError { code: "no_worktree", message: "$folder is in no git repository" } }
     let main = main_checkout(top) ?? top.clone()
-    read_workplace(home, prefix_at(main)?, top, main, known_task(home, main, top)?)?
+    let task = known_task(home, main, top)?
+    read_workplace(home, prefix_at(main)?, top, main, task, word_at(main, top, task)?)?
 }
 
 /// Where a folder is inside its worktree, with `/`; `.` for the worktree itself.
@@ -160,7 +166,8 @@ pub fn trial_plan_at(home: str, folder: str) -> vstack.board.TrialPlan needs { v
 pub fn workplace_of_task(home: str, key: str) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let TaskPlace { task, project, worktree, problem } = place_of_task(key)?
     let .Some(path) = worktree else { fail vstack.contracts.VstackError { code: "no_worktree", message: problem ?? "" } }
-    read_workplace(home, .Some(project.prefix.clone()), path, main_checkout(path) ?? path.clone(), .Some(task.key.clone()))?
+    let said = agent_word(project.id, vstack.store.list_attempts(project.id, task.key)?)?
+    read_workplace(home, .Some(project.prefix.clone()), path, main_checkout(path) ?? path.clone(), .Some(task.key.clone()), said)?
 }
 
 /// What a change of the common values needs to reach the other worktrees of the project.
@@ -171,7 +178,7 @@ pub fn shared_place(home: str, setup: vstack.board.EnvSetup) -> vstack.board.Sha
     let others: Vec<vstack.board.EnvSetup> = []
     for one in vstack.board.read_environments(home)? {
         if one.id == own || vstack.board.environment_id(one.main) != main || !vstack.sources.path_exists(one.worktree) { continue }
-        let Workplace { setup: other, .. } = read_workplace(home, project, one.worktree, one.main, one.task)?
+        let Workplace { setup: other, .. } = read_workplace(home, project, one.worktree, one.main, one.task, vstack.board.AgentWord {})?
         others.push(other)
     }
     vstack.board.SharedPlace { others, writable: common_files(setup.place.main, setup.files) }

@@ -23,10 +23,11 @@ pub struct MigrationView {
 /// What a task does to the database, for whoever reviews it.
 @derive(std.Json, Eq, Show)
 pub struct TaskMigrations {
-    pub tool: Option<str>,
+    /// Its files, or the ones the agent named when the project's settings do not say where they are.
     pub migrations: Vec<MigrationView>,
-    /// Whether the agent said so when it delivered; none while it has not.
+    /// Whether the agent said that it brings any; none while it has said nothing.
     pub marked: Option<bool>,
+    pub delivered: bool,
 }
 
 @derive(std.Json, Eq, Show)
@@ -54,16 +55,21 @@ pub struct DatabaseUser {
 
 @derive(std.Json, Eq, Show)
 pub struct DatabaseView {
-    pub tool: Option<str>,
     pub engine: Option<Engine>,
-    pub variable: str,
+    /// The variable that says which one it is, none when the project's settings do not say how it is reached.
+    pub variable: Option<str>,
+    /// The part that migrates by itself when it starts.
+    pub onStart: Option<str>,
     pub migrations: Vec<MigrationView>,
     /// Sent back with the choice.
     pub seen: str,
     /// Nobody has chosen for these migrations, so the app does not start without a choice.
     pub pending: bool,
-    /// Whether the agent said its result changes the database; none when it has not delivered.
+    /// Whether the agent said that it changes the database; none while it has said nothing.
     pub marked: Option<bool>,
+    pub delivered: bool,
+    /// The shared one is answered for one start alone, until the agent says what the branch brings.
+    pub once: bool,
     /// The shared one: its name, or the name of its file.
     pub shared: Option<str>,
     /// Its server, none for a file.
@@ -92,11 +98,15 @@ priv fn found_shared(setup: EnvSetup, settled: SettledEnv, plan: DatabasePlan) -
 /// Why each choice cannot be made.
 priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<SharedDatabase, NoShared>, choice: DatabaseChoice) -> Option<str> needs { std.sys.Fs } {
     if choice is .Unmigrated {
-        return if plan.migrating_part is .Some(part) { .Some("the command of '$part' migrates by itself") } else { Option<str>.None }
+        let .Some(part) = plan.on_start else { return .None }
+        return if plan.without.is_empty() { .Some("'$part' migrates the database each time it starts, and the project's settings do not say how to stop it, in try.database.withoutMigrating") } else { Option<str>.None }
     }
-    if choice is .Shared { return if plan.migrate is .None && plan.migrating_part is .None { .Some(NO_MIGRATE) } else { Option<str>.None } }
+    if choice is .Shared {
+        if plan.on_start is .Some(_) { return .None }
+        return if plan.migrate is .None { .Some(NO_MIGRATE) } else if plan.connection is .None { .Some(NO_CONNECTION) } else { Option<str>.None }
+    }
     match shared {
-        .Err(e) => .Some(if plan.written_in is .Some(file) { "$file has the address of the database written in it; it has to read it from ${plan.variable}" } else { e.why.clone() }),
+        .Err(e) => .Some(e.why.clone()),
         .Ok(found) => {
             if own_problem(setup, plan, found) is .Some(why) { return .Some(why.clone()) }
             if choice is .Copy && found.address.engine is .Sqlite && !exists(found.base) { .Some("there is no ${file_name(found.base)} in the main checkout yet") } else { .None }
@@ -104,9 +114,11 @@ priv fn option_problem(setup: EnvSetup, plan: DatabasePlan, shared: Result<Share
     }
 }
 
+/// Whether what was chosen answers for the migrations there are now. The shared one is chosen for one start
+/// alone while the next one could bring migrations that nobody has told.
 priv fn covers(chosen: ChosenDatabase, plan: DatabasePlan) -> bool {
     for mark in plan.marks() { if !chosen.covered.contains(mark) { return false } }
-    true
+    !(chosen.choice is .Shared && is_blind(plan))
 }
 
 /// The other worktrees of the project that vstack knows to use the shared database.
@@ -140,9 +152,9 @@ pub fn database_view(home: str, setup: EnvSetup, environment: Environment, settl
     let chosen = choice_of(notes, environment.id)
     let made = made_for(notes, environment.id)
     let view = DatabaseView {
-        tool: plan.tool.clone(), engine: .None, variable: plan.variable.clone(),
-        migrations: [MigrationView { name: one.name.clone(), changed: one.changed } for one in plan.brought],
-        seen: plan.seen(), pending: true, marked: plan.marked, shared: .None, place: .None, far: .None, own: .None, ownReady: false,
+        engine: .None, variable: if plan.connection is .Some(own) { .Some(own.label()) } else { .None }, onStart: plan.on_start.clone(),
+        migrations: plan.names(),
+        seen: plan.seen(), pending: true, marked: plan.said.marked, delivered: plan.said.delivered, once: is_blind(plan), shared: .None, place: .None, far: .None, own: .None, ownReady: false,
         options: [DatabaseOption { choice, problem: option_problem(setup, plan, shared, choice) } for choice in [DatabaseChoice.Copy, .Empty, .Shared, .Unmigrated]],
         users: shared_users(home, setup, environment)?, chosen: .None, migrate: step_command(plan.migrate), seed: step_command(plan.seed), problem: .None,
     }
@@ -204,6 +216,9 @@ priv fn serves(made: MadeDatabase, choice: DatabaseChoice, shared: SharedDatabas
     made.kind == choice && made.engine == shared.address.engine && made.base == shared.base && (made.engine is .Sqlite || same_server(made.host, made.port, shared.address))
 }
 
+/// Why the app has to wait for a choice, for a terminal.
+pub fn DatabaseView.why(view: DatabaseView) -> str { asking_words(view.migrations, view.marked, view.onStart) }
+
 /// The gate every start of a branch with migrations passes: nothing runs without a choice for them.
 priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan, ask: Option<DatabaseAsk>, seat: Seat) -> Option<DatabaseDecision> needs { DatabaseServers } fails { vstack.contracts.VstackError } {
     let notes = read_notes(home)?
@@ -211,7 +226,7 @@ priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, se
     let .Some(asked) = ask else {
         if before is .Some(old) && covers(old, plan) { return .None }
         if !plan.asks() { return .None }
-        fail no("choose_database", "this branch brings ${std.text.join([one.name.clone() for one in plan.brought], ", ")}, and vstack changes no database until you choose where: in Try it, on the page of its task, or with vstack try in its folder")
+        fail no("choose_database", "${asking_words(plan.names(), plan.said.marked, plan.on_start)}, and vstack changes no database until you choose where: in Try it, on the page of its task, or with vstack try in its folder")
     }
     if !plan.asks() { fail no("no_migrations", "this branch brings no migration, so there is nothing to choose") }
     if asked.seen != plan.seen() { fail no("database_changed", "the migrations of the branch have changed since you looked; look at them again") }
@@ -245,7 +260,7 @@ priv fn decide_database(home: str, setup: EnvSetup, environment: Environment, se
         environment: environment.id.clone(), worktree: setup.place.worktree.clone(), label: environment.name.clone(), main: setup.place.main.clone(),
         engine: found.address.engine, kind: asked.choice, host: found.address.host.clone(), port: found.address.port, base: found.base.clone(),
         name: free_database(home, notes, environment, found, look.names), staging: new_staging()?, server: look.identity, oid: .None, ready: false, seeded: false,
-        variable: plan.variable.clone(), file: found.file.clone(), at: now_ms(),
+        connection: (plan.connection ?? Connection {}).clone(), folder: plan.folder.clone(), at: now_ms(),
     }
     .Some(DatabaseDecision { chosen, drop: made, make: .Some(make) })
 }

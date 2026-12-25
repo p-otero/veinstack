@@ -1,0 +1,162 @@
+/// A backend that migrates by itself each time it starts, as many of Java or Go do: vstack has no command to run,
+/// only the address and the variables it gives it.
+namespace vstack.board
+
+/// Notes where it migrates, unless it is told not to, and then serves.
+priv const BACKEND: str = "@echo off\r\nif not \"%MOVE_ON_START%\"==\"false\" echo migrate %API_DB% %DB_USER% %DB_NAME%>>\"%~dp0ran.txt\"\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0server.ps1\"\r\n"
+priv const FILL: str = "@echo seed %API_DB%>>\"%~dp0ran.txt\"\r\n@if exist \"%~dp0broken\" exit /b 4\r\n"
+
+priv fn self_moving(connection: Connection, said: AgentWord) -> TrialApp {
+    let plan = DatabasePlan { connection: .Some(connection.clone()), seed: .Some(PrepareStep { command: ".\\fill.cmd" }), on_start: .Some("web"), without: [EnvPair { key: "MOVE_ON_START", value: "false" }], said: said.clone() }
+    with_plan(web_only(".\\backend.cmd"), plan)
+}
+
+/// What the agent of the task has said until now.
+priv fn undelivered() -> AgentWord { AgentWord { open: true } }
+
+priv fn telling(names: Vec<str>, report: str) -> AgentWord { AgentWord { marked: .Some(true), told: [BranchMigration { name: name.clone(), print: report.clone() } for name in names], delivered: true } }
+
+/// The plan of the app as the reader of the branch leaves it.
+priv fn self_plan(bench: TrialBench, app: TrialApp) -> TrialPlan {
+    let plan = one_app(bench, app)
+    let known = plan_of_app(app)
+    if plan.setup is .Some(setup) && known.asks() { plan.setup = .Some(EnvSetup { wanted: [WantedKey { key: name.clone(), folder: ".", about: "It is of the database." } for name in (known.connection ?? Connection {}).needed()], without: known.without.clone(), ..setup.clone() }) }
+    plan
+}
+
+priv fn self_bench(dir: str, port: i64, text: str) -> TrialBench needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, vstack.contracts.VstackError } {
+    let bench = port_bench(dir, port)?
+    write_file(child_path(dir, ".env"), text)?
+    for (name, script) in [("backend.cmd", BACKEND), ("fill.cmd", FILL), ("server.ps1", SERVER)] { write_file(child_path(bench.worktree, name), script)? }
+    bench
+}
+
+priv fn tried_start(bench: TrialBench, app: TrialApp, ask: StartAsk, wanted: TrialState) -> str needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+    let code = start_code(bench, self_plan(bench, app), ask)
+    if code != "ok" { return code }
+    let _ = with_keeper(bench, wanted, false)
+    let .Some(run) = trial_run(bench.caller.home, "TT-1") else { return "no run" }
+    forget_run(bench.caller.home)?
+    if run.reason is .Some(why) { "${why.code}: ${why.message}" } else { vstack.contracts.Literal.text(run.state) }
+}
+
+test "an app that migrates by itself waits for a choice while nobody says what the branch brings" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = self_bench(dir.path(), 43310, "API_DB=file:./dev.db\n")?
+        let shared = child_path(dir.path(), "dev.db")
+        provide { vstack.sqlite.Open(shared, vstack.sqlite.Options {}) } { sql.exec_script("CREATE TABLE berth (n INTEGER); INSERT INTO berth VALUES (1)")? }
+        let by_url = Connection { variable: .Some("API_DB") }
+        let early = self_moving(by_url, undelivered())
+        assert tried_start(bench, early, accepting(early), .Ready)? == "choose_database"
+        let view = database_seen(bench, early)?
+        assert view.pending && view.migrations.is_empty() && view.marked is .None && !view.delivered && view.onStart == .Some("web") && view.migrate is .None
+        assert view.why() == "'web' migrates the database when it starts, and the agent has not said whether this branch changes it"
+        assert options_of(view) == [true, true, true, true]
+
+        // Without migrating, by the variables of the project's settings.
+        assert tried_start(bench, early, choosing(early, .Unmigrated), .Ready)? == "stopped"
+        assert moves(bench).is_empty()
+
+        assert tried_start(bench, early, choosing(early, .Copy), .Ready)? == "stopped"
+        let own = made_for(read_notes(bench.caller.home)?, environment_id(bench.worktree)) ?? fail no("bad", "it is not noted")
+        let address = "file:${own.name.replace("\\", "/")}"
+        assert rows_in(own.name)? == 1 && moves(bench) == ["migrate $address"]
+        assert database_seen(bench, early)?.chosen is .Some(done) && done.migratedAt is .Some(_)
+        // Its own database is an answer for whatever the branch brings before it is delivered.
+        assert tried_start(bench, early, StartAsk {}, .Ready)? == "stopped"
+        assert moves(bench).len() == 2 && rows_in(shared)? == 1
+    }
+}
+
+test "the shared one is chosen for one start until the agent speaks, and then for what it said" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = self_bench(dir.path(), 43350, "API_DB=file:./dev.db\n")?
+        let shared = child_path(dir.path(), "dev.db")
+        let by_url = Connection { variable: .Some("API_DB") }
+        let early = self_moving(by_url, undelivered())
+        assert tried_start(bench, early, choosing(early, .Shared), .Ready)? == "stopped"
+        assert moves(bench)[0].starts_with("migrate file:${shared.replace("\\", "/")}")
+        assert tried_start(bench, early, StartAsk {}, .Ready)? == "choose_database"
+
+        let told = self_moving(by_url, telling(["V14__layers"], "r1"))
+        assert database_seen(bench, told)?.pending
+        assert tried_start(bench, told, choosing(told, .Shared), .Ready)? == "stopped"
+        assert tried_start(bench, told, StartAsk {}, .Ready)? == "stopped"
+        // Another delivery with the same name is another migration, and with another name too.
+        assert tried_start(bench, self_moving(by_url, telling(["V14__layers"], "r2")), StartAsk {}, .Ready)? == "choose_database"
+        assert tried_start(bench, self_moving(by_url, telling(["V14__layers", "V15__order"], "r1")), StartAsk {}, .Ready)? == "choose_database"
+
+        let none = self_moving(by_url, AgentWord { marked: .Some(false), delivered: true })
+        assert trial_view(bench.caller.home, self_plan(bench, none), .Here).app is .Some(plain) && plain.database is .None && plain.databaseNote is .None
+        assert tried_start(bench, none, accepting(none), .Ready)? == "stopped"
+    }
+}
+
+test "an empty database of an app that migrates by itself gets its test data once it is ready" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = self_bench(dir.path(), 43320, "API_DB=file:./dev.db\n")?
+        write_file(child_path(bench.worktree, "broken"), "")?
+        let app = self_moving(Connection { variable: .Some("API_DB") }, telling([""], "r1"))
+        assert database_seen(bench, app)?.migrations.is_empty() && database_seen(bench, app)?.why() == "the agent says that this branch changes the database"
+        assert tried_start(bench, app, choosing(app, .Empty), .Failed)? == "database_failed: '.\\fill.cmd' ended with code 4; its log says why. The database may have part of its test data"
+        assert database_seen(bench, app)?.chosen is .Some(chosen) && chosen.failure is .Some(why) && why.step is .Seed
+        remove_file(child_path(bench.worktree, "broken"))?
+        assert tried_start(bench, app, StartAsk {}, .Ready)? == "stopped"
+        assert tried_start(bench, app, StartAsk {}, .Ready)? == "stopped"
+        assert [line.split(" ")[0].clone() for line in moves(bench)] == ["migrate", "seed", "migrate", "seed", "migrate"]
+    }
+}
+
+test "a variable that no .env has is asked for, and a project that migrates with a command only warns" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = self_bench(dir.path(), 43330, "TITLE=Harbour\n")?
+        let app = self_moving(Connection { variable: .Some("API_DB"), password: .Some("DB_PASSWORD") }, undelivered())
+        let view = trial_view(bench.caller.home, self_plan(bench, app), .Here).app ?? fail no("bad", "no app")
+        assert ["${one.file} ${one.key}" for one in view.missing] == [".env API_DB", ".env DB_PASSWORD"]
+        assert (view.database ?? fail no("bad", "no database")).problem == .Some("API_DB is in none of the .env files vstack reads")
+        assert start_code(bench, self_plan(bench, app), choosing(app, .Unmigrated)) == "env_missing"
+
+        let by_command = with_plan(app, DatabasePlan { on_start: .None, without: [], migrate: .Some(PrepareStep { command: "move" }), ..plan_of_app(app) })
+        let quiet = trial_view(bench.caller.home, self_plan(bench, by_command), .Here).app ?? fail no("bad", "no app")
+        assert quiet.database is .None && quiet.missing.is_empty() && (quiet.databaseNote ?? "").starts_with("the task is not delivered")
+        let told = with_plan(by_command, DatabasePlan { said: AgentWord { open: true, delivered: true }, ..plan_of_app(by_command) })
+        assert (unsaid_note(plan_of_app(told)) ?? "").contains("the agent did not say")
+    }
+}
+
+test "a server reached by separate variables keeps its user and password, and its shared database as it was" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(text) = test_address("VSTACK_TEST_POSTGRES") else { return }
+        let dir = std.r#test.TempDir.with_prefix("vstack-start")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = parse_address(text) ?? fail no("bad", "not an address")
+        let _ = try ask_server(server, "CREATE DATABASE pieces_base")
+        let _ = ask_in(server, "pieces_base", "DROP TABLE IF EXISTS berth; CREATE TABLE berth (n int); INSERT INTO berth VALUES (5)")?
+        let bench = self_bench(dir.path(), 43340, "DB_HOST=${server.host}\nDB_PORT=${server.port}\nDB_USER=${server.user}\nDB_PASSWORD=\"${server.password}\"\nDB_NAME=pieces_base\n")?
+        let pieces = Connection { host: .Some("DB_HOST"), port: .Some("DB_PORT"), user: .Some("DB_USER"), password: .Some("DB_PASSWORD"), name: .Some("DB_NAME"), engine: .Some(.Postgres) }
+        let app = self_moving(pieces, telling(["V2"], "r1"))
+        let view = database_seen(bench, app)?
+        assert view.shared == .Some("pieces_base") && view.own == .Some("pieces_base_tt_1") && view.variable == .Some("DB_NAME")
+        assert tried_start(bench, app, choosing(app, .Copy), .Ready)? == "stopped"
+        assert moves(bench) == ["migrate  ${server.user} pieces_base_tt_1"]
+        assert one_cell(server, "pieces_base_tt_1", "SELECT n FROM berth") == "5"
+        let own = made_for(read_notes(bench.caller.home)?, environment_id(bench.worktree)) ?? fail no("bad", "it is not noted")
+        if server.password.len() >= 6 { assert !vstack.contracts.encode(own).contains(server.password) && !(read_file(trial_file(bench.caller.home, "TT-1", .Launch)) ?? "").contains(server.password) }
+        delete_made(bench.caller.home, own)?
+        assert one_cell(server, "postgres", "SELECT string_agg(datname, ',') FROM pg_database WHERE datname LIKE 'pieces%'") == "pieces_base"
+        let _ = ask_server(server, "DROP DATABASE pieces_base")?
+    }
+}

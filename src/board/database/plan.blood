@@ -12,37 +12,71 @@ pub struct BranchMigration {
 
 pub fn BranchMigration.mark(one: BranchMigration) -> str { "${one.name}|${one.print}" }
 
-/// All that is known of the database of the app without looking at a value.
+/// What the agent has said of the migrations of its work.
+@derive(Eq, Show)
+pub struct AgentWord {
+    /// Whether it brings any; none while it has said nothing.
+    pub marked: Option<bool> = .None,
+    /// The ones it named. The print is that of the delivery, so naming them in another one asks again. With
+    /// no name when it only said that there are some.
+    pub told: Vec<BranchMigration> = [],
+    pub delivered: bool = false,
+    /// Nobody answers for what the branch has now: it is not delivered, or it was without a word of this.
+    pub open: bool = false,
+}
+
+/// All that is known of the database of the app without looking at a value: what the project's settings say
+/// of it, which is all vstack knows of how it migrates, and what the branch and its agent do.
 @derive(Eq)
 pub struct DatabasePlan {
-    /// `Prisma`; none for one that only the project's settings describe.
-    pub tool: Option<str> = .None,
-    pub variable: str = "DATABASE_URL",
+    /// None when the settings do not say how it is reached.
+    pub connection: Option<Connection> = .None,
     /// Where its commands run.
     pub folder: str = ".",
-    /// Where the tool starts from to find a database in a file.
+    /// From where the relative path of a database in a file counts.
     pub file_folder: str = ".",
     pub migrate: Option<PrepareStep> = .None,
     /// Puts test data in an empty one.
     pub seed: Option<PrepareStep> = .None,
+    /// The part that migrates by itself when it starts.
+    pub on_start: Option<str> = .None,
+    /// What makes that part start without migrating.
+    pub without: Vec<EnvPair> = [],
     pub brought: Vec<BranchMigration> = [],
-    /// Changes when any migration of the worktree does.
+    /// Changes when any migration of the worktree does; empty when vstack does not know where they are.
     pub whole: str = "",
-    /// The file of the branch with an address written in it, which vstack cannot change.
-    pub written_in: Option<str> = .None,
-    /// The part whose own command migrates.
-    pub migrating_part: Option<str> = .None,
-    /// Whether the agent said that its result changes the database; none when it has not delivered.
-    pub marked: Option<bool> = .None,
+    pub said: AgentWord = AgentWord {},
 }
 
-/// Whether the person has something to choose.
-pub fn DatabasePlan.asks(plan: DatabasePlan) -> bool { !plan.brought.is_empty() }
+/// Whether the person has something to choose: the agent said that it changes the database, the branch
+/// touches the files of its migrations, or nobody has said anything and starting the app would migrate it.
+pub fn DatabasePlan.asks(plan: DatabasePlan) -> bool { plan.said.marked == .Some(true) || !plan.brought.is_empty() || plan.said.open && plan.on_start is .Some(_) }
 
-pub fn DatabasePlan.marks(plan: DatabasePlan) -> Vec<str> { [one.mark() for one in plan.brought] }
+/// The files say more than the agent, when there are any.
+priv fn DatabasePlan.migrations(plan: DatabasePlan) -> Vec<BranchMigration> { if plan.brought.is_empty() && plan.said.marked == .Some(true) { plan.said.told.clone() } else { plan.brought.clone() } }
+
+pub fn DatabasePlan.marks(plan: DatabasePlan) -> Vec<str> { [one.mark() for one in plan.migrations()] }
+
+pub fn DatabasePlan.names(plan: DatabasePlan) -> Vec<MigrationView> { [MigrationView { name: one.name.clone(), changed: one.changed } for one in plan.migrations() if !one.name.is_empty()] }
 
 /// Tells what the person had in front of them.
 pub fn DatabasePlan.seen(plan: DatabasePlan) -> str { "${sha256_hex(vstack.contracts.encode(plan.marks()))[0..24]}" }
+
+/// Whether migrations could be there that neither the agent nor a file tells.
+priv fn is_blind(plan: DatabasePlan) -> bool { plan.said.open && plan.on_start is .Some(_) && plan.whole.is_empty() }
+
+/// Why there is something to choose, as the start of a sentence.
+priv fn asking_words(migrations: Vec<MigrationView>, marked: Option<bool>, on_start: Option<str>) -> str {
+    if !migrations.is_empty() { return "this branch brings ${std.text.join([one.name.clone() for one in migrations], ", ")}" }
+    if marked == .Some(true) { return "the agent says that this branch changes the database" }
+    "'${on_start ?? "the app"}' migrates the database when it starts, and the agent has not said whether this branch changes it"
+}
+
+/// What to tell of a project with a database whose agent said nothing, when nothing has to be chosen.
+priv fn unsaid_note(plan: DatabasePlan) -> Option<str> {
+    if plan.asks() || !plan.said.open || plan.connection is .None && plan.migrate is .None { return .None }
+    .Some(if plan.said.delivered { "the agent did not say whether this branch changes the database; if something fails, ask it" } else { "the task is not delivered, so nobody has said yet whether this branch changes the database" })
+}
 
 /// The commands of the database that the person reads and accepts with the others.
 priv fn database_steps(app: TrialApp) -> Vec<PrepareStep> {
@@ -57,16 +91,12 @@ priv fn database_steps(app: TrialApp) -> Vec<PrepareStep> {
 /// The database every worktree uses, as the variables of this one name it.
 @derive(Eq)
 priv struct SharedDatabase {
+    /// Its address in one text, for the keeper.
     text: str,
     address: DatabaseAddress,
-    /// The `.env` file that says it, inside the worktree.
-    file: str,
     /// Its name, or the whole path of its file.
     base: str,
 }
-
-/// Says it is written in no way vstack can follow, for the person.
-priv struct NoShared { why: str }
 
 priv fn is_whole_path(path: str) -> bool { path.starts_with("/") || path.starts_with("\\") || path.len() > 2 && path.byte(1) == ':' }
 
@@ -82,21 +112,12 @@ priv fn main_file(setup: EnvSetup, plan: DatabasePlan, file: str, name: str) -> 
     found
 }
 
+priv const NO_CONNECTION: str = "vstack does not know which variables have the address of the database; say them in the project's settings, in try.database"
+
 priv fn shared_database(setup: EnvSetup, settled: SettledEnv, plan: DatabasePlan) -> SharedDatabase needs { std.sys.Fs } fails { NoShared } {
-    for folder in [plan.folder.clone(), "."] {
-        for back in 0u64..4 {
-            let name = READ_FILES[3 - back].clone()
-            let path = if folder == "." { name } else { "$folder/$name" }
-            let .Some(file) = file_at(settled.files, path) else { continue }
-            let pairs = [EnvPair { key: one.key.clone(), value: if one.source is .Vstack { one.covered.clone() ?? one.value.clone() } else { one.value.clone() } } for one in file.values]
-            let .Some(value) = pair_value(pairs, plan.variable) else { continue }
-            if value.is_empty() { continue }
-            let text = expanded(value, pairs)
-            let .Some(address) = parse_address(text) else { fail NoShared { why: "vstack does not understand the address in ${plan.variable} of $path" } }
-            return SharedDatabase { base: if address.engine is .Sqlite { main_file(setup, plan, path, address.name) } else { address.name.clone() }, address, text, file: path }
-        }
-    }
-    fail NoShared { why: "${plan.variable} is in none of the .env files vstack reads" }
+    let .Some(own) = plan.connection else { fail NoShared { why: NO_CONNECTION } }
+    let Reached { address, text, file } = reached_by(own, values_settled(settled, plan.folder, own))?
+    SharedDatabase { base: if address.engine is .Sqlite { main_file(setup, plan, file, address.name) } else { address.name.clone() }, address, text }
 }
 
 /// The project's settings give each worktree another value for the variable.
@@ -108,21 +129,22 @@ priv fn asks_each(setup: EnvSetup, variable: str) -> bool {
 
 /// Why this worktree cannot have a database of its own, none when it can.
 priv fn own_problem(setup: EnvSetup, plan: DatabasePlan, shared: SharedDatabase) -> Option<str> needs { std.sys.Fs } {
-    let variable = plan.variable.clone()
+    let own = plan.connection ?? Connection {}
     if setup.is_main() { return .Some("this is the main checkout, and its database is the shared one") }
-    if plan.written_in is .Some(file) { return .Some("$file has the address of the database written in it; it has to read it from $variable") }
-    if asks_each(setup, variable) { return .Some("the project's settings already give each worktree another $variable") }
-    if setup.keep.contains(variable) { return .Some("the project's settings ask vstack to leave $variable as it is") }
+    for variable in own.variables() {
+        if asks_each(setup, variable) { return .Some("the project's settings already give each worktree another $variable") }
+        if setup.keep.contains(variable) { return .Some("the project's settings ask vstack to leave $variable as it is") }
+    }
     if shared.address.engine is .Mysql { return .Some("vstack makes them for Postgres and SQLite, and this one is ${shared.address.engine.title()}") }
-    if plan.migrate is .None && plan.migrating_part is .None { return .Some(NO_MIGRATE) }
+    if plan.migrate is .None && plan.on_start is .None { return .Some(NO_MIGRATE) }
     if shared.address.engine is .Sqlite { return .None }
-    let common = common_address(setup.place.main, shared.file, variable)
-    let .Some(CommonAddress { address, .. }) = common else { return .Some("the main checkout has no $variable in ${shared.file}, and vstack needs it there to delete the database later") }
-    if !same_server(shared.address.host, shared.address.port, address) || address.name != shared.address.name { return .Some("this worktree already has a $variable of its own") }
+    let label = own.label()
+    let .Some(Reached { address, .. }) = common_address(setup.place.main, plan.folder, own) else { return .Some("the .env files of the main checkout do not say $label, and vstack needs it there to delete the database later") }
+    if !same_server(shared.address.host, shared.address.port, address) || address.name != shared.address.name { return .Some("this worktree already has a $label of its own") }
     .None
 }
 
-priv const NO_MIGRATE: str = "vstack does not know the command that migrates; say it in the project's settings, in try.database.migrate"
+priv const NO_MIGRATE: str = "vstack does not know how the database migrates; say it in the project's settings, in try.database"
 
 /// Tells the variables of a worktree which database is its own.
 @derive(Eq)
@@ -132,9 +154,16 @@ priv struct DatabaseSwap {
     port: i64,
     base: str,
     name: str,
+    /// The variable that the project's settings say has its name.
+    name_key: Option<str> = .None,
+    /// It is the worktree's own, and not the file of the shared one.
+    own: bool = false,
 }
 
 priv const NAME_KEYS: [str; 6] = ["PGDATABASE", "POSTGRES_DB", "POSTGRES_DATABASE", "DB_NAME", "DB_DATABASE", "DATABASE_NAME"]
+
+/// Whether the person chose to start this worktree without migrating.
+priv fn stays_unmigrated(home: str, environment: str) -> bool needs { std.sys.Fs } fails { vstack.contracts.VstackError } { if choice_of(read_notes(home)?, environment) is .Some(chosen) { chosen.choice is .Unmigrated } else { false } }
 
 /// What the worktree uses instead of what the common files say, none while it is the same.
 priv fn database_swap(home: str, setup: EnvSetup, environment: str) -> Option<DatabaseSwap> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
@@ -142,7 +171,7 @@ priv fn database_swap(home: str, setup: EnvSetup, environment: str) -> Option<Da
     let .Some(chosen) = choice_of(notes, environment) else { return .None }
     if chosen.choice.is_own() {
         let .Some(made) = made_for(notes, environment) else { return .None }
-        return .Some(DatabaseSwap { engine: made.engine, host: made.host.clone(), port: made.port, base: made.base.clone(), name: made.name.clone() })
+        return .Some(DatabaseSwap { engine: made.engine, host: made.host.clone(), port: made.port, base: made.base.clone(), name: made.name.clone(), name_key: made.connection.name.clone(), own: true })
     }
     // A relative path names another file in every worktree, and the shared one is that of the main checkout.
     if chosen.path is .Some(path) && !setup.is_main() { .Some(DatabaseSwap { engine: .Sqlite, host: "", port: 0, base: path.clone(), name: path.clone() }) } else { .None }
@@ -164,6 +193,7 @@ priv fn names_file(base: str, name: str) -> bool {
 /// The value with the database of the worktree, none for one that names something else.
 priv fn swapped(swap: DatabaseSwap, key: str, value: str, pairs: Vec<EnvPair>) -> Option<str> {
     if !(swap.engine is .Sqlite) && value == swap.base {
+        if swap.name_key == .Some(key.clone()) { return .Some(swap.name.clone()) }
         for name in NAME_KEYS { if key == name { return .Some(swap.name.clone()) } }
     }
     let text = expanded(value, pairs)

@@ -1,0 +1,144 @@
+/// How the database of a project is reached: the variables its card names, and the address they make.
+namespace vstack.board
+
+/// Names of variables, never a value.
+@derive(std.Json, Eq, Show)
+pub struct Connection {
+    /// The one with the whole address.
+    pub variable: Option<str> = .None,
+    /// The ones with its pieces, or with the user and the password that `variable` does not have.
+    pub host: Option<str> = .None,
+    pub port: Option<str> = .None,
+    pub user: Option<str> = .None,
+    pub password: Option<str> = .None,
+    pub name: Option<str> = .None,
+    /// What the pieces do not say.
+    pub engine: Option<Engine> = .None,
+}
+
+priv fn connection_shape() -> vstack.contracts.Shape {
+    let text = or_null(.Text)
+    .Fields([
+        vstack.contracts.required("variable", text.clone()),
+        vstack.contracts.required("host", text.clone()),
+        vstack.contracts.required("port", text.clone()),
+        vstack.contracts.required("user", text.clone()),
+        vstack.contracts.required("password", text.clone()),
+        vstack.contracts.required("name", text),
+        vstack.contracts.required("engine", or_null(vstack.contracts.literals<Engine>())),
+    ])
+}
+
+/// The variable that says which database it is.
+pub fn Connection.label(own: Connection) -> str { (own.variable ?? own.name ?? "").clone() }
+
+/// Every variable it names.
+pub fn Connection.variables(own: Connection) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in [own.variable.clone(), own.host.clone(), own.port.clone(), own.user.clone(), own.password.clone(), own.name.clone()] { if one is .Some(name) { out.push(name.clone()) } }
+    out
+}
+
+/// The ones without which there is no address, for whoever has to give them a value.
+pub fn Connection.needed(own: Connection) -> Vec<str> {
+    let port = own.port ?? ""
+    [name.clone() for name in own.variables() if name != port]
+}
+
+/// Why there is no address, for the person.
+priv struct NoShared { why: str }
+
+/// A variable with its value and the file that says it.
+@derive(Eq)
+priv struct FoundValue {
+    pair: EnvPair,
+    file: str,
+}
+
+priv fn found_value(values: Vec<FoundValue>, name: Option<str>) -> Option<FoundValue> {
+    let .Some(key) = name else { return .None }
+    for one in values { if one.pair.key == key && !one.pair.value.is_empty() { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn said_by(values: Vec<FoundValue>, name: Option<str>) -> str { if found_value(values, name) is .Some(one) { one.pair.value.clone() } else { "" } }
+
+/// An address as vstack writes it, which reads back the same whatever its password has.
+priv fn DatabaseAddress.text(address: DatabaseAddress) -> str {
+    let who = "${encoded(address.user)}${if address.password.is_empty() { "" } else { ":${encoded(address.password)}" }}"
+    let host = if address.host.contains(":") { "[${address.host}]" } else { address.host.clone() }
+    let tls = if address.tls is .Some(mode) { "?sslmode=${encoded(mode)}" } else { "" }
+    "${address.engine.text()}://${if who.is_empty() { "" } else { "$who@" }}$host:${address.port}/${encoded(address.name)}$tls"
+}
+
+priv fn encoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+/// The address that those values make, with the file that says which database it is.
+priv struct Reached {
+    address: DatabaseAddress,
+    text: str,
+    file: str,
+}
+
+/// Follows the variables of the card. What it answers names variables and never says a value.
+priv fn reached_by(own: Connection, values: Vec<FoundValue>) -> Reached fails { NoShared } {
+    let label = own.label()
+    let .Some(first) = found_value(values, .Some(label.clone())) else { fail NoShared { why: "$label is in none of the .env files vstack reads" } }
+    let address = DatabaseAddress { engine: own.engine ?? .Postgres, name: first.pair.value.clone(), from: 0, to: 0 }
+    if own.variable is .Some(_) {
+        address = parse_address(first.pair.value) ?? fail NoShared { why: "vstack does not understand the address in $label of ${first.file}" }
+        if address.engine is .Sqlite { return Reached { address, text: first.pair.value.clone(), file: first.file.clone() } }
+    } else {
+        address.host = std.text.ascii_lower_str(said_by(values, own.host))
+        if address.host.is_empty() { address.host = "localhost" }
+        address.port = if address.engine is .Mysql { 3306 } else { 5432 }
+        if found_value(values, own.port) is .Some(port) {
+            let number: Option<i64> = try std.num.parse_i64(port.pair.value)
+            address.port = number ?? fail NoShared { why: "${port.pair.key} of ${port.file} is not a port" }
+        }
+    }
+    if found_value(values, own.user) is .Some(user) { address.user = user.pair.value.clone() }
+    if found_value(values, own.password) is .Some(password) { address.password = password.pair.value.clone() }
+    let text = address.text()
+    Reached { address: parse_address(text) ?? fail NoShared { why: "vstack does not understand the address that $label and the others make" }, text, file: first.file.clone() }
+}
+
+/// Which of those variables this value would name another database with, once it is the worktree's own.
+priv fn connection_pairs(own: Connection, values: Vec<FoundValue>) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = []
+    for name in own.variables() { if found_value(values, .Some(name.clone())) is .Some(one) { out.push(one.pair.clone()) } }
+    out
+}
+
+/// The files a program in `folder` reads, the ones that win first.
+priv fn read_places(folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if folder != "." { for back in 0u64..4 { out.push("$folder/${READ_FILES[3 - back]}") } }
+    for back in 0u64..4 { out.push(READ_FILES[3 - back].clone()) }
+    out
+}
+
+/// What the files of a checkout say of those variables, as they are on disk.
+priv fn values_on_disk(root: str, folder: str, own: Connection) -> Vec<FoundValue> needs { std.sys.Fs } {
+    let out: Vec<FoundValue> = []
+    for path in read_places(folder) {
+        let pairs = pairs_of(read_file(child_path(root, path)) ?? "")
+        for name in own.variables() { if pair_value(pairs, name) is .Some(value) { out.push(FoundValue { pair: EnvPair { key: name.clone(), value: expanded(value, pairs) }, file: path.clone() }) } }
+    }
+    out
+}
+
+/// The same of a worktree before vstack puts its own values over them.
+priv fn values_settled(settled: SettledEnv, folder: str, own: Connection) -> Vec<FoundValue> {
+    let out: Vec<FoundValue> = []
+    for path in read_places(folder) {
+        let .Some(file) = file_at(settled.files, path) else { continue }
+        let pairs = [EnvPair { key: one.key.clone(), value: if one.source is .Vstack { one.covered.clone() ?? one.value.clone() } else { one.value.clone() } } for one in file.values]
+        for name in own.variables() { if pair_value(pairs, name) is .Some(value) { out.push(FoundValue { pair: EnvPair { key: name.clone(), value: expanded(value, pairs) }, file: path.clone() }) } }
+    }
+    out
+}

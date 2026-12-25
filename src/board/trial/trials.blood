@@ -68,8 +68,10 @@ pub struct TrialAppView {
     pub missing: Vec<MissingKey>,
     /// Why a phone could not use it even while it runs.
     pub phoneProblem: Option<str>,
-    /// Only while the branch changes the database.
+    /// Only while there is something to choose, or that was chosen, for the changes of the branch.
     pub database: Option<DatabaseView>,
+    /// What nobody has said of the database, when it stops nothing.
+    pub databaseNote: Option<str>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -228,7 +230,7 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         readyAt: kept.readyAt,
         endedAt: kept.endedAt,
         reason: kept.reason.clone(),
-        databaseStep: if kept.state is .Preparing { kept.databaseStep } else { .None },
+        databaseStep: if kept.state is .Preparing || kept.state is .Starting { kept.databaseStep } else { .None },
         tail: if kept.state is .Failed { last_lines(trial_dir(home, task), TAIL_LINES) } else { [] },
         parts: [TrialPartRun { name: part.name.clone(), kind: part.kind, state: part_state(kept, part.name), command: part.command.clone(), port: part.port, url: address_at(host, part.port, part.path) } for part in launch.parts],
     }
@@ -306,6 +308,7 @@ priv fn app_view(home: str, plan: TrialPlan, app: TrialApp, around: Option<Surro
         missing,
         phoneProblem: if main is .Some(part) && part.kind is .Desktop { .Some(DESKTOP_ON_PHONE) } else { .None },
         database: app_database(home, plan, app, around),
+        databaseNote: if app.database is .Some(database) { unsaid_note(database) } else { .None },
     }
 }
 
@@ -460,10 +463,11 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
     let steps: Vec<LaunchStep> = []
     for step in app.prepare { steps.push(filled_step(words, step)?) }
     let database = launch_database(home, setup, environment, settled, app, words)?
-    if database is .Some(found) { give_database(mut values, setup, environment, settled, app.database, found)? }
+    if database is .Some(wanted) { give_database(mut values, setup, environment, settled, app.database ?? DatabasePlan {}, wanted.choice)? }
+    connect_part(mut values, settled, app)?
     let at = now_ms()
     let launch = Launch {
-        run: "${plan.task}-$at",
+        run: "${plan.task}-$at-${new_token()?[0..6]}",
         at,
         project: plan.project.clone(),
         app: app.name.clone(),
@@ -499,26 +503,47 @@ priv fn launch_database(home: str, setup: EnvSetup, environment: Environment, se
         if plan.migrate is .Some(step) { migrate = .Some(filled_step(words, step)?) }
         if plan.seed is .Some(step) { seed = .Some(filled_step(words, step)?) }
     }
-    .Some(LaunchDatabase { choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: plan.variable.clone(), migrate, seed })
+    .Some(LaunchDatabase { choice: chosen.choice, marks: plan.marks(), whole: plan.whole.clone(), variable: (plan.connection ?? Connection {}).label(), migrate, seed, onStart: plan.on_start.clone() })
 }
 
-/// The variables of the commands of the database. One that would not get the address of the worktree's own
-/// is not run: it would change the shared one.
-priv fn give_database(mut values: LaunchValues, setup: EnvSetup, environment: Environment, settled: SettledEnv, known: Option<DatabasePlan>, launch: LaunchDatabase) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let plan = known ?? DatabasePlan {}
-    let shared = found_shared(setup, settled, plan)
+/// The variables that lead to the database of this worktree, whatever file says them.
+priv fn leading_pairs(settled: SettledEnv, plan: DatabasePlan) -> Vec<EnvPair> {
+    let own = plan.connection ?? Connection {}
+    let out = connection_pairs(own, values_settled(settled, plan.folder, own))
+    swap_pairs(mut out, settled.database)
+    out
+}
+
+/// Refuses a program that would migrate and does not get the address of the worktree's own database: it would
+/// change the shared one.
+priv fn check_reach(given: Vec<EnvPair>, plan: DatabasePlan, swap: DatabaseSwap) fails { vstack.contracts.VstackError } {
+    let own = plan.connection ?? Connection {}
+    let found: Result<Reached, NoShared> = try reached_by(own, [FoundValue { pair: pair.clone(), file: "" } for pair in given])
+    let reached = if found is .Ok(there) { if swap.engine is .Sqlite { path_key(there.address.name) == path_key(swap.name) } else { there.address.name == swap.name } } else { false }
+    if !reached { fail no("database_not_connected", "${own.label()} does not lead to ${file_name(swap.name)}, so the migrations could reach the shared database; vstack does not run them") }
+}
+
+/// The variables of the commands of the database.
+priv fn give_database(mut values: LaunchValues, setup: EnvSetup, environment: Environment, settled: SettledEnv, plan: DatabasePlan, choice: DatabaseChoice) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if found_shared(setup, settled, plan) is .Ok(found) { values.shared = .Some(found.text.clone()) }
     values.database = process_values(setup, environment, settled, plan.folder, .None, false)?
-    if shared is .Ok(found) {
-        values.shared = .Some(found.text.clone())
-        let pairs: Vec<EnvPair> = [EnvPair { key: plan.variable.clone(), value: found.text.clone() }]
-        swap_pairs(mut pairs, settled.database)
-        put_pair(mut values.database, plan.variable, pairs[0].value)
-    }
-    if !launch.choice.is_own() { return }
+    for pair in leading_pairs(settled, plan) { put_pair(mut values.database, pair.key, pair.value) }
+    if !choice.is_own() { return }
     let .Some(swap) = settled.database else { fail no("database_failed", "vstack lost track of the database of this worktree; choose again") }
-    let given = parse_address(pair_value(values.database, plan.variable) ?? "")
-    let reached = if given is .Some(address) { if swap.engine is .Sqlite { path_key(address.name) == path_key(swap.name) } else { address.name == swap.name } } else { false }
-    if !reached { fail no("database_not_connected", "${plan.variable} does not lead to ${file_name(swap.name)}, so the migrations could reach the shared database; vstack does not run them") }
+    if plan.migrate is .Some(_) { check_reach(values.database, plan, swap)? }
+}
+
+/// The part that migrates by itself gets the address of the worktree's own database from vstack, and not only
+/// from a file that it may not read.
+priv fn connect_part(mut values: LaunchValues, settled: SettledEnv, app: TrialApp) fails { vstack.contracts.VstackError } {
+    let plan = app.database ?? DatabasePlan {}
+    let .Some(swap) = settled.database else { return }
+    if !swap.own { return }
+    for i in 0..app.parts.len() {
+        if plan.on_start != .Some(app.parts[i].name.clone()) { continue }
+        for pair in leading_pairs(settled, plan) { put_pair(mut values.parts[i], pair.key, pair.value) }
+        check_reach(values.parts[i], plan, swap)?
+    }
 }
 
 /// What the start does with the databases, none when it goes on with what was chosen before.

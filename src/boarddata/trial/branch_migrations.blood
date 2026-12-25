@@ -2,18 +2,44 @@
 /// the worktree, which may be gone by then.
 namespace vstack.boarddata
 
-/// What the agent said on delivering; none when it has delivered nothing. A repair does not have to say
-/// again what the attempt it goes on from said.
-priv fn agent_marked(project_id: str, attempts: Vec<vstack.contracts.Attempt>) -> Option<bool> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let said: Option<bool> = .None
+/// What the agent has said of the database so far. Each attempt answers for its own work with the last report
+/// that mentions it, so a repair does not have to say again what the attempt it goes on from said.
+priv fn agent_word(project_id: str, attempts: Vec<vstack.contracts.Attempt>) -> vstack.board.AgentWord needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out = vstack.board.AgentWord { open: true }
     for attempt in attempts {
         if !attempt.kind.is_writing() { continue }
+        out.open = true
+        out.delivered = false
+        let told = vstack.domain.ToldMigrations { brings: false }
+        let report_id = ""
         for report in vstack.store.list_reports(project_id, attempt.key)? {
             if !(report.kind is .Result) { continue }
-            said = .Some((said ?? false) || vstack.domain.marks_migrations(report.body))
+            out.delivered = true
+            if vstack.domain.told_migrations(report.body) is .Some(found) {
+                out.open = false
+                told = found.clone()
+                report_id = report.id.clone()
+            }
+        }
+        if out.open { continue }
+        out.marked = .Some(out.marked == .Some(true) || told.brings)
+        if !told.brings { continue }
+        if told.names.is_empty() { told.names.push("") }
+        for name in told.names {
+            out.told = [one.clone() for one in out.told if one.name != name]
+            out.told.push(vstack.board.BranchMigration { name: name.clone(), print: report_id.clone() })
         }
     }
-    said
+    out
+}
+
+/// The same for a worktree, by the task that works in it. One without a task has nobody who answers for it,
+/// and the main checkout is the project itself.
+priv fn word_at(main: str, worktree: str, task: Option<str>) -> vstack.board.AgentWord needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let alone = vstack.board.AgentWord { open: vstack.board.environment_id(worktree) != vstack.board.environment_id(main) }
+    let .Some(key) = task else { return alone }
+    let .Some(project) = vstack.store.find_project_by_path(main)? else { return alone }
+    agent_word(project.id, vstack.store.list_attempts(project.id, key)?)?
 }
 
 /// The commits of the task, none while it has recorded none.
@@ -28,8 +54,6 @@ priv fn task_range(root: str, attempts: Vec<vstack.contracts.Attempt>) -> Option
     .Some([base, head])
 }
 
-priv fn migrator_at(folder: str, settings: vstack.contracts.TrySettings) -> Option<Migrator> needs { std.sys.Fs } { migrator_of(folder, find_packages(folder), settings) }
-
 priv fn names_of(brought: Vec<vstack.board.BranchMigration>) -> Vec<vstack.board.MigrationView> { [vstack.board.MigrationView { name: one.name.clone(), changed: one.changed } for one in brought] }
 
 pub fn task_migrations(home: str, key: str) -> vstack.board.TaskMigrations needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
@@ -37,27 +61,31 @@ pub fn task_migrations(home: str, key: str) -> vstack.board.TaskMigrations needs
     let project = vstack.store.get_project(task.project_id)?
     let attempts = vstack.store.list_attempts(project.id, task.key)?
     let settings = app_settings(home, .Some(project.prefix.clone()))?
-    let out = vstack.board.TaskMigrations { tool: .None, migrations: [], marked: agent_marked(project.id, attempts)? }
+    let said = agent_word(project.id, attempts)?
+    let out = vstack.board.TaskMigrations { migrations: vstack.board.DatabasePlan { said: said.clone() }.names(), marked: said.marked, delivered: said.delivered }
+    let places = migration_places(settings)
+    if places.is_empty() { return out }
     let worktree: Option<str> = .None
     if code_attempt(task)? is .Some(found) && found.worktree is .Some(path) && vstack.sources.path_exists(path) { worktree = .Some(path.clone()) }
     // Once merged, its worktree no longer differs from the main branch, and its commits still do.
     if worktree is .Some(path) && !vstack.domain.is_closed_status(task.status) {
-        if migrator_at(path, settings) is .Some(tool) {
-            out.tool = tool.tool.clone()
-            out.migrations = names_of(brought_migrations(path, landing_branch(home, .Some(project.prefix.clone()))?, tool.places))
-        }
+        let found = names_of(brought_migrations(path, landing_branch(home, .Some(project.prefix.clone()))?, places))
+        if !found.is_empty() { out.migrations = found }
         return out
     }
     let .Some(range) = task_range(project.root_path, attempts) else { return out }
-    let .Some(tool) = migrator_at(worktree ?? project.root_path, settings) else { return out }
-    out.tool = tool.tool.clone()
-    out.migrations = [vstack.board.MigrationView { name: one.name.clone(), changed: !one.added } for one in grouped(touched_between(project.root_path, range, tool.places), tool.places)]
+    let found: Vec<vstack.board.MigrationView> = [vstack.board.MigrationView { name: one.name.clone(), changed: !one.added } for one in grouped(touched_between(project.root_path, range, places), places)]
+    if !found.is_empty() { out.migrations = found }
     out
 }
 
-/// The names of the migrations that the branch of a folder brings, for the agent that works there.
-pub fn migrations_at(home: str, prefix: str, folder: str) -> Vec<str> needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let .Some(top) = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) else { return [] }
-    let .Some(tool) = migrator_at(top, app_settings(home, .Some(prefix.clone()))?) else { return [] }
-    [one.name.clone() for one in brought_migrations(top, landing_branch(home, .Some(prefix.clone()))?, tool.places)]
+/// The names of the migrations that the branch of a folder brings, for the agent that works there; none for a
+/// project whose settings say nothing of a database.
+pub fn migrations_at(home: str, prefix: str, folder: str) -> Option<Vec<str>> needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let settings = app_settings(home, .Some(prefix.clone()))?
+    if settings.database is .None { return .None }
+    let places = migration_places(settings)
+    let .Some(top) = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) else { return .Some([]) }
+    if places.is_empty() { return .Some([]) }
+    .Some([one.name.clone() for one in brought_migrations(top, landing_branch(home, .Some(prefix.clone()))?, places)])
 }
