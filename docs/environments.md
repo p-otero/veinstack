@@ -3,7 +3,10 @@
 **Diseño aprobado por Pablo el 24-12-2026; motor, órdenes, HTTP y pantallas construidos.** Las 27 pantallas aprobadas (P)
 viven en nf-stack, en la rama `feat/task-environment-screens-design`, en `docs/blood-port/screens.md`. Las del proyecto están en
 `src/page/project` y la pestaña `Try it` de la tarea en `src/page/trial`. Lo pedido por Pablo va marcado con (P).
-«Un contenedor por tarea» está propuesto y sin construir.
+
+**Propuesto el 25-12-2026 y sin construir:** las bases en Docker o en un servidor remoto, los servicios del proyecto, la
+pestaña «Services» y la lista completa de pasos. Este documento cuenta cómo quedará; lo que el código hace todavía de otra
+manera está en «Lo que se quita».
 
 ## Qué cumple
 
@@ -25,6 +28,7 @@ mira, lo usa (`vstack env`, `vstack run`) o arranca su app, y lo conserva mientr
 | `.env` final | Los valores comunes, los cambios y las direcciones | En el worktree |
 | Cómo arranca | Partes, orden y preparación | Detectado en la rama; se corrige en `~/.veinstack/projects/<PREFIJO>.yaml` |
 | La app en marcha | Estado y registros | `~/.veinstack/try/<TAREA>/` |
+| Su base propia, si la tiene | Un contenedor y sus volúmenes, o un fichero SQLite | Docker; apuntada en `~/.veinstack/environments/databases.json` |
 
 Cuando la carpeta de un worktree desaparece, VeinStack libera su nombre, sus puertos y sus cambios la siguiente vez que
 mira. Si falta también el checkout principal (un disco sin conectar), no toca nada.
@@ -94,7 +98,7 @@ claves que debe dejar como están. También hay plantillas:
 | `{port:api}` | Su puerto |
 | `{port}` | El de la propia parte |
 | `{host}` | El nombre, sin puerto: `tdw-005.localhost` |
-| `{task}` | `tdw_005`, que vale como nombre de base de datos |
+| `{task}` | `tdw_005`, que vale como prefijo de lo que una tarea guarda en un servicio común |
 | `{branch}` | La rama, tal cual |
 
 Una plantilla para «todos» se guarda en la configuración del proyecto (`try`), porque en el `.env` del checkout
@@ -131,9 +135,10 @@ try:
     - name: docs
       skip: true
   order: [api, web]
-  env: { DATABASE_URL: "postgres://localhost/tienda_{task}" }
+  env: { REDIS_PREFIX: "{task}:" }
   keep: [PUBLIC_SITE_URL]
   database: { … }                 # ver «La base de datos y las migraciones»
+  services: { … }                 # ver «Los servicios del proyecto»
 ```
 
 **Aviso:** solo VeinStack entiende `try`. NF, la versión en TypeScript, rechaza las claves que no conoce, así que escribirla
@@ -145,20 +150,44 @@ cada arranque.
 
 ## La base de datos y las migraciones
 
-Hay una base común para todas las tareas: la que nombran los `.env` comunes. Si la rama de una tarea trae migraciones,
-**ninguna corre hasta que la persona elige dónde** (P):
+Hay una base común para todas las tareas: la que nombran los `.env` comunes. Puede estar en tres sitios:
 
-| Opción | Qué hace |
-|---|---|
-| Una copia de la común | Crea una base propia con lo que la común tiene ahora, y la migra |
-| Una vacía | Crea una base propia, la migra y, si la ficha dice con qué orden, le pone datos de prueba |
-| La común | La migra. Avisa de qué worktrees la usan y cuáles están en marcha; una migración no se deshace |
-| Sin migrar | Arranca con la común tal como está |
+| Dónde está la común | Cómo lo sabe VeinStack | La base propia de una tarea |
+|---|---|---|
+| En Docker | Un contenedor de este PC publica el puerto de su dirección | Otro contenedor igual, con una copia o vacío |
+| En un servidor remoto | Todo lo demás que tenga dirección | Un contenedor vacío, con la imagen que dice la ficha |
+| En un fichero SQLite | La dirección es un fichero | Una copia del fichero, o uno vacío |
+
+**VeinStack no instala motores ni crea bases dentro de un servidor que no hizo él** (P). Un Postgres instalado en este PC
+cuenta como un servidor remoto: VeinStack se conecta y nada más.
+
+Una tarea sin migraciones usa la común tal como está. Si trae migraciones, **ninguna corre hasta que la persona elige
+dónde** (P):
+
+| Opción | En Docker o SQLite | En un servidor remoto |
+|---|---|---|
+| Una copia de la común | Base propia con lo que la común tiene ahora, y la migra | No se ofrece: esta versión no copia datos de un servidor remoto, y la pantalla lo dice |
+| Una vacía | Base propia; corre todas las migraciones y, si la ficha dice con qué orden, le pone datos de prueba | Igual, en Docker |
+| La común | La migra. Avisa de qué worktrees la usan y cuáles están en marcha; una migración no se deshace | La migra. Avisa de que la usan otras personas y pide escribir el nombre del servidor |
+| Sin migrar | Arranca con la común tal como está | Igual |
 
 - La respuesta se guarda para ese worktree. Si la rama añade o cambia otra migración, vuelve a preguntar.
 - Se puede cambiar antes de cualquier arranque. Si sigue con la base propia que ya tiene, elige entre conservarla o hacerla
   de nuevo. Cambiar de copia a vacía, o al revés, borra la anterior, y lo dice antes.
-- También se elige desde el móvil, salvo con un servidor de fuera de la red local.
+- Viene elegida la que no toca nada de los demás: la copia, si no la vacía, si no arrancar sin migrar.
+- También se elige desde el móvil. **Migrar un servidor remoto, solo la persona y en el PC.** Un agente nunca elige la
+  común, ni en Docker ni remota.
+- Una vacía parte de la primera migración. Si el historial del proyecto no está completo, falla ahí y lo dice.
+
+**Sin Docker** la pantalla lo dice y ofrece lo que queda:
+
+| | La común está en Docker | La común es remota |
+|---|---|---|
+| Docker apagado | «Start Docker», o arrancar sin base, solo para ese arranque | «Start Docker», la remota o sin migrar |
+| Sin Docker en el PC | Arrancar sin base | La remota o sin migrar |
+
+VeinStack no propone instalar Docker. «Start Docker» enciende la distribución de WSL y su servicio, o Docker Desktop, y
+solo si alguien lo pulsa: también arrancan los contenedores que la persona tenga con reinicio automático.
 
 ### La ficha del proyecto
 
@@ -176,6 +205,17 @@ try:
     seed: npm run db:seed           # opcional: datos de prueba, solo para una vacía
 ```
 
+Con la común en un servidor remoto, la ficha dice además con qué se hace una vacía:
+
+```yaml
+try:
+  database:
+    variable: DATABASE_URL
+    migrate: npm run db:migrate
+    image: postgres:17
+    imageEnv: { POSTGRES_USER: "{user}", POSTGRES_PASSWORD: "{password}", POSTGRES_DB: "{name}" }
+```
+
 Un backend que migra solo al arrancar, con el usuario y la contraseña aparte:
 
 ```yaml
@@ -191,12 +231,17 @@ try:
 |---|---|
 | `variable` | La variable con la dirección entera |
 | `variables` | `host`, `port`, `user`, `password` y `name`, si van por separado. Junto a `variable`, solo `user` y `password` |
-| `engine` | `postgres` o `mysql`. Solo hace falta sin `variable` |
+| `engine` | `postgres` o `mysql`. Solo hace falta sin `variable`, para saber el puerto habitual |
 | `migrate` o `migratesOnStart` | La orden que migra, o la parte que migra cada vez que arranca. Una de las dos |
 | `withoutMigrating` | Variables con las que esa parte arranca sin migrar. Sin ellas no se ofrece «sin migrar», y se dice por qué |
 | `migrations` | Dónde están los ficheros. Sirve para verlos sin esperar al agente |
 | `fileFolder` | Desde dónde cuenta la ruta relativa de una base SQLite, si no es `folder` |
-| `create`, `copy` y `drop` | Órdenes para otro motor: ver «Las órdenes para otro motor» |
+| `image` | Imagen y versión de una vacía, si la común es remota. La propone el agente, con la versión del servidor |
+| `imageEnv` | Las variables con las que esa imagen crea el usuario y la base. `{user}`, `{password}` y `{name}` los inventa VeinStack: los del servidor remoto no se usan |
+| `imagePort`, `imageData` | Su puerto y su carpeta de datos. Solo si la imagen no los declara |
+
+`database: none`, o «It has none» en la pantalla, dice que el proyecto no usa base. Sin decir una cosa u otra, un agente
+no puede arrancar la app: una que migra sola cambiaría la común.
 
 La ficha lleva **nombres** de variables, nunca una contraseña: VeinStack rechaza una dirección que la lleve, sin
 repetirla. Las órdenes se aceptan con las demás de la app.
@@ -204,7 +249,8 @@ repetirla. Las órdenes se aceptan con las demás de la app.
 ### Quién la escribe y quién la acepta
 
 1. Un agente la propone con la skill `vstack-setup` y `vstack try setup --propose <fichero>` (`-` lee la entrada). La
-   skill solo lee el proyecto: no arranca, no migra y no copia secretos. `vstack-meta` la encarga si falta la ficha.
+   skill solo lee el proyecto: no arranca, no migra y no copia secretos. Si hay un fichero de Compose, lo señala; si no lo
+   hay y hace falta, puede proponer uno. `vstack-meta` la encarga si falta la ficha.
 2. VeinStack la comprueba y la guarda en `~/.veinstack/projects/<PREFIJO>.proposal.json`. No cambia nada más. Lo que la
    propuesta no dice se queda como está.
 3. La persona la ve en «How it starts», con lo que cambiaría y a dónde lleva la variable de la base. La acepta, la
@@ -223,45 +269,6 @@ agente.
 **La variable de la base se comprueba antes de aceptar.** La pantalla dice su nombre, la base a la que lleva y si hay otras
 variables con la dirección de una base. Lo que VeinStack no puede saber es si el programa lee esa: lo mira la persona.
 
-### Las órdenes para otro motor
-
-VeinStack hace por sí mismo las bases de Postgres y SQLite. Para otro motor corre las órdenes del proyecto:
-
-```yaml
-try:
-  database:
-    variable: HARBOUR_URL
-    create: harbour new {database}        # la hace vacía
-    copy: harbour copy tienda {database}  # opcional: sin ella no se ofrece la copia
-    drop: harbour drop {database}
-```
-
-- Corren en `folder`, en el checkout principal y con sus variables. `{database}` tiene que estar en las tres.
-- El nombre lo hace VeinStack: minúsculas, cifras y `_`, sin nada que venga del título ni de la rama sin limpiar.
-- `drop` solo corre sobre una base que VeinStack creó y apuntó, y solo mientras la orden siga siendo la aceptada.
-- Se leen enteras en «How it starts» y otra vez, con las demás, antes del primer arranque: en «Try it», en Environments
-  o en la terminal. Se escriben en «Edit it», en «Databases for tasks». El móvil las enseña, pero no las acepta ni las cambia.
-- Si una cambia, hay que leerla y aceptarla otra vez antes de que corra nada.
-- La contraseña no va en la orden: se escribe su variable, como `%DB_PASSWORD%`. VeinStack rechaza una orden con la
-  contraseña escrita, porque las órdenes salen en la pantalla y en los registros.
-
-Con MySQL o MariaDB, y cada dato de la dirección en su variable:
-
-```yaml
-try:
-  database:
-    engine: mysql
-    variables: { host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD, name: DB_NAME }
-    migrate: npm run db:migrate
-    create: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "CREATE DATABASE {database}"'
-    copy: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysqldump -h %DB_HOST% -P %DB_PORT% -u %DB_USER% --single-transaction --routines --no-tablespaces --result-file="%TEMP%\{database}.sql" "%DB_NAME%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% {database} < "%TEMP%\{database}.sql"&& del "%TEMP%\{database}.sql"'
-    drop: 'set "MYSQL_PWD=%DB_PASSWORD%"&& mysql -h %DB_HOST% -P %DB_PORT% -u %DB_USER% -e "DROP DATABASE {database}"'
-```
-
-- La copia pasa por un fichero, y no por `|`: así, si `mysqldump` falla, la orden falla y no queda una base vacía que parece
-  una copia.
-- `mysqldump` va sin `--databases`: con esa opción la copia lleva dentro el nombre de la común y se escribiría en ella.
-
 ### Cuándo pregunta
 
 **El agente lo marca** al entregar: `vstack attempt report … --migrations "0014_berth_layers"`, o `none`.
@@ -272,6 +279,9 @@ try:
 | Ninguna | Arranca. Si la ficha tiene carpeta y la rama la toca, pregunta |
 | Nada, o aún no ha entregado | Pregunta si el proyecto migra al arrancar o si la rama toca la carpeta. Si no, solo avisa |
 
+- Si lo pide un agente y la ficha no dice qué base hay, responde `database_unknown`, aunque no hubiera nada que preguntar.
+  Se corta en `decide_database`, por donde pasan la terminal y el HTTP. Si la persona ya eligió para esa tarea, el agente
+  puede volver a arrancarla.
 - Sin base en la ficha también pregunta, pero solo ofrece «Start anyway»: VeinStack no sabe qué orden migra ni qué
   variable cambiar, y si la app migra sola cambiaría la común. No viene elegido, y el texto lo avisa. Si la ficha dice que migra al arrancar, pero no la conexión, también se puede elegir la común.
 - **Qué es otra migración:** un fichero de la carpeta que cambia o, sin carpeta, otra entrega que nombra migraciones. Lo
@@ -284,68 +294,28 @@ try:
 que migra no llega a correr nada: comprueba antes que la variable llega (`database_not_connected`). Una parte que migra
 al arrancar y saca la dirección de otro sitio migraría la común.
 
-### Las bases propias
+### La base propia, en Docker
 
-**Cómo se hace la copia.** En SQLite, con su propia copia de seguridad: sirve aunque alguien esté escribiendo. En Postgres:
-
-1. `CREATE DATABASE … TEMPLATE`, que solo funciona si nadie usa la común.
-2. Si alguien la usa, `pg_dump` y `pg_restore` de este PC, de una versión igual o posterior a la del servidor.
-3. Si no están, los del contenedor de Docker que publica ese puerto.
-
-VeinStack nunca echa a nadie de la base. Si nada de eso vale, dice qué falta y se puede elegir una vacía. Con otro motor,
-como MySQL, hacen falta sus órdenes; sin ellas solo se puede elegir la común o sin migrar.
-
-**Dónde está cada una.** En Postgres, en el mismo servidor y con otro nombre: `tienda_tdw_005`. En SQLite, en
-`~/.veinstack/environments/databases/<id>/`. El worktree recibe su dirección como un valor de VeinStack (`vstack`) en
-todas las variables que nombraban la común: si una se quedara atrás, la migración cambiaría la que no es. Si la común es
-un fichero con ruta relativa y se elige la común, recibe la ruta del checkout principal.
-
-**Si algo falla,** la app no arranca (`database_failed`), y la pantalla dice en qué paso: copiar, crear, migrar o datos de
-prueba. «Try again» sigue donde se quedó. La común no se toca, salvo que se eligiera migrarla.
-
-**Límites:**
-
-- VeinStack solo borra las bases que creó: están apuntadas en `~/.veinstack/environments/databases.json`, y en Postgres
-  además se comprueba que sigue siendo la misma y no otra con su nombre. La común nunca se borra ni se vacía.
-- La base propia se borra cuando desaparece su worktree. Se avisa al elegirla; la borra el tablero, que mira cada diez
-  minutos, o `vstack try status`, que lo dice. `vstack clean` las lista y las borra. Con el servidor apagado, se queda
-  apuntada y se borra otro día.
-- Un servidor de fuera de este PC y de la red local pide escribir su nombre, en el PC. El móvil solo puede arrancar sin
-  migrar.
-- Un agente no elige la común ni un servidor de fuera: `vstack try --database shared` pide una persona en una terminal.
-- La contraseña no sale en errores, registros ni respuestas. No se guarda: se lee del `.env` común cada vez.
-
-### Un contenedor por tarea (propuesto)
-
-**Propuesto el 25-12-2026, sin construir.** Si la base común está en Docker, cada tarea puede tener su propio servidor:
-otro contenedor, con la misma imagen y la misma configuración. Vale para cualquier motor, porque VeinStack copia los
-ficheros del servidor y no habla con él. Las cuatro opciones de «Try it» no cambian.
-
-| Dónde está la común | Cómo se hace la de la tarea |
-|---|---|
-| En Docker | Otro contenedor, también con Postgres y aunque la ficha tenga órdenes |
-| Un fichero SQLite | Copia del fichero, como ahora |
-| Postgres sin Docker | Otra base en el mismo servidor, como ahora |
-| Otro motor sin Docker | Las órdenes `create`, `copy` y `drop` de la ficha, como ahora |
+Un contenedor por tarea. Vale para cualquier motor, porque VeinStack copia los ficheros del servidor y no habla con él.
 
 **Qué Docker.** `VSTACK_DOCKER_CLI`; si no, `docker` en Windows; si no, el de dentro de WSL, primero en la distribución
-predeterminada. Gana el que tenga la base. No hace falta Docker Desktop y VeinStack no instala nada. Mirar una pantalla no
-enciende una distribución apagada; arrancar una app, sí.
+predeterminada. Gana el que tenga la base. No hace falta Docker Desktop. Nada enciende una distribución apagada salvo
+«Start Docker».
 
 **Cómo le habla.** Cada orden por WSL cuesta 0,26 s y se ve en la lista de procesos. Por eso VeinStack abre una sola
 conexión, `docker system dial-stdio`, y por ella usa la API de Docker: la configuración, que lleva contraseñas, no pasa
 por ninguna orden. Comprobado aquí a través de WSL con Docker 29.1.3. Es una orden oculta, la que usa Docker para conectar
-por SSH; si faltara, quedan las normales con `-e NOMBRE`, que toma el valor del entorno. Todo pasa por una interfaz de unas
-diez operaciones, donde después cabría `wslc`.
+por SSH; si faltara, quedan las normales con `-e NOMBRE`, que toma el valor del entorno. Compose es la excepción: solo
+existe como orden.
 
-#### Reconocer la común
-
-La ficha no lleva nada nuevo. VeinStack toma el puerto de la dirección, si es de este PC, y busca qué contenedor lo publica:
+**Reconocer la común.** VeinStack toma el puerto de la dirección, si es de este PC, y busca qué contenedor lo publica:
 
 - Uno en marcha: es ese. Si está parado, se busca en la configuración de los parados y solo vale si hay uno.
 - Varios parados con ese puerto: no elige. Dice sus nombres y pide arrancar el bueno.
-- Ninguno: la base no está en Docker, y sigue la tabla de arriba.
-- Docker apagado: se sabe porque VeinStack recuerda dónde vio la común la última vez. Solo se puede arrancar sin base.
+- Ninguno, con Docker en marcha: es un servidor instalado en el PC, y se trata como remoto.
+- Docker apagado: está en Docker si lo estaba la última vez o si un servicio de Compose publica ese puerto. Si no se sabe,
+  lo dice y no ofrece la común hasta que Docker conteste.
+- Es un servicio que nunca se ha creado: no hay datos que copiar. Se ofrece una vacía con su imagen.
 
 #### Copiar
 
@@ -356,7 +326,7 @@ La ficha no lleva nada nuevo. VeinStack toma el puerto de la dirección, si es d
 4. Arranca el contenedor nuevo. El servidor se recupera como tras un corte de luz (5,1 s), con los datos de ese momento.
 
 Copia un contenedor auxiliar de la misma imagen, sin red y con el original en solo lectura. Si la común está parada, se
-copia sin pausa.
+copia sin pausa y no hace falta encenderla.
 
 | Qué tiene el contenedor | Qué se hace |
 |---|---|
@@ -387,19 +357,22 @@ procesos y nadie vuelve a usar VeinStack, queda pausada hasta que alguien ejecut
 
 #### Vacía
 
-El mismo servidor con volúmenes nuevos. La imagen crea el usuario y la base con las mismas variables que creó los de la
-común. Los que alguien creó después a mano no están; si la app no puede entrar, el error lo dice y ofrece la copia.
+- **La común está en Docker:** la misma imagen y configuración, con volúmenes nuevos. La imagen crea el usuario y la base
+  con las mismas variables que creó los de la común. Los que alguien creó después a mano no están; si la app no puede
+  entrar, el error lo dice y ofrece la copia.
+- **La común es remota:** la `image` de la ficha, con el usuario, la contraseña y la base que inventa VeinStack.
 
-**Lo único propio de un motor:** Postgres acepta conexiones antes de estar listo, así que VeinStack espera con el
-cliente que ya tiene, y crea la base si falta. Con los demás espera al `HEALTHCHECK` de la imagen o, si no lleva, a que el
-puerto mantenga abierta una conexión. Es menos seguro: la primera migración puede llegar pronto, y se reintenta la espera,
-no la migración.
+**Cuándo está lista.** Postgres acepta conexiones antes de estarlo, así que VeinStack espera con el cliente que ya tiene.
+Con los demás espera al `HEALTHCHECK` de la imagen o, si no lleva, a que el puerto mantenga abierta una conexión. Es menos
+seguro: la primera migración puede llegar pronto, y se reintenta la espera, no la migración.
 
 #### La dirección
 
 - Un puerto del bloque de diez de su worktree, siempre el mismo y solo en `127.0.0.1`.
-- Todas las variables que llevaban a ese servidor reciben el puerto nuevo como valores de VeinStack (`vstack`), igual que
-  ahora. El usuario, la contraseña y el nombre no cambian. No se escribe en el `.env` del proyecto.
+- Todas las variables que llevaban a la común reciben la dirección nueva como valores de VeinStack (`vstack`): si una se
+  quedara atrás, la migración cambiaría la que no es. No se escribe en el `.env` del proyecto.
+- Si es una copia o una vacía como la común, solo cambian el servidor y el puerto. Si la común es remota, cambian además
+  el usuario, la contraseña y el nombre, y se quitan de la dirección los ajustes de TLS (`sslmode` y parecidos).
 - Si la ficha usa variables separadas y ninguna es el puerto, no se puede: dice qué falta.
 
 #### Su vida
@@ -409,10 +382,18 @@ no la migración.
 - **WSL se apaga solo** aunque Docker esté en marcha, salvo que `.wslconfig` diga otra cosa. El guardián mantiene abierta
   su conexión mientras la app corre, y eso lo evita. Si la base se cae, la app termina como cuando acaba una parte.
 - **Si el guardián muere,** el tablero o cualquier orden `vstack` para las bases que quedaron encendidas.
-- **Se borra con su worktree**, volúmenes incluidos. Con Docker apagado, se queda apuntada y se borra otro día. En WSL el
+- **Se borra con su worktree**, volúmenes incluidos; se avisa al elegirla. La borra el tablero, que mira cada diez
+  minutos, o `vstack try status`, que lo dice. Con Docker apagado, se queda apuntada y se borra otro día. En WSL el
   sitio queda libre para Docker, pero el disco virtual no encoge en Windows.
 - **Solo borra lo que lleva la etiqueta de VeinStack y además está apuntado.** Lo etiquetado sin apuntar solo se lista en
-  `vstack clean`.
+  `vstack clean`. La común nunca se borra ni se vacía.
+- **Si algo falla,** la app no arranca (`database_failed`), y la pantalla dice en qué paso. «Try again» sigue donde se
+  quedó. La común no se toca, salvo que se eligiera migrarla.
+- La contraseña no sale en errores, registros ni respuestas.
+
+**SQLite** no usa Docker: la copia se hace con su propia copia de seguridad, que sirve aunque alguien esté escribiendo, en
+`~/.veinstack/environments/databases/<id>/`. Si la común tiene ruta relativa y se elige la común, el worktree recibe la
+ruta del checkout principal.
 
 #### `vstack db`
 
@@ -422,44 +403,117 @@ La usan la app, la persona y los agentes. Sin tarea, la del worktree en que se e
 |---|---|---|
 | `vstack db [<tarea>]` | Estado | Sí |
 | `vstack db create` | Una vacía, sin migrar | Sí |
-| `vstack db copy` | Copia la común | Solo si la persona lo permitió en el proyecto |
+| `vstack db copy` | Copia la común, si está en Docker o es SQLite | Solo si la persona lo permitió en el proyecto |
 | `vstack db start`, `vstack db stop` | Enciende y apaga la de la tarea | Sí |
 | `vstack db delete` | La borra con sus datos | Solo si la creó un agente |
 
 - Responde nombre, estado, tamaño, `127.0.0.1:4312` y **qué variables** llevan la dirección. Nunca la contraseña ni la
   dirección con ella. El agente entra con `vstack run -- <orden>`, que además la enciende si estaba parada.
 - Sin app en marcha se apaga al cabo de una hora.
-- Un agente nunca arranca la común, ni la migra, ni toca la base de otro worktree (`only_the_person`). No es una barrera:
-  un agente con acceso a Docker puede usarlo por su cuenta.
-- Hacer una base no ejecuta órdenes del proyecto. Migrarla sí, y esas las acepta la persona, como ahora.
+- Un agente nunca migra la común ni toca la base de otro worktree (`only_the_person`). No es una barrera: un agente con
+  acceso a Docker puede usarlo por su cuenta.
+- Hacer una base no ejecuta órdenes del proyecto. Migrarla sí, y esas las acepta la persona.
 
 **Permiso para copiar: una vez por proyecto**, en «How it starts», y al principio está en «pregunta». Copiar no cambia
 datos y la pausa es corta, así que preguntar cada vez pararía a los agentes sin proteger más. Vuelve a preguntar si la
 común pasa a ser otro contenedor o si la pausa calculada supera 30 segundos. Sin permiso responde `copy_not_accepted`.
 La copia lleva los datos de la común: el permiso también es para que los agentes los lean.
 
-#### Lo que ya existe
+## Los servicios del proyecto
 
-- Las bases hechas en el mismo servidor de Postgres siguen sirviendo y se borran como hasta ahora. Sus apuntes no llevan
-  contenedor; los nuevos, sí. «Make it again» la hace ya en Docker.
-- Las órdenes de la ficha se conservan y se usan si la común deja de estar en Docker.
+Lo que la app necesita al lado, como la base común, redis o un buzón de pruebas, está en el fichero de Compose del
+proyecto (P). VeinStack lo arranca y lo para, pero el fichero sigue siendo del proyecto: `docker compose` a mano hace lo
+mismo.
 
-#### Sin saber qué base usa el proyecto
+```yaml
+try:
+  services:
+    compose: compose.yaml       # desde la raíz del checkout principal
+    needs: [db, redis]          # los que hacen falta para probar la app
+```
 
-Hoy un agente puede arrancar con `vstack try --database none`, y una app que migra sola cambiaría la común. Se corta en un
-sitio, `decide_database` (`src/board/database/choose.blood`), por donde pasan la terminal y `POST …/try/start`: si lo pide un
-agente y la ficha no dice qué base hay, responde `database_unknown` y pide que la persona elija. Tiene que mirarse
-también cuando hoy no se pregunta nada. Si la persona ya eligió para esa tarea, el agente puede volver a arrancarla.
+- **Son comunes:** se arrancan una vez por proyecto, desde el checkout principal, nunca uno por worktree. La base propia
+  de una tarea no está aquí: la hace VeinStack.
+- **Un servicio con datos se comparte.** Lo que una tarea guarda en redis lo ven las demás. La pantalla lo dice y no
+  bloquea. Si el proyecto deja poner un prefijo a sus claves, `try.env` puede darle uno por tarea con `{task}`.
+- Una base que se arrancó sin Compose también sale en la lista, si es a la que lleva la ficha.
+- Solo se enseñan los contenedores del proyecto y los de VeinStack, no los demás del PC.
 
-Para los proyectos sin base hace falta poder decirlo: `database: none` en la ficha, o «It has none» en la pantalla. Lo dice
-la persona, o lo propone un agente y ella lo acepta. Sin eso, sus agentes no podrían arrancar nunca.
+### Aceptar el fichero
 
-#### Por comprobar al construir
+Un fichero de Compose puede leer carpetas del PC, abrir puertos y construir imágenes con órdenes propias. Por eso **no se
+arranca nada de él hasta que la persona lo acepta en el PC**, lo tuviera ya el proyecto o lo proponga un agente.
+
+- **La propuesta de un agente** va con la de la ficha y se ve entera, debajo de lo que hace: imágenes que descarga,
+  puertos y si abren solo a este PC, carpetas que lee y variables que usa. El fichero se escribe al aceptar, nunca
+  encima de otro (`compose_exists`). Subirlo a git es cosa de la persona.
+- **La huella** lleva el texto del fichero y de lo que usa: `compose.override.yaml`, `include`, `extends`, `env_file`, el
+  `.env` de al lado y los `Dockerfile` de `build`. También el resultado que calcula Compose. No lleva lo demás de la
+  carpeta de un `build`, y la pantalla lo dice.
+- **Si cambia, vuelve a preguntar** y enseña la diferencia. Lo que está en marcha sigue; no se crea nada con el nuevo.
+  Avisa aparte si puede más que antes: otro puerto abierto a la red, otra carpeta, `privileged` o el propio Docker.
+- De los valores nunca enseña ninguno: si cambia uno, dice cuál es la variable. Para notarlo guarda un resumen con sal, no
+  el valor.
+- **Siempre el del checkout principal.** Si la rama de una tarea lo cambia, «Try it» avisa y usa el principal: aceptarlo
+  tocaría los servicios de todas.
+
+### Arrancar y parar
+
+- **Reconocer lo que ya está en marcha.** Compose pone en cada contenedor su proyecto, su servicio y su carpeta. Si
+  coinciden, es el mismo, lo arrancara quien lo arrancara: ni se duplica ni se rehace. La carpeta se compara sin
+  distinguir `C:\…` de `/mnt/c/…`. Si otra carpeta usa el mismo nombre de proyecto, no toca nada y lo dice
+  (`services_elsewhere`).
+- **Crear:** `docker compose up -d --no-recreate --wait <servicios>`. Sin `--no-recreate`, un fichero cambiado reharía un
+  servicio en uso. Los que ya existen se encienden, paran y reinician por la API de Docker.
+- **Uno hecho con el fichero anterior** lo dice y ofrece «Update», que lo rehace. Conserva sus volúmenes; si guarda datos
+  fuera de ellos, avisa de que se pierden.
+- **Parar es `stop`:** nunca `down`, ni borrar volúmenes. Antes de parar, reiniciar o rehacer uno en uso, dice qué apps en
+  marcha lo usan. VeinStack cuenta las suyas; no ve un programa abierto a mano.
+- **Siguen encendidos** al parar una app o cerrar VeinStack. Solo se paran si la persona lo pide.
+- Los registros se ven en el visor de siempre, con los valores del `.env` y de Compose tapados, salvo los muy cortos.
+
+**Con Docker dentro de WSL** se llama a `wsl -d <distribución> --cd "C:\ruta" --exec docker compose …`. Comprobado con
+Compose 5.0.0, sin crear contenedores, con un repositorio en `C:` y espacios en la ruta:
+
+- Tarda 0,4 s. Las carpetas relativas pasan a `/mnt/c/…`, y el nombre del proyecto sale igual que desde Windows.
+- Hace falta `--exec`: con `--`, la orden pasa por una shell que cambia caracteres como `*`.
+- `docker compose config` escribe los valores de las variables. Su salida se queda en memoria.
+- Una carpeta de `C:` montada en un contenedor es más lenta y puede dar problemas de permisos. Para los datos de una base,
+  la skill propone un volumen con nombre.
+
+### `vstack services`
+
+| Orden | Qué hace | Un agente |
+|---|---|---|
+| `vstack services` | Lista con estado, dirección y memoria | Sí |
+| `vstack services start [<nombre>…]` | Enciende los que se digan o los que hacen falta | Sí, si el fichero está aceptado |
+| `vstack services logs <nombre>` | Registros | Sí |
+| `vstack services stop\|restart\|update [<nombre>…]` | Para, reinicia o rehace | No (`only_the_person`) |
+
+## Lo que se quita
+
+No hay versión publicada ni datos que conservar, así que se borra entero y sin compatibilidad:
+
+- **Claves de la ficha:** `create`, `copy` y `drop`, con su parte del formulario, la aceptación, la skill `vstack-setup`,
+  `app.database.commands` y la opción «Your commands do».
+- **Ficheros:** `src/board/database/command.blood`, `command_tests.blood` y `dump.blood` (`pg_dump` y `pg_restore`).
+- **Hacer bases en un servidor ajeno:** en `make.blood`, `make_on_server` y su borrado; en `postgres.blood`, la copia con
+  `TEMPLATE`, crear, renombrar y borrar. Se queda lo que sabe si un Postgres está listo. En `notes.blood`, los apuntes con
+  la orden de borrado.
+- **Pruebas:** `--postgres` y `--mysql` en `databases.mjs`.
+
+`migrate`, `migratesOnStart`, `withoutMigrating`, `migrations` y `seed` no cambian.
+
+## Por comprobar al construir
 
 - Que Docker no encuentra por puerto los contenedores parados y hay que mirar su configuración.
 - Que el vigilante quita la pausa al matar a quien copia, siempre con contenedores de prueba.
 - La copia desde una carpeta de Windows, y con MySQL, MariaDB, MongoDB y SQL Server.
 - Que la conexión abierta impide que WSL se apague en un PC con la configuración de fábrica.
+- Que `--no-recreate` respeta un servicio en marcha con el fichero cambiado, y qué hace con los que dependen de él.
+- Qué ajustes de TLS hay que quitar de la dirección de cada motor.
+- «Start Docker» en WSL sin pedir contraseña, y con Docker Desktop.
+- Cuánto tarda la memoria de cada contenedor. Si es lento, se pide aparte y mientras sale `—`.
 
 ## Quién decide qué se ejecuta
 
@@ -499,7 +553,7 @@ vstack try / ventana / web ──▶ launch.json ──▶ guardián (`vstack` s
 | Estado | Cuándo |
 |---|---|
 | `idle` | Nunca se arrancó |
-| `preparing` | Corre la preparación |
+| `preparing` | Enciende servicios, corre la preparación y deja lista la base |
 | `starting` | En marcha, sin responder todavía o sin ventana (escritorio) |
 | `ready` | Todas las partes responden en su puerto, o hay ventana |
 | `ended` | Terminó sola y bien; por ejemplo, se cerró la ventana de la app |
@@ -507,12 +561,23 @@ vstack try / ventana / web ──▶ launch.json ──▶ guardián (`vstack` s
 | `stopped` | La paró la persona |
 
 `reason.code`: `prepare_failed`, `cannot_start`, `exit_code`, `ended_early` (acabó sin error antes de estar lista),
-`not_ready` (10 minutos sin responder), `database_failed` (no se pudo copiar, crear o migrar la base), `wrong_port`, `part_ended` (una parte acabó y se pararon las demás), `keeper_lost`
-(alguien cerró el guardián) y `restarted` (se reinició el PC).
+`not_ready` (10 minutos sin responder), `service_failed` (un servicio que hace falta no arrancó), `database_failed` (no
+se pudo copiar, crear o migrar la base), `wrong_port`, `part_ended` (una parte acabó y se pararon las demás),
+`keeper_lost` (alguien cerró el guardián) y `restarted` (se reinició el PC).
+
+**Los pasos se ven todos desde el principio,** y cada uno dice si está hecho, en curso o pendiente. Solo salen los que
+tocan:
+
+1. Dar nombre y puertos, y escribir los `.env`.
+2. Arrancar los servicios que hacen falta y están parados. La base común no, si la tarea tiene la suya.
+3. La preparación.
+4. Descargar la imagen, si falta. Copiar la base y arrancarla, o arrancar una vacía.
+5. Migrar y poner los datos de prueba.
+6. Arrancar la app y esperar a que responda.
 
 **Registros.** 1 MB por tarea como mucho. Se leen por partes de hasta 64 KB con un cursor. Cada línea es
-`{app, stderr, text}`: `app` es la parte, `prepare` o `database`; `stderr` no siempre es un error; `text` conserva los colores del
-terminal y ningún otro código.
+`{app, stderr, text}`: `app` es la parte, `services`, `prepare` o `database`; `stderr` no siempre es un error; `text` conserva los
+colores del terminal y ningún otro código.
 
 ## Desde el móvil
 
@@ -533,7 +598,10 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | | Este PC | Móvil, persona dueña |
 |---|---|---|
 | Ver estado y registros, abrir y parar | Sí | Sí |
-| Arrancar órdenes ya aceptadas | Sí | Sí; `try.fromPhone: false` en `~/.veinstack/config.yaml` lo apaga |
+| Arrancar órdenes ya aceptadas | Sí | Sí; `try.fromPhone: false` en `~/.veinstack/config.yaml` lo apaga, junto con arrancar y parar servicios |
+| Servicios y bases de tareas: ver, arrancar, parar y leer registros | Sí | Sí, con lo ya aceptado |
+| «Start Docker» | Sí | Sí |
+| Migrar un servidor remoto, borrar la base de una tarea, aceptar o editar el fichero de Compose | Sí | No |
 | App de escritorio | Sí | No |
 | Aceptar órdenes, ver o editar valores, puerto fijo, configuración | Sí | No |
 
@@ -545,6 +613,8 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | `vstack try --database copy\|empty\|shared\|none [--fresh]` | Dónde corren las migraciones de la rama. Sin la opción, en una terminal lo pregunta. `--fresh` hace de nuevo la base propia |
 | `vstack try setup [--propose <fichero>\|-]` | Cómo arranca el proyecto y qué hay propuesto. Con la opción, un agente propone la ficha |
 | `vstack try status`, `vstack try stop`, `vstack try logs [--from <cursor>]` | Estado, parar y registros |
+| `vstack db …` | La base propia de una tarea: ver «`vstack db`» |
+| `vstack services …` | Los servicios del proyecto: ver «`vstack services`» |
 | `vstack env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `vstack run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
 | `vstack attempt report … --migrations "<nombres>"` | El agente dice qué migraciones trae su resultado, o `none` |
@@ -552,17 +622,22 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 
 ## La pantalla del proyecto
 
-«Environments», en la barra lateral, tiene tres pestañas y cada una su dirección (`view=environments&tab=…`):
+«Environments», en la barra lateral, tiene cuatro pestañas y cada una su dirección (`view=environments&tab=…`):
 
 - **Worktrees**: el checkout principal y los demás, con su tarea, su estado y su dirección. Dar o quitar un puerto fijo
   pregunta antes, y dice quién lo pierde y qué apps se reinician. Al arrancar una app cuyas órdenes nadie ha aceptado,
   las enseña.
+- **Services**: los servicios comunes, con estado, dirección, memoria y sus botones, uno a uno o todos; debajo, las
+  bases propias de las tareas, con su tamaño y además «Delete» con la base parada. Aquí se ve también el fichero de
+  Compose cuando ha cambiado y las bases borradas hace poco. Es el único sitio donde se manejan: «Worktrees» no repite
+  nada de esto.
 - **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
-- **How it starts**: la preparación, las partes y la base, con de dónde salen, y lo que propone un agente. Si no
-  encuentra la app o la base, hay un botón que copia el encargo para un agente. Al guardar solo se escribe lo que cambia respecto
-  de lo detectado, así que lo demás sigue a la rama.
+- **How it starts**: la preparación, las partes, la base y qué fichero de Compose y qué servicios hacen falta, con de
+  dónde salen, y lo que propone un agente. Si no encuentra la app o la base, hay un botón que copia el encargo para un
+  agente. Al guardar solo se escribe lo que cambia respecto de lo detectado, así que lo demás sigue a la rama.
 
-Desde el móvil solo se ven nombres, y nada se cambia. La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
+Desde el móvil solo se ven nombres, y nada de la configuración se cambia. En una pantalla estrecha las pestañas se llaman
+«Worktrees», «Services», «.env» y «Start». La página mira `GET /api/try` cada 5 segundos, 2 mientras algo
 arranca, y vuelve a leer los worktrees una vez de cada doce.
 
 ## HTTP para las pantallas
@@ -574,7 +649,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `GET /api/try` | Las apps arrancadas. Es la barata para refrescar: no mira git |
 | `GET …/try` | `{task, state, worktree, name, problem, app, run, mayStart, mayAccept}` |
 | `GET …/try/log?from=<cursor>` | Líneas y el cursor siguiente |
-| `POST …/try/start` `{accept?, restart?, database?}` | La vista. `accept` es la `fingerprint` que se enseñó. `database` es `{choice, seen, fresh?, far?}`: `choice` es `copy`, `empty`, `shared` o `none`; `seen`, el de `app.database`; `far`, el nombre del servidor si está fuera de la red |
+| `POST …/try/start` `{accept?, restart?, database?}` | La vista. `accept` es la `fingerprint` que se enseñó. `database` es `{choice, seen, fresh?, far?}`: `choice` es `copy`, `empty`, `shared` o `none`; `seen`, el de `app.database`; `far`, el nombre del servidor remoto que se va a migrar |
 | `GET /api/tasks/<TAREA>/migrations` | `{migrations: [{name, changed}], marked, delivered}` para quien revisa. `marked`: lo que dijo el agente; `null` si no ha dicho nada. `delivered`: si ya ha entregado |
 | `POST …/try/stop`, `…/try/open` | La vista; al abrir, `{kind, url, shown}` |
 | `GET …/env` | `{id, name, addresses, files, missing, …}` |
@@ -586,18 +661,27 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`) o `null` |
 | `POST /api/environments/app/save?project=` `{settings}` | Guarda el bloque `try` entero |
 | `POST /api/environments/proposal/accept?project=`, `…/discard`, `…/correct` `{seen, settings?}` | Lo mismo que `app`. `seen` es el de `proposal`: si ha cambiado, `proposal_changed` |
+| `GET /api/environments/services?project=` | `{docker, file, accepted, services, databases, change, deleted}`. `docker`: `running`, `off` o `missing`. Cada servicio: `name`, `image`, `state`, `address`, `memory`, `needed`, `users`, `older`. No enciende nada |
+| `GET /api/environments/services/log?project=&name=&from=` | Líneas y el cursor siguiente; `name` es un servicio o la tarea de una base |
+| `POST /api/environments/services/do?project=` `{action, names, confirmed?}` | `action`: `start`, `stop`, `restart` o `update`. Sin `confirmed`, uno en uso responde `service_in_use` y `users` |
+| `POST /api/environments/services/accept?project=` `{seen}` | Acepta el fichero cambiado que se enseñó |
+| `POST …/database/do` `{action}` | La base propia de una tarea: `start`, `stop` o `delete` |
+| `POST /api/environments/docker/start` | «Start Docker». Contesta enseguida; el estado llega con `services` |
 | `POST /api/environments/port?project=` `{port, worktree}` | Da el puerto fijo; `worktree: null` lo suelta. `{restarted, notRestarted, environments}` |
 
 - **`app`**: `fingerprint`, `accepted`, `acceptedBefore`, `prepare`, `parts` (con `command`, `scripts`, `port`, `fixedPort`,
   `hasFixedPort`, `url`, `phoneNote`), `missing`, `phoneProblem` y `database`.
 - **`app.databaseNote`**: el aviso, si no pregunta y nadie ha dicho si la rama trae migraciones.
-- **`app.database`**: `null` si no hay que preguntar. Lleva `engine`, `variable`, `onStart` (la parte que migra al arrancar),
-  `migrations`, `seen`, `pending` (falta elegir), `marked`, `delivered`, `once` (la común vale para un solo arranque), `shared`, `place`, `far`, `own`, `ownReady`, `options` (`choice` y `problem`, que dice
-  por qué no se puede), `users` (`name`, `task`, `running`), `chosen` (`choice`, `at`, `migratedAt`, `failure`), `migrate`,
-  `seed`, `commands` (`create`, `copy` y `drop` de otro motor, o `null`) y `problem`. Quien pide aceptar tiene que enseñarlas todas.
+- **`app.database`**: `null` si no hay que preguntar. Lleva `engine`, `variable`, `onStart` (la parte que migra al
+  arrancar), `migrations`, `seen`, `pending` (falta elegir), `marked`, `delivered`, `once` (la común vale para un solo
+  arranque), `kind` (`docker`, `remote` o `file`), `shared`, `place`, `far` (el servidor remoto), `server` (`state`,
+  `image`, `size`, `waits`, `at`: el Docker de las bases de tareas), `own`, `ownReady`, `options` (`choice` y `problem`,
+  que dice por qué no se puede), `users` (`name`, `task`, `running`), `chosen` (`choice`, `at`, `migratedAt`,
+  `failure`), `migrate`, `seed` y `problem`. Quien pide aceptar tiene que enseñar todas las órdenes.
 - **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated` y `changedKeys` (falta reiniciar),
-  `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts` y `databaseStep` (`copy`, `create`, `migrate` o `seed`
-  mientras se hace).
+  `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts`, `services` (los que ha tenido que arrancar), `steps`
+  (todos los de este arranque, en orden) y `step` (el que está en curso). Los pasos son `services`, `ready`, `download`,
+  `copy`, `create`, `open`, `migrate` y `seed`.
 - **Fichero de `env`**: `state` es `written`, `git`, `not_ignored` o `main`. Cada clave lleva `source` (`git`, `common`,
   `worktree`, `vstack`), `changed`, `shared`, `template` y, si VeinStack halló el fichero escrito a mano, `found`
   (`kept`, `same`, `replaced`, `added`).
@@ -609,8 +693,12 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `command_not_accepted`, `unreadable_command` | Hay que enseñar las órdenes y mandar su huella; una no se puede enseñar bien |
 | `env_missing` | Faltan valores: están en `app.missing` |
 | `choose_database`, `database_changed` | Falta elegir la base, o las migraciones han cambiado desde que se miró |
-| `no_migrations`, `database_unavailable`, `database_far` | No hay nada que elegir, esa opción no se puede (el mensaje dice por qué), o falta escribir el nombre del servidor |
-| `no_database`, `database_unreachable`, `database_refused`, `database_not_allowed` | La común no existe, no responde, no deja entrar o no deja crear bases |
+| `no_migrations`, `database_unavailable`, `database_far` | No hay nada que elegir, esa opción no se puede (el mensaje dice por qué), o falta escribir el nombre del servidor remoto |
+| `no_database`, `database_unreachable`, `database_refused` | La común no existe, no responde o no deja entrar |
+| `database_unknown`, `copy_not_accepted` | Un agente pide arrancar sin que nadie haya dicho qué base hay, o copiar sin permiso |
+| `docker_off`, `docker_missing` | Docker está apagado o no está en este PC |
+| `compose_not_accepted`, `compose_changed`, `compose_exists`, `invalid_compose` | Falta aceptar el fichero, es otro que el que se miró, ya había uno con ese nombre o Compose no lo entiende |
+| `service_in_use`, `service_failed`, `services_elsewhere`, `unknown_service` | Lo usa una app en marcha, no arrancó, es de otra carpeta o no existe |
 | `database_not_connected`, `app_running` | La variable no llevaría a la base propia, así que no se migra; o la app está en marcha y hay que reiniciarla para cambiar de base |
 | `port_in_use`, `no_port`, `worktree_busy` | Otro programa tiene el puerto fijo, no quedan libres, o ya corre otra app en ese worktree |
 | `no_worktree`, `no_app`, `no_environment`, `no_project`, `no_part`, `unknown_part` | Falta lo que se pide o no existe |
@@ -631,10 +719,10 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 Node), Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y
 parar. Instala Vite desde npm en una carpeta temporal.
 
-`node --no-warnings src/web/check/databases.mjs <vstack.exe> [--postgres <dirección>] [--mysql <dirección>]` recorre las migraciones: marcadas
-y sin marcar, copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con
-SQLite; con la dirección de un Postgres de pruebas, también con él y con un Docker falso. Con la de un MySQL o MariaDB, y sus programas en el `PATH`, recorre las órdenes
-propias: un agente las propone, la persona las acepta y se crean, copian, migran y borran bases de verdad.
+`node --no-warnings src/web/check/databases.mjs <vstack.exe> [--docker]` recorre las migraciones: marcadas y sin marcar,
+copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con SQLite, con un
+servidor remoto inventado y con un Docker falso. Con `--docker` usa el de verdad, y recorre también los servicios: solo
+crea contenedores con una etiqueta de prueba, en puertos libres, y solo toca y borra esos.
 
 **Falta probar con Tailscale y un móvil de verdad**, con el acceso desde el móvil encendido:
 
