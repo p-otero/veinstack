@@ -454,7 +454,8 @@ arranca nada de él hasta que la persona lo acepta en el PC**, lo tuviera ya el 
   si no hay fichero se ofrece pedírselo a un agente.
 - **La propuesta de un agente** va con la de la ficha y se ve entera, debajo de lo que hace: imágenes que descarga,
   puertos y si abren solo a este PC, carpetas que lee y variables que usa. El fichero se escribe al aceptar, nunca
-  encima de otro (`compose_exists`). Subirlo a git es cosa de la persona. Aceptar la propuesta acepta también su Compose si
+  encima de otro (`compose_exists`). Subirlo a git es cosa de la persona. La ficha ya dice qué base sería, por lo que
+  publica ese fichero. Aceptar la propuesta acepta también su Compose si
   Docker respondía cuando la persona lo leyó; con Docker apagado solo se enseña el texto, y el fichero queda por aceptar.
   Se rechaza uno con una contraseña escrita.
 - **La huella** lleva el texto del fichero y de lo que usa: `compose.override.yaml`, `include`, `extends`, `env_file`, el
@@ -593,6 +594,7 @@ tocan:
 2. Arrancar los servicios que hacen falta y están parados. La base común no, si la tarea tiene la suya.
 3. La preparación.
 4. Descargar la imagen, si falta. Copiar la base y arrancarla, o arrancar una vacía.
+   El registro cuenta cuántas piezas de la imagen van y avisa de que la común espera durante la copia.
 5. Migrar y poner los datos de prueba.
 6. Arrancar la app y esperar a que responda.
 
