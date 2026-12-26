@@ -25,7 +25,7 @@ const port = await new Promise((done) => {
   })
 })
 const local = `localhost:${port}`, far = `${TAILNET_HOST}:${port}`
-const ask = (method, path, headers = {}) => new Promise((done, failed) => {
+const ask = (method, path, headers = {}, body = "") => new Promise((done, failed) => {
   const sent = request({ host: "127.0.0.1", port, method, path, headers: { host: local, ...headers } }, (response) => {
     const chunks = []
     response.on("data", (chunk) => chunks.push(chunk)).on("end", () => {
@@ -33,7 +33,7 @@ const ask = (method, path, headers = {}) => new Promise((done, failed) => {
       done({ status: response.statusCode, type: response.headers["content-type"], text, json: /json/.test(response.headers["content-type"]) ? JSON.parse(text) : null })
     })
   })
-  sent.on("error", failed).end()
+  sent.on("error", failed).end(body)
 })
 const phone = (login = OWNER_LOGIN) => ({ host: far, "tailscale-user-login": login })
 const vstack = (...args) => execFileSync(exe, [...args, "--json"], { env, cwd: dir, encoding: "utf8" })
@@ -114,6 +114,16 @@ try {
   for (const own of [await ask("GET", "/api/phone", phone()), await press("/api/phone/off", phone()), await press("/api/phone/on", phone())]) same([own.status, own.json.code], [403, "only_here"], "the phone decides nothing")
   same((await press("/api/phone/off", { "x-vstack-board-token": "another" })).status, 403, "nor does another page of this machine")
   console.log("ok   the phone comes in, and only reads and reviews")
+
+  const set = (path, body, headers = {}) => ask("POST", path, { origin: `http://${far}`, "x-vstack-board-token": token, "content-type": "application/json", ...phone(), ...headers }, JSON.stringify(body))
+  const every = { project: null, reviews: "whole" }
+  same((await set("/api/reviews/change", every)).json, { project: null, own: null, everyProject: "whole" }, "when changes are reviewed")
+  same((await ask("GET", "/api/reviews")).json.everyProject, "whole", "and the computer reads it")
+  same((await set("/api/models/keep", { provider: "codex", keep: 15 })).status, 200, "what is kept of a subscription")
+  same((await ask("GET", "/api/models", phone())).json, { providers: [] }, "no models without T3 Code")
+  for (const wrong of [{ origin: "http://elsewhere.example" }, { "x-vstack-board-token": "another" }]) same((await set("/api/reviews/change", { ...every, reviews: "task" }, wrong)).status, 403, "another page changes nothing")
+  same((await ask("GET", "/api/reviews")).json.everyProject, "whole", "it stays as the phone left it")
+  console.log("ok   the phone changes how agents work, and no other page does")
 
   tailscale.set({ status: statusJson("NeedsLogin"), serve: tailscale.serveConfig() })
   const out = (await ask("GET", "/api/phone")).json
