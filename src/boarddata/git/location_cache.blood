@@ -2,6 +2,13 @@ namespace vstack.boarddata
 
 /// GitHub and git answers older than this are replaced, while the old ones keep answering.
 pub const LOCATION_TTL_MS: i64 = 300_000
+/// Repository folder scans older than this are walked again automatically.
+pub const REPO_SCAN_TTL_MS: i64 = 60_000
+
+priv struct RepoScan {
+    priv at: i64,
+    priv folders: Vec<str>,
+}
 
 priv struct PullGeneration {
     priv turn: u64,
@@ -23,6 +30,7 @@ priv struct GitGeneration {
 priv struct Generations {
     priv pulls: PullGeneration,
     priv gits: Vec<GitGeneration>,
+    priv repos: Map<str, RepoScan>,
     priv refreshing: bool,
 }
 
@@ -38,7 +46,7 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 
 pub fn LocationCache.new(ttl_ms: i64) -> LocationCache needs { std.sys.Clock } {
     let pulls = PullGeneration { turn: 0, at: now_ms(), due: false, answers: std.sync.Shared.new(PullRequests.new()), asks: Map.new() }
-    LocationCache { ttl_ms, kept: std.sync.Shared.new_mutex(Generations { pulls, gits: [], refreshing: false }) }
+    LocationCache { ttl_ms, kept: std.sync.Shared.new_mutex(Generations { pulls, gits: [], repos: Map.new(), refreshing: false }) }
 }
 
 priv fn drop_pulls(move answers: std.sync.Shared<PullRequests>) {
@@ -111,6 +119,25 @@ pub fn LocationCache.git(cache: LocationCache, root: str, ask: GitAsk) -> GitSay
     let says = answers.with(|git: GitAnswers| -> GitSays { git.answer(ask) })
     drop_git(move answers)
     says
+}
+
+/// The repository folders under `workspace_root`, remembered between calls until refreshed or expired.
+pub fn LocationCache.repositories(cache: LocationCache, workspace_root: str, refresh: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let now = now_ms()
+    let ttl = std.num.min(cache.ttl_ms, REPO_SCAN_TTL_MS)
+    if !refresh {
+        let hit = cache.kept.with_mutex(|mut kept: Generations| -> Option<Vec<str>> {
+            let .Some(scan) = kept.repos.get_view(workspace_root) else { return .None }
+            if now - scan.at < ttl { .Some(scan.folders.clone()) } else { .None }
+        })
+        if hit is .Some(folders) { return folders }
+    }
+    let found = vstack.sources.scan_repositories(workspace_root)
+    let scanned_at = now_ms()
+    cache.kept.with_mutex(|mut kept: Generations| -> () {
+        kept.repos.insert(workspace_root.clone(), RepoScan { at: scanned_at, folders: found.clone() })
+    })
+    found
 }
 
 /// Which answers a poll about `roots` would get: they stay as they are until `refresh` replaces them. A poll
