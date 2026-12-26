@@ -1,18 +1,14 @@
 import { execFileSync } from "node:child_process"
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../..")
 const out = resolve(process.argv[2] ?? join(root, "target/web"))
-const packages = join(root, ".blood/pkgs")
 
-const packageWith = (file) => {
-  const found = readdirSync(packages).filter((name) => existsSync(join(packages, name, file)))
-  if (found.length !== 1) throw Error(`${file}: ${found.length} packages have it`)
-  return join(packages, found[0])
-}
+const packageFolder = (name) =>
+  resolve(root, JSON.parse(execFileSync(process.env.BLOOD ?? "blood", ["--json", "pkg", "info", name], { cwd: root, encoding: "utf8" })).cache_path)
 
 /** The one script that runs by itself, before the page's modules. */
 const EARLY = "early.js"
@@ -80,11 +76,11 @@ const PATCHES = {
       "const inner = document.getElementById(path)?.textContent\n  if (inner) return new Response((await fetch(`data:;base64,${inner}`)).body.pipeThrough(new DecompressionStream('gzip')))\n  const r = await fetch(path)"],
     ["the app's fonts", "const FACES = {", FACES],
     ["the baseline sits where the browser and the native window put it, and a line is never squeezed",
-      "ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2) * scale) / scale, w)", BASELINE],
+      "ink.fillText(text, tx, cy)", BASELINE],
     ["the state each text resets is the one its save and restore already keep",
-      "    reset2dPaintState(ink)\n    clip(ink, bounds, radii)", "    clip(ink, bounds, radii)"],
-    ["strokes, triangles and images, which reach the browser and nobody paints, are painted in the order of the texts",
-      "    ink.font = (FACES[face]", "    if (r.paint) return r.paint(ink)\n    ink.font = (FACES[face]"],
+      "    reset2dPaintState(ink)\n    const clipState", "    const clipState"],
+    ["triangles and images, which reach the browser and nobody paints, are painted in the order of the texts",
+      "if (clipState === 'empty') return", "if (clipState === 'empty') return\n    if (r.paint) return r.paint(ink)"],
   ],
   "window.js": [
     ["the page calls its own exports", "    get dead() { return dead },", "    exports: e,\n    handle,\n    get dead() { return dead },"],
@@ -128,7 +124,7 @@ const bundled = (modules, first) => {
   return parts.join("")
 }
 
-const host = join(packageWith("js/host.js"), "js")
+const host = join(packageFolder("ui.web"), "js")
 const modules = new Map(["abi.js", "trap.js", "editor.js"].map((file) => [file, readFileSync(join(host, file), "utf8")]))
 for (const [file, patches] of Object.entries(PATCHES)) {
   const patched = patches.reduce((source, [, from, to]) => replaceOnce(file, source, from, to), readFileSync(join(host, file), "utf8"))
@@ -145,7 +141,7 @@ const own = readdirSync(join(here, "page"))
 for (const file of own) if (file.endsWith(".js") && file !== EARLY) modules.set(file, readFileSync(join(here, "page", file), "utf8"))
 writeFileSync(join(out, "host.js"), bundled(modules, "host.js"))
 
-copyFileSync(join(packageWith("linux/shaders.wgsl.inc"), "linux/shaders.wgsl.inc"), join(out, "ui.wgsl"))
+copyFileSync(join(packageFolder("ui"), "linux/shaders.wgsl.inc"), join(out, "ui.wgsl"))
 for (const file of own) if (!modules.has(file)) copyFileSync(join(here, "page", file), join(out, file))
 for (const file of ICONS) copyFileSync(join(logos, file), join(out, "icons", file))
 for (const file of readdirSync(join(root, "src/assets/fonts"))) copyFileSync(join(root, "src/assets/fonts", file), join(out, "fonts", file))

@@ -3,8 +3,6 @@ import { decodeHalf } from './render.js'
 
 const NO_CLIP = 0xffffffff
 const OVERLAY = 4, INDEXED_CLIP = 32
-const ROUND = 1, DASHED = 16
-const ARC = 2
 const BAND = flags => (flags >>> 8) & 0xff
 
 const toSrgb = c => Math.round(255 * (c <= 0 ? 0 : c >= 1 ? 1 : c < 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055))
@@ -112,30 +110,5 @@ const images = (frame, pictures) => {
   return out
 }
 
-const stroke = (ink, d) => {
-  const [x0, y0, x1, y1, x2, y2, half, length] = Array.from({ length: 8 }, (_, at) => d.getFloat32(at * 4, true))
-  const [from, to, , period] = [32, 34, 36, 38].map(p => decodeHalf(d.getUint16(p, true)))
-  const duty = d.getUint32(52, true) / 255, caps = d.getUint32(56, true)
-  ink.beginPath()
-  if (d.getUint32(60, true) === ARC) {
-    const sweep = y1 - x1
-    ink.arc(x0, y0, x2, x1 + sweep * from, x1 + sweep * to, sweep < 0)
-  } else {
-    ink.moveTo(x0, y0)
-    ink.quadraticCurveTo(x1, y1, x2, y2)
-    if (from > 0 || to < 1) ink.setLineDash([0, from * length, (to - from) * length, 2 * length])
-  }
-  if (caps & DASHED && period > 0.01) ink.setLineDash([period * duty, period * (1 - duty)])
-  ink.lineCap = caps & ROUND ? 'round' : 'butt'
-  ink.lineWidth = 2 * half
-  ink.strokeStyle = css(inkAt(d, 40))
-  ink.stroke()
-}
-
-const strokes = frame => Array.from({ length: frame.strokeCount }, (_, i) => {
-  const d = view(frame.strokes, STRIDE.stroke, i)
-  return shape(frame, d.getUint32(48, true), d.getUint32(56, true), ink => stroke(ink, d))
-})
-
-/** Triangles, pictures and strokes as runs the label painter draws before the texts of their band. */
-export const shapes = (frame, pictures) => [...triangles(frame), ...images(frame, pictures), ...strokes(frame)]
+/** Triangles and pictures as runs the label painter draws before the texts of their band. */
+export const shapes = (frame, pictures) => [...triangles(frame), ...images(frame, pictures)]
