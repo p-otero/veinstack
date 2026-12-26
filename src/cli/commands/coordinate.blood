@@ -1,0 +1,54 @@
+namespace vstack
+
+priv fn coordinate_input(argv: Vec<str>) -> Input fails { UsageError } {
+    let args = parse(argv, "coordinate", 1)?
+    if args.positionals.len() > 0 && topic_text(args.positionals[0]) is .None {
+        fail UsageError { message: "unknown topic '${args.positionals[0]}' (${std.text.join(coordinate_topics(), "|")})" }
+    }
+    Input { args }
+}
+
+priv fn refs_in(project_id: str, status: vstack.contracts.TaskStatus) -> Vec<vstack.contracts.TaskRef> needs { Work } fails { vstack.contracts.VstackError } {
+    [vstack.contracts.TaskRef { key: task.key.clone(), title: task.title.clone() } for task in vstack.store.list_tasks(.Some(project_id.clone()), .Some(status))?]
+}
+
+priv fn app_unknown(cli: Cli, project: vstack.contracts.Project) -> bool needs { Work } {
+    let found: Option<vstack.board.AppSetup> = try vstack.boarddata.project_app(cli.home, project.prefix)
+    let .Some(setup) = found else { return false }
+    setup.parts.len() == 0 && setup.proposal is .None
+}
+
+@derive(std.Json)
+priv struct CoordinateView {
+    project: str,
+    thread: Option<str>,
+    reviews: vstack.contracts.ReviewSetting,
+    text: str,
+}
+
+/// `vstack coordinate`: the chat that runs it takes the project and reads what a coordinator does. With a
+/// topic it only reads it.
+priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    if a.positionals.len() > 0 {
+        let text = topic_text(a.positionals[0]) ?? ""
+        emit(cli, text, text)
+        return
+    }
+    let project = current_project(cli)?
+    let thread = a.text("thread") ?? own_thread() ?? ""
+    if !thread.is_empty() { let _ = vstack.store.register_coordinator_thread(project.id, thread)? }
+    let setting = vstack.store.project_review_rule(project.id)?
+    let waiting = vstack.store.count_waiting_questions()?
+    let text = coordinate_text(Coordination {
+        setting: setting.clone(),
+        summary: living_summary(cli, project)?,
+        in_review: refs_in(project.id, .Review)?,
+        blocked: refs_in(project.id, .Blocked)?,
+        questions: waiting.lookup(project.id) ?? 0,
+        has_policy: machine_policy(cli.home)? is .Some(_),
+        app_unknown: app_unknown(cli, project),
+        project: project.clone(),
+    })
+    if thread.is_empty() { write_err("note: this is no T3 chat, so no coordinator was recorded; pass --thread <id>\n") }
+    emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, text: text.clone() }, text)
+}

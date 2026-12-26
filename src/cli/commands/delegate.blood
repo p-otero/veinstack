@@ -1,0 +1,212 @@
+namespace vstack
+
+/// What T3 Code's `delegate_task` takes to start a worker.
+@derive(std.Json)
+priv struct WorkerCall {
+    task: str,
+    title: str,
+    role: str,
+    target: WorkerTarget,
+    isolation: str,
+    clientRequestId: str,
+}
+
+@derive(std.Json)
+priv struct WorkerTarget {
+    providerInstanceId: str,
+    model: str,
+    @std.Json(omit_empty: true) options: Option<std.json.Value> = .None,
+}
+
+/// What `t3_thread_send` takes to go on in the chat of a worker.
+@derive(std.Json)
+priv struct RepairCall {
+    threadId: str,
+    message: str,
+    clientRequestId: str,
+}
+
+@derive(std.Json)
+priv struct DelegateView {
+    attempt: vstack.contracts.Attempt,
+    tool: str,
+    arguments: std.json.Value,
+}
+
+priv fn delegate_kind(a: Args) -> vstack.contracts.AttemptKind fails { UsageError, vstack.contracts.VstackError } {
+    let given = a.text("kind")
+    if given is .None { return .Implementation }
+    vstack.domain.one_of<vstack.contracts.AttemptKind>("kind", given)?
+}
+
+/// A child knows nothing of this chat: one line leads it to its brief, whoever serves its model.
+priv fn assignment(attempt: str) -> str {
+    "You are ${attempt} of VeinStack. Run `vstack brief $attempt` in the shell before anything else: what it prints is your whole assignment, how to report it included. If the command does not work, say so and stop."
+}
+
+priv fn role_of(kind: vstack.contracts.AttemptKind) -> str {
+    match kind {
+        .Implementation | .Integration => "implementation",
+        .Research => "research",
+        .Design => "design",
+        .Review => "review",
+    }
+}
+
+/// The model `--to` names among the ones on in T3 Code; none when T3 has no list to look in.
+priv fn chosen_model(route: vstack.contracts.RouteRef, providers: Vec<vstack.contracts.ModelProvider>, insisted: bool) -> Option<vstack.contracts.ModelChoice> fails { vstack.contracts.VstackError } {
+    if providers.len() == 0 { return .None }
+    for provider in providers {
+        if provider.id != route.provider { continue }
+        for model in provider.models {
+            if model.id != route.model { continue }
+            if model.stopped is .Some(why) && !insisted { fail refused_route("model_stopped", "${route.provider}:${route.model} cannot be used now: $why; choose another in 'vstack models', or --override when the person asked for this one") }
+            return .Some(model.clone())
+        }
+    }
+    if insisted { return .None }
+    fail refused_route("model_unknown", "${route.provider}:${route.model} is not on in T3 Code; choose one in 'vstack models', or --override when the person asked for this one")
+}
+
+priv fn refused_route(code: str, message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: code.clone(), message: message.clone() } }
+
+/// `--effort` as the option its provider knows it by.
+priv fn effort_options(effort: Option<str>, model: Option<vstack.contracts.ModelChoice>, route: vstack.contracts.RouteRef) -> Option<std.json.Value> fails { UsageError } {
+    let .Some(value) = effort else { return .None }
+    let own: Option<vstack.contracts.ModelEffort> = if model is .Some(found) { found.effort.clone() } else { .None }
+    let .Some(option) = own else { fail UsageError { message: "${route.provider}:${route.model} takes no --effort" } }
+    if !option.values.contains(value) { fail UsageError { message: "--effort of ${route.model} is one of ${std.text.join(option.values, "|")}, not '$value'" } }
+    let out = std.json.object()
+    out.push(option.option, std.json.Value.Str { value: value.clone() })
+    .Some(out.finish())
+}
+
+/// The attempts that wrote what a review of the task reads: its own, or those of the tasks under it when it
+/// wrote nothing itself.
+priv fn written_for(project: vstack.contracts.Project, task: vstack.contracts.Task) -> Vec<(vstack.contracts.Task, vstack.contracts.Attempt)> needs { Work } fails { vstack.contracts.VstackError } {
+    let out: Vec<(vstack.contracts.Task, vstack.contracts.Attempt)> = []
+    let next: Vec<vstack.contracts.Task> = [task.clone()]
+    let seen: Set<str> = Set.new()
+    let all = vstack.store.list_tasks(.Some(project.id.clone()), .None)?
+    let at = 0u64
+    while at < next.len() {
+        let own = next[at].clone()
+        at += 1
+        if !seen.insert(own.key.clone()) { continue }
+        if vstack.work.subject_of(vstack.store.list_attempts(project.id, own.key)?) is .Some(subject) { out.push((own.clone(), subject.clone())) }
+        for other in all {
+            if other.dependencies.any({ edge => edge.kind is .Parent && edge.key == own.key }) { next.push(other.clone()) }
+        }
+    }
+    out
+}
+
+/// Who wrote a change does not judge it.
+priv fn refuse_own_review(route: vstack.contracts.RouteRef, written: Vec<(vstack.contracts.Task, vstack.contracts.Attempt)>) fails { vstack.contracts.VstackError } {
+    for (_, attempt) in written {
+        let .Some(model) = attempt.model else { continue }
+        if vstack.domain.model_identity(model) == vstack.domain.model_identity(route.model) {
+            fail refused_route("same_model", "${attempt.key} was written by $model; another model reviews it, or --override when the person asked for this one")
+        }
+    }
+}
+
+/// Two writers at once need a checkout each.
+priv fn isolation_of(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, asked: bool) -> str needs { Work } fails { vstack.contracts.VstackError } {
+    if asked { return "worktree" }
+    if !attempt.kind.is_writing() { return "shared" }
+    for other in vstack.store.live_attempts(project.id)? { if other.key != attempt.key && other.kind.is_writing() { return "worktree" } }
+    "shared"
+}
+
+priv fn json_of<T: std.Json>(x: T) -> std.json.Value { vstack.contracts.parse_json(vstack.contracts.encode(x)) ?? .Null }
+
+/// `vstack delegate <task>`: records who does it and why, and prints the call of T3 Code that starts it.
+priv fn delegate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    let task = vstack.store.get_task(project.id, a.pos(0, "task")?)?
+    let repair_of = repaired(a)?
+    if a.text("to") is .None && repair_of is .Some(source) {
+        delegate_repair(cli, a, project, task, source)?
+        return
+    }
+    let to = a.need("to")?
+    let .Some(route) = vstack.contracts.parse_route_ref(to) else { fail UsageError { message: "--to needs provider:model as 'vstack models' names them, not '$to'" } }
+    let why = a.need("why")?
+    let kind = delegate_kind(a)?
+    let insisted = a.flag("override")
+    let model = chosen_model(route, vstack.usage.model_providers(vstack.sources.t3_state_path())?, insisted)?
+    let options = effort_options(a.text("effort"), model, route)?
+    if kind is .Review && !insisted { refuse_own_review(route, written_for(project, task)?)? }
+    let policy = machine_policy(cli.home)?
+    let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
+        kind: kind.text(),
+        mechanism: "delegate_task",
+        provider: .Some(route.provider.clone()),
+        model: .Some(route.model.clone()),
+        options: options.clone(),
+        reason: .Some(why),
+        instructions: a.text("do"),
+        repair_of: repair_of.clone(),
+        branch: a.text("branch"),
+        base_commit: if kind.is_writing() { start_of(a, project, task, repair_of)? } else { .None },
+        limits: if policy is .Some(found) { found.limits.clone() } else { .None },
+        override: insisted,
+        actor: a.actor(.Coordinator)?,
+    })?
+    let call = WorkerCall {
+        task: assignment(attempt.key),
+        title: "${attempt.key} ${task.title}",
+        role: role_of(kind),
+        target: WorkerTarget { providerInstanceId: route.provider, model: route.model, options },
+        isolation: isolation_of(project, attempt, a.flag("worktree"))?,
+        clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
+    }
+    emit_call(cli, attempt, "delegate_task", json_of(call))
+}
+
+/// The commit a writer starts from: the work it repairs, or the checkout of whoever delegates.
+priv fn start_of(a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task, repair_of: Option<str>) -> Option<str> needs { Work } fails { vstack.contracts.VstackError } {
+    if a.text("base-commit") is .Some(given) { return .Some(given.clone()) }
+    if repair_of is .Some(key) {
+        let source = vstack.store.get_attempt(project.id, key)?
+        return .Some(vstack.work.repair_base(project.root_path, source, vstack.store.list_attempts(project.id, task.key)?)?)
+    }
+    vstack.work.resolve_commit(vstack.sources.resolve_path("."), "HEAD")
+}
+
+/// A repair without `--to` goes on in the chat of who did it, which already knows the work.
+priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task, source: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    if a.has("kind") || a.has("effort") { fail UsageError { message: "a repair in the same chat keeps its kind and its effort; pass --to to give it to another" } }
+    let before = vstack.store.get_attempt(project.id, source)?
+    if before.provider_instance_id is .Some(provider) && before.model is .Some(id) {
+        let _ = chosen_model(vstack.contracts.RouteRef { provider: provider.clone(), model: id.clone() }, vstack.usage.model_providers(vstack.sources.t3_state_path())?, a.flag("override"))?
+    }
+    let found = vstack.work.repair_start(vstack.work.RepairStartInput { task: task.clone(), repair_of: source.clone(), root: project.root_path.clone(), base_commit: a.text("base-commit"), actor: a.actor(.Coordinator)? })?
+    let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
+        kind: found.kind.text(),
+        mechanism: found.mechanism.text(),
+        context_mode: .Some(found.context_mode.text()),
+        source_thread: .Some(found.source_thread.clone()),
+        profile: found.profile.clone(),
+        environment_id: found.environment_id.clone(),
+        branch: found.branch.clone(),
+        base_commit: found.base_commit.clone(),
+        repair_of: .Some(source.clone()),
+        reason: .Some(a.text("why") ?? "goes on with what it did in ${before.key}"),
+        instructions: a.text("do"),
+        override: a.flag("override"),
+        actor: a.actor(.Coordinator)?,
+    })?
+    let call = RepairCall {
+        threadId: found.source_thread,
+        message: "Your work in ${before.key} is not right yet, and you go on with it as ${attempt.key}. Run `vstack brief ${attempt.key}`: it says what is wrong and how to report it.",
+        clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
+    }
+    emit_call(cli, attempt, "t3_thread_send", json_of(call))
+}
+
+priv fn emit_call(cli: Cli, attempt: vstack.contracts.Attempt, tool: str, arguments: std.json.Value) needs { std.sys.Stdio } {
+    let human = "${attempt.key} is recorded. Now call $tool with exactly this, and end your turn:\n${vstack.contracts.encode(arguments)}"
+    emit(cli, DelegateView { attempt: attempt.clone(), tool: tool.clone(), arguments: arguments.clone() }, human)
+}

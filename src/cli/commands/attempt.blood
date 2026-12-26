@@ -254,6 +254,9 @@ priv fn attempt_report_input(argv: Vec<str>) -> Input needs { std.sys.Fs, std.sy
     let _ = args.pos(0, "attempt")?
     let _ = args.need("kind")?
     let _ = proposals_of(args.texts("check"))?
+    let ends = args.has("verdict") || args.flag("done")
+    if ends && args.need("kind")? != "result" { fail UsageError { message: "--verdict and --done go with --kind result" } }
+    if args.has("reviewed-head") && !args.has("verdict") { fail UsageError { message: "--reviewed-head goes with --verdict" } }
     let text = report_body(args)?
     if args.text("migrations") is .Some(said) {
         if args.need("kind")? != "result" { fail UsageError { message: "--migrations goes with --kind result" } }
@@ -274,12 +277,31 @@ priv fn unsaid_migrations(cli: Cli, project: vstack.contracts.Project, body: str
     .Some(if names.is_empty() { "this project has a database and the result does not say whether the branch changes it; report it again with --migrations \"<names>\", or --migrations none" } else { "this branch changes the database ($list) and the result does not say so; report it again with --migrations \"$list\"" })
 }
 
-/// Worker-facing: evidence for exactly one attempt. It never changes the task, its acceptance or how the
-/// attempt ended.
+/// Only who judges or looks something up ends its own attempt; what was written waits for the coordinator.
+priv fn refuse_ending(a: Args, attempt: vstack.contracts.Attempt) fails { UsageError } {
+    if a.has("verdict") && !(attempt.kind is .Review) { fail UsageError { message: "--verdict is of a review; ${attempt.key} is ${attempt.kind.text()}" } }
+    if a.flag("done") && (attempt.kind.is_writing() || attempt.kind is .Review) { fail UsageError { message: "--done ends research or a design; ${attempt.key} is ${attempt.kind.text()}" } }
+}
+
+/// The commit a review read: the one it names, else the last one of the work, else its checkout's.
+priv fn end_reported(cli: Cli, a: Args, project: vstack.contracts.Project, key: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let head = a.text("reviewed-head")
+    if a.has("verdict") && head is .None {
+        let task = vstack.store.get_task(project.id, vstack.store.get_attempt(project.id, key)?.task_key)?
+        if vstack.work.subject_of(vstack.store.list_attempts(project.id, task.key)?) is .Some(subject) { head = vstack.work.reported_head(project.root_path, subject) }
+        if head is .None { head = vstack.work.resolve_commit(vstack.sources.resolve_path("."), "HEAD") }
+    }
+    let _ = vstack.store.finish_attempt(project.id, key, vstack.store.FinishAttemptInput { status: "succeeded", verdict: a.text("verdict"), reviewed_head: head, actor: a.actor(.Worker)? })?
+}
+
+/// Worker-facing: evidence for exactly one attempt. It never changes the task or its acceptance, and only
+/// `--verdict` and `--done` end the attempt.
 priv fn attempt_report(cli: Cli, input: Input) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let a = input.args
     let project = current_project(cli)?
-    let done = vstack.work.report_attempt(project.id, a.pos(0, "attempt")?, vstack.work.ReportAttemptInput {
+    let key = a.pos(0, "attempt")?
+    refuse_ending(a, vstack.store.get_attempt(project.id, key)?)?
+    let done = vstack.work.report_attempt(project.id, key, vstack.work.ReportAttemptInput {
         kind: a.need("kind")?,
         body: input.text.clone(),
         cwd: vstack.sources.resolve_path("."),
@@ -290,6 +312,7 @@ priv fn attempt_report(cli: Cli, input: Input) needs { Work } fails { UsageError
     })?
     for note in done.notes { write_err("note: $note\n") }
     if done.report.kind is .Result && unsaid_migrations(cli, project, input.text) is .Some(note) { write_err("note: $note\n") }
+    if a.has("verdict") || a.flag("done") { end_reported(cli, a, project, key)? }
     emit(cli, done.report, "reported ${done.report.kind.text()} for ${done.report.attempt_key}")
 }
 

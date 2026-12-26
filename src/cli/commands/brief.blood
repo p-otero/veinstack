@@ -34,6 +34,94 @@ priv fn brief_lint(cli: Cli, argv: Vec<str>) needs { System, vstack.sources.Git 
     }
 }
 
+/// The project an attempt key belongs to, wherever the command runs.
+priv fn project_of_attempt(cli: Cli, key: str) -> vstack.contracts.Project needs { Work } fails { vstack.contracts.VstackError } {
+    if vstack.store.find_task_by_key(vstack.domain.split_attempt_key(key)?.task_ref)? is .Some(task) { return vstack.store.get_project(task.project_id)? }
+    current_project(cli)?
+}
+
+/// The chat that reads a brief is the one that does it: nobody has to record it by hand.
+priv fn take_attempt(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt) -> vstack.contracts.Attempt needs { Work } fails { vstack.contracts.VstackError } {
+    let .Some(thread) = own_thread() else { return attempt.clone() }
+    if !attempt.status.is_live() || (attempt.thread_id is .Some(_) && !(attempt.status is .Dispatching)) { return attempt.clone() }
+    if attempt.thread_id is .None && attempt.coordinator_thread_id == .Some(thread.clone()) { return attempt.clone() }
+    vstack.store.update_attempt(project.id, attempt.key, vstack.store.AttemptPatch {
+        thread_id: if attempt.thread_id is .None { .Some(.Some(thread)) } else { .None },
+        status: if attempt.status is .Dispatching { .Some("active") } else { .None },
+        actor: .Worker,
+    })?
+}
+
+priv fn change_to_read(project: vstack.contracts.Project, task: vstack.contracts.Task, attempt: vstack.contracts.Attempt) -> ChangeToRead needs { Work } fails { vstack.contracts.VstackError } {
+    let attempts = vstack.store.list_attempts(project.id, task.key)?
+    let base: Option<str> = match vstack.work.task_change_base(project.root_path, attempt, attempts) { .Base { sha } => .Some(sha.clone()), _ => attempt.base_commit.clone() }
+    let head = vstack.work.reported_head(project.root_path, attempt)
+    let claims: Vec<str> = []
+    for item in task.acceptance {
+        if vstack.domain.proposed_evidence(attempt.checks, item.position, item.text) is .Some(said) { claims.push("${item.position} $said") }
+    }
+    ChangeToRead { attempt: attempt.key.clone(), title: task.title.clone(), base, head, branch: attempt.branch.clone(), claims }
+}
+
+/// Why the attempt a repair takes up was not right: the last review that asked for changes, what the person
+/// said when they sent it back, and the points that fail.
+priv fn what_was_wrong(project: vstack.contracts.Project, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, source: vstack.contracts.Attempt) -> Vec<str> needs { Work } fails { vstack.contracts.VstackError } {
+    let out: Vec<str> = []
+    let review: Option<vstack.contracts.Attempt> = .None
+    for other in attempts {
+        if other.kind is .Review && other.verdict is .Some(.Changes) && vstack.domain.compare_units(other.started_at, source.started_at) != .Less { review = .Some(other.clone()) }
+    }
+    if review is .Some(found) {
+        let reports = vstack.store.list_reports(project.id, found.key)?
+        if reports.len() > 0 { out.push("The review ${found.key} says:\n${vstack.domain.js_trim(reports[reports.len() - 1].body)}") }
+    }
+    let sent_back: Option<str> = .None
+    for event in vstack.store.list_events(project.id, task.key)? {
+        if event.kind == "review_rejected" && vstack.domain.compare_units(event.created_at, source.started_at) == .Greater { sent_back = event.note.clone() }
+    }
+    if sent_back is .Some(words) { out.push("The person sent it back: $words") }
+    for item in task.acceptance {
+        if item.result is .Fail { out.push("Point ${item.position} fails: ${item.evidence.clone() ?? item.text}") }
+    }
+    out
+}
+
+/// `vstack brief <attempt>`: the assignment of whoever does it.
+priv fn brief(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let key = a.pos(0, "attempt")?
+    let project = project_of_attempt(cli, key)?
+    let attempt = take_attempt(project, vstack.store.get_attempt(project.id, key)?)?
+    let task = vstack.store.get_task(project.id, attempt.task_key)?
+    let attempts = vstack.store.list_attempts(project.id, task.key)?
+    let whole: Option<vstack.contracts.Task> = if vstack.store.parent_key(task.id)? is .Some(parent) { .Some(vstack.store.get_task(project.id, parent)?) } else { .None }
+    let wrong: Vec<str> = []
+    let changes: Vec<ChangeToRead> = []
+    if attempt.kind is .Review {
+        for (own, subject) in written_for(project, task)? { changes.push(change_to_read(project, own, subject)?) }
+    } else if attempt.repair_of is .Some(source) {
+        let before = vstack.store.get_attempt(project.id, source)?
+        wrong = what_was_wrong(project, task, attempts, before)?
+        changes.push(change_to_read(project, task, before)?)
+    }
+    let database: Option<Option<Vec<str>>> = try vstack.boarddata.migrations_at(cli.home, project.prefix, vstack.sources.resolve_path("."))
+    let text = brief_text(Brief {
+        attempt: attempt.clone(),
+        whole,
+        wrong,
+        changes,
+        themes: if task.ui { vstack.sources.load_project_config(cli.home, project.prefix)?.themes } else { [] },
+        has_database: database is .Some(.Some(_)),
+        task,
+    })
+    emit(cli, BriefView { attempt: attempt.key.clone(), brief: text.clone() }, text)
+}
+
+@derive(std.Json)
+priv struct BriefView {
+    attempt: str,
+    brief: str,
+}
+
 /// Prints the lint, and `event_id` when it was recorded on the attempt.
 priv fn show_lint(cli: Cli, a: Args, lint: vstack.domain.BriefLintResult, event_id: Option<str>) needs { std.sys.Stdio } fails { UsageError, ExitStatus } {
     let source = a.need("source")?
