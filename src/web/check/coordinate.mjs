@@ -264,6 +264,30 @@ const stories = {
     has(text, "Limit of the person: Never publish, because it is not reviewed", "Decided: One quay, because ships are small", "Discarded, do not bring it back: Two quays, because twice the work", "Decided: It is blue")
     lacks(text, "Its colour")
   },
+  "a part reads the design its whole comes after, and what is not linked is named"() {
+    did(MAIN, ["task", "add", "--title", "Harbour", "--goal", "g", "--acceptance", "a", "--depends-on", "TD-011"])
+    did(MAIN, ["task", "add", "--title", "Its wall", "--goal", "g", "--acceptance", "a", "--parent", "TD-013"])
+    did(MAIN, ["task", "add", "--title", "Lights", "--goal", "g", "--acceptance", "a", "--kind", "design"])
+    did(MAIN, ["note", "add", "--task", "TD-015", "--kind", "decision", "--text", "Only at night"])
+    has(did(MAIN, ["delegate", "TD-014", "--to", "harbour:gull-5", "--why", "x", "--override"]), "With it go the sheets of TD-011, not those of TD-015 Lights", "vstack task depend TD-014 --on <KEY>")
+    const text = did("chat:wall", ["brief", "TD-014-A1"])
+    has(text, "Decided: One quay", "Also talked over, for other tasks: TD-015 Lights")
+    lacks(text, "Only at night")
+    did(MAIN, ["attempt", "finish", "TD-014-A1", "--status", "cancelled"])
+    for (const key of ["TD-014", "TD-013", "TD-015"]) did(MAIN, ["task", "set", key, "--status", "cancelled"])
+  },
+  "one command adds a task and hands it out, or leaves nothing"() {
+    const add = (title, ...more) => ["task", "add", "--title", title, "--goal", "g", "--acceptance", "a", ...more]
+    refused(MAIN, add("Never", "--to", "harbour:old-1", "--to-why", "x"), "is not on in T3 Code")
+    refused(MAIN, add("Never", "--to", "harbour:gull-5"), "missing --to-why")
+    lacks(did(MAIN, ["task", "list"]), "Never")
+    for (const [key, role, ...more] of [["TD-016", "implementation"], ["TD-017", "research", "--work-kind", "bug"], ["TD-018", "design", "--kind", "design"]]) {
+      const asked = call(did(MAIN, add(`One go ${key}`, ...more, "--to", "harbour:gull-5", "--effort", "high", "--to-why", "the person named it")))
+      same([asked.role, asked.title, asked.target.options], [role, `${key}-A1 One go ${key}`, { effort: "high" }], "what it is handed out for")
+      did(MAIN, ["attempt", "finish", `${key}-A1`, "--status", "cancelled"])
+      did(MAIN, ["task", "set", key, "--status", "cancelled"])
+    }
+  },
   async "it starts clean only when nothing would be lost"() {
     refused(MAIN, ["coordinate", "clean", "--checked"], "run 'vstack coordinate clean' first")
     wrote(MAIN, "lo del muelle me gusta"); wrote(MAIN, "TD-012 is back", "agent")
@@ -302,11 +326,11 @@ const stories = {
   "the end of a whole work offers to start clean"() {
     for (const own of ["TD-006-A1", "TD-012-A1"]) did(MAIN, ["attempt", "finish", own, "--status", "cancelled"])
     did(MAIN, ["task", "add", "--title", "Last", "--goal", "g", "--acceptance", "a"])
-    did(MAIN, ["delegate", "TD-013", "--to", "harbour:gull-5", "--why", "x"])
-    did("chat:last", ["brief", "TD-013-A1"]); commit("last")
-    did("chat:last", ["attempt", "report", "TD-013-A1", "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
-    did(MAIN, ["task", "deliver", "TD-013", "--pass", "all"])
-    has(did(MAIN, ["task", "accept", "TD-013"]), "vstack coordinate clean")
+    did(MAIN, ["delegate", "TD-019", "--to", "harbour:gull-5", "--why", "x"])
+    did("chat:last", ["brief", "TD-019-A1"]); commit("last")
+    did("chat:last", ["attempt", "report", "TD-019-A1", "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
+    did(MAIN, ["task", "deliver", "TD-019", "--pass", "all"])
+    has(did(MAIN, ["task", "accept", "TD-019"]), "vstack coordinate clean")
   },
 }
 

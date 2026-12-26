@@ -137,13 +137,27 @@ priv fn delegate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
         delegate_repair(cli, a, project, task, source)?
         return
     }
+    let chosen = chosen_route(a)?
+    hand_out(cli, a, project, task, chosen, a.need("why")?, delegate_kind(a)?, repair_of)?
+}
+
+/// The model `--to` and `--effort` ask for, once it is known that it can be used.
+priv struct ChosenRoute {
+    route: vstack.contracts.RouteRef,
+    options: Option<std.json.Value>,
+}
+
+priv fn chosen_route(a: Args) -> ChosenRoute needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let to = a.need("to")?
     let .Some(route) = vstack.contracts.parse_route_ref(to) else { fail UsageError { message: "--to needs provider:model as 'vstack models' names them, not '$to'" } }
-    let why = a.need("why")?
-    let kind = delegate_kind(a)?
+    let model = chosen_model(route, vstack.usage.model_providers(vstack.sources.t3_state_path())?, a.flag("override"))?
+    ChosenRoute { route, options: effort_options(a.text("effort"), model, route)? }
+}
+
+priv fn hand_out(cli: Cli, a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task, chosen: ChosenRoute, why: str, kind: vstack.contracts.AttemptKind, repair_of: Option<str>) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let route = chosen.route.clone()
+    let options = chosen.options.clone()
     let insisted = a.flag("override")
-    let model = chosen_model(route, vstack.usage.model_providers(vstack.sources.t3_state_path())?, insisted)?
-    let options = effort_options(a.text("effort"), model, route)?
     if kind is .Review && !insisted { refuse_own_review(route, written_for(project, task)?)? }
     let policy = machine_policy(cli.home)?
     let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
@@ -152,7 +166,7 @@ priv fn delegate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
         provider: .Some(route.provider.clone()),
         model: .Some(route.model.clone()),
         options: options.clone(),
-        reason: .Some(why),
+        reason: .Some(why.clone()),
         instructions: a.text("do"),
         repair_of: repair_of.clone(),
         branch: a.text("branch"),
@@ -171,7 +185,7 @@ priv fn delegate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
         isolation,
         clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
     }
-    emit_call(cli, attempt, "delegate_task", json_of(call))
+    emit_call(cli, attempt, "delegate_task", json_of(call), sheets_line(task.key, talked_over(project, task)?))
 }
 
 /// The commit a writer starts from: the work it repairs, or the checkout of whoever delegates.
@@ -213,10 +227,17 @@ priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, ta
         message: "Your work in ${before.key} is not right yet, and you go on with it as ${attempt.key}. Run `vstack brief ${attempt.key}`: it says what is wrong and how to report it.",
         clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
     }
-    emit_call(cli, attempt, "t3_thread_send", json_of(call))
+    emit_call(cli, attempt, "t3_thread_send", json_of(call), "")
 }
 
-priv fn emit_call(cli: Cli, attempt: vstack.contracts.Attempt, tool: str, arguments: std.json.Value) needs { std.sys.Stdio } {
-    let human = "${attempt.key} is recorded. Now call $tool with exactly this, and end your turn:\n${vstack.contracts.encode(arguments)}"
+/// What was talked over that its brief carries, so that a missing link shows before anyone starts.
+priv fn sheets_line(key: str, talked: TalkedOver) -> str {
+    if talked.others.len() == 0 { return "" }
+    let with = if talked.from.len() > 0 { "With it go the sheets of ${std.text.join(talked.from, ", ")}" } else { "No sheet goes with it" }
+    "$with, not those of ${topic_names(talked.others)}. If it builds on one: vstack task depend $key --on <KEY>, before you start it.\n"
+}
+
+priv fn emit_call(cli: Cli, attempt: vstack.contracts.Attempt, tool: str, arguments: std.json.Value, first: str) needs { std.sys.Stdio } {
+    let human = "${attempt.key} is recorded. ${first}Now call $tool with exactly this, and end your turn:\n${vstack.contracts.encode(arguments)}"
     emit(cli, DelegateView { attempt: attempt.clone(), tool: tool.clone(), arguments: arguments.clone() }, human)
 }

@@ -150,7 +150,7 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
 | Qué | Dónde | Cuándo se lee |
 |---|---|---|
 | Objetivo, límites, decisiones, descartes y dudas del proyecto | `vstack note add` | Al empezar y después de cada limpieza |
-| Lo hablado de cada tema: es una tarea, con su hoja | `vstack note add --task` | Al volver a ese tema. Entra también en el encargo de quien lo hace |
+| Lo hablado de cada tema: es una tarea, con su hoja | `vstack note add --task` | Al volver a ese tema. Entra también en el encargo de quien lo hace, con las hojas de lo que hay por encima y de aquello de lo que depende |
 | Qué está abierto, quién hace qué | El tablero | Al empezar |
 | Los últimos mensajes de la persona, palabra por palabra | La base de T3 Code, solo leída | Después de limpiar o de un relevo |
 
@@ -160,6 +160,8 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
 - **Antes de limpiar comprueba el programa, no la memoria del modelo**: `vstack coordinate clean` enseña lo que dijo la persona
   desde la última vez, y no sigue si un diseño abierto no tiene hoja, si acabó un estudio que nadie anotó o si la persona ha
   escrito mientras tanto. Después imprime la llamada de T3 Code que limpia su mismo chat; la persona lo sigue viendo entero.
+- **Una hoja que nadie enlazó no se pierde en silencio.** Al repartir se dice qué hojas van y cuáles no, y el encargo nombra los
+  otros temas hablados para que se puedan leer.
 - **Un proyecto, un coordinador.** Si otro chat ejecuta `vstack coordinate`, se le dice quién lo lleva y pregunta a la persona;
   con `--take-over` lo recibe todo, y el anterior ya no puede repartir, entregar, aceptar ni anotar.
 
