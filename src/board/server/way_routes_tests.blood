@@ -1,0 +1,64 @@
+namespace vstack.board
+
+priv fn way_answer(ask: Ask, board: MemoryBoard) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide { BoardSource.Memory(board), Errands.Direct, PhoneAccess.Never, PrivateAccess.Off, Services.Idle, Trials.Idle } {
+        let reply = respond(ask, site("/h"))
+        "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
+    }
+}
+
+priv const REVIEWS_CHANGE: str = "/api/reviews/change"
+priv const SORTING_CHANGE: str = "/api/tasks/BX-001/sorting/change"
+
+test "the reviews of a project and of every project are read and changed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let own = r##"200 {"project":"BX","own":null,"everyProject":"task"}"##
+        assert answer_to(get("/api/reviews?project=bx"), "/h") == own
+        assert answer_to(get("/api/reviews"), "/h") == r##"200 {"project":null,"own":null,"everyProject":"task"}"##
+        assert answer_to(get("/api/reviews?project=QQ"), "/h") == r##"404 {"error":"project 'QQ' is not registered"}"##
+        assert answer_to(post(REVIEWS_CHANGE, r##"{"project":"BX","reviews":null}"##), "/h") == own
+        assert answer_to(post(REVIEWS_CHANGE, r##"{"project":"BX","reviews":"whole"}"##), "/h") == r##"409 {"error":"BX whole"}"##
+        assert answer_to(post(REVIEWS_CHANGE, r##"{"project":null,"reviews":"whole"}"##), "/h") == r##"409 {"error":"every project whole"}"##
+        for body in ["{}", r##"{"project":"BX"}"##, r##"{"project":"BX","reviews":"never"}"##] { assert answer_to(post(REVIEWS_CHANGE, body), "/h").starts_with("400 ") }
+    }
+}
+
+test "the models come with their quota, and what is kept of it changes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        assert answer_to(get("/api/models"), "/h") == r##"200 {"providers":[]}"##
+        let board = memory("/h")
+        board.models = [vstack.contracts.ModelProvider { id: "codex", name: "Codex", quota: [], keep: 20, models: [] }]
+        let all = r##"200 {"providers":[{"id":"codex","name":"Codex","quota":[],"keep":20,"models":[]}]}"##
+        assert way_answer(get("/api/models"), board) == all
+        assert way_answer(post("/api/models/keep", r##"{"provider":"codex","keep":20}"##), board) == all
+        assert way_answer(post("/api/models/keep", r##"{"provider":"codex","keep":101}"##), board) == r##"400 {"error":"codex 101"}"##
+        assert way_answer(post("/api/models/keep", r##"{"provider":"codex","keep":"all"}"##), board).starts_with("400 ")
+        board.broken = "the store is locked"
+        assert way_answer(get("/api/models"), board) == r##"500 {"error":"the store is locked"}"##
+    }
+}
+
+test "a task says how it was sorted, one field at a time" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let own = r##"200 {"key":"BX-001","workKind":null,"size":null,"sortedWhy":null,"said":null,"review":{"reviews":"asked","from":"default"},"above":{"reviews":"asked","from":"default"}}"##
+        assert answer_to(get("/api/tasks/BX-001/sorting"), "/h") == own
+        assert answer_to(get("/api/tasks/BX-099/sorting"), "/h") == r##"404 {"error":"task 'BX-099' is not recorded"}"##
+        assert answer_to(post(SORTING_CHANGE, r##"{"field":"size","value":"big"}"##), "/h") == own
+        assert answer_to(post(SORTING_CHANGE, r##"{"field":"size","value":"huge"}"##), "/h") == r##"400 {"error":"size huge"}"##
+        for body in ["{}", r##"{"field":"title","value":"x"}"##, r##"{"field":"size"}"##] { assert answer_to(post(SORTING_CHANGE, body), "/h").starts_with("400 ") }
+    }
+}
+
+test "only the board's own page changes them" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let refused = r##"403 {"error":"the settings of the agents come from this board's own page"}"##
+        for path in [REVIEWS_CHANGE, "/api/models/keep", SORTING_CHANGE] {
+            let whole = post(path, "{}")
+            assert answer_to(get(path), "/h").starts_with("405 ")
+            assert answer_to(without(whole, "x-vstack-board-token"), "/h") == refused
+            assert answer_to(with(whole, "origin", "http://evil.example"), "/h") == refused
+            assert answer_to(with(whole, "content-type", "text/plain"), "/h").starts_with("415 ")
+            assert answer_to(post(path, "x".repeat(16 * 1024 + 1)), "/h").starts_with("413 ")
+        }
+    }
+}

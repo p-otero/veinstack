@@ -1,0 +1,121 @@
+/// What the person says about how agents work: when a change is reviewed, what they keep of each subscription and
+/// how a task is sorted. Nothing of it runs anything, so it changes from the phone too.
+namespace vstack.board
+
+priv const REVIEWS_API: str = "/api/reviews"
+priv const MODELS_API: str = "/api/models"
+
+/// When a change is reviewed, as a project and every project say it. Without a project only `everyProject` counts.
+@derive(std.Json, Eq, Show)
+pub struct ReviewWays {
+    pub project: Option<str>,
+    pub own: Option<vstack.contracts.ReviewWhen>,
+    pub everyProject: Option<vstack.contracts.ReviewWhen>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskSorting {
+    pub key: str,
+    pub workKind: Option<vstack.contracts.WorkKind>,
+    pub size: Option<vstack.contracts.WorkSize>,
+    pub sortedWhy: Option<str>,
+    /// The person's own words.
+    pub said: Option<str>,
+    /// What applies to it now.
+    pub review: vstack.contracts.ReviewSetting,
+    /// What applies when the task itself says nothing.
+    pub above: vstack.contracts.ReviewSetting,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum SortingField {
+    @std.Json(rename: "reviews") Reviews,
+    @std.Json(rename: "workKind") WorkKind,
+    @std.Json(rename: "size") Size,
+}
+
+impl vstack.contracts.Literal for SortingField {
+    fn all() -> Vec<Self> { [.Reviews, .WorkKind, .Size] }
+    fn text(x: Self) -> str { match x { .Reviews => "reviews", .WorkKind => "workKind", .Size => "size" } }
+}
+
+/// One field of a task takes a value, or none to say nothing.
+@derive(std.Json, Eq, Show)
+pub struct SortingChange {
+    pub field: SortingField,
+    pub value: Option<str>,
+}
+
+@derive(Eq, Show)
+priv enum WayCall { Reviews, Keep, Sorting { task: str } }
+
+@derive(std.Json)
+priv struct ReviewsBody { project: Option<str>, reviews: Option<vstack.contracts.ReviewWhen> }
+
+@derive(std.Json)
+priv struct ModelsReport { providers: Vec<vstack.contracts.ModelProvider> }
+
+priv fn way_call(path: str) -> Option<WayCall> {
+    if path == "$REVIEWS_API/change" { return .Some(.Reviews) }
+    if path == "$MODELS_API/keep" { return .Some(.Keep) }
+    let parts: Vec<str> = [part.clone() for part in path.split("/")]
+    if parts.len() == 6 && parts[5] == "change" && sorting_key(parts) is .Some(task) { return .Some(.Sorting { task }) }
+    .None
+}
+
+/// The task of `/api/tasks/<KEY>/sorting…`.
+priv fn sorting_key(parts: Vec<str>) -> Option<str> {
+    if parts.len() < 5 || !parts[0].is_empty() || parts[1] != "api" || parts[2] != "tasks" || parts[4] != "sorting" || !is_task_key(parts[3]) { return .None }
+    .Some(parts[3].clone())
+}
+
+/// The project an address or a body names, or none for every project.
+priv fn way_project(asked: str) -> Option<ProjectRef> needs { BoardSource } fails { SourceError } {
+    if asked.is_empty() { return .None }
+    let .Some(project) = project_of(BoardSource.projects()?, asked) else { fail refused("not_found", "project '$asked' is not registered") }
+    .Some(project)
+}
+
+priv fn way_task(key: str) -> TaskRef needs { BoardSource } fails { SourceError } {
+    let .Some(task) = BoardSource.task(key)? else { fail refused("not_found", "task '$key' is not recorded") }
+    task.clone()
+}
+
+priv fn way_write_reply(ask: Ask, call: WayCall) -> Reply needs { BoardSource } {
+    try {
+        match call {
+            .Reviews => {
+                let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("project", text_or_null()), vstack.contracts.required("reviews", or_null(vstack.contracts.literals<vstack.contracts.ReviewWhen>()))])
+                let .Some(body) = decode_text<ReviewsBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with project and reviews (asked, task, whole, needed or null)") }
+                let project = way_project(body.project ?? "")?
+                BoardSource.set_reviews(project, body.reviews)?
+                reply_json(ask, 200, BoardSource.reviews(project)?)
+            }
+            .Keep => {
+                let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("provider", .Text), vstack.contracts.required("keep", .Int)])
+                let .Some(body) = decode_text<vstack.contracts.QuotaKeep>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with provider and keep") }
+                BoardSource.keep_quota(body)?
+                reply_json(ask, 200, ModelsReport { providers: BoardSource.models()? })
+            }
+            .Sorting { task } => {
+                let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("field", vstack.contracts.literals<SortingField>()), vstack.contracts.required("value", text_or_null())])
+                let .Some(body) = decode_text<SortingChange>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with field (reviews, workKind or size) and value") }
+                let own = way_task(task)?
+                BoardSource.sort_task(own, body)?
+                reply_json(ask, 200, BoardSource.sorting(own)?)
+            }
+        }
+    } catch { e => action_failure(ask, e) }
+}
+
+/// The reads of those settings; none for any other path.
+priv fn way_read_reply(ask: Ask, target: Target) -> Option<Reply> needs { BoardSource } {
+    let parts: Vec<str> = [part.clone() for part in target.path.split("/")]
+    let key = if parts.len() == 5 { sorting_key(parts) } else { Option<str>.None }
+    if target.path != REVIEWS_API && target.path != MODELS_API && key is .None { return .None }
+    .Some(try {
+        if key is .Some(own) { reply_json(ask, 200, BoardSource.sorting(way_task(own)?)?) }
+        else if target.path == MODELS_API { reply_json(ask, 200, ModelsReport { providers: BoardSource.models()? }) }
+        else { reply_json(ask, 200, BoardSource.reviews(way_project(target.param("project") ?? "")?)?) }
+    } catch { e => action_failure(ask, e) })
+}
