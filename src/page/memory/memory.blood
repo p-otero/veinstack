@@ -1,0 +1,209 @@
+/// Memory: what the coordinator of a project reads when its chat starts clean. It writes it by itself; the person says yes
+/// to what it must not do, and can change or delete any of it. `memory_page` draws it.
+namespace vstack.page.memory
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Kind {
+    @std.Json(rename: "goal") Goal
+    @std.Json(rename: "limit") Limit
+    @std.Json(rename: "decision") Decision
+    @std.Json(rename: "open") Open
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: str
+    pub kind: Kind
+    pub text: str
+    /// The words of the person that it comes from, empty when they wrote the note.
+    pub said: str
+    pub at: str
+    /// The chat it was said in.
+    pub chat: str
+    /// Whether the person wrote it here.
+    pub mine: bool
+    /// Whether it waits for the person's yes.
+    pub waits: bool
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Clean {
+    @std.Json(rename: "whole") Whole
+    @std.Json(rename: "asked") Asked
+}
+
+/// The chat that coordinates the project.
+@derive(std.Json, Eq, Show)
+pub struct Coordinator {
+    pub chat: str
+    pub model: str
+    pub since: str
+    pub cleaned: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub coordinator: Option<Coordinator>
+    pub clean: Clean
+    /// Bytes of what is read at the start, and how many there may be.
+    pub size: i64
+    pub most: i64
+    pub notes: Vec<Note>
+}
+
+/// The note that is being written: `id` is empty for a new one.
+@derive(Eq, Show)
+pub struct Form {
+    pub id: str
+    pub kind: Kind
+    pub said: str
+    pub chat: str
+    pub at: str
+    pub wrong: str = ""
+}
+
+pub struct State {
+    /// The project whose memory it is, empty for none.
+    pub prefix: str = ""
+    pub report: vstack.page.held.Held<Report> = vstack.page.held.empty<Report>()
+    pub form: Option<Form> = .None
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The screen comes into view, or its project changes.
+    Opened
+    /// Another program may have changed it.
+    Look
+    Turn(ui.Id)
+    /// The choice at a place of the list of when the chat starts clean.
+    Pick(u64)
+    /// Writes a note, with an empty name for a new one.
+    Write(str, ui.Id)
+    Sort(Kind)
+    Save
+    Delete
+    /// The answer to a note that waits: whether it stays.
+    Settle(str, bool)
+    /// The server's answer to an `Ask.Call` whose key began with `memory:`, without that start.
+    Answered(str, i64, str)
+}
+
+pub const PAGE: str = "memory-page"
+pub const LIST: str = "memory-clean"
+pub const DRAFT: str = "memory-note"
+pub const KINDS: [(Kind, str); 4] = [(.Goal, "Goal"), (.Limit, "Limit"), (.Decision, "Decision"), (.Open, "Still open")]
+pub const CLEANS: [(Clean, str); 2] = [(.Whole, "When a whole work ends"), (.Asked, "Only when I say so")]
+priv const API: str = "/api/memory"
+
+pub fn clean_at(clean: Clean) -> u64 { if clean is .Whole { 0u64 } else { 1u64 } }
+
+pub fn Report.of(own: Report, kind: Kind) -> Vec<Note> { [note.clone() for note in own.notes if note.kind == kind && !note.waits] }
+
+pub fn Report.waiting(own: Report) -> Vec<Note> { [note.clone() for note in own.notes if note.waits] }
+
+pub fn text_id() -> ui.Id { vstack.page.area.field_id(vstack.page.dialog.body_id().child("form"), DRAFT) }
+
+priv fn read(mut s: vstack.page.State) {
+    let prefix = s.memory.prefix.clone()
+    if prefix != "" { s.asks.push(.Call { key: "memory:read:$prefix", method: "GET", path: "$API?project=$prefix", body: "" }) }
+}
+
+@derive(std.Json)
+priv struct Change { project: str, act: str, id: str, kind: Option<Kind>, text: str, clean: Option<Clean> }
+
+/// Shows `next` at once and tells the server.
+priv fn change(mut s: vstack.page.State, move next: Report, move own: Change) {
+    let turn = s.memory.report.change(move next)
+    let prefix = s.memory.prefix.clone()
+    s.asks.push(.Call { key: "memory:$turn:$prefix", method: "POST", path: "$API/change", body: std.json.encode(own) })
+}
+
+priv fn Change.of(s: vstack.page.State, act: str, id: str) -> Change { Change { project: s.memory.prefix.clone(), act: "$act", id: "$id", kind: .None, text: "", clean: .None } }
+
+priv fn without(notes: Vec<Note>, id: str) -> Vec<Note> { [note.clone() for note in notes if note.id != id] }
+
+priv fn settle(mut s: vstack.page.State, id: str, stays: bool) {
+    let .Some(now) = s.memory.report.data.clone() else { return }
+    let next = now
+    next.notes = if stays { [if note.id == id { Note { waits: false, ..note.clone() } } else { note.clone() } for note in next.notes] } else { without(next.notes, id) }
+    let own = Change.of(s, if stays { "keep" } else { "delete" }, id)
+    change(mut s, move next, move own)
+}
+
+priv fn write(mut s: vstack.page.State, id: str, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(now) = s.memory.report.data.clone() else { return }
+    let form = Form { id: "", kind: .Decision, said: "", chat: "", at: "" }
+    let text = ""
+    for note in now.notes { if note.id == id { form = Form { id: note.id.clone(), kind: note.kind, said: note.said.clone(), chat: note.chat.clone(), at: note.at.clone() }; text = note.text.clone() } }
+    s.memory.form = .Some(move form)
+    s.pieces.write(DRAFT, text)
+    s.pieces.enter(DRAFT)
+    s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+    s.overlay = .Screen
+    s.opener = opener
+    cmds.focus(text_id())
+    s.pieces.first = text_id()
+}
+
+priv fn save(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(form) = s.memory.form.clone() else { return }
+    let .Some(now) = s.memory.report.data.clone() else { return }
+    let text = "${s.pieces.written(DRAFT).trim()}"
+    if text == "" {
+        s.memory.form = .Some(Form { wrong: "Write what it has to remember.", ..form })
+        cmds.focus(text_id())
+        return
+    }
+    let next = now
+    if form.id == "" {
+        next.notes.push(Note { id: "new", kind: form.kind, text: text.clone(), said: "", at: "", chat: "", mine: true, waits: false })
+    } else {
+        next.notes = [if note.id == form.id { Note { kind: form.kind, text: text.clone(), waits: false, ..note.clone() } } else { note.clone() } for note in next.notes]
+    }
+    let own = Change { kind: .Some(form.kind), text, ..Change.of(s, "write", form.id) }
+    change(mut s, move next, move own)
+    vstack.page.close(mut s, mut cmds)
+}
+
+priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
+    let parts = key.split(":")
+    if parts.len() != 2 || parts[1] != s.memory.prefix { return }
+    if parts[0] == "read" { s.memory.report.read(status, body); return }
+    let good = s.memory.report.saved(parts[0], status, body)
+    s.asks.push(.Say(if good { "Saved" } else { "Not saved. ${s.memory.report.wrong}" }))
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Opened => {
+            let prefix = s.project.clone() ?? ""
+            if prefix != s.memory.prefix { s.memory = State { prefix } }
+            s.memory.report.wrong = ""
+            s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+            read(mut s)
+        }
+        .Look => read(mut s),
+        .Turn(opener) => vstack.page.picks.turn(mut s, LIST, opener, mut cmds),
+        .Pick(at) => {
+            vstack.page.picks.shut(mut s, mut cmds)
+            let .Some(now) = s.memory.report.data.clone() else { return }
+            let next = now
+            let clean = CLEANS[at].0
+            if next.clean == clean { return }
+            next.clean = clean
+            let own = Change { clean: .Some(clean), ..Change.of(s, "clean", "") }
+            change(mut s, move next, move own)
+        }
+        .Write(id, opener) => write(mut s, id, opener, mut cmds),
+        .Sort(kind) => { if s.memory.form is .Some(form) { s.memory.form = .Some(Form { kind, ..form.clone() }) } }
+        .Save => save(mut s, mut cmds),
+        .Delete => {
+            let .Some(form) = s.memory.form.clone() else { return }
+            settle(mut s, form.id, false)
+            vstack.page.close(mut s, mut cmds)
+        }
+        .Settle(id, stays) => settle(mut s, id, stays),
+        .Answered(key, status, body) => answered(mut s, key, status, body),
+    }
+}
