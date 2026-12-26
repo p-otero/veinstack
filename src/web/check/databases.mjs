@@ -876,11 +876,13 @@ if (process.argv.includes("--docker")) {
   const docker = realDocker(), asked = REAL_ENGINES.filter((name) => process.argv.includes(name))
   const left = () => [docker(["ps", "-aq", "--filter", `label=${PROBE}`]), docker(["volume", "ls", "-q", "--filter", `label=${PROBE}`])]
   same(left(), ["", ""], "something with the label of this check is there already, and it deletes nothing it did not make")
+  // An image may ask for volumes of its own, which have no name and no label.
+  const nameless = () => docker(["volume", "ls", "-q", "--filter", "label=com.docker.volume.anonymous"]).split(/\r?\n/).filter(Boolean), before = new Set(nameless())
   process.env.HARBOUR_CLIENTS = realClients(join(tmpdir(), "vstack-harbour-clients"))
   const stories = (asked.length ? asked : REAL_ENGINES).map((name) => ({ name, shared: () => realShared(name, docker), ...COMMAND, act: real }))
   if (!asked.length || asked.includes("postgres")) stories.push(...[["pauses", pauses], ["moves", moves]].map(([name, act]) => ({ name: `postgres, ${name}`, shared: slowReal("postgres", docker), ...COMMAND, act })))
   await together(stories, 1)
-  same(left(), ["", ""], "nothing of it is left in Docker")
+  same([left(), nameless().filter((one) => !before.has(one))], [["", ""], []], "nothing of it is left in Docker")
 } else {
   // The others stop this program for seconds, and these look at what lasts as much.
   await together(STORIES.filter((one) => !one.alone), 3)

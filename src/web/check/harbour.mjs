@@ -240,7 +240,7 @@ export const realShared = async (name, docker) => {
     },
     start: (one) => docker(["start", one]), stop: (one) => docker(["stop", "-t", "10", one]), pause: (one) => docker(["pause", one]), unpause: (one) => docker(["unpause", one]),
     close: () => {
-      try { docker(["rm", "-f", container]) } catch { /* it was not made */ }
+      try { docker(["rm", "-f", "-v", container]) } catch { /* it was not made */ }
       try { docker(["volume", "rm", container]) } catch { /* nor this */ }
     },
   }

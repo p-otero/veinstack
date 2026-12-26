@@ -574,7 +574,7 @@ networks:
   } finally {
     if (place) {
       const docker = (...args) => spawnSync(place.program, place.distro ? ["-d", place.distro, "--exec", "docker", ...args] : args, { encoding: "utf8" })
-      docker("rm", "-f", `${name}-mail-1`)
+      docker("rm", "-f", "-v", `${name}-mail-1`)
       docker("volume", "rm", `${name}_letters`)
       docker("network", "rm", `${name}_default`)
       const left = ["ps -aq", "volume ls -q", "network ls -q"].map((what) => docker(...what.split(" "), "--filter", `label=${LABEL}`).stdout.trim()).filter(Boolean)
