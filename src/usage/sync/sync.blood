@@ -14,40 +14,10 @@ pub struct SyncOptions {
     pub coordinator_threads: Vec<str> = [],
 }
 
-/// What a source reported, or why it could not be read.
-struct Planned {
-    priv source: vstack.contracts.UsageSource,
-    priv events: Vec<vstack.contracts.UsageEventInput>,
-    priv spawns: Vec<vstack.contracts.SubagentSpawnInput>,
-    priv duplicates: i64,
-    priv warnings: Vec<str>,
-    priv error: Option<str>,
-    /// The source is as the last pass left it, so it was not read.
-    priv kept: Option<PiKept> = .None,
-}
-
-fn Planned.unread(source: vstack.contracts.UsageSource, error: Option<str>) -> Planned {
-    Planned { source, events: [], spawns: [], duplicates: 0, warnings: [], error: error.clone() }
-}
-
-priv fn newest(events: Vec<vstack.contracts.UsageEventInput>) -> Option<str> {
-    if events.len() == 0 { return .None }
-    let last: u64 = 0
-    for at in 1..events.len() { if vstack.domain.compare_units(events[at].ts, events[last].ts) is .Greater { last = at } }
-    .Some(events[last].ts.clone())
-}
-
-/// Writes what one source reported; a source that could not be read contributes its error.
-priv fn persist_source(planned: Planned, pass: vstack.store.SyncPass, mut events: Map<str, vstack.store.ExistingEvent>, mut spawns: Map<str, vstack.store.ExistingSpawn>) -> vstack.contracts.SourceSyncResult needs { sql.Db, vstack.sqlite.Info, vstack.store.Records } fails { vstack.contracts.VstackError } {
-    let result = vstack.contracts.SourceSyncResult {
-        source: planned.source,
-        status: if planned.error is .Some(_) {
-            .Failed
-        } else if planned.warnings.len() > 0 {
-            .Partial
-        } else {
-            .Ok
-        },
+priv fn nothing_of(source: vstack.contracts.UsageSource, error: Option<str> = .None) -> vstack.contracts.SourceSyncResult {
+    vstack.contracts.SourceSyncResult {
+        source,
+        status: if error is .Some(_) { .Failed } else { .Ok },
         seen: 0,
         duplicates: 0,
         inserted: 0,
@@ -58,31 +28,22 @@ priv fn persist_source(planned: Planned, pass: vstack.store.SyncPass, mut events
         unattributed: 0,
         spawns: 0,
         cursor: .None,
-        error: planned.error.clone(),
-        warnings: planned.warnings.clone(),
+        error: error.clone(),
+        warnings: [],
     }
-    if planned.error is .Some(_) { return result }
-    if planned.kept is .Some(kept) {
-        result.seen = kept.seen
-        result.skipped = kept.seen
-        result.duplicates = kept.duplicates
-        result.cursor = kept.cursor.clone()
-        result.unattributed = kept.seen - kept.threads.len().to_i64()
-        for (thread, ts) in kept.threads { count_in(mut result, vstack.domain.attribute(pass.index, .Some(thread.clone()), ts).bucket) }
-        return result
+}
+
+priv fn latest_of(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(one) && b is .Some(other) {
+        return if vstack.domain.compare_units(other, one) is .Greater { b.clone() } else { a.clone() }
     }
-    if planned.spawns.len() > 0 {
-        result.spawns = vstack.store.persist_spawns(planned.spawns, mut spawns, pass.index, pass.created_at, pass.dry_run)?.seen
-    }
-    let written = vstack.store.persist_events(planned.events, mut events, pass)?
-    result.seen = planned.events.len().to_i64()
-    result.duplicates = planned.duplicates
-    result.inserted = written.inserted
-    result.updated = written.updated
-    result.skipped = written.skipped
-    result.cursor = newest(planned.events)
-    for own in written.results { count_in(mut result, own.bucket) }
-    result
+    if a is .Some(_) { a.clone() } else { b.clone() }
+}
+
+priv fn newest(events: Vec<vstack.contracts.UsageEventInput>) -> Option<str> {
+    let last: Option<str> = .None
+    for event in events { last = latest_of(last, .Some(event.ts.clone())) }
+    last
 }
 
 priv fn count_in(mut result: vstack.contracts.SourceSyncResult, bucket: vstack.contracts.UsageBucket) {
@@ -93,93 +54,210 @@ priv fn count_in(mut result: vstack.contracts.SourceSyncResult, bucket: vstack.c
     }
 }
 
-/// Writes every source and attributes again all that is stored: attempt windows, coordinators and
-/// spawns may have changed since the last pass.
-priv fn write_pass(planned: Vec<Planned>, pass: vstack.store.SyncPass, mut events: Map<str, vstack.store.ExistingEvent>, mut spawns: Map<str, vstack.store.ExistingSpawn>) -> Vec<vstack.contracts.SourceSyncResult> needs { sql.Db, vstack.sqlite.Info, vstack.store.Records } fails { vstack.contracts.VstackError } {
-    let results: Vec<vstack.contracts.SourceSyncResult> = []
-    for source in planned { results.push(persist_source(source, pass, mut events, mut spawns)?) }
-    vstack.store.reattribute_spawns(pass.index, pass.dry_run)?
-    vstack.store.reattribute_events(pass.index, pass.child_attempts, pass.dry_run)?
-    if pass.dry_run { return results }
+priv fn add_written(mut result: vstack.contracts.SourceSyncResult, written: vstack.store.PersistedEvents) {
+    result.inserted += written.inserted
+    result.updated += written.updated
+    result.skipped += written.skipped
+    for own in written.results { count_in(mut result, own.bucket) }
+}
+
+priv fn warned(mut result: vstack.contracts.SourceSyncResult, warnings: Vec<str>) {
+    result.warnings = warnings.clone()
+    if warnings.len() > 0 { result.status = .Partial }
+}
+
+/// Writes what T3 reported.
+priv fn sync_t3(read: vstack.sources.T3Read, pass: vstack.store.SyncPass) -> vstack.contracts.SourceSyncResult needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let result = nothing_of(.T3)
+    warned(mut result, read.warnings)
+    if read.spawns.len() > 0 {
+        let spawns = vstack.store.load_existing_spawns()?
+        result.spawns = vstack.store.persist_spawns(read.spawns, mut spawns, pass.index, pass.created_at, pass.dry_run)?.seen
+    }
+    let existing = vstack.store.load_existing_events()?
+    add_written(mut result, vstack.store.persist_events(read.events, mut existing, pass)?)
+    result.seen = read.events.len().to_i64()
+    result.cursor = newest(read.events)
+    result
+}
+
+/// How many events of Pi are gathered before they are written, so a first reading of gigabytes keeps
+/// little in memory, and what it has done stays done when it is cut short.
+priv const PI_TOGETHER: u64 = 2_000
+
+/// The sessions of Pi that changed, on their way to the store.
+priv struct PiPass {
+    /// Keys read in this pass, each with the first session that had it.
+    priv seen: Set<str>,
+    priv events: Vec<vstack.contracts.UsageEventInput>,
+    priv kept: Vec<vstack.store.PiSessionRow>,
+    priv unread: i64,
+}
+
+/// Leaves out the entries that a session read in another pass had before: they are copies in a fork.
+priv fn own_events(entries: vstack.sources.PiEntries, session: vstack.sources.PiSession, stored: Map<str, vstack.store.ExistingEvent>) -> Vec<vstack.contracts.UsageEventInput> {
+    entries.events.filter { event =>
+        let owner = stored.lookup(event.source_key)
+        if owner is .Some(row) { row.event.native_session_id == session.id } else { true }
+    }
+}
+
+priv fn write_pi(mut gathered: PiPass, pass: vstack.store.SyncPass, mut result: vstack.contracts.SourceSyncResult) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let stored = vstack.store.load_events_of([event.source_key.clone() for event in gathered.events])?
+    let kept = [vstack.store.keep_pi_session(row) for row in gathered.kept]
+    add_written(mut result, vstack.store.persist_events(gathered.events, mut stored, pass, kept)?)
+    gathered.events = []
+    gathered.kept = []
+}
+
+/// Reads the sessions of Pi that changed since any process last read them, and counts the rest as they were.
+priv fn sync_pi(options: SyncOptions, pi_files: Map<str, vstack.sources.PiThread>, pass: vstack.store.SyncPass) -> (vstack.contracts.SourceSyncResult, Set<str>) needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let known: Map<str, vstack.sources.PiKnown> = Map.new()
+    let sessions: Map<str, vstack.store.PiSessionRow> = Map.new()
+    for row in vstack.store.read_pi_sessions()? {
+        known.insert(row.file.clone(), vstack.sources.PiKnown { mark: row.mark.clone(), id: row.session_id.clone(), parent: row.parent.clone() })
+        sessions.insert(row.file.clone(), row.clone())
+    }
+    let scanned: Result<vstack.sources.PiScan, vstack.contracts.VstackError> = try vstack.sources.scan_pi(options.pi_sessions, pi_files, known)
+    let scan = match move scanned { .Ok(found) => move found, .Err(e) => return (nothing_of(.Pi, .Some(e.message.clone())), Set.new()) }
+    let result = nothing_of(.Pi)
+    let gathered = PiPass { seen: Set.new(), events: [], kept: [], unread: 0 }
+    for session in scan.changed {
+        let entries = vstack.sources.read_session(session, options.prices, mut gathered.seen)
+        if !entries.readable {
+            gathered.unread += 1
+            continue
+        }
+        let own = own_events(entries, session, vstack.store.load_events_of([event.source_key.clone() for event in entries.events])?)
+        let row = vstack.store.PiSessionRow {
+            file: session.file.clone(),
+            mark: session.mark.clone(),
+            session_id: session.id.clone(),
+            parent: session.parent.clone(),
+            seen: own.len().to_i64(),
+            duplicates: entries.duplicates + (entries.events.len() - own.len()).to_i64(),
+            malformed: entries.malformed,
+            undated: entries.undated,
+            newest: newest(own),
+        }
+        sessions.insert(session.file.clone(), row.clone())
+        gathered.kept.push(row)
+        for event in own { gathered.events.push(event.clone()) }
+        if gathered.events.len() >= PI_TOGETHER { write_pi(mut gathered, pass, mut result)? }
+    }
+    write_pi(mut gathered, pass, mut result)?
+    reprice(options.prices, gathered.seen, pass.dry_run, mut result)?
+    sum_sessions(sessions, scan.files, gathered.unread, pass.dry_run, mut result)?
+    (result, gathered.seen.clone())
+}
+
+/// Costs again, at today's prices, what the sessions that were not read hold.
+priv fn reprice(prices: vstack.sources.PriceBook, read: Set<str>, dry_run: bool, mut result: vstack.contracts.SourceSyncResult) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let writes: Vec<sql.Query> = []
+    for row in vstack.store.load_priced_events()? {
+        if read.contains(row.event.source_key) { continue }
+        let cost = prices.cost(row.event.model, row.event.tokens)
+        let now = vstack.contracts.UsageEventInput {
+            cost_usd: cost.cost_usd,
+            cost_quality: cost.cost_quality,
+            price_source: cost.price_source.clone(),
+            price_date: cost.price_date.clone(),
+            ..row.event.clone()
+        }
+        if now != row.event { writes.push(vstack.store.correct_event(row.id, now)) }
+    }
+    result.updated += writes.len().to_i64()
+    if !dry_run { vstack.store.write_in_turns(writes)? }
+}
+
+/// The figures of all the sessions there are, read now or before.
+priv fn sum_sessions(sessions: Map<str, vstack.store.PiSessionRow>, files: Vec<str>, unread: i64, dry_run: bool, mut result: vstack.contracts.SourceSyncResult) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let present: Set<str> = Set.new()
+    for file in files { let _ = present.insert(file.clone()) }
+    let malformed = unread
+    let undated: i64 = 0
+    let gone: Vec<sql.Query> = []
+    for (file, row) in sessions.entries() {
+        if !present.contains(file) {
+            gone.push(vstack.store.forget_pi_session(file))
+            continue
+        }
+        result.seen += row.seen
+        result.duplicates += row.duplicates
+        malformed += row.malformed
+        undated += row.undated
+        result.cursor = latest_of(result.cursor, row.newest)
+    }
+    if !dry_run { vstack.store.write_in_turns(gone)? }
+    result.skipped = std.num.max<i64>(result.seen - result.inserted - result.updated, 0)
+    warned(mut result, vstack.sources.pi_warnings(malformed, undated))
+}
+
+/// Adds to Pi's figures whose the events of the sessions that were not read are.
+priv fn count_unread(placed: Vec<vstack.store.PlacedEvent>, read: Set<str>, mut result: vstack.contracts.SourceSyncResult) {
+    for event in placed { if event.source is .Pi && !read.contains(event.source_key) { count_in(mut result, event.bucket) } }
+    result.unattributed = std.num.max<i64>(result.seen - result.attributed - result.coordination, 0)
+}
+
+/// What a pass leaves about itself, once its events are in.
+priv fn close_pass(results: Vec<vstack.contracts.SourceSyncResult>, at: str) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     vstack.store.attribute_attempt_coordinators()?
     vstack.store.backfill_attempt_environments()?
-    for result in results { vstack.store.write_sync_state(result, pass.created_at)? }
-    results
+    for result in results { vstack.store.write_sync_state(result, at)? }
 }
 
 priv fn unavailable(message: str) -> vstack.contracts.VstackError {
     vstack.contracts.VstackError { code: "source_unavailable", message: message.clone() }
 }
 
-/// Ingest per-turn usage from T3 Code and Pi, attribute it to attempts, and estimate cost.
+/// Ingest per-turn usage from T3 Code and Pi, attribute it to attempts, and estimate cost. It is written
+/// a little at a time, so nobody waits for the whole pass, and a pass cut short is finished by the next one.
 pub fn sync_usage(options: SyncOptions) -> vstack.contracts.SyncResult needs { vstack.store.Store, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
-    let memory = SyncMemory.new([])
-    sync_again(options, mut memory)?
-}
-
-/// The same with what the last pass of this process left in `memory`.
-pub fn sync_again(options: SyncOptions, mut memory: SyncMemory) -> vstack.contracts.SyncResult needs { vstack.store.Store, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
     let with_t3 = !(options.source is .Some(.Pi))
     let with_pi = !(options.source is .Some(.T3))
     let at = vstack.domain.iso_text(wall_ms())
     let warnings = options.prices.warnings.clone()
-    let planned: Vec<Planned> = []
-    let t3_error: Option<str> = .None
-    let pi_error: Option<str> = .None
+    let failure: Option<str> = .None
 
     // T3 is read even for a Pi-only sync: it maps Pi session files to T3 threads.
-    let pi_files: Map<str, vstack.sources.PiThread> = Map.new()
-    let spawns: Vec<vstack.contracts.SubagentSpawnInput> = []
+    let known: Option<vstack.sources.T3Read> = .None
     let t3: Result<vstack.sources.T3Read, vstack.contracts.VstackError> = try vstack.sources.read_t3(options.t3_state, with_t3, options.prices)
     match move t3 {
-        .Ok(read) => {
-            pi_files = read.pi_files.clone()
-            spawns = read.spawns.clone()
-            if with_t3 {
-                planned.push(Planned { source: .T3, events: read.events, spawns: read.spawns, duplicates: 0, warnings: read.warnings, error: .None })
-            }
-        }
+        .Ok(read) => known = .Some(move read),
         .Err(e) => {
-            t3_error = .Some(e.message.clone())
-            if with_t3 { planned.push(Planned.unread(.T3, t3_error)) } else { warnings.push("T3 thread mapping unavailable: ${e.message}") }
-        }
-    }
-    let mark = if with_pi { vstack.sources.pi_mark(options.pi_sessions, pi_files, memory.price_files) } else { "" }
-    let kept = memory.recall(mark)?
-    let fresh: Option<vstack.sources.PiRead> = .None
-    if kept is .Some(known) {
-        planned.push(Planned { kept: .Some(known.clone()), warnings: known.warnings.clone(), ..Planned.unread(.Pi, .None) })
-    } else if with_pi {
-        let pi: Result<vstack.sources.PiRead, vstack.contracts.VstackError> = try vstack.sources.read_pi(options.pi_sessions, options.prices, pi_files)
-        match move pi {
-            .Ok(read) => {
-                planned.push(Planned { source: .Pi, events: read.events.clone(), spawns: [], duplicates: read.duplicates, warnings: read.warnings.clone(), error: .None })
-                fresh = .Some(read)
-            }
-            .Err(e) => {
-                pi_error = .Some(e.message.clone())
-                planned.push(Planned.unread(.Pi, pi_error))
-            }
+            failure = .Some(e.message.clone())
+            if !with_t3 { warnings.push("T3 thread mapping unavailable: ${e.message}") }
         }
     }
 
     let index = vstack.store.load_attribution_index(options.coordinator_threads)?
-    let events = vstack.store.load_existing_events(if kept is .Some(_) { .Some(.Pi) } else { .None })?
-    let stored_spawns = vstack.store.load_existing_spawns()?
     // Planned from the source, not from the store, so a dry run sees the same child attribution.
     let children = vstack.store.load_child_attempts()?
-    for (thread, attempt) in vstack.store.child_attempt_map(index, spawns).entries() { children.insert(thread.clone(), attempt.clone()) }
-    let pass = vstack.store.SyncPass { index, child_attempts: children, created_at: at, dry_run: options.dry_run }
-    let results = if options.dry_run {
-        write_pass(planned, pass, mut events, mut stored_spawns)?
-    } else {
-        vstack.store.transaction { tx => provide { sql.InTx(tx) } { write_pass(planned, pass, mut events, mut stored_spawns)? } }?
+    if known is .Some(read) {
+        for (thread, attempt) in vstack.store.child_attempt_map(index, read.spawns).entries() { children.insert(thread.clone(), attempt.clone()) }
     }
-
-    if !options.dry_run && fresh is .Some(read) { memory.keep(mark, read)? }
+    let pass = vstack.store.SyncPass { index, child_attempts: children, created_at: at.clone(), dry_run: options.dry_run }
+    let results: Vec<vstack.contracts.SourceSyncResult> = []
+    if with_t3 { results.push(if known is .Some(read) { sync_t3(read, pass)? } else { nothing_of(.T3, failure) }) }
+    let pi: Option<vstack.contracts.SourceSyncResult> = .None
+    let read_now: Set<str> = Set.new()
+    if with_pi {
+        let pi_files: Map<str, vstack.sources.PiThread> = if known is .Some(read) { read.pi_files.clone() } else { Map.new() }
+        let (result, keys) = sync_pi(options, pi_files, pass)?
+        pi = .Some(result)
+        read_now = keys
+    }
+    vstack.store.reattribute_spawns(pass.index, options.dry_run)?
+    let placed = vstack.store.reattribute_events(pass.index, pass.child_attempts, options.dry_run)?
+    if pi is .Some(result) {
+        if !(result.status is .Failed) { count_unread(placed, read_now, mut result) }
+        if !with_t3 { failure = result.error.clone() }
+        results.push(result.clone())
+    }
+    if !options.dry_run { vstack.store.transaction { tx => provide { sql.InTx(tx) } { close_pass(results, at)? } }? }
 
     let unread = results.all { result => result.status is .Failed }
-    if unread { fail unavailable((if with_t3 { t3_error } else { pi_error }) ?? "no usage source available") }
+    if unread { fail unavailable(failure ?? "no usage source available") }
     sync_result(options, results, warnings)
 }
 

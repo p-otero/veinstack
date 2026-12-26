@@ -154,8 +154,7 @@ pub fn SyncScheduler.run(scheduler: SyncScheduler, interval_ms: Option<i64>, wat
     }
 }
 
-/// What a server syncs: every pass opens the store again and reprices what it holds, from the
-/// prices on disk. The attempts that end are looked for in the store that is already open.
+/// What a server syncs: every pass opens the store again and reprices what it holds. The attempts that end are looked for in the store that is already open.
 @derive(Eq, Show)
 pub struct SyncTarget {
     pub store: vstack.store.Options,
@@ -163,25 +162,24 @@ pub struct SyncTarget {
     pub prices: PriceFiles,
     pub t3_state: str,
     pub pi_sessions: str,
+    /// Whether a pass may ask for the public price catalog once it is a day old.
+    pub online: bool = false,
 }
 
-pub layer SyncWork.OfStore(target: SyncTarget): SyncWork needs { std.sys.Fs, std.sys.Clock, std.sys.Random, vstack.sqlite.Sys, vstack.sqlite.SharedDb } {
-    let memory: std.sync.Mutex<SyncMemory> = empty_memory(target)
-    defer forget(move memory)
-
+pub layer SyncWork.OfStore(target: SyncTarget): SyncWork needs { std.sys.Fs, std.sys.Clock, std.sys.Random, vstack.sqlite.Sys, vstack.sqlite.SharedDb, vstack.sources.OpenRouter } {
     fn source_available() -> bool { vstack.sources.path_exists(target.t3_state) || vstack.sources.path_exists(target.pi_sessions) }
     fn sync() -> vstack.contracts.SyncResult fails { vstack.contracts.VstackError } {
         // What a person asks for runs even beside the pass of another process.
-        let turn = in_turn(target, || -> Result<vstack.contracts.SyncResult, vstack.contracts.VstackError> { try remembered(target, memory) })
+        let turn = in_turn(target, || -> Result<vstack.contracts.SyncResult, vstack.contracts.VstackError> { try sync_target(target) })
         match turn {
             .Some(.Ok(result)) => result.clone(),
             .Some(.Err(e)) => fail e.clone(),
-            .None => remembered(target, memory)?,
+            .None => sync_target(target)?,
         }
     }
     fn sync_after(since_ms: i64) -> Option<vstack.contracts.SyncResult> fails { vstack.contracts.VstackError } {
         let turn = in_turn(target, || -> Result<Option<vstack.contracts.SyncResult>, vstack.contracts.VstackError> {
-            try { if (last_synced(target)? ?? 0) > since_ms { .None } else { .Some(remembered(target, memory)?) } }
+            try { if (last_synced(target)? ?? 0) > since_ms { .None } else { .Some(sync_target(target)?) } }
         })
         match turn {
             .Some(.Ok(result)) => result.clone(),
@@ -212,22 +210,11 @@ priv fn in_turn<R>(target: SyncTarget, pass: || -> R) -> Option<R> needs { std.s
     }
 }
 
-priv fn remembered(target: SyncTarget, memory: std.sync.Mutex<SyncMemory>) -> vstack.contracts.SyncResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
-    let own = memory.with { mut kept => kept.clone() }
-    let result = sync_target(target, mut own)?
-    memory.with { mut kept => kept = own.clone() }
-    result
-}
-
-priv fn empty_memory(target: SyncTarget) -> std.sync.Mutex<SyncMemory> { std.sync.Mutex.new(SyncMemory.new(price_paths(target.prices))) }
-
-priv fn forget(move memory: std.sync.Mutex<SyncMemory>) { let _ = std.sync.Mutex.into_inner(move memory) }
-
 priv fn store_failure(e: sql.Error) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "store_failed", message: "$e" } }
 
-priv fn sync_target(target: SyncTarget, mut memory: SyncMemory) -> vstack.contracts.SyncResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+priv fn sync_target(target: SyncTarget) -> vstack.contracts.SyncResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, vstack.sqlite.Sys, vstack.sources.OpenRouter } fails { vstack.contracts.VstackError } {
     let file = vstack.store.database(target.store)?
-    let prices = provide { vstack.sources.OpenRouter.Unreachable("offline") } { load_price_chain(PriceFiles { offline: true, ..target.prices.clone() })? }
+    let prices = load_price_chain(PriceFiles { offline: !target.online, ..target.prices.clone() })?
     try {
         provide {
             vstack.sqlite.Open(file, vstack.store.connection())
@@ -235,7 +222,7 @@ priv fn sync_target(target: SyncTarget, mut memory: SyncMemory) -> vstack.contra
             vstack.store.Migrated(target.store)
             vstack.store.Records.Live(target.machine)
         } {
-            sync_again(SyncOptions { t3_state: target.t3_state.clone(), pi_sessions: target.pi_sessions.clone(), prices }, mut memory)?
+            sync_usage(SyncOptions { t3_state: target.t3_state.clone(), pi_sessions: target.pi_sessions.clone(), prices })?
         }
     } catch {
         vstack.contracts.VstackError { code, message } => fail vstack.contracts.VstackError { code, message },

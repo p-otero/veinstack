@@ -420,31 +420,52 @@ test "the stats of what was synced" {
     }
 }
 
-test "a pass that finds Pi as it was does not read it again, and says the same" {
+priv fn pi_result(options: SyncOptions) -> vstack.contracts.SourceSyncResult needs { vstack.store.Store, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    let found = sync_usage(options)?.sources.find { result => result.source is .Pi }
+    found ?? fail unavailable("no Pi")
+}
+
+test "only the sessions that changed are read again, and the rest count as they were" {
     provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, vstack.store.Notice.Silent, vstack.store.Migrated(vstack.store.Options { home: "" }), vstack.store.Records.Live("m") } {
         let dir = std.r#test.TempDir.with_prefix("vstack-sync")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let made = sources_in(dir.path())?
-        let id = demo()?
-        imported(id, "")?
+        imported(demo()?, "")?
         let options = options_of(dir.path(), made)?
-        let prices = beside(dir.path(), "own-prices")
-        vstack.sources.write_file(prices, "1")?
-        let memory = SyncMemory.new([prices.clone()])
         provide { At(SYNCED_AT) } {
-            let _ = sync_again(options, mut memory)?
-            let known = memory.clone()
-            assert known.pi is .Some(kept) && (kept.seen, kept.stored) == (4, 4) && kept.threads.len() > 0
-            let whole = sync_usage(options)?
-            assert sync_again(options, mut memory)? == whole && memory == known
-            // What the store lost, a new price and a new session are all read again.
-            run(sql"DELETE FROM usage_events WHERE source = 'pi'")?
-            assert sync_again(options, mut memory)?.inserted == 4
-            vstack.sources.write_file(prices, "22")?
-            let _ = sync_again(options, mut memory)?
-            assert memory != known && memory.pi is .Some(_)
-            vstack.sources.write_file(beside(made.pi, "new.jsonl"), "{\"id\":\"n\"}\n{\"type\":\"message\",\"id\":\"e\",\"timestamp\":\"2026-01-01T10:00:00Z\",\"message\":{\"role\":\"assistant\",\"responseId\":\"new\"}}\n")?
-            assert sync_again(options, mut memory)?.inserted == 1
+            let first = pi_result(options)?
+            let again = pi_result(options)?
+            assert (first.seen, first.inserted, first.duplicates) == (4, 4, 1)
+            assert again == (vstack.contracts.SourceSyncResult { inserted: 0, skipped: 4, ..first })
+            // A figure no file has shows which session was not read.
+            run(sql"UPDATE pi_sessions SET seen = 50 WHERE file LIKE '%a.jsonl'")?
+            let fork = beside(dir.path(), "sessions/demo/b.jsonl")
+            let more = "${std.bytes.to_str(std.sys.Fs.read(fork)?)?}\n${pi_turn("resp-5", "2026-01-01T11:20:00Z", "pi-model", 1, 1, "0.001")}"
+            vstack.sources.write_file(fork, more)?
+            let grown = pi_result(options)?
+            assert (grown.seen, grown.inserted, grown.updated, grown.duplicates) == (52, 1, 0, 1)
+            assert column(sql"SELECT native_session_id AS cell FROM usage_events WHERE source_key = 'pi:r:resp-1'")? == "pi-a"
+            // A session that is gone keeps its events, and is no longer counted.
+            std.sys.Fs.remove(fork)?
+            assert pi_result(options)?.seen == 50 && count_of(sql"SELECT COUNT(*) FROM usage_events WHERE source = 'pi'")? == 5
+        }
+    }
+}
+
+test "a new price reaches the sessions that are not read again" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, vstack.store.Notice.Silent, vstack.store.Migrated(vstack.store.Options { home: "" }), vstack.store.Records.Live("m") } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-sync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = sources_in(dir.path())?
+        imported(demo()?, "")?
+        provide { At(SYNCED_AT) } {
+            let _ = pi_result(options_of(dir.path(), made)?)?
+            assert cost_of("pi:r:resp-2")? is .None
+            put(beside(dir.path(), "rates.json"), RATES.replace("\"claude-test\"", "\"pi-unpriced\":{\"input_cost_per_token\":0.01,\"output_cost_per_token\":0.1},\"claude-test\""))?
+            let dearer = options_of(dir.path(), made)?
+            assert pi_result(SyncOptions { dry_run: true, ..dearer.clone() })?.updated == 1 && cost_of("pi:r:resp-2")? is .None
+            let priced = pi_result(dearer)?
+            assert (priced.updated, priced.skipped) == (1, 3) && close(cost_of("pi:r:resp-2")?, 4.0)
         }
     }
 }

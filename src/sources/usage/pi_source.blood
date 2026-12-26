@@ -3,11 +3,30 @@ namespace vstack.sources
 /// The first line of a session has to fit here to be read.
 priv const HEADER_BYTES: u64 = 65_536
 
-priv struct PiHeader {
-    priv file: str,
-    priv id: Option<str>,
-    priv parent: Option<str>,
+/// What was known of a session file when it was last read.
+@derive(Eq, Show)
+pub struct PiKnown {
+    pub mark: str,
+    pub id: Option<str>,
+    pub parent: Option<str>,
+}
+
+/// A session file to read.
+pub struct PiSession {
+    pub file: str,
+    /// Changes with the file and with the thread that drives it.
+    pub mark: str,
+    pub id: Option<str>,
+    pub parent: Option<str>,
+    pub thread: Option<PiThread>,
     priv depth: u64,
+}
+
+pub struct PiScan {
+    /// Every session file there is.
+    pub files: Vec<str>,
+    /// Those that are not as they were known, parents first.
+    pub changed: Vec<PiSession>,
 }
 
 pub struct PiRead {
@@ -16,12 +35,14 @@ pub struct PiRead {
     pub warnings: Vec<str>,
 }
 
-priv struct PiState {
-    priv events: Vec<vstack.contracts.UsageEventInput>,
-    priv seen: Set<str>,
-    priv duplicates: i64,
-    priv malformed: i64,
-    priv undated: i64,
+/// What one session file holds; without the entries that another file of the same scan had before.
+pub struct PiEntries {
+    pub events: Vec<vstack.contracts.UsageEventInput>,
+    pub duplicates: i64,
+    pub malformed: i64,
+    pub undated: i64,
+    /// Whether the file could be read.
+    pub readable: bool,
 }
 
 priv fn norm_path(path: str) -> str { vstack.domain.js_lower(forward_slashes(path)) }
@@ -53,17 +74,12 @@ priv fn first_line(file: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
     .Some(text[0..end].clone())
 }
 
-priv fn read_header(file: str) -> PiHeader needs { std.sys.Fs } fails { std.sys.IoError } {
-    let head = vstack.domain.parse_json_object(first_line(file)?)
-    PiHeader { file: file.clone(), id: payload_text(head, "id"), parent: payload_text(head, "parentSession"), depth: 0 }
-}
-
-/// How many sessions `header` descends from; a loop stops where it closes.
-priv fn depth_of(header: PiHeader, parents: Map<str, Option<str>>) -> u64 {
+/// How many sessions `session` descends from; a loop stops where it closes.
+priv fn depth_of(session: PiSession, parents: Map<str, Option<str>>) -> u64 {
     let depth: u64 = 0
     let seen: Set<str> = Set.new()
-    let key = norm_path(header.file)
-    let parent = header.parent.clone()
+    let key = norm_path(session.file)
+    let parent = session.parent.clone()
     while parent is .Some(path) {
         if seen.contains(key) { return depth }
         seen.insert(key.clone())
@@ -76,20 +92,42 @@ priv fn depth_of(header: PiHeader, parents: Map<str, Option<str>>) -> u64 {
     depth
 }
 
-/// Session headers ordered parents first, so a fork's replayed entries count for the parent.
-priv fn read_headers(paths: Vec<str>) -> Vec<PiHeader> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let headers: Vec<PiHeader> = []
-    let parents: Map<str, Option<str>> = Map.new()
-    for file in paths {
-        let header = read_header(file)?
-        parents.insert(norm_path(file), header.parent.clone())
-        headers.push(header)
-    }
-    for header in mut headers { header.depth = depth_of(header, parents) }
-    headers.sort_by { a, b =>
+/// Parents first, so a fork's replayed entries count for the parent.
+priv fn parents_first(mut sessions: Vec<PiSession>, parents: Map<str, Option<str>>) {
+    for session in mut sessions { session.depth = depth_of(session, parents) }
+    sessions.sort_by { a, b =>
         if a.depth != b.depth { if a.depth < b.depth { .Less } else { .Greater } } else { vstack.domain.locale_compare(vstack.domain.js_lower(a.file), vstack.domain.js_lower(b.file)) }
     }
-    headers
+}
+
+priv fn thread_mark(thread: Option<PiThread>) -> str {
+    if thread is .Some(known) { "${known.thread_id} ${known.is_subagent}" } else { "-" }
+}
+
+/// The session files under `root` that are not as `known` says. Only their names, sizes and dates are
+/// read, and the first line of those that changed. `pi_files` are the T3 threads by session file name,
+/// as `read_t3` found them.
+pub fn scan_pi(root: str, pi_files: Map<str, PiThread>, known: Map<str, PiKnown>) -> PiScan needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(root)
+    let is_dir = if found is .Some(stat) { stat.kind is .Dir } else { false }
+    if !is_dir { fail vstack_error("source_missing", "Pi sessions directory not found: $root") }
+    let files = jsonl_files(root)
+    let parents: Map<str, Option<str>> = Map.new()
+    let changed: Vec<PiSession> = []
+    for file in files {
+        let thread = pi_files.lookup(vstack.domain.js_lower(file_name(file)))
+        let mark = "${file_mark(file)} ${thread_mark(thread)}"
+        if known.lookup(file) is .Some(before) && before.mark == mark {
+            parents.insert(norm_path(file), before.parent.clone())
+            continue
+        }
+        let head = try { vstack.domain.parse_json_object(first_line(file)?) } catch { e => fail vstack_error("source_unavailable", open_failure(e, e.path)) }
+        let parent = payload_text(head, "parentSession")
+        parents.insert(norm_path(file), parent.clone())
+        changed.push(PiSession { file: file.clone(), mark, id: payload_text(head, "id"), parent, thread, depth: 0 })
+    }
+    parents_first(mut changed, parents)
+    PiScan { files, changed }
 }
 
 /// Pi entries already use the normalized shape: totalTokens = input + output + cacheRead + cacheWrite,
@@ -144,7 +182,7 @@ priv fn is_json(line: [u8]) -> bool {
 }
 
 /// A line that is not JSON, or an assistant entry with no stable key, is skipped and counted.
-priv fn add_entry(line: [u8], header: PiHeader, thread: Option<PiThread>, prices: PriceBook, mut state: PiState) {
+priv fn add_entry(line: [u8], session: PiSession, prices: PriceBook, mut seen: Set<str>, mut state: PiEntries) {
     if line.len == 0 || (!mentions(line, "assistant") && is_json(line)) { return }
     let .Some(entry) = read_entry(line) else {
         if vstack.domain.js_trim(decoded(line)).len() > 0 { state.malformed += 1 }
@@ -156,8 +194,8 @@ priv fn add_entry(line: [u8], header: PiHeader, thread: Option<PiThread>, prices
     let .Some(ts) = vstack.domain.utc_timestamp(vstack.domain.text_field(entry, "timestamp")) else { state.undated += 1; return }
     let entry_id = payload_text(.Some(entry), "id")
     let .Some(key) = pi_key(message, entry_id, ts) else { state.malformed += 1; return }
-    if state.seen.contains(key) { state.duplicates += 1; return }
-    state.seen.insert(key.clone())
+    if seen.contains(key) { state.duplicates += 1; return }
+    let _ = seen.insert(key.clone())
     let usage = vstack.domain.object_field(message, "usage")
     let tokens = pi_tokens(usage)
     let status: vstack.contracts.UsageStatus = if usage is .None { .Unavailable } else { vstack.domain.usage_status(tokens, .None) }
@@ -166,7 +204,7 @@ priv fn add_entry(line: [u8], header: PiHeader, thread: Option<PiThread>, prices
     let cost = pi_cost(usage, status, model, tokens, prices)
     let thread_id: Option<str> = .None
     let is_subagent = false
-    if thread is .Some(known) {
+    if session.thread is .Some(known) {
         thread_id = .Some(known.thread_id.clone())
         is_subagent = known.is_subagent
     }
@@ -175,7 +213,7 @@ priv fn add_entry(line: [u8], header: PiHeader, thread: Option<PiThread>, prices
         source: .Pi,
         source_key: key,
         t3_thread_id: thread_id,
-        native_session_id: header.id.clone(),
+        native_session_id: session.id.clone(),
         run_id: .None,
         turn_id: entry_id,
         provider,
@@ -190,27 +228,26 @@ priv fn add_entry(line: [u8], header: PiHeader, thread: Option<PiThread>, prices
     })
 }
 
-priv fn read_session(header: PiHeader, threads: Map<str, PiThread>, prices: PriceBook, mut state: PiState) needs { std.sys.Fs } {
-    let read: Option<Vec<u8>> = try std.sys.Fs.read(header.file)
-    let .Some(file) = read else { state.malformed += 1; return }
+/// What a session file says. `seen` has the keys of the files read before it, and gets its own.
+pub fn read_session(session: PiSession, prices: PriceBook, mut seen: Set<str>) -> PiEntries needs { std.sys.Fs } {
+    let state = PiEntries { events: [], duplicates: 0, malformed: 0, undated: 0, readable: true }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(session.file)
+    let .Some(file) = read else { return PiEntries { malformed: 1, readable: false, ..state } }
     let bytes = file.view_of()
-    let thread: Option<PiThread> = if header.id is .Some(id) { threads.lookup(id) } else { .None }
     let from: u64 = 0
     while from < bytes.len {
         let end = std.bytes.find_byte(bytes, from, bytes.len, '\n')
-        add_entry(bytes[from..end], header, thread, prices, mut state)
+        add_entry(bytes[from..end], session, prices, mut seen, mut state)
         from = end + 1
     }
+    state
 }
 
-/// Tells one state of the sessions under `root` from another, with the threads and the files that
-/// `read_pi` depends on. Only names, sizes and dates are read.
-pub fn pi_mark(root: str, pi_files: Map<str, PiThread>, others: Vec<str>) -> str needs { std.sys.Fs } {
-    let out = ""
-    for file in jsonl_files(root) { out.push(file_mark(file)) }
-    out.push(files_mark(others))
-    for (file, thread) in pi_files.entries() { out.push("$file ${thread.thread_id} ${thread.is_subagent}\n") }
-    content_hash(out)
+pub fn pi_warnings(malformed: i64, undated: i64) -> Vec<str> {
+    let warnings: Vec<str> = []
+    if malformed > 0 { warnings.push("Pi: $malformed malformed entries were skipped") }
+    if undated > 0 { warnings.push("Pi: $undated assistant entries without a timestamp were skipped") }
+    warnings
 }
 
 /// Tells one state of some files from another by their sizes and dates.
@@ -225,21 +262,19 @@ priv fn file_mark(file: str) -> str needs { std.sys.Fs } {
     if found is .Some(stat) { "$file ${stat.len} ${stat.modified.ns}\n" } else { "$file\n" }
 }
 
-/// Assistant usage from every Pi session under `root`, read-only. `pi_files` are the T3 threads by
-/// session file name, as `read_t3` found them.
+/// Assistant usage from every Pi session under `root`, read-only.
 pub fn read_pi(root: str, prices: PriceBook, pi_files: Map<str, PiThread>) -> PiRead needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(root)
-    let is_dir = if found is .Some(stat) { stat.kind is .Dir } else { false }
-    if !is_dir { fail vstack_error("source_missing", "Pi sessions directory not found: $root") }
-    let headers = try { read_headers(jsonl_files(root))? } catch { e => fail vstack_error("source_unavailable", open_failure(e, e.path)) }
-    let threads: Map<str, PiThread> = Map.new()
-    for header in headers {
-        if header.id is .Some(id) && pi_files.lookup(vstack.domain.js_lower(file_name(header.file))) is .Some(thread) { threads.insert(id.clone(), thread) }
+    let seen: Set<str> = Set.new()
+    let events: Vec<vstack.contracts.UsageEventInput> = []
+    let duplicates: i64 = 0
+    let malformed: i64 = 0
+    let undated: i64 = 0
+    for session in scan_pi(root, pi_files, Map.new())?.changed {
+        let read = read_session(session, prices, mut seen)
+        for event in read.events { events.push(event.clone()) }
+        duplicates += read.duplicates
+        malformed += read.malformed
+        undated += read.undated
     }
-    let state = PiState { events: [], seen: Set.new(), duplicates: 0, malformed: 0, undated: 0 }
-    for header in headers { read_session(header, threads, prices, mut state) }
-    let warnings: Vec<str> = []
-    if state.malformed > 0 { warnings.push("Pi: ${state.malformed} malformed entries were skipped") }
-    if state.undated > 0 { warnings.push("Pi: ${state.undated} assistant entries without a timestamp were skipped") }
-    PiRead { events: state.events.clone(), duplicates: state.duplicates, warnings }
+    PiRead { events, duplicates, warnings: pi_warnings(malformed, undated) }
 }

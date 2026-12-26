@@ -2,14 +2,16 @@ namespace vstack.sources
 
 pub const OPENROUTER_MODELS_URL: str = "https://openrouter.ai/api/v1/models"
 
-/// A week keeps the public catalog current without polling it on every command.
-pub const OPENROUTER_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000
+/// A day is enough for a new model to have its price without polling the catalog on every command.
+pub const OPENROUTER_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000
 
-/// USD per token, as OpenRouter's `pricing.prompt` and `pricing.completion` report them.
+/// USD per token, as OpenRouter's `pricing` reports them; a model may have no price for its cache.
 @derive(std.Json, Copy, Eq, Show)
 pub struct OpenRouterRates {
     pub input: f64,
     pub output: f64,
+    @std.Json(omit_empty: true) pub cache_read: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub cache_write: Option<f64> = .None,
 }
 
 /// The cache in `$VSTACK_HOME`: when it was fetched, and the rates of every listed model id.
@@ -20,7 +22,7 @@ pub struct OpenRouterCatalog {
 }
 
 /// Where the public catalog comes from: public, unauthenticated, and told nothing about this machine.
-pub service OpenRouter {
+pub shareable service OpenRouter {
     fn models(fetched_at_ms: i64) -> OpenRouterCatalog fails { vstack.contracts.VstackError }
 }
 
@@ -36,7 +38,7 @@ priv fn response_shape() -> vstack.contracts.Shape {
 }
 
 priv fn cache_shape() -> vstack.contracts.Shape {
-    let rates: vstack.contracts.Shape = .Fields([vstack.contracts.required("input", .Number), vstack.contracts.required("output", .Number)])
+    let rates: vstack.contracts.Shape = .Fields([vstack.contracts.required("input", .Number), vstack.contracts.required("output", .Number), vstack.contracts.optional("cache_read", .OneOf([.Number, .Undefined])), vstack.contracts.optional("cache_write", .OneOf([.Number, .Undefined]))])
     .Fields([vstack.contracts.required("fetched_at", .Text), vstack.contracts.required("models", .Record([rates]))])
 }
 
@@ -60,7 +62,9 @@ priv fn response_models(text: str) -> Option<Map<str, OpenRouterRates>> {
         let .Some(pricing) = vstack.domain.object_field(item, "pricing") else { return .None }
         let .Some(input) = finite_field(pricing, "prompt") else { return .None }
         let .Some(output) = finite_field(pricing, "completion") else { return .None }
-        if !id.contains(":batch") { models.insert(id, OpenRouterRates { input, output }) }
+        if !id.contains(":batch") {
+            models.insert(id, OpenRouterRates { input, output, cache_read: finite_field(pricing, "input_cache_read"), cache_write: finite_field(pricing, "input_cache_write") })
+        }
     }
     .Some(models)
 }
@@ -90,7 +94,48 @@ pub fn write_openrouter_cache(file: str, catalog: OpenRouterCatalog) needs { std
 
 pub fn catalog_is_fresh(catalog: OpenRouterCatalog, now_ms: i64) -> bool {
     let .Some(fetched) = vstack.domain.date_ms(catalog.fetched_at) else { return false }
-    now_ms - fetched < OPENROUTER_MAX_AGE_MS
+    now_ms - fetched < OPENROUTER_MAX_AGE_MS && knows_the_cache(catalog)
+}
+
+/// Catalogs kept by earlier versions have no cache prices, which nearly every turn of an agent needs.
+priv fn knows_the_cache(catalog: OpenRouterCatalog) -> bool {
+    for (_, rates) in catalog.models.entries() { if rates.cache_read is .Some(_) { return true } }
+    false
+}
+
+/// A model's name as every provider would write it: `Claude-Opus-5.6` and `claude-opus-5-6` are one.
+priv fn plain_name(id: str) -> str {
+    let from = (id.rfind("/") ?? return vstack.domain.js_lower(id).replace(".", "-")) + 1
+    vstack.domain.js_lower(id[from..].clone()).replace(".", "-")
+}
+
+/// How much a model thinks, which some providers write at the end of its name.
+priv const EFFORTS: [str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "none"]
+
+priv fn without_effort(name: str) -> str {
+    for effort in EFFORTS { if name.ends_with("-$effort") { return name[..name.len() - effort.len() - 1].clone() } }
+    name.clone()
+}
+
+/// The catalog by plain name. A name that two vendors give to models of different price is nobody's.
+pub fn rates_by_name(catalog: Map<str, OpenRouterRates>) -> Map<str, OpenRouterRates> {
+    let named: Map<str, OpenRouterRates> = Map.new()
+    let disputed: Set<str> = Set.new()
+    for (id, rates) in catalog.entries() {
+        if id.starts_with("~") || id.contains(":") { continue }
+        let name = plain_name(id)
+        if named.lookup(name) is .Some(other) && other != rates { let _ = disputed.insert(name.clone()) }
+        named.insert(name, rates)
+    }
+    for name in disputed.items() { let _ = named.remove(name) }
+    named
+}
+
+/// The rates of the model a provider calls `model`, found by its name.
+pub fn rates_named(named: Map<str, OpenRouterRates>, model: str) -> Option<OpenRouterRates> {
+    let name = plain_name(model)
+    if named.lookup(name) is .Some(rates) { return .Some(rates) }
+    named.lookup(without_effort(name))
 }
 
 pub struct OpenRouterLoad {
@@ -102,7 +147,7 @@ priv fn unavailable_note(cached: Option<OpenRouterCatalog>, reason: str) -> str 
     if cached is .Some(catalog) { "openrouter prices stale (${catalog.fetched_at}): $reason" } else { "openrouter prices unavailable: $reason" }
 }
 
-/// The cached catalog, refreshed when it is missing or older than a week and this is online. `offline`
+/// The cached catalog, refreshed when it is missing or older than a day and this is online. `offline`
 /// (`VSTACK_OFFLINE`) never touches the network: it uses the cache or goes without prices.
 pub fn load_openrouter_catalog(file: str, now_ms: i64, offline: bool) -> OpenRouterLoad needs { std.sys.Fs, OpenRouter } fails { vstack.contracts.VstackError } {
     let cached = read_openrouter_cache(file)

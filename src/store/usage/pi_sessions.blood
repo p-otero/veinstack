@@ -1,0 +1,47 @@
+namespace vstack.store
+
+/// What the last reading of a Pi session left: while its file has the same mark, it is not read again.
+@derive(sql.Row, Eq, Show)
+pub struct PiSessionRow {
+    pub file: str,
+    pub mark: str,
+    pub session_id: Option<str>,
+    pub parent: Option<str>,
+    pub seen: i64,
+    pub duplicates: i64,
+    pub malformed: i64,
+    pub undated: i64,
+    /// Time of its newest event.
+    pub newest: Option<str>,
+}
+
+pub fn read_pi_sessions() -> Vec<PiSessionRow> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<PiSessionRow>(sql"SELECT file, mark, session_id, parent, seen, duplicates, malformed, undated, newest FROM pi_sessions")?
+}
+
+/// The statement that keeps what a session said, to run in the transaction that writes its events.
+pub fn keep_pi_session(row: PiSessionRow) -> sql.Query {
+    sql"INSERT INTO pi_sessions (file, mark, session_id, parent, seen, duplicates, malformed, undated, newest)
+        VALUES (${row.file}, ${row.mark}, ${row.session_id}, ${row.parent}, ${row.seen}, ${row.duplicates}, ${row.malformed}, ${row.undated}, ${row.newest})
+        ON CONFLICT (file) DO UPDATE SET mark = excluded.mark, session_id = excluded.session_id, parent = excluded.parent,
+            seen = excluded.seen, duplicates = excluded.duplicates, malformed = excluded.malformed, undated = excluded.undated, newest = excluded.newest"
+}
+
+pub fn forget_pi_session(file: str) -> sql.Query { sql"DELETE FROM pi_sessions WHERE file = $file" }
+
+/// How many statements one transaction takes: another process that writes waits for no more than that.
+priv const WRITES_TOGETHER: u64 = 500
+
+/// Runs statements that don't need each other, a few in each transaction.
+pub fn write_in_turns(statements: Vec<sql.Query>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let from: u64 = 0
+    while from < statements.len() {
+        let to = std.num.min<u64>(from + WRITES_TOGETHER, statements.len())
+        write_together(statements, from, to)?
+        from = to
+    }
+}
+
+priv fn write_together(statements: Vec<sql.Query>, from: u64, to: u64) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { for at in from..to { exec(statements[at])? } } }?
+}

@@ -216,6 +216,28 @@ cambio trae solo lo que cambió.
 - Durante cuatro segundos, si la base no se ha movido, el 304 no mira nada más. Git, GitHub y T3 Code se miran después.
 - La página guarda ya leídos los tableros de seis proyectos (`src/page/shell/shelf.blood`), y volver a uno es inmediato.
 
+## Git al abrirlo
+
+- La lista de commits no trae las líneas cambiadas: `GET /api/git/log?stats=0`. Se piden al desplegar un commit.
+- El árbol de ficheros de un commit se pide solo con su página abierta: `GET /api/git/tree`. No cambia nunca.
+- Los padres y las fechas salen del `commit-graph` de git cuando existe, y si no, de los commits.
+- Las carpetas con repositorios se recuerdan un minuto; `repos?refresh=1` las busca de nuevo.
+- Un repositorio con una opción que VeinStack no sabe leer lo contesta `git.exe`: igual de bien, más despacio.
+
+## El uso y su coste
+
+Cada diez minutos, y al acabar un intento, se leen los turnos de T3 Code y las sesiones de Pi.
+
+- De Pi se leen solo los ficheros que cambiaron. `pi_sessions` guarda de cada uno su tamaño, su fecha, el hilo que lo lleva
+  y lo que contenía. Lo comparten todos los procesos.
+- Se escribe en transacciones de 500 sentencias como mucho: ningún comando espera a que acabe la pasada, y una primera
+  lectura cortada a medias sigue donde estaba.
+- Un turno es del intento que estaba abierto en su hilo **cuando el turno terminó**.
+- Los precios vienen de LiteLLM, de OpenRouter y de la política, por ese orden. El catálogo de OpenRouter se renueva cada
+  día y un modelo se encuentra en él por su nombre, sin lista a mano. Lo que ya está guardado se vuelve a valorar en
+  cada pasada.
+- Lo que el proveedor no cuenta queda en «desconocido», nunca en cero.
+
 ## Cambios grandes
 
 La lista de ficheros llega entera y el parche de cada uno se pide al verlo, sin el tope de 2 MB o 300 ficheros

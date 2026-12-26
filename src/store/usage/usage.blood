@@ -80,6 +80,8 @@ priv struct WindowRow {
 @derive(sql.Row)
 priv struct AttributedRow {
     priv id: str,
+    priv source: Word<vstack.contracts.UsageSource>,
+    priv source_key: str,
     priv t3_thread_id: Option<str>,
     priv ts: str,
     priv attempt_id: Option<str>,
@@ -162,23 +164,42 @@ priv fn existing_event(row: EventRowStored) -> ExistingEvent {
     }
 }
 
-/// How many events of a source are stored.
-pub fn count_events(source: vstack.contracts.UsageSource) -> i64 needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let found: Result<i64, sql.Error> = try sql"SELECT COUNT(*) FROM usage_events WHERE source = ${source.text()}".scalar<i64>()
-    match move found { .Ok(count) => count, .Err(e) => fail statement_error(e) }
+/// Every stored event of T3 by its source key.
+pub fn load_existing_events() -> Map<str, ExistingEvent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let existing: Map<str, ExistingEvent> = Map.new()
+    add_existing(sql"source = 't3'", mut existing)?
+    existing
 }
 
-/// Every stored event by its source key, but those of the source a pass has nothing new from.
-pub fn load_existing_events(left_out: Option<vstack.contracts.UsageSource> = .None) -> Map<str, ExistingEvent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+/// The stored events among these source keys.
+pub fn load_events_of(keys: Vec<str>) -> Map<str, ExistingEvent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let existing: Map<str, ExistingEvent> = Map.new()
+    if keys.len() > 0 { add_existing(sql"source_key IN (SELECT value FROM json_each(${vstack.contracts.encode(keys)}))", mut existing)? }
+    existing
+}
+
+priv fn add_existing(which: sql.Query, mut existing: Map<str, ExistingEvent>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     for row in rows<EventRowStored>(sql"SELECT id, source, source_key, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, usage_status, is_subagent, cost_usd,
             cost_quality, price_source, price_date, t3_thread_id, native_session_id, run_id,
             turn_id, provider, model, ts, attempt_id, parent_attempt_id, bucket
-        FROM usage_events WHERE source <> ${if left_out is .Some(source) { source.text() } else { "" }}")? {
+        FROM usage_events WHERE $which")? {
         existing.insert(row.source_key.clone(), existing_event(row))
     }
-    existing
+}
+
+/// Stored events of Pi whose cost comes from a price list, which may have changed since.
+pub fn load_priced_events() -> Vec<ExistingEvent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found: Map<str, ExistingEvent> = Map.new()
+    add_existing(sql"source = 'pi' AND cost_quality <> 'reported' AND usage_status <> 'unavailable'", mut found)?
+    let out: Vec<ExistingEvent> = []
+    for (_, event) in found.entries() { out.push(event.clone()) }
+    out
+}
+
+/// The statement that corrects what a stored event measures.
+pub fn correct_event(id: str, event: vstack.contracts.UsageEventInput) -> sql.Query {
+    sql"UPDATE usage_events ${sql.set_all(measured(event))} WHERE id = $id"
 }
 
 /// The columns a source measures, as `SET` assignments.
@@ -206,10 +227,10 @@ priv fn measured(event: vstack.contracts.UsageEventInput) -> Vec<sql.Query> {
     ]
 }
 
-priv fn insert_event(stored: ExistingEvent, created_at: str) needs { sql.Db, vstack.sqlite.Info, Records } fails { vstack.contracts.VstackError } {
+priv fn insert_event(stored: ExistingEvent, created_at: str) -> sql.Query needs { Records } {
     let event = stored.event.clone()
     let subagent: i64 = if event.is_subagent { 1 } else { 0 }
-    exec(sql"INSERT INTO usage_events (id, source, source_key, machine_id, input_tokens, output_tokens,
+    sql"INSERT INTO usage_events (id, source, source_key, machine_id, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, usage_status, is_subagent, cost_usd,
             cost_quality, price_source, price_date, t3_thread_id, native_session_id, run_id, turn_id, provider,
             model, ts, attempt_id, parent_attempt_id, bucket, created_at)
@@ -218,13 +239,14 @@ priv fn insert_event(stored: ExistingEvent, created_at: str) needs { sql.Db, vst
             ${event.tokens.reasoning_tokens}, ${event.usage_status.text()}, $subagent, ${event.cost_usd},
             ${event.cost_quality.text()}, ${event.price_source}, ${event.price_date}, ${event.t3_thread_id},
             ${event.native_session_id}, ${event.run_id}, ${event.turn_id}, ${event.provider}, ${event.model}, ${event.ts},
-            ${stored.attempt_id}, ${stored.parent_attempt_id}, ${stored.bucket.text()}, $created_at)")?
+            ${stored.attempt_id}, ${stored.parent_attempt_id}, ${stored.bucket.text()}, $created_at)"
 }
 
 /// Insert new events and update changed ones in place (same id), skipping identical ones.
-/// `existing` is updated with inserted rows so a key seen twice is written once.
-pub fn persist_events(events: Vec<vstack.contracts.UsageEventInput>, mut existing: Map<str, ExistingEvent>, pass: SyncPass) -> PersistedEvents needs { sql.Db, vstack.sqlite.Info, Records } fails { vstack.contracts.VstackError } {
+/// `existing` is updated with inserted rows so a key seen twice is written once. `also` is written last.
+pub fn persist_events(events: Vec<vstack.contracts.UsageEventInput>, mut existing: Map<str, ExistingEvent>, pass: SyncPass, also: Vec<sql.Query> = []) -> PersistedEvents needs { sql.Db, vstack.sqlite.Info, Records } fails { vstack.contracts.VstackError } {
     let done = PersistedEvents { inserted: 0, updated: 0, skipped: 0, results: [] }
+    let writes: Vec<sql.Query> = []
     for event in events {
         let own = vstack.domain.attribute(pass.index, event.t3_thread_id, event.ts)
         done.results.push(own.clone())
@@ -234,7 +256,7 @@ pub fn persist_events(events: Vec<vstack.contracts.UsageEventInput>, mut existin
                 continue
             }
             done.updated += 1
-            if !pass.dry_run { exec(sql"UPDATE usage_events ${sql.set_all(measured(event))} WHERE id = ${row.id}")? }
+            writes.push(correct_event(row.id, event))
             continue
         }
         done.inserted += 1
@@ -246,9 +268,12 @@ pub fn persist_events(events: Vec<vstack.contracts.UsageEventInput>, mut existin
             parent_attempt_id: vstack.domain.attribute_parent(pass.index, pass.child_attempts, own, event.t3_thread_id),
             bucket: own.bucket,
         }
-        insert_event(stored, pass.created_at)?
+        writes.push(insert_event(stored, pass.created_at))
         existing.insert(event.source_key.clone(), stored)
     }
+    if pass.dry_run { return done }
+    for write in also { writes.push(write.clone()) }
+    write_in_turns(writes)?
     done
 }
 
@@ -259,18 +284,40 @@ pub fn mark_thread_coordination(thread: str) needs { sql.Db, vstack.sqlite.Info 
         bucket = 'coordination' WHERE t3_thread_id = $thread")?
 }
 
-/// Re-apply attribution to every stored event: attempt windows, coordinators and spawns may have
-/// changed. An event without a thread is nobody's, so those that are already so are not read.
-pub fn reattribute_events(index: vstack.domain.AttributionIndex, child_attempts: Map<str, str>, dry_run: bool) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    for row in rows<AttributedRow>(sql"SELECT id, t3_thread_id, ts, attempt_id, parent_attempt_id, bucket FROM usage_events
-            WHERE t3_thread_id IS NOT NULL OR attempt_id IS NOT NULL OR parent_attempt_id IS NOT NULL OR bucket <> 'unattributed'")? {
+/// A stored event that belongs to an attempt or to a coordinator.
+@derive(Eq, Show)
+pub struct PlacedEvent {
+    pub source: vstack.contracts.UsageSource,
+    pub source_key: str,
+    pub bucket: vstack.contracts.UsageBucket,
+}
+
+/// The threads whose events may be somebody's.
+priv fn owned_threads(index: vstack.domain.AttributionIndex, child_attempts: Map<str, str>) -> str {
+    let threads: Set<str> = Set.new()
+    for thread in index.coordinators.items() { let _ = threads.insert(thread.clone()) }
+    for (thread, _) in index.attempts.entries() { let _ = threads.insert(thread.clone()) }
+    for (thread, _) in child_attempts.entries() { let _ = threads.insert(thread.clone()) }
+    vstack.contracts.encode(threads.items())
+}
+
+/// Re-apply attribution to the stored events: attempt windows, coordinators and spawns may have
+/// changed. An event of any other thread is nobody's, so those that are already so are not read.
+pub fn reattribute_events(index: vstack.domain.AttributionIndex, child_attempts: Map<str, str>, dry_run: bool) -> Vec<PlacedEvent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let placed: Vec<PlacedEvent> = []
+    let writes: Vec<sql.Query> = []
+    for row in rows<AttributedRow>(sql"SELECT id, source, source_key, t3_thread_id, ts, attempt_id, parent_attempt_id, bucket FROM usage_events
+            WHERE t3_thread_id IN (SELECT value FROM json_each(${owned_threads(index, child_attempts)}))
+                OR attempt_id IS NOT NULL OR parent_attempt_id IS NOT NULL OR bucket IN ('attempt', 'coordination')")? {
         let want = vstack.domain.attribute(index, row.t3_thread_id, row.ts)
         let parent = vstack.domain.attribute_parent(index, child_attempts, want, row.t3_thread_id)
+        if !(want.bucket is .Unattributed) { placed.push(PlacedEvent { source: row.source.value, source_key: row.source_key.clone(), bucket: want.bucket }) }
         if want.attempt_id == row.attempt_id && parent == row.parent_attempt_id && want.bucket == row.bucket.value { continue }
-        if dry_run { continue }
-        exec(sql"UPDATE usage_events SET attempt_id = ${want.attempt_id}, parent_attempt_id = $parent,
-            bucket = ${want.bucket.text()} WHERE id = ${row.id}")?
+        writes.push(sql"UPDATE usage_events SET attempt_id = ${want.attempt_id}, parent_attempt_id = $parent,
+            bucket = ${want.bucket.text()} WHERE id = ${row.id}")
     }
+    if !dry_run { write_in_turns(writes)? }
+    placed
 }
 
 pub fn write_sync_state(result: vstack.contracts.SourceSyncResult, at: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {

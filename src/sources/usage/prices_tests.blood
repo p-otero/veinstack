@@ -1,6 +1,6 @@
 namespace vstack.sources
 
-priv const CATALOG: str = "{\"data\":[{\"id\":\"z-ai/glm-5.3-flash\",\"pricing\":{\"prompt\":\"0.0000000399\",\"completion\":\"0.0000000784\"}},{\"id\":\"z-ai/glm-5.3\",\"pricing\":{\"prompt\":\"0.0000000699\",\"completion\":\"0.0000014\"}},{\"id\":\"z-ai/glm-5.3:batch\",\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}}]}"
+priv const CATALOG: str = "{\"data\":[{\"id\":\"z-ai/glm-5.3-flash\",\"pricing\":{\"prompt\":\"0.0000000399\",\"completion\":\"0.0000000784\",\"input_cache_read\":\"0.00000001\"}},{\"id\":\"z-ai/glm-5.3\",\"pricing\":{\"prompt\":\"0.0000000699\",\"completion\":\"0.0000014\"}},{\"id\":\"z-ai/glm-5.3:batch\",\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}}]}"
 priv const TRAITS: str = "version: 1\nprofiles: [bounded, review]\nlimit: 6\nmodels:\n  - pattern: '*/glm-5.3-flash'\n    family: flash\n    openrouter: z-ai/glm-5.3-flash\n    reasoning: true\n    reasoning_options: [thinking]\n    context_window: null\n    profiles:\n      bounded: { rank: 1, options: { thinking: max } }\n"
 priv const NOW: i64 = 1_794_823_200_000
 priv const DAY: i64 = 86_400_000
@@ -39,7 +39,7 @@ test "LiteLLM answers first, then OpenRouter, then the policy" {
         write_file(child(home, "rates.json"), "{\"fetchedAtMs\":1767225600000,\"document\":{\"m\":{\"input_cost_per_token\":1e-6,\"output_cost_per_token\":2e-6},\"half\":{\"input_cost_per_token\":1}}}")?
         write_openrouter_cache(openrouter_cache_path(home), parse_openrouter_models(CATALOG, NOW - DAY)?)?
         let book = load_prices(input(home, true)?)?
-        assert [source_of(book, model) for model in ["x/M[1m]", "go/glm-5.3-flash", "pi/acme/local", "half", "zai/glm-5.3"]] == ["litellm", "openrouter", "manual", "none", "none"]
+        assert [source_of(book, model) for model in ["x/M[1m]", "go/glm-5.3-flash", "pi/acme/local", "half", "zai/glm-5.3"]] == ["litellm", "openrouter", "manual", "none", "openrouter"]
         assert vstack.domain.price_source_text(book.sources) == "litellm 2026-01-01 · openrouter 2026-11-15 · manual"
         assert book.warnings == []
         let tokens = vstack.domain.empty_tokens()
@@ -55,7 +55,7 @@ test "LiteLLM answers first, then OpenRouter, then the policy" {
     }
 }
 
-test "the catalog is fetched when missing or a week old, and never offline" {
+test "the catalog is fetched when missing or a day old, and never offline" {
     provide { std.sys.Host, Answering } {
         let dir = std.r#test.TempDir.with_prefix("vstack-catalog")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -64,11 +64,36 @@ test "the catalog is fetched when missing or a week old, and never offline" {
         assert nothing.warnings == ["openrouter prices unavailable: $file not cached and VSTACK_OFFLINE is set"]
         assert load_openrouter_catalog(file, NOW, false)?.catalog is .Some(_)
         assert read_openrouter_cache(file) == .Some(parse_openrouter_models(CATALOG, NOW)?)
-        let _ = load_openrouter_catalog(file, NOW + 6 * DAY, false)?
+        let _ = load_openrouter_catalog(file, NOW + DAY - 1, false)?
         assert fetched_at(file) == vstack.domain.iso_text(NOW)
-        let _ = load_openrouter_catalog(file, NOW + 7 * DAY, false)?
-        assert fetched_at(file) == vstack.domain.iso_text(NOW + 7 * DAY)
+        let _ = load_openrouter_catalog(file, NOW + DAY, false)?
+        assert fetched_at(file) == vstack.domain.iso_text(NOW + DAY)
     }
+}
+
+test "a catalog without cache prices is fetched again, however new" {
+    provide { std.sys.Host, Answering } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-old")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = openrouter_cache_path(dir.path())
+        write_file(file, "{\"fetched_at\":\"${vstack.domain.iso_text(NOW)}\",\"models\":{\"z-ai/glm-5.3-flash\":{\"input\":1,\"output\":1}}}")?
+        assert load_openrouter_catalog(file, NOW + 1, true)?.catalog is .Some(old) && old.models.len() == 1
+        assert load_openrouter_catalog(file, NOW + 1, false)?.catalog is .Some(new) && new.models.len() == 2
+    }
+}
+
+test "a model nobody has listed is priced by its own name" {
+    let catalog: Map<str, OpenRouterRates> = Map.new()
+    let models: Vec<(str, f64)> = [("maker/opus-9.1", 1.0), ("maker/gem-7", 2.0), ("one/shared", 3.0), ("two/shared", 4.0), ("~maker/latest", 5.0), ("maker/opus-9.1:free", 0.0)]
+    for (id, input) in models {
+        catalog.insert(id.clone(), OpenRouterRates { input, output: 1.0 })
+    }
+    let named = rates_by_name(catalog)
+    let found: Vec<Option<f64>> = []
+    for model in ["opus-9-1", "Other/Opus-9.1", "gem-7-high", "gem-7-tiny", "shared", "latest"] {
+        found.push(if rates_named(named, model) is .Some(rates) { .Some(rates.input) } else { .None })
+    }
+    assert found == [.Some(1.0), .Some(1.0), .Some(2.0), .None, .None, .None]
 }
 
 test "a failed refresh keeps the old catalog and says so" {

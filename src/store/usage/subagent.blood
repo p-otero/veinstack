@@ -119,6 +119,7 @@ priv fn spawning_attempt(index: vstack.domain.AttributionIndex, thread: str, sta
 /// Insert new spawns and update changed ones by `source_key`; the spawn attempt is re-derived.
 pub fn persist_spawns(spawns: Vec<vstack.contracts.SubagentSpawnInput>, mut existing: Map<str, ExistingSpawn>, index: vstack.domain.AttributionIndex, created_at: str, dry_run: bool) -> PersistedSpawns needs { sql.Db, vstack.sqlite.Info, Records } fails { vstack.contracts.VstackError } {
     let done = PersistedSpawns { inserted: 0, updated: 0, skipped: 0, seen: spawns.len().to_i64() }
+    let writes: Vec<sql.Query> = []
     for spawn in spawns {
         let attempt_id = spawning_attempt(index, spawn.parent_t3_thread_id, spawn.started_at)
         if existing.lookup(spawn.source_key) is .Some(row) {
@@ -128,11 +129,11 @@ pub fn persist_spawns(spawns: Vec<vstack.contracts.SubagentSpawnInput>, mut exis
             }
             done.updated += 1
             if !dry_run {
-                exec(sql"UPDATE subagent_spawns SET parent_t3_thread_id = ${spawn.parent_t3_thread_id},
+                writes.push(sql"UPDATE subagent_spawns SET parent_t3_thread_id = ${spawn.parent_t3_thread_id},
                     parent_run_id = ${spawn.parent_run_id}, child_t3_thread_id = ${spawn.child_t3_thread_id},
                     provider = ${spawn.provider}, model = ${spawn.model}, kind = ${spawn.kind.text()},
                     started_at = ${spawn.started_at}, ended_at = ${spawn.ended_at}, attempt_id = $attempt_id
-                    WHERE id = ${row.id}")?
+                    WHERE id = ${row.id}")
             }
             existing.insert(spawn.source_key.clone(), ExistingSpawn { spawn: spawn.clone(), id: row.id.clone(), attempt_id })
             continue
@@ -140,22 +141,25 @@ pub fn persist_spawns(spawns: Vec<vstack.contracts.SubagentSpawnInput>, mut exis
         done.inserted += 1
         if dry_run { continue }
         let id = Records.fresh_id()?
-        exec(sql"INSERT INTO subagent_spawns (id, source_key, parent_t3_thread_id, parent_run_id, child_t3_thread_id,
+        writes.push(sql"INSERT INTO subagent_spawns (id, source_key, parent_t3_thread_id, parent_run_id, child_t3_thread_id,
                 provider, model, kind, started_at, ended_at, attempt_id, created_at)
             VALUES ($id, ${spawn.source_key}, ${spawn.parent_t3_thread_id}, ${spawn.parent_run_id}, ${spawn.child_t3_thread_id},
-                ${spawn.provider}, ${spawn.model}, ${spawn.kind.text()}, ${spawn.started_at}, ${spawn.ended_at}, $attempt_id, $created_at)")?
+                ${spawn.provider}, ${spawn.model}, ${spawn.kind.text()}, ${spawn.started_at}, ${spawn.ended_at}, $attempt_id, $created_at)")
         existing.insert(spawn.source_key.clone(), ExistingSpawn { spawn: spawn.clone(), id, attempt_id })
     }
+    write_in_turns(writes)?
     done
 }
 
 /// Re-derive `attempt_id` for every spawn: attempt windows may have changed since the last sync.
 pub fn reattribute_spawns(index: vstack.domain.AttributionIndex, dry_run: bool) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let writes: Vec<sql.Query> = []
     for row in rows<SpawnAttemptRow>(sql"SELECT id, parent_t3_thread_id, started_at, attempt_id FROM subagent_spawns")? {
         let want = spawning_attempt(index, row.parent_t3_thread_id, row.started_at)
         if want == row.attempt_id || dry_run { continue }
-        exec(sql"UPDATE subagent_spawns SET attempt_id = $want WHERE id = ${row.id}")?
+        writes.push(sql"UPDATE subagent_spawns SET attempt_id = $want WHERE id = ${row.id}")
     }
+    write_in_turns(writes)?
 }
 
 /// App-owned child thread to the attempt whose window spawned it.
