@@ -1,0 +1,107 @@
+namespace vstack.store
+
+priv fn rule_text(project_id: str, key: str) -> str needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let rule = review_rule(get_task(project_id, key)?)?
+    "${rule.reviews.text()} ${rule.from.text()}"
+}
+
+priv fn write_code(project_id: str, key: str) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    let attempt = start_attempt(project_id, key, StartAttemptInput { kind: "implementation", mechanism: "delegate_task", provider: .Some("pi"), model: .Some("m") })?.key
+    let _ = finish_attempt(project_id, attempt, FinishAttemptInput { status: "succeeded" })?
+    let _ = check_item(project_id, key, 1, "pass", .Some("seen"), .Coordinator)?
+    let _ = set_status(project_id, key, "review", TransitionOptions {})?
+    attempt
+}
+
+priv fn review_it(project_id: str, key: str, verdict: str) needs { Store } fails { vstack.contracts.VstackError } {
+    let attempt = start_attempt(project_id, key, StartAttemptInput { kind: "review", mechanism: "delegate_task", provider: .Some("codex"), model: .Some("n") })?.key
+    let _ = finish_attempt(project_id, attempt, FinishAttemptInput { status: "succeeded", verdict: .Some(verdict.clone()), reviewed_head: .Some("abc1234") })?
+}
+
+test "the nearest setting says when a task is reviewed" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let whole = new_task(id, "whole")?
+        let part = child_task(id, "part", whole)?
+        assert rule_text(id, part)? == "asked default"
+        set_review_setting(.None, .Some(.Needed))?
+        assert rule_text(id, part)? == "needed every_project"
+        set_review_setting(.Some(id.clone()), .Some(.Whole))?
+        assert rule_text(id, part)? == "whole project"
+        let _ = update_task(id, whole, TaskPatch { reviews: .Some(.Some("task")) }, .User)?
+        assert rule_text(id, whole)? == "task task" && rule_text(id, part)? == "task parent"
+        let _ = update_task(id, part, TaskPatch { reviews: .Some(.Some("asked")) }, .User)?
+        assert rule_text(id, part)? == "asked task"
+        let _ = update_task(id, part, TaskPatch { reviews: .Some(.None) }, .User)?
+        let _ = update_task(id, whole, TaskPatch { reviews: .Some(.None) }, .User)?
+        set_review_setting(.Some(id.clone()), .None)?
+        assert rule_text(id, part)? == "needed every_project"
+        assert refused(try update_task(id, part, TaskPatch { reviews: .Some(.Some("risk")) }, .User)) == "invalid_value: invalid reviews 'risk' (one of asked|task|whole|needed)"
+    }
+}
+
+test "a task reviewed when it ends closes only after a review of its last change, or by a person" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        set_review_setting(.Some(id.clone()), .Some(.Task))?
+        let key = new_task(id, "one")?
+        let _ = write_code(id, key)?
+        assert refused(try accept_task(id, key, AcceptOptions {})).starts_with("review_missing: $key is reviewed when it ends, and no review has accepted $key-A1")
+        review_it(id, key, "accept")?
+        assert accept_task(id, key, AcceptOptions {})?.task.status is .Done
+        let other = new_task(id, "two")?
+        let _ = write_code(id, other)?
+        assert accept_task(id, other, AcceptOptions { actor: .User })?.task.status is .Done
+        let idea = new_task(id, "nothing written")?
+        let _ = check_item(id, idea, 1, "pass", .None, .Coordinator)?
+        let _ = set_status(id, idea, "working", TransitionOptions {})?
+        let _ = set_status(id, idea, "review", TransitionOptions {})?
+        assert accept_task(id, idea, AcceptOptions {})?.task.status is .Done
+    }
+}
+
+test "the whole work is reviewed once, at the task that owns the others" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        set_review_setting(.Some(id.clone()), .Some(.Whole))?
+        let whole = new_task(id, "whole")?
+        let part = child_task(id, "part", whole)?
+        let _ = write_code(id, part)?
+        assert accept_task(id, part, AcceptOptions {})?.task.status is .Done
+        let _ = check_item(id, whole, 1, "pass", .Some("seen"), .Coordinator)?
+        assert refused(try accept_task(id, whole, AcceptOptions {})).starts_with("review_missing: $whole is reviewed once, when the whole work ends, and no review has accepted $part-A1")
+        review_it(id, whole, "accept")?
+        assert accept_task(id, whole, AcceptOptions {})?.task.status is .Done
+    }
+}
+
+test "what is kept of a quota is a percentage, and the last one said wins" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let _ = demo()?
+        set_quota_keep("claudeAgent", 20)?
+        set_quota_keep("claudeAgent", 5)?
+        assert list_quota_keeps()? == [vstack.contracts.QuotaKeep { provider: "claudeAgent", keep: 5 }]
+        assert refused(try set_quota_keep("codex", 101)) == "invalid_value: what you keep of codex is a percentage from 0 to 100, not 101"
+    }
+}
+
+test "a model's record counts the tasks it was the first to write" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = new_task(id, "one")?
+        let _ = write_code(id, key)?
+        let _ = accept_task(id, key, AcceptOptions {})?
+        assert model_records()? == [vstack.contracts.ModelRecord { provider: "pi", model: "m", tasks: 1, first_time: 1 }]
+    }
+}
+
+test "how a task was sorted and what the person said are kept" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let task = add_task(id, AddTaskInput { title: "t", goal: "g", acceptance: ["a"], reviews: .Some("needed"), work_kind: .Some("bug"), size: .Some("small"), sorted_why: .Some("nobody knows the cause"), said: .Some("the tide jumps an hour") })?
+        assert task.reviews is .Some(.Needed) && task.work_kind is .Some(.Bug) && task.size is .Some(.Small)
+        assert task.sorted_why == .Some("nobody knows the cause") && task.said == .Some("the tide jumps an hour")
+        let attempt = start_attempt(id, task.key, StartAttemptInput { kind: "implementation", mechanism: "delegate_task", instructions: .Some("only find the cause") })?
+        assert attempt.instructions == .Some("only find the cause")
+    }
+}

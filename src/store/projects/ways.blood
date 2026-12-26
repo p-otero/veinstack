@@ -1,0 +1,141 @@
+namespace vstack.store
+
+/// The scope of a setting that holds for every project.
+priv const EVERYWHERE: str = ""
+
+@derive(sql.Row)
+priv struct ReviewSettingRow {
+    priv scope: str,
+    priv reviews: Word<vstack.contracts.ReviewWhen>,
+}
+
+@derive(sql.Row)
+priv struct NearestReviewRow {
+    priv depth: i64,
+    priv reviews: Word<vstack.contracts.ReviewWhen>,
+}
+
+@derive(sql.Row)
+priv struct QuotaKeepRow {
+    priv provider: str,
+    priv keep: i64,
+}
+
+@derive(sql.Row)
+priv struct ModelRecordRow {
+    priv provider: str,
+    priv model: str,
+    priv tasks: i64,
+    priv first_time: i64,
+}
+
+/// What `project_id` says about reviews, or every project when it is none.
+pub fn review_setting(project_id: Option<str>) -> Option<vstack.contracts.ReviewWhen> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let scope = project_id.clone() ?? EVERYWHERE
+    let .Some(row) = one<ReviewSettingRow>(sql"SELECT scope, reviews FROM review_settings WHERE scope = $scope")? else { return .None }
+    .Some(row.reviews.value)
+}
+
+/// None leaves the choice to the next scope.
+pub fn set_review_setting(project_id: Option<str>, reviews: Option<vstack.contracts.ReviewWhen>) needs { Store } fails { vstack.contracts.VstackError } {
+    let scope = project_id.clone() ?? EVERYWHERE
+    let .Some(when) = reviews else {
+        exec(sql"DELETE FROM review_settings WHERE scope = $scope")?
+        return
+    }
+    exec(sql"INSERT INTO review_settings (scope, reviews, updated_at) VALUES ($scope, ${when.text()}, ${now_text()})
+        ON CONFLICT (scope) DO UPDATE SET reviews = excluded.reviews, updated_at = excluded.updated_at")?
+}
+
+/// What a project's tasks follow when they say nothing themselves.
+pub fn project_review_rule(project_id: str) -> vstack.contracts.ReviewSetting needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if review_setting(.Some(project_id.clone()))? is .Some(reviews) { return vstack.contracts.ReviewSetting { reviews, from: .Project } }
+    if review_setting(.None)? is .Some(reviews) { return vstack.contracts.ReviewSetting { reviews, from: .EveryProject } }
+    vstack.contracts.ReviewSetting { reviews: .Asked, from: .Default }
+}
+
+/// When a task is reviewed: what it says, else the nearest task above it, else its project.
+pub fn review_rule(task: vstack.contracts.Task) -> vstack.contracts.ReviewSetting needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rule_of(task.id, task.project_id)?
+}
+
+priv const DEEPEST: i64 = 32
+
+priv fn rule_of(task_id: str, project_id: str) -> vstack.contracts.ReviewSetting needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let nearest = one<NearestReviewRow>(sql"WITH RECURSIVE above (id, depth) AS (
+            SELECT $task_id, 0
+            UNION SELECT d.depends_on_task_id, above.depth + 1 FROM task_deps d JOIN above ON d.task_id = above.id
+                WHERE d.kind = 'parent' AND above.depth < $DEEPEST)
+        SELECT above.depth AS depth, t.reviews AS reviews FROM above JOIN tasks t ON t.id = above.id
+        WHERE t.reviews IS NOT NULL ORDER BY above.depth LIMIT 1")?
+    if nearest is .Some(row) {
+        return vstack.contracts.ReviewSetting { reviews: row.reviews.value, from: if row.depth == 0 { .Task } else { .Parent } }
+    }
+    project_review_rule(project_id)?
+}
+
+/// The key of the task that owns this one.
+pub fn parent_key(task_id: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    one_cell(sql"SELECT t.key AS cell FROM task_deps d JOIN tasks t ON t.id = d.depends_on_task_id
+        WHERE d.task_id = $task_id AND d.kind = 'parent' ORDER BY t.seq LIMIT 1")?
+}
+
+/// The last change of a task, or of any task under it when the whole work is reviewed at once, that no
+/// review of the task accepted.
+priv fn unread_within(task_id: str, reviews: vstack.contracts.ReviewWhen) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let within: i64 = if reviews is .Whole { DEEPEST } else { 0 }
+    one_cell(sql"WITH RECURSIVE below (id, depth) AS (
+            SELECT $task_id, 0
+            UNION SELECT d.task_id, below.depth + 1 FROM task_deps d JOIN below ON d.depends_on_task_id = below.id
+                WHERE d.kind = 'parent' AND below.depth < $within)
+        SELECT a.key AS cell FROM attempts a WHERE a.task_id IN (SELECT id FROM below)
+            AND a.kind = 'implementation' AND a.status = 'succeeded'
+            AND NOT EXISTS (SELECT 1 FROM attempts r WHERE r.task_id = $task_id AND r.kind = 'review'
+                AND r.status = 'succeeded' AND r.verdict = 'accept' AND r.started_at >= a.started_at)
+        ORDER BY a.started_at DESC, a.id DESC LIMIT 1")?
+}
+
+pub fn unread_change(task: vstack.contracts.Task) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    unread_within(task.id, rule_of(task.id, task.project_id)?.reviews)?
+}
+
+/// Why a task whose setting asks for a review cannot close yet. Work that wrote no code has nothing to
+/// review.
+priv fn missing_review(row: TaskRow) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let rule = rule_of(row.id, row.project_id)?
+    let when = match rule.reviews {
+        .Asked | .Needed => return .None,
+        .Task => "is reviewed when it ends",
+        .Whole => {
+            if parent_key(row.id)? is .Some(_) { return .None }
+            "is reviewed once, when the whole work ends"
+        },
+    }
+    let .Some(change) = unread_within(row.id, rule.reviews)? else { return .None }
+    .Some("${row.key} $when, and no review has accepted $change: start one with 'vstack delegate ${row.key} --kind review --to <provider:model> --why <text>'")
+}
+
+/// What agents leave unused of each subscription; one without a row is used to the end.
+pub fn list_quota_keeps() -> Vec<vstack.contracts.QuotaKeep> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<QuotaKeepRow>(sql"SELECT provider_instance_id AS provider, keep FROM quota_keeps ORDER BY provider_instance_id")?
+    [vstack.contracts.QuotaKeep { provider: row.provider.clone(), keep: row.keep } for row in found]
+}
+
+pub fn set_quota_keep(provider: str, keep: i64) needs { Store } fails { vstack.contracts.VstackError } {
+    let id = vstack.domain.text("provider", .Some(provider.clone()))?
+    if keep < 0 || keep > 100 { fail rejection("invalid_value", "what you keep of $id is a percentage from 0 to 100, not $keep") }
+    exec(sql"INSERT INTO quota_keeps (provider_instance_id, keep, updated_at) VALUES ($id, $keep, ${now_text()})
+        ON CONFLICT (provider_instance_id) DO UPDATE SET keep = excluded.keep, updated_at = excluded.updated_at")?
+}
+
+/// How each model did as the first to write code for a task that ended accepted, by provider.
+pub fn model_records() -> Vec<vstack.contracts.ModelRecord> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<ModelRecordRow>(sql"SELECT a.provider_instance_id AS provider, a.model AS model, COUNT(*) AS tasks,
+            SUM(t.accepted_first_pass) AS first_time
+        FROM tasks t JOIN attempts a ON a.id = (SELECT f.id FROM attempts f
+            WHERE f.task_id = t.id AND f.kind = 'implementation' ORDER BY f.seq LIMIT 1)
+        WHERE t.status = 'done' AND t.accepted_first_pass IS NOT NULL
+            AND a.provider_instance_id IS NOT NULL AND a.model IS NOT NULL
+        GROUP BY a.provider_instance_id, a.model ORDER BY a.provider_instance_id, a.model")?
+    [vstack.contracts.ModelRecord { provider: row.provider.clone(), model: row.model.clone(), tasks: row.tasks, first_time: row.first_time } for row in found]
+}

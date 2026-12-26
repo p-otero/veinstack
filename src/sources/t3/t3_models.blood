@@ -1,0 +1,102 @@
+namespace vstack.sources
+
+priv fn parent_of(path: str) -> str {
+    let whole = std.path.normalize_in(std.path.host_flavor(), path)
+    std.path.parent_in(std.path.host_flavor(), whole) ?? whole
+}
+
+/// The folder where T3 Code keeps what each provider last said, beside the folder of its state.
+priv fn t3_caches(state: str) -> str { child(parent_of(parent_of(state)), "caches") }
+
+/// Each provider calls the option that says how hard a model thinks its own way.
+priv fn is_effort(option: str) -> bool { option is "effort" | "reasoningEffort" | "thinking" | "thought_level" }
+
+priv fn flag_field(record: std.json.Value, key: str) -> bool {
+    if record.get_view(key) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+priv fn list_field(record: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = record.get_view(key) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) { out.push(item.to_owned()) } }
+    out
+}
+
+priv fn json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let read: Option<str> = try read_file(path)
+    vstack.domain.parse_json_object(read)
+}
+
+priv fn effort_of(model: std.json.Value) -> Option<vstack.contracts.ModelEffort> {
+    let .Some(able) = vstack.domain.object_field(model, "capabilities") else { return .None }
+    for option in list_field(able, "optionDescriptors") {
+        let id = vstack.domain.text_field(option, "id") ?? ""
+        if !is_effort(id) { continue }
+        let values: Vec<str> = []
+        let usual = vstack.domain.text_field(option, "currentValue")
+        for value in list_field(option, "options") {
+            let .Some(name) = vstack.domain.text_field(value, "id") else { continue }
+            values.push(name.clone())
+            if usual is .None && flag_field(value, "isDefault") { usual = .Some(name) }
+        }
+        if values.len() > 0 { return .Some(vstack.contracts.ModelEffort { option: id, values, usual }) }
+    }
+    .None
+}
+
+priv fn quota_of(provider: std.json.Value) -> Vec<vstack.contracts.QuotaWindow> {
+    let out: Vec<vstack.contracts.QuotaWindow> = []
+    let .Some(limits) = vstack.domain.object_field(provider, "usageLimits") else { return out }
+    for window in list_field(limits, "windows") {
+        let .Some(used) = vstack.domain.money(window, "usedPercent") else { continue }
+        out.push(vstack.contracts.QuotaWindow {
+            id: vstack.domain.text_field(window, "id") ?? "",
+            label: vstack.domain.text_field(window, "label") ?? "",
+            kind: vstack.domain.text_field(window, "kind") ?? "",
+            used,
+            resets_at: vstack.domain.text_field(window, "resetsAt"),
+        })
+    }
+    out
+}
+
+/// The slugs a provider lists that the person hid.
+priv fn hidden_models(settings: Option<std.json.Value>, provider: str) -> Vec<str> {
+    let .Some(all) = settings else { return [] }
+    let .Some(preferences) = vstack.domain.object_field(all, "providerModelPreferences") else { return [] }
+    let .Some(own) = vstack.domain.object_field(preferences, provider) else { return [] }
+    let out: Vec<str> = []
+    for value in list_field(own, "hiddenModels") { if value.as_str() is .Some(slug) { out.push(slug) } }
+    out
+}
+
+priv fn provider_of(cache: std.json.Value, settings: Option<std.json.Value>) -> Option<vstack.contracts.ModelProvider> {
+    let .Some(id) = vstack.domain.text_field(cache, "instanceId") else { return .None }
+    if !flag_field(cache, "enabled") || !flag_field(cache, "installed") { return .None }
+    let hidden = hidden_models(settings, id)
+    let models: Vec<vstack.contracts.ModelChoice> = []
+    for model in list_field(cache, "models") {
+        let .Some(slug) = vstack.domain.text_field(model, "slug") else { continue }
+        if hidden.contains(slug) { continue }
+        models.push(vstack.contracts.ModelChoice { id: slug.clone(), name: vstack.domain.text_field(model, "name") ?? slug, effort: effort_of(model) })
+    }
+    if models.len() == 0 { return .None }
+    .Some(vstack.contracts.ModelProvider { id: id.clone(), name: vstack.domain.text_field(cache, "displayName") ?? id, quota: quota_of(cache), keep: 0, models })
+}
+
+/// The models the person has on in T3 Code, by provider, as T3 last read them. Nothing when T3 keeps
+/// no reading here; a file that cannot be read leaves only its provider out.
+pub fn t3_models(state: str) -> Vec<vstack.contracts.ModelProvider> needs { std.sys.Fs } {
+    let folder = t3_caches(state)
+    let settings = json_file(child(parent_of(state), "settings.json"))
+    let names: Vec<str> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    for entry in listed ?? [] { if entry.name.ends_with(".json") { names.push(entry.name.clone()) } }
+    let out: Vec<vstack.contracts.ModelProvider> = []
+    for name in vstack.domain.sorted_units(names) {
+        let .Some(cache) = json_file(child(folder, name)) else { continue }
+        if provider_of(cache, settings) is .Some(provider) { out.push(provider) }
+    }
+    out
+}

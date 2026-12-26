@@ -1,0 +1,59 @@
+namespace vstack.domain
+
+priv const SPENT: f64 = 100.0
+
+/// Whether a limit counts for a model: some providers keep one apart for a family of theirs.
+pub fn window_counts(window: vstack.contracts.QuotaWindow, model: vstack.contracts.ModelChoice) -> bool {
+    let named = js_lower("${model.id} ${model.name}")
+    if window.id.starts_with("3p-") { return named.contains("claude") || named.contains("gpt") }
+    if window.id.starts_with("gemini-") { return named.contains("gemini") }
+    let label = js_lower(window.label)
+    if label == "session" || label == "weekly" { return true }
+    named.contains(label)
+}
+
+/// `2026-12-26 13:45 UTC`, or none for a text that is no time.
+pub fn short_time(at: str) -> Option<str> {
+    let .Some(ms) = date_ms(at) else { return .None }
+    let iso = iso_text(ms)
+    .Some("${iso[..10]} ${iso[11..16]} UTC")
+}
+
+priv fn back_text(window: vstack.contracts.QuotaWindow) -> str {
+    let .Some(at) = window.resets_at else { return "" }
+    let .Some(time) = short_time(at) else { return "" }
+    ", back $time"
+}
+
+/// Why agents must not start on a model: a limit that is spent, or a weekly one down to what the person
+/// keeps. The one that lasts longest is the one to say.
+pub fn quota_stop(provider: vstack.contracts.ModelProvider, model: vstack.contracts.ModelChoice) -> Option<str> {
+    let found: Option<str> = .None
+    let until = ""
+    for window in provider.quota {
+        if !window_counts(window, model) { continue }
+        let spent = window.used >= SPENT
+        let kept = provider.keep > 0 && window.kind == "weekly" && window.used >= SPENT - provider.keep.to_f64()
+        if !spent && !kept { continue }
+        let at = window.resets_at.clone() ?? ""
+        if found is .Some(_) && compare_units(at, until) != .Greater { continue }
+        until = at
+        let what = js_lower(window.label)
+        found = .Some(if spent { "the $what quota is spent${back_text(window)}" } else { "only the ${provider.keep} % you keep is left of the $what quota${back_text(window)}" })
+    }
+    found
+}
+
+/// A limit that already came back has nothing used, whatever the last reading said.
+pub fn quota_now(windows: Vec<vstack.contracts.QuotaWindow>, now: str) -> Vec<vstack.contracts.QuotaWindow> {
+    let at = date_ms(now) ?? 0
+    [if window.resets_at is .Some(back) && (date_ms(back) ?? at + 1) <= at {
+        vstack.contracts.QuotaWindow { used: 0.0, resets_at: .None, ..window.clone() }
+    } else { window.clone() } for window in windows]
+}
+
+/// The model a slug names whoever serves it: `anthropic/claude-opus-5-6` and `claude-opus-5.6` are one.
+pub fn model_identity(id: str) -> str {
+    let parts = js_lower(id).split("/")
+    parts[parts.len() - 1].replace(".", "-")
+}
