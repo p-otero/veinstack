@@ -1,0 +1,90 @@
+/// `vstack mcp`: the same commands for an agent that talks MCP, so what it has to know comes from this
+/// program and never from a copy of a skill.
+namespace vstack
+
+priv const MCP_ABOUT: str = "VeinStack keeps the tasks of this project and who does each one. Use it when the person asks you to coordinate, when a skill says so, or when your assignment names an attempt such as APP-001-A1. Otherwise leave it alone."
+
+@derive(std.Json)
+priv struct CoordinateCall {
+    topic: str = "",
+}
+
+@derive(std.Json)
+priv struct BriefCall {
+    attempt: str,
+}
+
+@derive(std.Json)
+priv struct RunCall {
+    args: Vec<str>,
+    input: str = "",
+}
+
+priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let coordinate_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"topic":{"type":"string","enum":["recovery","integration","messages"]}}}"#)?
+    let brief_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"attempt":{"type":"string"}},"required":["attempt"]}"#)?
+    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"input":{"type":"string"}},"required":["args"]}"#)?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new("coordinate", "Make this chat the coordinator of the project: what it does and what is open. Only when the person asks for it. With a topic, only what to do in that case.", move coordinate_schema),
+        mcp.Tool.new("brief", "The whole assignment of an attempt. Read it before anything else when you are given one.", move brief_schema),
+        mcp.Tool.new("run", "Run a vstack command, as 'coordinate', 'brief' and other answers write them. args: its words after vstack, one by one and without shell quotes, such as [\"task\",\"show\",\"APP-001\"]. input: what a <<'END' would give it.", move run_schema),
+    ])?
+}
+
+/// Commands that hold a terminal, a window or this very channel.
+priv fn needs_terminal(words: Vec<str>) -> bool {
+    if words.len() == 0 { return false }
+    match words[0] {
+        "mcp" | "app" | "run" | "setup" => true,
+        "serve" => words.len() == 1 || !["status", "stop", "--background", "--private"][..].any({ word => word == words[1] }),
+        _ => false,
+    }
+}
+
+/// One command, with what it prints as the answer.
+priv fn said_by(words: Vec<str>, input: str) -> mcp.Tool.Result needs { System } {
+    if needs_terminal(words) { return mcp.Tool.Result.error("vstack ${words[0]} needs a terminal: run it in the shell") }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let code = run(words)
+        let out = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes())
+        out.push(std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes()))
+        let text = out.trim_end().clone()
+        if code == 0 { mcp.Tool.Result.text(move text) } else { mcp.Tool.Result.error(move text) }
+    }
+}
+
+priv fn answer_call(call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
+    try {
+        match call.name {
+            "coordinate" => {
+                let asked = call.decode<CoordinateCall>()?
+                said_by(if asked.topic.is_empty() { ["coordinate"] } else { ["coordinate", asked.topic.clone()] }, "")
+            },
+            "brief" => said_by(["brief", call.decode<BriefCall>()?.attempt.clone()], ""),
+            _ => {
+                let asked = call.decode<RunCall>()?
+                said_by(asked.args, asked.input)
+            },
+        }
+    } catch { bad => mcp.Tool.Result.error(bad.format()) }
+}
+
+priv fn mcp_server(argv: Vec<str>) needs { System } fails { UsageError, vstack.contracts.VstackError } {
+    let _ = parse(argv, "mcp", 0)?
+    try {
+        let config = mcp.Session.Config.new("vstack", VERSION.clone())
+        config.instructions = .Some(MCP_ABOUT)
+        let session = mcp.Session.new(move config, mcp_catalog()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => { let _ = session.reply_tool(call.id, answer_call(call)) },
+                _ => (),
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail vstack.contracts.VstackError { code: "mcp_failed", message },
+        mcp.stdio.Error { message, .. } => fail vstack.contracts.VstackError { code: "mcp_failed", message },
+    }
+}

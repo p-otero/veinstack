@@ -1,0 +1,127 @@
+namespace vstack
+
+/// All a brief says: the attempt, its task and what surrounds them.
+priv struct Brief {
+    attempt: vstack.contracts.Attempt,
+    task: vstack.contracts.Task,
+    /// The task that owns this one.
+    whole: Option<vstack.contracts.Task> = .None,
+    /// What a repair has to put right, in the words of who found it.
+    wrong: Vec<str> = [],
+    /// What a review reads.
+    changes: Vec<ChangeToRead> = [],
+    themes: Vec<vstack.contracts.AttachmentTheme> = [],
+    has_database: bool = false,
+}
+
+/// The work of one attempt, as a review finds it.
+priv struct ChangeToRead {
+    attempt: str,
+    title: str,
+    base: Option<str>,
+    head: Option<str>,
+    branch: Option<str>,
+    claims: Vec<str>,
+}
+
+priv fn short_sha(sha: str) -> str { if sha.len() > 12 { sha[..12].clone() } else { sha.clone() } }
+
+priv fn indented(text: str) -> str { std.text.join(["  $line" for line in vstack.domain.js_trim(text).split("\n")], "\n") }
+
+/// The task, in the words of who wants it: the same for who does it and who reviews it.
+priv fn what_is_wanted(brief: Brief) -> Vec<str> {
+    let task = brief.task.clone()
+    let out: Vec<str> = ["", task.title.clone(), "Goal: ${task.goal}"]
+    if filled(task.said) is .Some(words) { append(mut out, ["The person's own words:", indented(words)]) }
+    if brief.whole is .Some(whole) {
+        out.push("It is part of ${whole.key}, ${whole.title}: ${whole.goal}")
+        if filled(whole.said) is .Some(words) && task.said != whole.said { append(mut out, ["Which the person asked for with:", indented(words)]) }
+    }
+    if filled(task.design_ref) is .Some(place) { out.push("Its design: $place") }
+    if filled(task.authorization) is .Some(limits) { out.push("Allowed and not allowed: $limits") }
+    out.push("It is right when:")
+    for item in task.acceptance { out.push("  ${item.position}. ${item.text}") }
+    out
+}
+
+priv const END_OF_REPORT: str = "END"
+
+priv fn report_command(attempt: str, options: str, first: str, rest: str) -> str {
+    "  vstack attempt report $attempt --kind result$options <<'$END_OF_REPORT'\n  $first\n  $rest\n  $END_OF_REPORT\n(In PowerShell, write those lines to a file outside the project and pass --file <path>.)"
+}
+
+priv fn doing_rules(brief: Brief) -> Vec<str> {
+    let key = brief.attempt.key.clone()
+    let out: Vec<str> = [
+        "",
+        "How:",
+        "- Read the project's own instructions first; they and the person's words win over this text.",
+        "- Only this. What else you find, you say and do not fix. Never weaken or skip a check.",
+        "- Unless it is allowed above: no push, merge or deploy, no real data, nothing installed for the whole computer, no other agents.",
+        "- Try each point for real, not only by building.",
+        "- After two tries that teach nothing new, or when a decision is not yours, stop and report BLOCKED: what you tried, what you know and where the work is.",
+    ]
+    if brief.task.ui {
+        let names: Vec<str> = [theme.text() for theme in brief.themes]
+        out.push("- One picture of every changed screen in ${std.text.join(names, " and in ")}: vstack attempt attach $key --file <png> --kind screenshot --theme ${names[0]} --name <screen>")
+    }
+    if brief.has_database { out.push("- Never run a migration on the database that other worktrees use.") }
+    out
+}
+
+priv fn doing_text(brief: Brief) -> Vec<str> {
+    let attempt = brief.attempt.clone()
+    let out: Vec<str> = ["${attempt.key}: you do this yourself."]
+    append(mut out, what_is_wanted(brief))
+    if filled(attempt.instructions) is .Some(now) { append(mut out, ["", "Now, only this:", indented(now)]) }
+    if brief.wrong.len() > 0 {
+        append(mut out, ["", "It was done and it is not right yet:"])
+        for found in brief.wrong { out.push(indented(found)) }
+    }
+    if attempt.base_commit is .Some(base) {
+        let branch = if brief.changes.len() > 0 && brief.changes[0].branch is .Some(name) { " (branch $name)" } else { "" }
+        append(mut out, ["", "Start from commit ${short_sha(base)}$branch. If your checkout does not have it, bring it there first; never undo changes that are not yours."])
+    }
+    append(mut out, doing_rules(brief))
+    let writes = attempt.kind.is_writing()
+    let checks = if writes { " --check \"1=cmd: <command>\"${if brief.task.acceptance.len() > 1 { " --check \"2=<what you saw>\"" } else { "" }}${if brief.has_database { " --migrations \"<names, or none>\"" } else { "" }}" } else { " --done" }
+    append(mut out, ["", if writes { "When it is ready, commit your changes and run, from your checkout:" } else { "Change no product code. When you know it, run:" }])
+    out.push(report_command(attempt.key, checks, "RESULT: SUCCEEDED | BLOCKED | FAILED", if writes { "<what changed and what is left, in a few lines>" } else { "<the answer; for a design, each task with its title, goal and checks>" }))
+    if writes { out.push("One --check for each point you really checked, by its number. If it prints a note, do what it says.") }
+    out.push("${if writes { "" } else { "Without --done when it is not SUCCEEDED. " }}Your last message is those same lines, and nothing longer.")
+    out
+}
+
+priv fn change_lines(change: ChangeToRead) -> Vec<str> {
+    let range = if change.base is .Some(base) && change.head is .Some(head) { "git diff ${short_sha(base)}..${short_sha(head)}" } else { "no commits recorded; look for its branch" }
+    let branch = if change.branch is .Some(name) { "  (branch $name)" } else { "" }
+    let out: Vec<str> = ["  ${change.attempt}, ${change.title}: $range$branch"]
+    if change.claims.len() > 0 { out.push("    who wrote it says: ${std.text.join(change.claims, "; ")}") }
+    out
+}
+
+priv fn review_text(brief: Brief) -> Vec<str> {
+    let attempt = brief.attempt.clone()
+    let out: Vec<str> = ["${attempt.key}: you review work that you did not write. Change nothing: no edits, no commits, no other agents."]
+    append(mut out, what_is_wanted(brief))
+    append(mut out, ["", "Read:"])
+    for change in brief.changes { append(mut out, change_lines(change)) }
+    if filled(attempt.instructions) is .Some(now) { append(mut out, ["Look above all at:", indented(now)]) }
+    append(mut out, [
+        "",
+        "How:",
+        "- Judge it by the points above and by what can really break: wrong results, lost data, security, a crash with input that can happen. Style and other ways to do it do not count.",
+        "- Run yourself the checks that cover the change, not the whole suite, and never take the author's word.",
+        "- Each finding with its file and line or the steps to see it, and what it breaks. BLOCKER when a point above is not met or something really breaks; the rest is MINOR and does not stop it.",
+        "",
+        "Then run, from the checkout you read:",
+        report_command(attempt.key, " --verdict accept|changes", "<each point: PASS, FAIL or UNVERIFIED, with what you ran>", "<the findings, BLOCKER first>"),
+        "If you cannot judge it, leave --verdict out and say what is missing. Your last message is those same lines.",
+    ])
+    out
+}
+
+/// `vstack brief <attempt>`: the whole assignment of whoever does it, and nothing it does not need.
+priv fn brief_text(brief: Brief) -> str {
+    std.text.join(if brief.attempt.kind is .Review { review_text(brief) } else { doing_text(brief) }, "\n")
+}

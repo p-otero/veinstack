@@ -1,0 +1,118 @@
+namespace vstack
+
+/// What `vstack coordinate` knows of a project when a chat takes it.
+priv struct Coordination {
+    project: vstack.contracts.Project,
+    setting: vstack.contracts.ReviewSetting,
+    summary: vstack.contracts.StatusSummary,
+    /// Keys of tasks that wait for something: a verdict, a person or a cure.
+    in_review: Vec<vstack.contracts.TaskRef>,
+    blocked: Vec<vstack.contracts.TaskRef>,
+    questions: i64,
+    has_policy: bool,
+    /// Nobody has said how the app starts, and nothing waits to be accepted.
+    app_unknown: bool,
+}
+
+priv fn setting_place(from: vstack.contracts.SettingFrom) -> str {
+    match from {
+        .Task => "said in this task",
+        .Parent => "said in the task above",
+        .Project => "set for this project",
+        .EveryProject => "set for every project",
+        .Default => "as it comes",
+    }
+}
+
+priv fn reviews_meaning(reviews: vstack.contracts.ReviewWhen) -> str {
+    match reviews {
+        .Asked => "only when the person asks for one",
+        .Task => "one when each task ends",
+        .Whole => "one, when the whole work ends",
+        .Needed => "only when you think a change needs one",
+    }
+}
+
+priv fn setting_text(setting: vstack.contracts.ReviewSetting) -> str { "${reviews_meaning(setting.reviews)} (${setting_place(setting.from)})" }
+
+priv fn is_alive(liveness: Option<vstack.contracts.AttemptLiveness>) -> bool { liveness is .Some(.Running) }
+
+priv fn state_lines(found: Coordination) -> Vec<str> {
+    let out: Vec<str> = []
+    let lost = found.blocked.len() > 0
+    if found.summary.live_attempts.len() > 0 {
+        out.push("Being done:")
+        for attempt in found.summary.live_attempts {
+            let alive = attempt.liveness ?? .None
+            lost = lost || !is_alive(alive)
+            out.push("  ${attempt.key} ${attempt.kind.text()}: ${liveness_word(alive)}")
+        }
+    }
+    if found.in_review.len() > 0 { append(mut out, task_ref_lines("Done, to accept:", found.in_review)) }
+    if found.blocked.len() > 0 { append(mut out, task_ref_lines("Blocked:", found.blocked)) }
+    if found.summary.ready.len() > 0 { append(mut out, task_ref_lines("Ready to start:", found.summary.ready)) }
+    if found.summary.proposals.len() > 0 { append(mut out, task_ref_lines("Waiting for the person's yes:", found.summary.proposals)) }
+    if found.questions > 0 { out.push("Questions waiting for the person: ${found.questions} (vstack question list)") }
+    if lost { out.push("Something is blocked or not running: vstack coordinate recovery, before anything new.") }
+    if out.len() == 0 { out.push("Nothing is open.") }
+    out
+}
+
+/// What a coordinator does, in the order it does it. Each command prints what comes next, so this only
+/// has to start it.
+priv fn coordinate_text(found: Coordination) -> str {
+    let out: Vec<str> = [
+        "You coordinate ${found.project.name} (${found.project.prefix}). You split the work, hand it out, judge what comes back and decide. You never edit its code, tests or docs.",
+        if found.has_policy { "This computer has a policy.yaml: 'vstack policy resolve <profile>' says which model does each task." } else { "Policy: none. You choose who does each task." },
+        "Reviews: ${setting_text(found.setting)}. The person can say otherwise in the chat, for one task (vstack task set <KEY> --reviews asked|task|whole|needed) or for good (vstack review when <when> [--every-project]).",
+        "",
+        "A question: answer it, without a task. Something to do:",
+        "1. vstack task add --title \"…\" --goal \"<what the person will see>\" --acceptance \"<a check>\" [--acceptance \"…\"] --said \"<their words, copied>\" --work-kind quick|bug|big|whole|lookup --size small|medium|big --why \"<why you sort it so>\"",
+        "   quick: what is wrong and how to check it are known. bug: the cause has to be found first. big: it has to be designed and split. whole: splitting it costs more than it saves. lookup: read and answer.",
+        "   Big: one task for the whole and its parts with --parent <KEY>, each one something the person can see work. --depends-on only when one really needs another. --ui when screens change.",
+        "2. vstack models. A model the person named wins. If not, weigh how hard it is, what breaks if it goes wrong, the quota that is left and how each one did before.",
+        "3. vstack delegate <KEY> --to <provider:model> [--effort <value>] --why \"<why this one>\" [--do \"<only when it is a part of the task>\"], then the T3 tool it prints, as it prints it. Say who does what in one line and end your turn: its end wakes you, so never poll. For a bug, --kind research first; for something to design, --kind design.",
+        "4. When it comes back, read what it says it checked. vstack task deliver <KEY> --pass all, or only the numbers you believe, and follow its 'next:' lines.",
+        "5. vstack task accept <KEY>, once it is right and merged, if it had to be merged.",
+        "",
+        "Not without the person's yes: push, merge, deploy, real data, deleting. A decision that is theirs: vstack question ask --title \"…\" --option \"…\" --option \"…\" --recommend <n> --why \"…\" --blocks <KEY>, and end your turn.",
+        "When it applies, read: vstack coordinate recovery (it failed, stopped or ran out of quota), integration (several branches, or a conflict), messages (what the board sends you).",
+        "",
+    ]
+    append(mut out, state_lines(found))
+    if found.app_unknown { out.push("Nobody has said how the app starts. Offer it to the person once; with their yes, an agent with the vstack-setup skill proposes it.") }
+    std.text.join(out, "\n")
+}
+
+priv fn coordinate_topics() -> Vec<str> { ["recovery", "integration", "messages"] }
+
+priv fn topic_text(topic: str) -> Option<str> {
+    match topic {
+        "recovery" => .Some(RECOVERY),
+        "integration" => .Some(INTEGRATION),
+        "messages" => .Some(MESSAGES),
+        _ => .None,
+    }
+}
+
+priv const RECOVERY: str = r#"Something failed, stopped or got lost. T3 restarts and resumes by itself; do not compete with it.
+1. vstack attempt reconcile says how each one is. finished_ok: read its result and deliver it. waiting_input: answer in its thread. missing or stale_dispatch: with --apply it is closed as lost, and you delegate again. Never two writers on one task: task_cancel the old one first.
+2. End it with why: vstack attempt finish <ATTEMPT> --status failed --failure-class quota|throttled|auth|availability|context_exhausted|cancelled|interrupted|failed --failure-detail "<the error>" --remaining "<what is left>".
+3. Then:
+   quota: that model is set aside until it is back. Take the next one that fits and tell the person which and why. With none left, stop and ask.
+   auth: ask the person. Never widen permissions.
+   it is not right: vstack delegate <KEY> --repair-of <ATTEMPT> [--do "…"]. The same agent goes on in its own chat. After two repairs that did not do it, give it to a stronger model with --to, or ask.
+   BLOCKED by a decision: ask the person. By the computer or a service: get that fixed, the model is not to blame.
+   context_exhausted: delegate again with --to and --do "<what is left>".
+4. It cannot go on: vstack task set <KEY> --status blocked --blocker '{"why":"…"}', and back to todo when it can.
+Never do the work yourself, weaken a check or hide a failure."#
+
+priv const INTEGRATION: str = r#"One pull request that merges cleanly: with the person's yes, merge it and accept the task.
+Several branches, no pull request or a conflict: vstack delegate <KEY> --kind integration --branch <target> --to <provider:model> --why "…" --do "<see below>". One at a time for each target.
+In --do: each branch or commit to join and in which order, which files usually clash and whose change counts, and the full check to run on the result. When two changes cannot live together it stops and says so: which one wins is a decision.
+It ends with vstack attempt finish <ATTEMPT> --status succeeded, and then vstack task accept <KEY>."#
+
+priv const MESSAGES: str = r#"'<KEY> approved on the board.': go on with it. '<KEY> rejected on the board: <why>': vstack delegate <KEY> --repair-of <ATTEMPT>; the reason is already in the brief. Look first with vstack task show <KEY>.
+'N answers from the board.': each line is the person's decision for the tasks it blocks. Answered in the chat instead: vstack question answered <Q> --text "…". No longer needed: vstack question withdraw <Q> --reason "…".
+A design task, or a change of screens that is not small, is accepted by the person: on the board, or with vstack task accept <KEY> --approved-by-user after they say so in their own words.
+The person corrects you or does something by hand: vstack task intervene <KEY> --note "…"."#

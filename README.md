@@ -20,6 +20,8 @@ person reviews their work and the page for a browser or a phone. No Electron, no
 
 - **Board**: the tasks of each project by state, with their agent, cost, acceptance and what waits for you.
 - **Task**: the brief, each attempt with its evidence and tokens, screenshots, and approve or reject.
+- **Coordinate**: one chat splits the work and hands it to other agents and models. Each one reads its brief from VeinStack,
+  by command or by MCP, and you say when another model reviews what they did.
 - **Try it**: starts the app of a task from its worktree, with an address and a `.env` of its own, and shows its log. A
   branch with database migrations asks first where they run: a copy, an empty database or the shared one.
 - **Environments**: every worktree of a project with its app, the `.env` keys they share and how the app starts.

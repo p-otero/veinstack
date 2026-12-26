@@ -1,0 +1,64 @@
+namespace vstack
+
+/// `vstack models`, or the ones whose provider or name has the word.
+priv fn models(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+    let found = vstack.usage.model_providers(vstack.sources.t3_state_path())?
+    if a.positionals.len() == 0 {
+        emit(cli, found, models_text(found, false))
+        return
+    }
+    let word = vstack.domain.js_lower(a.positionals[0])
+    let chosen: Vec<vstack.contracts.ModelProvider> = []
+    for provider in found {
+        let own = provider.clone()
+        if !vstack.domain.js_lower(own.id).contains(word) {
+            own.models = [model.clone() for model in provider.models if vstack.domain.js_lower(model.id).contains(word) || vstack.domain.js_lower(model.name).contains(word)]
+        }
+        if own.models.len() > 0 { chosen.push(move own) }
+    }
+    emit(cli, chosen, if chosen.len() == 0 { "no model that is on in T3 Code has '${a.positionals[0]}' in its name" } else { models_text(chosen, true) })
+}
+
+/// `vstack quota keep <provider> <percent>`; without a percentage, what is kept of each.
+priv fn quota_keep(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    if a.positionals.len() > 0 {
+        let percent = a.pos(1, "percent")?
+        let text = if percent.ends_with("%") { percent[..percent.len() - 1].clone() } else { percent.clone() }
+        let .Some(keep) = js_integer(text, 0, 100) else { fail UsageError { message: "what you keep is a percentage from 0 to 100, not '$percent'" } }
+        vstack.store.set_quota_keep(a.pos(0, "provider")?, keep)?
+    }
+    let keeps = vstack.store.list_quota_keeps()?
+    let lines: Vec<str> = ["${own.provider}  ${own.keep} %" for own in keeps]
+    emit(cli, keeps, if lines.len() == 0 { "nothing is kept: every quota is used to the end" } else { std.text.join(lines, "\n") })
+}
+
+/// The scope of a setting: this project, or every one of them.
+priv fn setting_scope(cli: Cli, a: Args) -> Option<str> needs { Work } fails { vstack.contracts.VstackError } {
+    if a.flag("every-project") { .None } else { .Some(current_project(cli)?.id) }
+}
+
+@derive(std.Json)
+priv struct ReviewWhenView {
+    every_project: Option<vstack.contracts.ReviewWhen>,
+    @std.Json(omit_empty: true) project: Option<vstack.contracts.ReviewSetting>,
+}
+
+/// `vstack review when [asked|task|whole|needed|clear]`.
+priv fn review_when(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let scope = setting_scope(cli, a)?
+    if a.positionals.len() > 0 {
+        let word = a.pos(0, "when")?
+        let reviews: Option<vstack.contracts.ReviewWhen> = if word == "clear" { .None } else { .Some(vstack.domain.one_of<vstack.contracts.ReviewWhen>("reviews", .Some(word))?) }
+        vstack.store.set_review_setting(scope, reviews)?
+    }
+    let every = vstack.store.review_setting(.None)?
+    let project: Option<vstack.contracts.ReviewSetting> = if scope is .Some(id) { .Some(vstack.store.project_review_rule(id)?) } else { .None }
+    let human = if project is .Some(rule) {
+        "this project: ${rule.reviews.text()}, ${setting_text(rule)}"
+    } else if every is .Some(reviews) {
+        "every project: ${reviews.text()}, ${reviews_meaning(reviews)}"
+    } else {
+        "every project: nothing set, so ${reviews_meaning(.Asked)}"
+    }
+    emit(cli, ReviewWhenView { every_project: every, project }, human)
+}

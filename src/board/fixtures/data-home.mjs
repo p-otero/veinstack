@@ -272,7 +272,7 @@ export async function dataHome(dir) {
   config("dark");
   // Without a schedule neither server writes on its own, so both boards keep the same tag.
   writeFileSync(join(home, "config.yaml"), "sync:\n  intervalMinutes: 0\n");
-  const policy = readFileSync(join(ROOT, "skills/vstack-meta/references/policy.example.yaml"), "utf8");
+  const policy = readFileSync(join(ROOT, "skills/vstack-autoconfigure/references/policy.example.yaml"), "utf8");
   writeFileSync(join(home, "policy.yaml"), policy.replace(/^prices: \{\}/m, "prices:\n  glm-x: { input_per_m: 0.6, output_per_m: 2.2 }"));
   return { dir, source: home, env: ours(env), box };
 }
