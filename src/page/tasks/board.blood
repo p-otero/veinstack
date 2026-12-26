@@ -755,6 +755,7 @@ pub struct Sized {
     view: TasksView
     live: bool
     now_ms: i64
+    sort: vstack.page.table.Sort
     shown: Vec<u64>
     stages: Vec<model.StageChoice>
     choices: Vec<Choice>
@@ -762,6 +763,8 @@ pub struct Sized {
     track: Option<Track>
     /// The board of a narrow window, in place of `track`.
     shelf: Option<Shelf>
+    table: Option<tasks_table.Ready>
+    backlog: Option<tasks_backlog.Ready>
 }
 
 fn Sized.of(s: State, board: model.BoardData, sp: vstack.kit.theme.Space, room: f32, narrow: bool) -> Sized {
@@ -770,14 +773,18 @@ fn Sized.of(s: State, board: model.BoardData, sp: vstack.kit.theme.Space, room: 
     let columns = s.tasks_view is .Board && !shown.is_empty() && !narrow
     let track: Option<Track> = if columns { .Some(track_of(s, board, shown, sp, room)) } else { .None }
     let shelf: Option<Shelf> = if narrow && s.tasks_view is .Board { .Some(shelf_of(s, board, shown, sp, room)) } else { .None }
+    let list_sp = if narrow { vstack.kit.theme.Space { control: sp.control, control_small: sp.pressed(sp.control_small), ..sp.in_board(room) } } else { sp }
+    let table: Option<tasks_table.Ready> = if s.tasks_view is .Table && !shown.is_empty() { .Some(tasks_table.ready(s, board, shown, list_sp, 0.0, 0.0)) } else { .None }
+    let backlog: Option<tasks_backlog.Ready> = if s.tasks_view is .Backlog && !shown.is_empty() { .Some(tasks_backlog.ready(s, board, shown, list_sp, room)) } else { .None }
     Sized {
-        room, sp, view: s.tasks_view, live: s.live, now_ms: s.now_ms, sum: model.summarize(board, shown), choices: choices_of(s, board)
-        stages: model.stage_choices(board, project, s.filters), shown: move shown, track: move track, shelf: move shelf
+        room, sp, view: s.tasks_view, live: s.live, now_ms: s.now_ms, sort: tasks_table.current_sort(s), sum: model.summarize(board, shown), choices: choices_of(s, board)
+        stages: model.stage_choices(board, project, s.filters), shown: move shown, track: move track, shelf: move shelf, table: move table, backlog: move backlog
     }
 }
 
 fn Sized.fits(own: Sized, s: State, sp: vstack.kit.theme.Space, room: f32) -> bool {
-    own.room == room && own.view == s.tasks_view && own.live == s.live && own.now_ms == s.now_ms && own.sp == sp
+    own.room == room && own.view == s.tasks_view && own.live == s.live && own.now_ms / 60_000 == s.now_ms / 60_000 && own.sp == sp
+        && (!(s.tasks_view is .Table) || own.sort == tasks_table.current_sort(s))
 }
 
 /// Says how wide the window is, for the board to be measured once and not in every frame.
@@ -824,18 +831,17 @@ priv fn sized_page(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: S
     let room = own.room
     let start = above(s, board, own, inset, sp, room)
     let filtered = s.filters.active()
-    let (under, h): (Under, f32) = if own.track is .Some(track) {
-        (.Board, track.tall())
+    let table_tall = at.h - start - inset
+    let h: f32 = if own.track is .Some(track) {
+        track.tall()
     } else if own.shown.is_empty() {
-        (.Nothing, nothing_height(sp, filtered))
-    } else if s.tasks_view is .Backlog {
-        let ready = tasks_backlog.ready(s, board, own.shown, sp, room)
-        let h = ready.h
-        (.Backlog(move ready), h)
+        nothing_height(sp, filtered)
+    } else if own.backlog is .Some(ready) {
+        ready.h
+    } else if own.table is .Some(ready) {
+        ready.table.height_in(sp, room, table_tall)
     } else {
-        let ready = tasks_table.ready(s, board, own.shown, sp, at.x + inset, at.h - start - inset)
-        let h = ready.table.height(sp, room)
-        (.Table(move ready), h)
+        nothing_height(sp, filtered)
     }
     let ends = vstack.kit.place.Ends {
         before: last_of_bar()
@@ -843,18 +849,20 @@ priv fn sized_page(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: S
     }
     let whole = vstack.kit.place.on_page(v, s, "main", TASKS, at, start + h + inset)
     let y = at.y + start - (match whole.page { .Some(page) => page.from, .None => 0.0 })
-    let inside = match under {
-        .Board => if own.track is .Some(track) { track_place(s, track, at.x + inset, y, room, whole) } else { whole },
-        .Table(ready) => ready.table.place(s, whole, sp, room, y),
-        .Backlog(_) | .Nothing => whole,
+    let inside = if own.track is .Some(track) {
+        track_place(s, track, at.x + inset, y, room, whole)
+    } else if own.table is .Some(ready) {
+        ready.table.place_in(s, whole, sp, room, at.x + inset, y, table_tall)
+    } else {
+        whole
     }
     let moving: Vec<vstack.kit.place.Axis> = []
     if own.track is .Some(track) { for near in areas(s, track, at.x + inset, y, sp, room) { if near is .Some(area) { moving.push(area) } } }
-    vstack.kit.place.page_with(mut v, "main", inside, moving, ends) { mut v => tasks(mut v, s, board, own, under, t, sp, at, y, whole, inside) }
+    vstack.kit.place.page_with(mut v, "main", inside, moving, ends) { mut v => tasks(mut v, s, board, own, table_tall, t, sp, at, y, whole, inside) }
 }
 
 priv fn tasks(
-    mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, under: Under
+    mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, table_tall: f32
     t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, at: ui.Rect, y: f32, whole: vstack.kit.place.Place, inside: vstack.kit.place.Place,
 ) {
     let inset = t.space.section
@@ -864,7 +872,7 @@ priv fn tasks(
             toolbar(mut v, s, board, own, t.scrolling(whole.looking(vstack.kit.place.FAR, vstack.kit.place.AHEAD)), t.scrolling(whole.looking(vstack.kit.place.AHEAD, vstack.kit.place.FAR)), sp, room, sp.entry().size)
         }
         summary(mut v, own.sum, t, sp, room)
-        view(mut v, s, board, own, under, t.scrolling(inside), sp, at.x + inset, y, room)
+        view(mut v, s, board, own, table_tall, t.scrolling(inside), sp, at.x + inset, y, room)
     }
 }
 
@@ -875,11 +883,16 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Size
     stages_row(mut v, s, own.stages, last, sp, room)
 }
 
-priv fn view(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, under: Under, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, x: f32, y: f32, room: f32) {
-    match under {
-        .Board => if own.track is .Some(track) { columns(mut v, s, board, track, t, sp, x, y, room) },
-        .Table(ready) => tasks_table.draw(mut v, s, board, ready, t, sp, room),
-        .Backlog(ready) => tasks_backlog.draw(mut v, s, board, ready, t, sp, room, 0.0 - y - SPARE, v.height() - y + SPARE),
-        .Nothing => nothing(mut v, t, sp, s.filters.active(), room),
+priv fn view(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, table_tall: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, x: f32, y: f32, room: f32) {
+    if own.track is .Some(track) {
+        columns(mut v, s, board, track, t, sp, x, y, room)
+    } else if own.shown.is_empty() {
+        nothing(mut v, t, sp, s.filters.active(), room)
+    } else if own.backlog is .Some(ready) {
+        tasks_backlog.draw(mut v, s, board, ready, t, sp, room, 0.0 - y - SPARE, v.height() - y + SPARE)
+    } else if own.table is .Some(ready) {
+        tasks_table.draw_in(mut v, s, board, ready, t, sp, room, table_tall)
+    } else {
+        nothing(mut v, t, sp, s.filters.active(), room)
     }
 }

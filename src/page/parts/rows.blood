@@ -93,6 +93,73 @@ priv fn nearest(w: Walk, at: u64, next: u64, y: f32) -> u64 {
     at
 }
 
+/// One row reachable from the current row via keyboard navigation (O(1) per-row capture).
+pub struct Stop {
+    pub index: u64
+    pub name: str
+    pub top: f32
+    pub bottom: f32
+}
+
+/// Constant-size navigation snapshot for one row, avoiding cloning full row lists into every visible row's input closure.
+pub struct Step {
+    pub scope: ui.Id
+    pub area: Option<vstack.kit.scroller.Area>
+    pub from: vstack.kit.scroller.Offset
+    pub band: Band
+    pub place: vstack.kit.place.Place = vstack.kit.place.Place {}
+    pub own: Stop
+    pub up: Stop
+    pub down: Stop
+    pub home: Stop
+    pub end: Stop
+    pub page_up: Stop
+    pub page_down: Stop
+}
+
+priv fn step_target(s: Step, key: ui.KeyIn) -> Option<Stop> {
+    match key {
+        .Down | .Char { ch: 'j' } => .Some(s.down.clone()),
+        .Up | .Char { ch: 'k' } => .Some(s.up.clone()),
+        .Home => .Some(s.home.clone()),
+        .End => .Some(s.end.clone()),
+        .PageDown => .Some(s.page_down.clone()),
+        .PageUp => .Some(s.page_up.clone()),
+        _ => .None,
+    }
+}
+
+pub fn step_answer(s: Step, event: ui.InputEvent, under: bool = false) -> ui.Reply<vstack.page.Msg> {
+    if !s.place.is_empty() {
+        let .Some(key) = key_of(event) else { return s.place.of(s.scope.child(s.own.name)).answer(event, under) }
+        if event.mods.cmd || event.mods.ctrl || event.mods.opt { return .Pass }
+        if key is .Left | .Right {
+            let moves = s.place.step(key is .Left)
+            return if moves.is_empty() { .Pass } else { .Send(.Piece(.Shift(move moves))) }
+        }
+        let .Some(to) = step_target(s, key) else { return .Pass }
+        if to.index == s.own.index { return .Pass }
+        let there = ui.Rect { x: event.rect.x, y: event.rect.y + to.top - s.own.top, w: event.rect.w, h: to.bottom - to.top }
+        return .Send(.Piece(.Jump(s.place.reveal(there), s.scope.child(to.name).child("hit"))))
+    }
+    if event.kind is .Wheel { .. } && s.area is .Some(area) { return vstack.kit.scroller.wheel(area, s.from, event) }
+    let .Some(key) = key_of(event) else { return .Pass }
+    if event.mods.cmd || event.mods.ctrl || event.mods.opt { return .Pass }
+    if s.area is .Some(area) {
+        let by: f32 = if key is .Left { 0.0 - vstack.kit.scroller.STEP } else if key is .Right { vstack.kit.scroller.STEP } else { 0.0 }
+        let to = area.within(vstack.kit.scroller.Offset { x: s.from.x + by, y: s.from.y })
+        if to != s.from { return .Send(.Piece(.Scroll("${area.name}", to))) }
+    }
+    let .Some(to) = step_target(s, key) else { return .Pass }
+    if to.index == s.own.index { return .Pass }
+    let row = s.scope.child(to.name).child("hit")
+    let at = match s.area { .Some(area) => area.reveal(s.from, to.top, to.bottom), .None => s.from }
+    match s.area {
+        .Some(area) => .Send(area.moving(at, .Piece(.Land("${area.name}", at, row)))),
+        .None => .Send(.Piece(.Land("", at, row))),
+    }
+}
+
 /// The part of the window that the page has between its bars.
 @derive(Copy)
 pub struct Band {

@@ -168,6 +168,33 @@ priv fn around(h: State, sp: vstack.kit.theme.Space) -> f32 {
 /// How high the card is when it holds every row.
 pub fn State.height(h: State, w: f32, sp: vstack.kit.theme.Space) -> f32 { around(h, sp) + h.rows(inner(w, sp), sp).height() }
 
+priv fn history_stop(h: State, rows: vstack.kit.scroller.Rows, idx: u64) -> vstack.page.rows.Stop {
+    vstack.page.rows.Stop { index: idx, name: h.name(idx), top: rows.tops[idx], bottom: rows.tops[idx + 1u64] }
+}
+
+priv fn history_step(h: State, rows: vstack.kit.scroller.Rows, scope: ui.Id, area: vstack.kit.scroller.Area, from: vstack.kit.scroller.Offset, page: u64, band: vstack.page.rows.Band, i: u64) -> vstack.page.rows.Step {
+    let last = h.count() - 1u64
+    let up = if i > 0u64 { i - 1u64 } else { 0u64 }
+    let down = std.num.min(i + 1u64, last)
+    let page_up = if i > page { i - page } else { 0u64 }
+    let page_down = std.num.min(i + page, last)
+    vstack.page.rows.Step {
+        scope, area: .Some(area.clone()), from, band
+        own: history_stop(h, rows, i), up: history_stop(h, rows, up), down: history_stop(h, rows, down)
+        home: history_stop(h, rows, 0u64), end: history_stop(h, rows, last)
+        page_up: history_stop(h, rows, page_up), page_down: history_stop(h, rows, page_down)
+    }
+}
+
+priv fn land_stop(step: vstack.page.rows.Step, to: vstack.page.rows.Stop) -> ui.Reply<vstack.page.Msg> {
+    let row = step.scope.child(to.name).child("hit")
+    let at = match step.area { .Some(area) => area.reveal(step.from, to.top, to.bottom), .None => step.from }
+    match step.area {
+        .Some(area) => .Send(area.moving(at, .Piece(.Land("${area.name}", at, row)))),
+        .None => .Send(.Piece(.Land("", at, row))),
+    }
+}
+
 /// The card of a history `w` by `tall`. `head` draws what is on its first line in the width it gets.
 pub fn draw(
     mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, h: State, look: Look, t: vstack.kit.theme.Theme, w: f32, tall: f32
@@ -182,13 +209,11 @@ pub fn draw(
         let list = tall - around(h, sp)
         let rows = h.rows(room, sp)
         let area = vstack.kit.scroller.Area { name: "${look.name}", label: "${look.label}", w: room, h: list, inner_w: room, inner_h: rows.height(), reach: h.more && !h.coming }
-        let own = Walked {
-            walk: vstack.page.rows.Walk {
-                scope: v.scope_id().child(look.name).child("across").child("rows"), names: [h.name(row) for row in 0..h.count()]
-                area: .Some(area.clone()), rows: h.rows(room, sp), from: area.at(s), page: vstack.page.rows.page(list, line_height(sp)), band: vstack.page.band(mut v, sp)
-            }
-            w: room
-        }
+        let scope = v.scope_id().child(look.name).child("across").child("rows")
+        let from = area.at(s)
+        let page = vstack.page.rows.page(list, line_height(sp))
+        let band = vstack.page.band(mut v, sp)
+        let own = Walked { scope, area: area.clone(), rows: rows.clone(), from, page, band, w: room }
         vstack.kit.scroller.list(mut v, s, area, t, rows) { mut v, i => row(mut v, s, h, look, own, i, t) }
         if h.more { older(mut v, h, t, room) }
     }
@@ -204,7 +229,12 @@ pub fn card(t: vstack.kit.theme.Theme, tall: f32) -> ui.Style {
 }
 
 priv struct Walked {
-    walk: vstack.page.rows.Walk
+    scope: ui.Id
+    area: vstack.kit.scroller.Area
+    rows: vstack.kit.scroller.Rows
+    from: vstack.kit.scroller.Offset
+    page: u64
+    band: vstack.page.rows.Band
     w: f32
 }
 
@@ -218,8 +248,8 @@ priv fn older(mut v: ui.View<vstack.page.Msg>, h: State, t: vstack.kit.theme.The
 }
 
 priv fn row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, h: State, look: Look, all: Walked, i: u64, t: vstack.kit.theme.Theme) {
-    let tall = all.walk.rows.tops[i + 1u64] - all.walk.rows.tops[i]
-    let picked = look.selected is .Some(id) && id == all.walk.names[i]
+    let tall = all.rows.tops[i + 1u64] - all.rows.tops[i]
+    let picked = look.selected is .Some(id) && id == h.name(i)
     match h.commit(i) {
         .None => {
             if h.changes is .Some(own) { changes_row(mut v, own, h, all, i, picked, t) }
@@ -244,7 +274,8 @@ priv fn changes_row(mut v: ui.View<vstack.page.Msg>, own: vstack.view.WorkingTre
     v.stack(CHANGES, ui.Box { w: .Fixed(all.w), h: .Fixed(line_height(sp)) }) { mut v =>
         v.button_box("hit", own.name, .Fill, .Fill, v.style(skin(picked, false, t).style()), .Git(.Pick("$CHANGES", true)))
         v.describe(ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }), "")
-        v.on_input { move event => vstack.page.rows.answer(all.walk, i, event) }
+        let step = history_step(h, all.rows, all.scope, all.area, all.from, all.page, all.band, i)
+        v.on_input { move event => vstack.page.rows.step_answer(step, event) }
         v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: sp.inline }) { mut v =>
             v.decorative()
             let (staged, unstaged) = (vstack.page.git_marks.low_width(own.staged, sp), vstack.page.git_marks.low_width(own.unstaged, sp))
@@ -272,7 +303,16 @@ priv fn commit_row(
         let expanded = open || own.merge && h.merges.contains(own.id)
         v.describe(ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }) | (if expanded { ui.EXPANDED } else { 0u8 }), "")
         let chevron = message_room(own, all.w, sp)
-        v.on_input { move event => heard(h, own, all, i, at, chevron, t, event) }
+        let merge_open = own.merge && h.merges.contains(own.id)
+        let next_stop: Option<vstack.page.rows.Stop> = if merge_open && i + 1u64 < h.count() { .Some(history_stop(h, all.rows, i + 1u64)) } else { .None }
+        let parent_stop: Option<vstack.page.rows.Stop> = if !merge_open && h.graph.depth[at] > 0 {
+            let depth = h.graph.depth[at]
+            let up = i
+            while up > h.lead() && h.graph.depth[h.shown.rows[up - h.lead()]] >= depth { up -= 1u64 }
+            if up == i { .None } else { .Some(history_stop(h, all.rows, up)) }
+        } else { .None }
+        let step = history_step(h, all.rows, all.scope, all.area, all.from, all.page, all.band, i)
+        v.on_input { move event => heard(own, merge_open, next_stop, parent_stop, step, chevron, t, event) }
         graph(mut v, own, lanes, tall, t)
         line(mut v, h, own, all.w, picked, open, t)
         if open { details(mut v, s, h, look, i, at, all.w, tall, t) }
@@ -323,7 +363,10 @@ priv fn line(mut v: ui.View<vstack.page.Msg>, h: State, own: vstack.view.CommitR
 
 /// Right opens a merge and Left closes it, or goes from one of its commits to it. A press on a
 /// merge's arrow opens it without selecting it.
-priv fn heard(h: State, own: vstack.view.CommitRow, all: Walked, i: u64, at: u64, room: f32, t: vstack.kit.theme.Theme, event: ui.InputEvent) -> ui.Reply<vstack.page.Msg> {
+priv fn heard(
+    own: vstack.view.CommitRow, open: bool, next_stop: Option<vstack.page.rows.Stop>, parent_stop: Option<vstack.page.rows.Stop>
+    step: vstack.page.rows.Step, room: f32, t: vstack.kit.theme.Theme, event: ui.InputEvent,
+) -> ui.Reply<vstack.page.Msg> {
     let sp = t.space
     let toggle: vstack.page.Msg = .Git(.History(.Merge("${own.id}")))
     if event.kind is .Down { button, .. } {
@@ -332,20 +375,12 @@ priv fn heard(h: State, own: vstack.view.CommitRow, all: Walked, i: u64, at: u64
         let x = text_x(own, sp) + vstack.page.git_marks.message_width(own.pieces, ink, sp).min(room)
         return if event.x >= x && event.x <= x + MARK + 2.0 * sp.inline { .Send(move toggle) } else { .Pass }
     }
-    let .Key { key, .. } = event.kind else { return vstack.page.rows.answer(all.walk, i, event) }
+    let .Key { key, .. } = event.kind else { return vstack.page.rows.step_answer(step, event) }
     if event.mods.cmd || event.mods.ctrl || event.mods.opt { return .Pass }
-    let open = own.merge && h.merges.contains(own.id)
     match key {
-        .Right => if own.merge && !open { .Send(move toggle) } else if open { all.walk.land(i + 1u64) } else { .Take },
-        .Left => {
-            if open { return .Send(move toggle) }
-            let depth = h.graph.depth[at]
-            if depth == 0 { return .Take }
-            let up = i
-            while up > h.lead() && h.graph.depth[h.shown.rows[up - h.lead()]] >= depth { up -= 1u64 }
-            if up == i { .Take } else { all.walk.land(up) }
-        }
-        _ => vstack.page.rows.answer(all.walk, i, event),
+        .Right => if own.merge && !open { .Send(move toggle) } else if next_stop is .Some(next) { land_stop(step, next) } else { .Take },
+        .Left => if open { .Send(move toggle) } else if parent_stop is .Some(parent) { land_stop(step, parent) } else { .Take },
+        _ => vstack.page.rows.step_answer(step, event),
     }
 }
 

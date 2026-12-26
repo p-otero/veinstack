@@ -8,12 +8,14 @@ struct Graph {
     ids: Vec<git.Oid>,
     numbers: Map<git.Oid, u32>,
     times: Vec<i64>,
+    /// Topological generation (`1 + max(parent gen)`, 1 for roots), so `gen[child] > gen[parent]` always.
+    gens: Vec<u32>,
     /// Where the parents of each commit start in `parents`.
     starts: Vec<u32>,
     parents: Vec<u32>,
 }
 
-fn Graph.new() -> Graph { Graph { ids: [], numbers: Map.new(), times: [], starts: [], parents: [] } }
+fn Graph.new() -> Graph { Graph { ids: [], numbers: Map.new(), times: [], gens: [], starts: [], parents: [] } }
 
 fn Graph.number(mut graph: Graph, id: git.Oid) -> u32 {
     if graph.numbers.lookup(id) is .Some(known) { return known }
@@ -41,7 +43,41 @@ fn Graph.read(mut graph: Graph, mut store: Store, id: git.Oid) -> u32 needs { st
         }
         graph.times.push(head.time)
     }
+    graph.ensure_gens()
     number
+}
+
+/// Computes exact topological generation numbers for newly read commits using iterative post-order DFS.
+fn Graph.ensure_gens(mut graph: Graph) {
+    let total = graph.times.len()
+    if graph.gens.len() == total { return }
+    let prev = graph.gens.len()
+    while graph.gens.len() < total { graph.gens.push(0u32) }
+    let stack: Vec<u64> = []
+    for root in prev..total {
+        if graph.gens[root] != 0u32 { continue }
+        stack.push(root * 2)
+        while stack.len() > 0 {
+            let item = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let at = item / 2
+            if (item & 1) == 0 {
+                if graph.gens[at] != 0u32 { continue }
+                stack.push(at * 2 + 1)
+                for parent in graph.parents_of(at.to_u32()) {
+                    let p = parent.to_u64()
+                    if graph.gens[p] == 0u32 { stack.push(p * 2) }
+                }
+            } else {
+                let best: u32 = 0
+                for parent in graph.parents_of(at.to_u32()) {
+                    let g = graph.gens[parent.to_u64()]
+                    if g > best { best = g }
+                }
+                graph.gens[at] = best + 1
+            }
+        }
+    }
 }
 
 fn Graph.parents_of(graph: Graph, commit: u32) -> [u32] {
@@ -77,14 +113,80 @@ fn Graph.mark(graph: Graph, mut marks: Vec<u8>, tips: Vec<u32>, bit: u8, skip: u
 
 fn Graph.no_marks(graph: Graph) -> Vec<u8> { Vec.from_fn(graph.ids.len(), { _ => 0u8 }) }
 
-/// How many commits only `left` has, and how many only `right`.
+@derive(Copy)
+priv struct GenWait {
+    gen: u32,
+    commit: u32,
+}
+
+priv fn push_gen(mut heap: Vec<GenWait>, item: GenWait) {
+    heap.push(item)
+    let at = heap.len() - 1
+    while at > 0 {
+        let above = (at - 1) / 2
+        if item.gen <= heap[above].gen { break }
+        heap[at] = heap[above]
+        at = above
+    }
+    heap[at] = item
+}
+
+priv fn pop_gen(mut heap: Vec<GenWait>) -> GenWait {
+    let top = heap[0]
+    let last = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    if heap.len() == 0 { return top }
+    let at: u64 = 0
+    while at * 2 + 1 < heap.len() {
+        let below = at * 2 + 1
+        if below + 1 < heap.len() && heap[below + 1].gen > heap[below].gen { below += 1 }
+        if heap[below].gen <= last.gen { break }
+        heap[at] = heap[below]
+        at = below
+    }
+    heap[at] = last
+    top
+}
+
+/// How many commits only `left` has, and how many only `right`, in O(ahead + behind) using topological generations.
 fn Graph.distance(graph: Graph, left: u32, right: u32) -> (u64, u64) {
+    if left == right { return (0, 0) }
     let marks = graph.no_marks()
-    let _ = graph.mark(mut marks, [left], 1, 0)
-    let behind = graph.mark(mut marks, [right], 2, 1)
-    let shared = graph.no_marks()
-    let _ = graph.mark(mut shared, [right], 1, 0)
-    (graph.mark(mut shared, [left], 2, 1), behind)
+    let heap: Vec<GenWait> = []
+    marks[left.to_u64()] = 1
+    marks[right.to_u64()] = 2
+    push_gen(mut heap, GenWait { gen: graph.gens[left.to_u64()], commit: left })
+    push_gen(mut heap, GenWait { gen: graph.gens[right.to_u64()], commit: right })
+    let uncommon: u64 = 2
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    while heap.len() > 0 && uncommon > 0 {
+        let cur = pop_gen(mut heap)
+        let m = marks[cur.commit.to_u64()]
+        if m != 3 { uncommon -= 1 }
+        if m == 1 {
+            ahead += 1
+        } else if m == 2 {
+            behind += 1
+        } else if uncommon == 0 {
+            break
+        }
+        for parent in graph.parents_of(cur.commit) {
+            let p = parent.to_u64()
+            let old = marks[p]
+            let next = old | m
+            if next != old {
+                marks[p] = next
+                if old == 0 {
+                    if next != 3 { uncommon += 1 }
+                    push_gen(mut heap, GenWait { gen: graph.gens[p], commit: parent })
+                } else if old != 3 && next == 3 {
+                    uncommon -= 1
+                }
+            }
+        }
+    }
+    (ahead, behind)
 }
 
 /// The last commits both sides have.
