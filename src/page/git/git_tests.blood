@@ -7,8 +7,9 @@ priv const SIDE: str = "e3cccccccccccccc"
 priv const BASE: str = "f4dddddddddddddd"
 priv const TREES: str = "C:/work/trees"
 
-fn commit_json(sha: str, parents: str, subject: str, body: str) -> str {
-    "{\"sha\":\"$sha\",\"parents\":[$parents],\"author\":\"Ines Ferro\",\"email\":\"ines@example.com\",\"date\":\"2026-12-22T18:42:29.000Z\",\"subject\":\"$subject\",\"body\":\"$body\",\"refs\":[],\"filesChanged\":1,\"insertions\":2,\"deletions\":1}"
+fn commit_json(sha: str, parents: str, subject: str, body: str, stats: bool = true) -> str {
+    let counts = if stats { "\"filesChanged\":1,\"insertions\":2,\"deletions\":1" } else { "\"filesChanged\":null,\"insertions\":null,\"deletions\":null" }
+    "{\"sha\":\"$sha\",\"parents\":[$parents],\"author\":\"Ines Ferro\",\"email\":\"ines@example.com\",\"date\":\"2026-12-22T18:42:29.000Z\",\"subject\":\"$subject\",\"body\":\"$body\",\"refs\":[],$counts}"
 }
 
 fn detail_json(sha: str) -> str {
@@ -38,10 +39,10 @@ priv fn branch_json(name: str) -> str {
     "{\"name\":\"$name\",\"head\":\"$TOP\",\"current\":false,\"upstream\":null,\"ahead\":null,\"behind\":null,\"unpushed\":null,\"base\":null,\"updatedAt\":null,\"author\":null}"
 }
 
-priv fn first_page() -> str {
+priv fn first_page(stats: bool) -> str {
     let list = std.text.join([
-        commit_json(TOP, "\"$JOIN\"", "Move the hold", "The hold had no home.\\n"), commit_json(JOIN, "\"$BASE\",\"$SIDE\"", "Merge branch 'tides'", "")
-        commit_json(SIDE, "\"$BASE\"", "Read the tides", ""), commit_json(BASE, "", "Start", "")
+        commit_json(TOP, "\"$JOIN\"", "Move the hold", "The hold had no home.\\n", stats), commit_json(JOIN, "\"$BASE\",\"$SIDE\"", "Merge branch 'tides'", "", stats)
+        commit_json(SIDE, "\"$BASE\"", "Read the tides", "", stats), commit_json(BASE, "", "Start", "", stats)
     ], ",")
     "{\"commits\":[$list],\"total\":5,\"next\":\"p2\"}"
 }
@@ -49,13 +50,14 @@ priv fn first_page() -> str {
 /// What the invented server answers.
 priv fn told(path: str, dirty: bool) -> str {
     let last = path.contains("cursor=p2")
+    let stats = !path.contains("stats=0")
     if path.contains("/repos?") { return "[${repo_json("web", dirty)},${repo_json("tides", false)}]" }
     if path.contains("/worktrees?") { return "[${entry_json("C:/work/web", "main", true, false)},${entry_json("$TREES/gone", "old", false, true)},${entry_json("$TREES/late", "feat/late", false, false)}]" }
     if path.contains("/branches?") { return "[${branch_json("main")},${branch_json("feat/late")}]" }
     if path.contains("/worktree?") { return tree_json("C:/work/web", if dirty { "src/a.ts" } else { "" }) }
     if path.contains("/commit?") { return detail_json(if path.contains(TOP) { TOP } else if path.contains(JOIN) { JOIN } else if path.contains(SIDE) { SIDE } else { BASE }) }
-    if last { return "{\"commits\":[${commit_json("a5eeeeeeeeeeeeee", "", "The first", "")}],\"total\":5,\"next\":null}" }
-    first_page()
+    if last { return "{\"commits\":[${commit_json("a5eeeeeeeeeeeeee", "", "The first", "", stats)}],\"total\":5,\"next\":null}" }
+    first_page(stats)
 }
 
 struct Yard {
@@ -141,7 +143,7 @@ test "the screen asks for the repositories and then for what they lead to" {
     assert y.asked[0] == "/api/git/repos?project=TDW"
     assert y.asks_for("/api/git/worktrees?project=TDW&repo=web")
     assert y.asks_for("/api/git/branches?project=TDW&repo=web")
-    assert y.asks_for("/api/git/log?project=TDW&repo=web&branch=main")
+    assert y.asks_for("/api/git/log?project=TDW&repo=web&branch=main&stats=0")
     assert !y.asks_for("/api/git/worktree?")
     assert y.asks_for("/api/git/commit?project=TDW&repo=web&sha=$TOP")
     assert y.flags(commit_at(true, TOP)) & ui.SELECTED != 0u8
@@ -169,9 +171,26 @@ test "a commit shows beside the history, and a second press opens what it says" 
     assert !y.reads("The hold had no home.")
     assert y.click(commit_at(true, TOP))
     assert y.reads("The hold had no home.")
+    assert y.reads("1 file") && y.reads("+2") && y.reads("-1")
     assert y.flags(commit_at(true, TOP)) & ui.EXPANDED != 0u8
     assert y.click(commit_at(true, TOP))
     assert !y.reads("The hold had no home.")
+}
+
+test "unfolded details keep their height while commit stats arrive" {
+    let y = Yard.open(1440.0, 900.0, false, [], ["/commit?"])
+    assert y.click(commit_at(true, TOP))
+    assert y.reads("The hold had no home.")
+    assert y.reads("Reading the commit statistics…")
+    let .Some(before) = y.d.w.rect_of(commit_at(true, JOIN)) else { assert false; return }
+    y.held = []
+    let key = "git:/api/git/commit?project=TDW&repo=web&sha=$TOP&patches=first"
+    y.d.send(.Answered(key, 200, detail_json(TOP)))
+    y.serve()
+    let .Some(after) = y.d.w.rect_of(commit_at(true, JOIN)) else { assert false; return }
+    assert before.y == after.y
+    assert y.reads("1 file") && y.reads("+2") && y.reads("-1")
+    assert !y.reads("Reading the commit statistics…")
 }
 
 test "the arrow keys walk the history, open a merge and close it" {
@@ -213,7 +232,7 @@ test "older commits come with the button, and reading again keeps every page" {
     let y = Yard.wide()
     assert y.d.w.rect_of(commit_at(true, "a5eeeeeeeeeeeeee")) is .None
     assert y.click(history_at(true).child("older").child("more").child("hit"))
-    assert y.asked == ["/api/git/log?project=TDW&repo=web&branch=main&cursor=p2"]
+    assert y.asked == ["/api/git/log?project=TDW&repo=web&branch=main&cursor=p2&stats=0"]
     assert y.d.w.rect_of(commit_at(true, "a5eeeeeeeeeeeeee")) is .Some(_)
     assert y.d.w.rect_of(history_at(true).child("older")) is .None
     assert y.click(history_at(true).child("head").child("counts").child("refresh").child("hit"))
