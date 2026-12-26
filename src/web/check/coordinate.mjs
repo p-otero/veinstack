@@ -145,27 +145,46 @@ const stories = {
     did(MAIN, ["review", "when", "clear", "--every-project"])
     has(did(MAIN, ["review", "when"]), "as it comes")
   },
+  "what it commits in the shared checkout is its own, also on the main branch"() {
+    git("checkout", "-q", "main"); git("merge", "-q", "--ff-only", "high")
+    did(MAIN, ["task", "add", "--title", "On main", "--goal", "g", "--acceptance", "a"])
+    did(MAIN, ["delegate", "TD-005", "--to", "harbour:gull-5", "--why", "x"])
+    did("chat:main-writer", ["brief", "TD-005-A1"])
+    const head = commit("on main")
+    const ran = chat("chat:main-writer", ["attempt", "report", "TD-005-A1", "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
+    same([ran.status, ran.stderr], [0, ""], "nothing to add by hand")
+    same(JSON.parse(did(MAIN, ["attempt", "show", "TD-005-A1", "--json"])).commits, [head], "its commit")
+    did(MAIN, ["task", "deliver", "TD-005", "--pass", "all"])
+    did(MAIN, ["task", "reject", "TD-005", "--comment", "it says it twice"])
+    did(MAIN, ["delegate", "TD-005", "--repair-of", "TD-005-A1"])
+    has(did("chat:main-writer", ["brief", "TD-005-A2"]), "it says it twice")
+    const again = commit("on main, once")
+    const repaired = chat("chat:main-writer", ["attempt", "report", "TD-005-A2", "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
+    same([repaired.status, repaired.stderr], [0, ""], "nor in its repair")
+    same(JSON.parse(did(MAIN, ["attempt", "show", "TD-005-A2", "--json"])).commits, [again], "the commit of its repair")
+    did(MAIN, ["task", "deliver", "TD-005", "--pass", "all"]); did(MAIN, ["task", "accept", "TD-005"])
+  },
   "a whole is reviewed once, with all its parts"() {
     did(MAIN, ["task", "add", "--title", "Whole", "--goal", "g", "--acceptance", "all of it", "--reviews", "whole", "--work-kind", "big"])
-    for (const part of ["first", "second"]) did(MAIN, ["task", "add", "--title", part, "--goal", "g", "--acceptance", "a", "--parent", "TD-005"])
-    for (const key of ["TD-006", "TD-007"]) {
+    for (const part of ["first", "second"]) did(MAIN, ["task", "add", "--title", part, "--goal", "g", "--acceptance", "a", "--parent", "TD-006"])
+    for (const key of ["TD-007", "TD-008"]) {
       did(MAIN, ["delegate", key, "--to", "harbour:gull-5", "--why", "x"])
-      has(did(`chat:${key}`, ["brief", `${key}-A1`]), "It is part of TD-005, Whole")
+      has(did(`chat:${key}`, ["brief", `${key}-A1`]), "It is part of TD-006, Whole")
       commit(key)
       did(`chat:${key}`, ["attempt", "report", `${key}-A1`, "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
       has(did(MAIN, ["task", "deliver", key, "--pass", "all"]), `next: vstack task accept ${key}`)
       did(MAIN, ["task", "accept", key])
     }
-    refused(MAIN, ["delegate", "TD-005", "--kind", "review", "--to", "harbour:gull-5", "--why", "x"], "another model reviews it")
-    did(MAIN, ["delegate", "TD-005", "--kind", "review", "--to", "harbour:crab-2", "--why", "x"])
-    has(did("chat:w", ["brief", "TD-005-A1"]), "TD-006-A1, first: git diff", "TD-007-A1, second: git diff")
+    refused(MAIN, ["delegate", "TD-006", "--kind", "review", "--to", "harbour:gull-5", "--why", "x"], "another model reviews it")
+    did(MAIN, ["delegate", "TD-006", "--kind", "review", "--to", "harbour:crab-2", "--why", "x"])
+    has(did("chat:w", ["brief", "TD-006-A1"]), "TD-007-A1, first: git diff", "TD-008-A1, second: git diff")
   },
   "one that finds something out ends by itself"() {
     did(MAIN, ["task", "add", "--title", "Why", "--goal", "know why", "--acceptance", "the cause", "--work-kind", "bug"])
-    did(MAIN, ["delegate", "TD-008", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])
-    has(did("chat:why", ["brief", "TD-008-A1"]), "Change no product code", "--done")
-    did("chat:why", ["attempt", "report", "TD-008-A1", "--kind", "result", "--done"], "RESULT: SUCCEEDED\nThe moon.\n")
-    has(did(MAIN, ["attempt", "show", "TD-008-A1", "--reports"]), "TD-008-A1  succeeded", "The moon.")
+    did(MAIN, ["delegate", "TD-009", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])
+    has(did("chat:why", ["brief", "TD-009-A1"]), "Change no product code", "--done")
+    did("chat:why", ["attempt", "report", "TD-009-A1", "--kind", "result", "--done"], "RESULT: SUCCEEDED\nThe moon.\n")
+    has(did(MAIN, ["attempt", "show", "TD-009-A1", "--reports"]), "TD-009-A1  succeeded", "The moon.")
   },
   async "an agent does the same by MCP"() {
     const server = spawn(exe, ["mcp"], { cwd: app, env: { ...env, T3CODE_THREAD_ID: MAIN } })
@@ -193,11 +212,11 @@ const stories = {
       has((await use("coordinate", { topic: "integration" })).text, "--kind integration")
       const odd = `It's "$HOME" \\ año\nand more`
       await use("run", { args: ["task", "add", "--title", "By MCP", "--goal", odd, "--acceptance", "a"] })
-      same(JSON.parse((await use("run", { args: ["task", "show", "TD-009", "--json"] })).text).goal, odd, "no shell touches the words")
-      await use("run", { args: ["delegate", "TD-009", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"] })
-      has((await use("brief", { attempt: "TD-009-A1" })).text, "Change no product code")
-      same((await use("run", { args: ["attempt", "report", "TD-009-A1", "--kind", "result", "--done"], input: "RESULT: SUCCEEDED\nmañana\n" })).bad, false, "the input reaches the command")
-      has((await use("run", { args: ["attempt", "show", "TD-009-A1", "--reports"] })).text, "mañana")
+      same(JSON.parse((await use("run", { args: ["task", "show", "TD-010", "--json"] })).text).goal, odd, "no shell touches the words")
+      await use("run", { args: ["delegate", "TD-010", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"] })
+      has((await use("brief", { attempt: "TD-010-A1" })).text, "Change no product code")
+      same((await use("run", { args: ["attempt", "report", "TD-010-A1", "--kind", "result", "--done"], input: "RESULT: SUCCEEDED\nmañana\n" })).bad, false, "the input reaches the command")
+      has((await use("run", { args: ["attempt", "show", "TD-010-A1", "--reports"] })).text, "mañana")
       for (const args of [["app"], ["serve"], ["mcp"], ["run", "--", "node"], ["setup"]]) {
         const said = await use("run", { args })
         assert(said.bad && said.text.includes("needs a terminal"), `${args[0]} is for a terminal`, said)
