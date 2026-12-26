@@ -5,10 +5,8 @@ priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
 priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
 priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
 priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
-priv const SEMIBOLD: u8 = vstack.kit.metrics.SEMIBOLD
 priv const MONO: u8 = vstack.kit.metrics.MONO
 priv const MARK: f32 = 16.0
-priv const DOT: f32 = 12.0
 priv const AVATAR: f32 = 20.0
 
 pub const EARLIER: str = "earlier-attempts"
@@ -20,89 +18,168 @@ pub fn routes_key(attempt: str) -> str { "$attempt-routes" }
 /// How many of the latest attempts are always in view.
 priv const SHOWN: u64 = 5u64
 
+/// The columns of the table, as parts of what a row has: the step, its model, the provider, the result, the time and the cost.
+priv const COLUMNS: [(str, f32); 6] = [("Step", 0.21), ("Model", 0.27), ("Provider", 0.20), ("Result", 0.16), ("Time", 0.08), ("Cost", 0.08)]
+/// Narrower than this each attempt is a block, with what a row has one under another.
+priv const TABLE: f32 = 600.0
+priv const ROW: f32 = 44.0
+
 pub fn timeline(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
     let sp = t.space
     if task.attempts.is_empty() { return out.text("no-attempts", at, "No attempts yet.", TEXT, REGULAR, t.quiet) }
     let list = vstack.view.AttemptTimeline.of(task.attempts, SHOWN)
     let open = s.detail.is_open(EARLIER)
-    let y: f32 = 0.0
+    let top: f32 = 0.0
     if list.folded > 0u64 {
         let text = list.toggle_text(open)
         out.fold(EARLIER, at.x, at.y, vstack.page.detail_sheet.Fold { name: "$text", text: "$text", face: MEDIUM, open, msg: .Detail(.Toggle("$EARLIER")), ink: t.quiet }, t, base)
-        y = vstack.page.detail_sheet.fold_height(sp) + sp.items
+        top = vstack.page.detail_sheet.fold_height(sp) + sp.items
+    }
+    let table = at.w >= TABLE
+    let edge = t.edge_on(base)
+    let box = out.open_box("attempts-box", at.down(top), t.stat, edge)
+    let lead = vstack.kit.lists.LEAD
+    let own = vstack.page.detail_sheet.Slot { x: at.x + lead + 1.0, y: at.y + top, w: at.w - 2.0 - lead - (if table { sp.items } else { lead }) }
+    let y: f32 = 1.0
+    if table {
+        for i in 0u64..COLUMNS.len { let _ = out.line("attempts-head$i", column(own, i).x, own.y + y + (vstack.kit.lists.HEAD - SMALL.line) / 2.0, COLUMNS[i].0, SMALL, MEDIUM, t.quiet) }
+        y += vstack.kit.lists.HEAD
     }
     let first = if open { 0u64 } else { list.folded }
     for i in first..list.order.len() {
-        let last = i + 1u64 == list.order.len()
-        let h = event(mut out, s, task.attempts[list.order[i]], at.down(y), t, base)
-        if !last {
-            out.rule("${task.attempts[list.order[i]].id}-line", at.x + 5.0, at.y + y + 20.0, 2.0, h + sp.group - 24.0, t.edge_on(base))
-            h += sp.group
-        }
-        y += h
+        let attempt = task.attempts[list.order[i]]
+        if i > first || table { out.rule("${attempt.id}-line", at.x + 1.0, own.y + y, at.w - 2.0, 1.0, t.edge_on(t.stat)); y += 1.0 }
+        y += event(mut out, s, attempt, own.down(y), table, t, t.stat)
     }
-    y
+    out.close_box(box, y + 1.0, t)
+    top + y + 1.0
 }
 
-priv fn marker(mut out: vstack.page.detail_sheet.Sheet, attempt: vstack.contracts.AttemptView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) {
-    if attempt.status == .Unknown { out.add("${attempt.id}-dot", at.x, at.y + 4.0, DOT, DOT, .Dashes(t.quiet)); return }
-    let info = t.tint(.Info).solid
-    let (fill, edge): (ui.Color, ui.Color) = match attempt.status {
-        .Dispatching => (base, info),
-        .Active => (info, info),
-        .Succeeded => (t.tint(.Success).solid, t.tint(.Success).solid),
-        .Failed => (t.tint(.Destructive).solid, t.tint(.Destructive).solid),
-        .Superseded => (t.quiet, t.quiet),
-        .Cancelled | .Unknown => (base, t.quiet),
-    }
-    out.add("${attempt.id}-dot", at.x, at.y + 4.0, DOT, DOT, .Box { fill, edge: .Some(edge), wide: 2.0, radius: vstack.kit.theme.circle(DOT) })
+priv fn column(own: vstack.page.detail_sheet.Slot, at: u64) -> vstack.page.detail_sheet.Slot {
+    let from: f32 = 0.0
+    for i in 0u64..at { from += COLUMNS[i].1 }
+    vstack.page.detail_sheet.Slot { x: own.x + (own.w * from).round(), y: own.y, w: (own.w * COLUMNS[at].1).floor() - vstack.kit.lists.GAP }
 }
 
-priv fn event(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, attempt: vstack.contracts.AttemptView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+/// What a row says of an attempt, apart from its step.
+priv struct Facts {
+    provider: str
+    time: str
+    cost: vstack.view.QuantityText
+}
+
+/// How long it took by its own count or, without one, by the clock.
+priv fn facts(s: vstack.page.State, attempt: vstack.contracts.AttemptView, entry: vstack.view.AttemptEntry) -> Facts {
+    let took: Option<f64> = .None
+    if attempt.usage is .Some(own) { if own.durationMs is .Some(ms) { took = ms.value } }
+    if took is .None && vstack.view.instant_ms(attempt.startedAt) is .Some(from) {
+        let to: Option<i64> = if attempt.endedAt is .Some(at) { vstack.view.instant_ms(at) } else if entry.live { .Some(s.now_ms) } else { .None }
+        if to is .Some(end) { took = .Some(std.num.max<i64>(end - from, 0).to_f64()) }
+    }
+    let cost = if attempt.usage is .Some(own) { own.costUsd.clone() } else { vstack.contracts.Quantity { value: .None, quality: .Unknown, source: .None } }
+    let provider = vstack.page.agent.provider_name(entry.agent)
+    Facts { provider: move provider, time: if took is .Some(ms) { vstack.view.format_usage_duration(ms) } else { vstack.view.UNKNOWN_TEXT }, cost: vstack.view.usage_text(cost, .Cost) }
+}
+
+priv fn event(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, attempt: vstack.contracts.AttemptView, own: vstack.page.detail_sheet.Slot, table: bool, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
     let sp = t.space
     let entry = vstack.view.AttemptEntry.of(attempt, s.now_ms, s.zone, s.zone)
-    marker(mut out, attempt, at, t, base)
-    let own = vstack.page.detail_sheet.Slot { x: at.x + DOT + sp.items, y: at.y, w: at.w - DOT - sp.items }
     let key = "${attempt.id}"
-    let open = s.detail.is_open(usage_name(key))
-    let y = head(mut out, entry, attempt.usage is .Some(_), open, own, t, base) + sp.items
-    y += times(mut out, entry, own.down(y), t) + sp.items
-    y += route(mut out, s, attempt, entry, own.down(y), t, base)
-    if entry.context is .Some(_) || entry.repairs is .Some(_) { y += sp.inline + context(mut out, s, entry, own.down(y + sp.inline), t, base) }
-    if entry.reason is .Some(reason) { if reason != "" { y += sp.inline + out.text("$key-reason", own.down(y + sp.inline), reason, TEXT, REGULAR, t.ink) } }
+    let y = if table { row(mut out, entry, facts(s, attempt, entry), own, t) } else { block(mut out, entry, facts(s, attempt, entry), own.down(sp.group), t) + sp.group + sp.items }
+    if entry.reason is .Some(reason) { if reason != "" { y += out.text("$key-reason", own.down(y), reason, TEXT, REGULAR, t.ink) + sp.inline } }
+    y += times(mut out, entry, own.down(y), t)
+    if entry.requested is .Some(_) || entry.earlier_routes != "" { y += sp.inline + route(mut out, s, attempt, entry, own.down(y + sp.inline), t, base) }
+    if entry.source is .Some(from) {
+        y += sp.inline
+        let _ = out.line("$key-context", own.x, own.y + y, "${entry.context ?? ""} from", SMALL, REGULAR, t.quiet)
+        y += SMALL.line + thread(mut out, s, "$key-source", from, own.down(y + SMALL.line), t.quiet, t, base)
+    }
     if !entry.checks.is_empty() { y += sp.items + checks(mut out, key, entry.checks, own.down(y + sp.items), t) }
     if !entry.commits.is_empty() { y += sp.items + commits(mut out, attempt, entry.commits, own.down(y + sp.items), t, base) }
     if !entry.blocker.is_empty() { y += sp.items + blocker(mut out, key, entry.blocker, own.down(y + sp.items), t, base) }
-    if entry.thread is .Some(own_thread) { y += sp.items + thread(mut out, s, "$key-thread", own_thread, own.down(y + sp.items), t.ink, t, base) }
-    if attempt.usage is .Some(usage) { if open { y += sp.items + table(mut out, key, usage, own.down(y + sp.items), t, base) } }
-    y
+    y += foot(mut out, s, entry, attempt.usage is .Some(_), own.down(y + sp.items), t, base)
+    if attempt.usage is .Some(usage) { if s.detail.is_open(usage_name(key)) { y += sp.items + consumption(mut out, key, usage, own.down(y + sp.items), t, base) } }
+    y + sp.group
 }
 
-/// The attempt's name and how it went, with its consumption folded at the end of the line.
-priv fn head(mut out: vstack.page.detail_sheet.Sheet, entry: vstack.view.AttemptEntry, used: bool, open: bool, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+/// The step, who ran it and how it went, under the names of the columns.
+priv fn row(mut out: vstack.page.detail_sheet.Sheet, entry: vstack.view.AttemptEntry, facts: Facts, own: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) -> f32 {
     let sp = t.space
     let key = "${entry.id}"
-    let tall = sp.pressed(sp.control_small)
-    let trigger = vstack.kit.metrics.width("Usage", SMALL.size, MEDIUM) + 3.0 * sp.inline + MARK
-    let sizes: Vec<(f32, f32)> = [
-        (vstack.kit.metrics.width(entry.title, TEXT.size, SEMIBOLD), TEXT.line)
-        (vstack.kit.marks.pill_width(entry.status.text, false, sp), vstack.kit.marks.PILL)
-    ]
+    let y = own.y + (ROW - TEXT.line) / 2.0
+    out.heading("$key-title", own.x, y, vstack.kit.metrics.fit(entry.title, TEXT.size, MEDIUM, column(own, 0u64).w), TEXT, MEDIUM, t.ink)
+    let at = column(own, 1u64)
+    model(mut out, entry, vstack.page.detail_sheet.Slot { x: at.x, y, w: at.w }, t)
+    let _ = out.clipped("$key-provider", column(own, 2u64).x, y, facts.provider, TEXT, REGULAR, t.ink, column(own, 2u64).w)
+    let _ = out.pill("$key-status", column(own, 3u64).x, own.y + (ROW - vstack.kit.marks.PILL) / 2.0, entry.status.text, t.tint(tone_of(entry.status.tone)), sp)
+    let _ = out.line("$key-took", column(own, 4u64).x, y, facts.time, TEXT, REGULAR, if facts.time == vstack.view.UNKNOWN_TEXT { t.quiet } else { t.ink })
+    let cost = column(own, 5u64)
+    vstack.page.detail_body.amount(mut out, "$key-cost", cost.x + vstack.kit.metrics.width(facts.cost.text, TEXT.size, REGULAR), y, facts.cost, TEXT, REGULAR, t)
+    ROW
+}
+
+/// The mark of who made the model, its name and how hard it thinks.
+priv fn model(mut out: vstack.page.detail_sheet.Sheet, entry: vstack.view.AttemptEntry, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let key = "${entry.id}"
+    let effort = vstack.page.agent.effort_of(entry.agent)
+    let after = if effort == "" { 0.0 } else { sp.inline + vstack.kit.metrics.width(effort, SMALL.size, REGULAR) }
+    let shown = vstack.contracts.AttemptView { id: "", kind: "", status: .Unknown, configured: entry.agent.clone(), startedAt: "" }
+    out.add("$key-mark", at.x, at.y, AVATAR, AVATAR, .Avatar(shown))
+    let x = at.x + AVATAR + sp.inline
+    let w = out.clipped("$key-model", x, at.y, vstack.page.agent.short_model(entry.agent), TEXT, REGULAR, t.ink, at.w - AVATAR - sp.inline - after)
+    if effort != "" { let _ = out.line("$key-effort", x + w + sp.inline, at.y + (TEXT.line - SMALL.line) / 2.0 + 1.0, effort, SMALL, REGULAR, t.quiet) }
+}
+
+/// The same with each part in a line of its own.
+priv fn block(mut out: vstack.page.detail_sheet.Sheet, entry: vstack.view.AttemptEntry, facts: Facts, own: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) -> f32 {
+    let sp = t.space
+    let key = "${entry.id}"
+    out.heading("$key-title", own.x, own.y, vstack.kit.metrics.fit(entry.title, TEXT.size, MEDIUM, own.w), TEXT, MEDIUM, t.ink)
+    let step = TEXT.line + 4.0
+    for i in 1u64..COLUMNS.len { let _ = out.line("$key-term$i", own.x, own.y + i.to_f32() * step, COLUMNS[i].0, TEXT, REGULAR, t.quiet) }
+    let right = own.x + own.w
+    let room = own.w - LONGEST_TERM - sp.items
+    let effort = vstack.page.agent.effort_of(entry.agent)
+    let after = if effort == "" { 0.0 } else { sp.inline + vstack.kit.metrics.width(effort, SMALL.size, REGULAR) }
+    let w = (AVATAR + sp.inline + vstack.kit.metrics.width(vstack.page.agent.short_model(entry.agent), TEXT.size, REGULAR) + after).min(room)
+    model(mut out, entry, vstack.page.detail_sheet.Slot { x: right - w, y: own.y + step, w: w + 0.1 }, t)
+    let provider = vstack.kit.metrics.fit(facts.provider, TEXT.size, REGULAR, room)
+    let _ = out.line("$key-provider", right - vstack.kit.metrics.width(provider, TEXT.size, REGULAR), own.y + 2.0 * step, provider, TEXT, REGULAR, t.ink)
+    let _ = out.pill("$key-status", right - vstack.kit.marks.pill_width(entry.status.text, false, sp), own.y + 3.0 * step + (TEXT.line - vstack.kit.marks.PILL) / 2.0, entry.status.text, t.tint(tone_of(entry.status.tone)), sp)
+    let _ = out.line("$key-took", right - vstack.kit.metrics.width(facts.time, TEXT.size, REGULAR), own.y + 4.0 * step, facts.time, TEXT, REGULAR, if facts.time == vstack.view.UNKNOWN_TEXT { t.quiet } else { t.ink })
+    vstack.page.detail_body.amount(mut out, "$key-cost", right, own.y + 5.0 * step, facts.cost, TEXT, REGULAR, t)
+    5.0 * step + TEXT.line
+}
+
+/// What the names of the parts of a block need.
+priv const LONGEST_TERM: f32 = 64.0
+
+/// The way to its conversation, and its consumption folded.
+priv fn foot(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, entry: vstack.view.AttemptEntry, used: bool, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let sp = t.space
+    if entry.thread is .None && !used { return 0.0 }
+    let key = "${entry.id}"
+    let tall = vstack.page.detail_sheet.button_height(sp)
+    let words = vstack.kit.metrics.width("Usage", SMALL.size, MEDIUM)
+    let trigger = words + 3.0 * sp.inline + MARK
+    let sizes: Vec<(f32, f32)> = []
+    if entry.thread is .Some(own) { sizes.push((vstack.page.detail_sheet.button_width(thread_button(s, own), sp), tall)) }
     if used { sizes.push((trigger, tall)) }
-    let places = vstack.page.detail_sheet.flow(sizes, at.w, sp.inline, sp.inline, true)
-    let (x, y) = places.at[0]
-    out.heading("$key-title", at.x + x, at.y + y, entry.title, TEXT, SEMIBOLD, t.ink)
-    let (x, y) = places.at[1]
-    let _ = out.pill("$key-status", at.x + x, at.y + y, entry.status.text, t.tint(tone_of(entry.status.tone)), sp)
+    let places = vstack.page.detail_sheet.flow(sizes, at.w, sp.items, sp.items, true)
+    if entry.thread is .Some(own) { let _ = thread(mut out, s, "$key-thread", own, at, t.ink, t, base) }
     if used {
-        let (left, top) = (at.x + at.w - trigger, at.y + places.at[2].1)
-        let name = "Usage for ${vstack.view.attempt_name(key)}"
+        let open = s.detail.is_open(usage_name(key))
+        let (x, y) = places.at[places.at.len() - 1u64]
+        let (left, top) = (at.x + x, at.y + y)
         let skin = vstack.kit.controls.Skin.ghost(t, base, t.shape.control_at(tall))
-        out.add(usage_name(key), left, top, trigger, tall, .Press(vstack.page.detail_sheet.Press { name, skin, msg: .Detail(.Toggle(usage_name(key))), flags: if open { ui.EXPANDED } else { 0u8 } }))
-        let words = out.line("$key-usage-text", left + sp.inline, top + (tall - SMALL.line) / 2.0, "Usage", SMALL, MEDIUM, t.ink)
+        out.add(usage_name(key), left, top, trigger, tall, .Press(vstack.page.detail_sheet.Press {
+            name: "Usage for ${vstack.view.attempt_name(key)}", skin, msg: .Detail(.Toggle(usage_name(key))), flags: if open { ui.EXPANDED } else { 0u8 }
+        }))
+        let _ = out.line("$key-usage-text", left + sp.inline, top + (tall - SMALL.line) / 2.0, "Usage", SMALL, MEDIUM, t.ink)
         out.glyph("$key-usage-arrow", left + 2.0 * sp.inline + words, top + (tall - MARK) / 2.0, if open { vstack.kit.icon.CHEVRON_UP } else { vstack.kit.icon.CHEVRON_DOWN }, MARK, t.ink)
     }
-    places.h
+    sp.items + places.h
 }
 
 priv fn tone_of(tone: vstack.view.BadgeTone) -> vstack.kit.theme.Tone {
@@ -115,9 +192,13 @@ priv fn tone_of(tone: vstack.view.BadgeTone) -> vstack.kit.theme.Tone {
     }
 }
 
+/// When it ran, where, and what it started from.
 priv fn times(mut out: vstack.page.detail_sheet.Sheet, entry: vstack.view.AttemptEntry, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) -> f32 {
     let list: Vec<str> = ["${entry.started}"]
     if entry.ended is .Some(ended) { list.push("$ended") }
+    if entry.agent.environment is .Some(place) { if place != "" { list.push("@$place") } }
+    if entry.source is .None { if entry.context is .Some(said) { list.push("$said") } }
+    if entry.repairs is .Some(repairs) { list.push("$repairs") }
     let sizes: Vec<(f32, f32)> = [(vstack.kit.metrics.width(text, SMALL.size, REGULAR), SMALL.line) for text in list]
     let places = vstack.page.detail_sheet.flow(sizes, at.w, t.space.items, 0.0, false)
     for i in 0..list.len() { let _ = out.line("${entry.id}-time$i", at.x + places.at[i].0, at.y + places.at[i].1, list[i], SMALL, REGULAR, t.quiet) }
@@ -221,32 +302,6 @@ priv fn routes(mut out: vstack.page.detail_sheet.Sheet, key: str, attempt: vstac
     y
 }
 
-priv fn context(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, entry: vstack.view.AttemptEntry, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
-    let sp = t.space
-    let key = "${entry.id}"
-    let said = entry.context ?? ""
-    let text = if entry.source is .Some(_) { "$said from" } else { said }
-    let wide = vstack.kit.metrics.width(text, SMALL.size, REGULAR)
-    let tall = SMALL.line
-    if entry.source is .Some(own) {
-        wide = wide.max(vstack.page.detail_sheet.button_width(thread_button(s, own), sp))
-        tall += vstack.page.detail_sheet.button_height(sp)
-    }
-    let sizes: Vec<(f32, f32)> = []
-    if said != "" { sizes.push((wide, tall)) }
-    if entry.repairs is .Some(repairs) { sizes.push((vstack.kit.metrics.width(repairs, SMALL.size, REGULAR), SMALL.line)) }
-    let places = vstack.page.detail_sheet.flow(sizes, at.w, sp.inline, 0.0, false)
-    if said != "" {
-        let _ = out.line("$key-context", at.x, at.y, text, SMALL, REGULAR, t.quiet)
-        if entry.source is .Some(own) { let _ = thread(mut out, s, "$key-source", own, at.down(SMALL.line), t.quiet, t, base) }
-    }
-    if entry.repairs is .Some(repairs) {
-        let (x, y) = places.at[places.at.len() - 1u64]
-        let _ = out.line("$key-repairs", at.x + x, at.y + y, repairs, SMALL, REGULAR, t.quiet)
-    }
-    places.h
-}
-
 priv const COPIED: str = "Thread id copied"
 
 priv fn thread_button(s: vstack.page.State, own: vstack.contracts.ThreadRef) -> vstack.page.detail_sheet.Button {
@@ -323,7 +378,7 @@ priv fn blocker(mut out: vstack.page.detail_sheet.Sheet, key: str, lines: Vec<st
 }
 
 /// The consumption of one attempt.
-priv fn table(mut out: vstack.page.detail_sheet.Sheet, key: str, usage: vstack.contracts.UsageSummary, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+priv fn consumption(mut out: vstack.page.detail_sheet.Sheet, key: str, usage: vstack.contracts.UsageSummary, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
     let sp = t.space
     let rows = vstack.view.usage_rows(usage)
     let head = sp.control

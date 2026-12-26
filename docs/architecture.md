@@ -83,6 +83,9 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
   - `trial_database` pregunta dónde corren las migraciones de la rama. El aviso de Review sale de
     `GET /api/tasks/<TAREA>/migrations`, que se pide al abrir la tarea.
 
+- «How it was sorted», en Details, enseña y cambia el tipo de trabajo, el tamaño y la revisión (`detail_sorting` habla con
+  el servidor, `detail_sorted` lo dibuja). Se pide con la pestaña a la vista, porque el tablero no lo manda.
+
 ### Lo que el diseño pide y VeinStack no sabe
 
 | En el diseño | Falta |
@@ -97,6 +100,23 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 | Avisos de variables nuevas | Unir la página con el motor de entornos, que ya las encuentra |
 | Cambios agrupados y explicados | El grupo de cada fichero y su explicación |
 | `Viewed` al volver otro día | Guardar qué ficheros vio la persona; ahora dura lo que la página |
+
+## Las políticas y los modelos
+
+«Policies» (`src/page/policies`) y «Models» (`src/page/models`) cambian ajustes que no ejecutan nada, así que valen también
+desde el móvil. Las rutas están en `src/board/server/way_routes.blood`, con la misma protección que las demás que escriben:
+
+| Ruta | Qué da |
+|---|---|
+| `GET /api/reviews?project=` | Cuándo se revisa: `{project, own, everyProject}`, con `null` donde nadie ha dicho nada |
+| `POST /api/reviews/change` `{project, reviews}` | Lo cambia. `project: null` es para todos los proyectos y `reviews: null` lo quita |
+| `GET /api/models` | `{providers}`: lo gastado de cada suscripción encendida en T3 Code y lo que se guarda la persona |
+| `POST /api/models/keep` `{provider, keep}` | Cambia lo que se guarda, en tanto por ciento |
+| `GET /api/tasks/<TAREA>/sorting` | Cómo se clasificó, qué dijo la persona, qué revisión vale (`review`) y cuál valdría sin la suya (`above`) |
+| `POST /api/tasks/<TAREA>/sorting/change` `{field, value}` | Cambia `reviews`, `workKind` o `size`; `null` lo quita |
+
+Cada cambio contesta con todo como queda. La página lo enseña antes de la respuesta y vuelve atrás si falla
+(`vstack.page.held`).
 
 ## Los componentes
 

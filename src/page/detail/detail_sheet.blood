@@ -38,6 +38,8 @@ pub enum What {
     Picture { source: str, alt: str, radius: f32, size: Option<(f32, f32)> }
     /// A strip that moves sideways when its pieces do not fit.
     Strip { name: str, label: str, inner: f32, sheet: Sheet }
+    /// A choice among a few. `turn` opens and closes its list, and `picks` has what each option does.
+    Select { own: vstack.kit.select.Select, turn: vstack.page.Msg, picks: Vec<vstack.page.Msg>, base: ui.Color }
     /// The line of the task's branch.
     Branch
 }
@@ -51,7 +53,11 @@ pub struct Piece {
     pub what: What
 }
 
-pub struct Sheet { pub pieces: Vec<Piece> = [] }
+pub struct Sheet {
+    pub pieces: Vec<Piece> = []
+    /// How far down the longest list of a select would reach.
+    pub least: f32 = 0.0
+}
 
 /// Where a section starts and how wide it is.
 @derive(Copy)
@@ -253,6 +259,27 @@ pub fn Sheet.fold(mut s: Sheet, key: str, x: f32, y: f32, f: Fold, t: vstack.kit
     s.glyph("$key-arrow", x + words + sp.inline, y + (h - MARK) / 2.0, if f.open { vstack.kit.icon.CHEVRON_UP } else { vstack.kit.icon.CHEVRON_DOWN }, MARK, f.ink)
 }
 
+/// A select without its name over it, whose list has room under it.
+pub fn Sheet.select(mut s: Sheet, key: str, x: f32, y: f32, w: f32, own: vstack.kit.select.Select, move turn: vstack.page.Msg, move picks: Vec<vstack.page.Msg>, sp: vstack.kit.theme.Space, base: ui.Color) {
+    let h = vstack.kit.select.bare_height(sp)
+    s.least = s.least.max(y + h + vstack.kit.select.drop_height(own.options.len(), sp))
+    s.add(key, x, y, w, h, .Select { own: own.clone(), turn: move turn, picks: move picks, base })
+}
+
+/// The button of a select, for the keyboard.
+pub fn select_id(home: ui.Id, key: str, name: str) -> ui.Id { vstack.kit.select.trigger_id(home.child(key), name) }
+
+/// A box that is as high as what goes in it, which is added after it.
+pub fn Sheet.open_box(mut s: Sheet, key: str, at: Slot, fill: ui.Color, edge: ui.Color) -> u64 {
+    s.panel(key, at.x, at.y, at.w, 0.0, fill, edge, 0.0)
+    s.pieces.len() - 1u64
+}
+
+pub fn Sheet.close_box(mut s: Sheet, box: u64, h: f32, t: vstack.kit.theme.Theme) {
+    s.pieces[box].h = h
+    if s.pieces[box].what is .Box { fill, edge, wide, .. } { s.pieces[box].what = .Box { fill, edge, wide, radius: t.shape.surface_at(h) } }
+}
+
 /// Where a piece is, for what opens beside it.
 pub fn Sheet.find(s: Sheet, key: str) -> Option<(f32, f32, f32, f32)> {
     for piece in s.pieces { if piece.key == key { return .Some((piece.x, piece.y, piece.w, piece.h)) } }
@@ -329,6 +356,10 @@ priv fn landings(mut out: Vec<(ui.Id, Option<vstack.page.Msg>)>, s: vstack.page.
                 let id = hit_id(home, p.key)
                 out.push((id, within.land(p, id)))
             },
+            .Select { own, .. } => {
+                let id = select_id(home, p.key, own.name)
+                out.push((id, within.land(p, id)))
+            }
             .Strip { name, label, inner, sheet: held } => {
                 let area = strip_area(p, name, label, inner)
                 landings(mut out, s, held, strip_home(home, p.key, name), within.of_strip(p, area, area.at(s)))
@@ -431,6 +462,7 @@ priv fn face(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Piece, t:
             for (key, msg) in own.keys { v.on_key(key, ui.Mods {}, msg.clone()) }
             v.on_input { move event => heard(own, (p.x, p.y, p.w, p.h), within, event) }
         }
+        .Select { own, turn, picks, base: under } => select(mut v, p, own, turn, picks, t, under, within, turns),
         .Picture { source, alt, radius, size } => vstack.page.detail_files.picture(mut v, source, alt, p.w, p.h, radius, size, t),
         .Strip { name, label, inner, sheet } => {
             let area = strip_area(p, name, label, inner)
@@ -438,6 +470,23 @@ priv fn face(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Piece, t:
             vstack.kit.scroller.draw(mut v, s, area, t) { mut v => pieces(mut v, s, sheet, t, base, 0.0, view, turns) }
         }
     }
+}
+
+/// Opening it brings its whole list into view.
+priv fn select(mut v: ui.View<vstack.page.Msg>, p: Piece, own: vstack.kit.select.Select, turn: vstack.page.Msg, picks: Vec<vstack.page.Msg>, t: vstack.kit.theme.Theme, base: ui.Color, within: Option<Within>, turns: Vec<Stop>) {
+    let id = vstack.kit.select.trigger_id(v.scope_id(), own.name)
+    let keys: Vec<(ui.KeyIn, ui.Mods, vstack.page.Msg)> = []
+    for stop in turns {
+        if stop.id != id { continue }
+        if stop.onward is .Some(msg) { keys.push((.Tab, ui.Mods {}, msg.clone())) }
+        if stop.back is .Some(msg) { keys.push((.Tab, ui.Mods { shift: true }, msg.clone())) }
+    }
+    let press = turn.clone()
+    if within is .Some(view) && !own.open {
+        let h = p.h + vstack.kit.select.drop_height(own.options.len(), t.space)
+        if view.reveal(p.y, h, h) is .Some(move_it) { press = .All([move_it.clone(), press.clone()]) }
+    }
+    vstack.kit.select.draw(mut v, own, p.w, t, base, move press, |at: u64| -> vstack.page.Msg { picks[at].clone() }, move keys)
 }
 
 priv fn letters(mut v: ui.View<vstack.page.Msg>, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, apart: f32) {

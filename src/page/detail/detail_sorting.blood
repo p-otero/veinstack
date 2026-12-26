@@ -1,0 +1,99 @@
+/// How the coordinator sorted the task in view, which the person can put right. `detail_sorted` draws it.
+namespace vstack.page.detail_sorting
+
+/// How a task was sorted and when it is reviewed, as the server tells it.
+@derive(std.Json, Eq, Show)
+pub struct Sorting {
+    pub key: str
+    pub workKind: Option<vstack.contracts.WorkKind>
+    pub size: Option<vstack.contracts.WorkSize>
+    pub sortedWhy: Option<str>
+    pub said: Option<str>
+    pub review: vstack.contracts.ReviewSetting
+    /// What counts when the task itself says nothing.
+    pub above: vstack.contracts.ReviewSetting
+}
+
+@derive(Copy, Eq, Show)
+pub enum Field { Kind, Size, Review }
+
+pub const KINDS: [(vstack.contracts.WorkKind, str); 5] = [
+    (.Quick, "Quick fix or clear change"), (.Bug, "Bug without a known cause"), (.Big, "Big work or an open decision")
+    (.Whole, "Work that cannot be split"), (.Lookup, "Find or look up something")
+]
+pub const SIZES: [(vstack.contracts.WorkSize, str); 3] = [(.Small, "Small"), (.Medium, "Medium"), (.Big, "Big")]
+
+pub struct State {
+    /// The task it is of.
+    task: str = ""
+    pub held: vstack.page.held.Held<Sorting> = vstack.page.held.empty<Sorting>()
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Reads it again.
+    Retry
+    Turn(Field, ui.Id)
+    /// The choice at a place of a list, whose first one says nothing.
+    Pick(Field, u64)
+}
+
+/// The name of a list for `picks`.
+pub fn list_of(field: Field) -> str { match field { .Kind => "sort:kind", .Size => "sort:size", .Review => "sort:review" } }
+
+priv fn path(task: str) -> str { "/api/tasks/${vstack.domain.encode_uri_component(task)}/sorting" }
+
+/// Reads how the task in view was sorted, once its details are; a snapshot has nobody to ask.
+pub fn look(mut s: vstack.page.State) {
+    if s.detail.task == "" || !(s.detail.tab is .Details) || s.detail.channel is .None { return }
+    let task = "${s.detail.task}"
+    if s.detail.sorting.task != task { s.detail.sorting = State { task: "$task" } }
+    s.asks.push(.Call { key: "task:sorting:$task", method: "GET", path: path(task), body: "" })
+}
+
+@derive(std.Json)
+priv struct Change { field: str, value: Option<str> }
+
+priv fn pick(mut s: vstack.page.State, field: Field, at: u64) {
+    let .Some(now) = s.detail.sorting.held.data else { return }
+    let next = now.clone()
+    let change = Change { field: "", value: .None }
+    match field {
+        .Kind => {
+            next.workKind = if at == 0u64 || at > KINDS.len { .None } else { .Some(KINDS[at - 1u64].0) }
+            change = Change { field: "workKind", value: if next.workKind is .Some(own) { .Some(vstack.contracts.Literal.text(own)) } else { .None } }
+        }
+        .Size => {
+            next.size = if at == 0u64 || at > SIZES.len { .None } else { .Some(SIZES[at - 1u64].0) }
+            change = Change { field: "size", value: if next.size is .Some(own) { .Some(vstack.contracts.Literal.text(own)) } else { .None } }
+        }
+        .Review => {
+            let when = vstack.page.reviews.of(at)
+            next.review = if when is .Some(own) { vstack.contracts.ReviewSetting { reviews: own, from: .Task } } else { now.above.clone() }
+            change = Change { field: "reviews", value: if when is .Some(own) { .Some(vstack.contracts.Literal.text(own)) } else { .None } }
+        }
+    }
+    if next == now { return }
+    let task = "${s.detail.sorting.task}"
+    let turn = s.detail.sorting.held.change(next)
+    s.asks.push(.Call { key: "task:sort-$turn:$task", method: "POST", path: "${path(task)}/change", body: std.json.encode(change) })
+}
+
+/// The answer about `task` to a read, or to the change that `what` names.
+pub fn answered(mut s: vstack.page.State, what: str, task: str, status: i64, body: str) {
+    if task != s.detail.sorting.task { return }
+    if what == "sorting" { s.detail.sorting.held.read(status, body); return }
+    if !what.starts_with("sort-") { return }
+    if s.detail.sorting.held.saved(what["sort-".len..what.len], status, body) {
+        s.asks.push(.Say("Saved"))
+        s.effects.push(.Reload)
+    } else { s.asks.push(.Say("Not saved. ${s.detail.sorting.held.wrong}")) }
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Retry => look(mut s),
+        .Turn(field, opener) => vstack.page.picks.turn(mut s, list_of(field), opener, mut cmds),
+        .Pick(field, at) => { vstack.page.picks.shut(mut s, mut cmds); pick(mut s, field, at) }
+    }
+}

@@ -1,0 +1,98 @@
+/// How a task was sorted, in its details.
+namespace vstack.page.tests
+
+priv const SORTED: str = "{\"key\":\"TDW-005\",\"workKind\":\"bug\",\"size\":\"small\",\"sortedWhy\":\"Nobody knows the cause.\",\"said\":\"The berths are wrong.\",\"review\":{\"reviews\":\"whole\",\"from\":\"project\"},\"above\":{\"reviews\":\"whole\",\"from\":\"project\"}}"
+priv const UNSORTED: str = "{\"key\":\"TDW-005\",\"workKind\":null,\"size\":null,\"sortedWhy\":null,\"said\":null,\"review\":{\"reviews\":\"asked\",\"from\":\"default\"},\"above\":{\"reviews\":\"asked\",\"from\":\"default\"}}"
+
+priv fn sorted_piece(key: str) -> ui.Id { vstack.page.detail.body_home().child(key) }
+
+priv fn Desk.sorting_call(mut d: Desk) -> (str, str, str) {
+    for (key, path, body) in d.asked_calls() { if path.contains("/sorting") { return ("$key", "$path", "$body") } }
+    ("", "", "")
+}
+
+priv fn Desk.sorted(width: f32, height: f32, move answer: str) -> Desk {
+    let d = Desk.details_of(width, height)
+    let (key, path, _) = d.sorting_call()
+    assert path == "/api/tasks/TDW-005/sorting"
+    d.send(.Answered(key, 200, answer))
+    move d
+}
+
+priv fn kind() -> ui.Id { vstack.page.detail_sorted.select_id(.Kind, "Kind of work") }
+priv fn size() -> ui.Id { vstack.page.detail_sorted.select_id(.Size, "Size") }
+priv fn review() -> ui.Id { vstack.page.detail_sorted.select_id(.Review, "Review") }
+
+test "a task tells how it was sorted, who decided its review and what the person said" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.sorted(width, 2400.0, SORTED.clone())
+        assert d.name(kind()) == "Kind of work: Bug without a known cause"
+        assert d.name(size()) == "Size: Small"
+        assert d.name(review()) == "Review: Once, when the whole work ends, as Tidewater"
+        assert d.w.rect_of(sorted_piece("said")) is .Some(_)
+        assert d.w.rect_of(sorted_piece("sorted-why")) is .Some(_)
+    }
+}
+
+test "a task that nobody sorted has its choices and nothing more" {
+    let d = Desk.sorted(1440.0, 2400.0, UNSORTED.clone())
+    assert d.name(kind()) == "Kind of work: Not sorted"
+    assert d.name(size()) == "Size: Not sorted"
+    assert d.name(review()) == "Review: Only when I ask, as every project"
+    for key in ["said", "sorted-why", "sorting-note"] { assert d.w.rect_of(sorted_piece(key)) is .None }
+}
+
+test "a choice of a task is saved at once and goes back when it is refused" {
+    let d = Desk.sorted(1440.0, 2400.0, SORTED.clone())
+    d.press_id(review())
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    assert d.name(review()) == "Review: Only when I ask"
+    assert d.w.focused() == review()
+    let (key, path, body) = d.sorting_call()
+    assert path == "/api/tasks/TDW-005/sorting/change" && body == "{\"field\":\"reviews\",\"value\":\"asked\"}"
+    d.send(.Answered(key, 409, "{\"error\":\"the store is locked\"}"))
+    assert d.name(review()) == "Review: Once, when the whole work ends, as Tidewater"
+    assert d.w.rect_of(sorted_piece("sorting-note")) is .Some(_)
+    d.send(.Detail(.Sorting(.Pick(.Kind, 0u64))))
+    let (next, _, cleared) = d.sorting_call()
+    assert cleared == "{\"field\":\"workKind\",\"value\":null}"
+    let _ = d.s.take_effects()
+    d.send(.Answered(next, 200, SORTED.replace("\"bug\"", "null")))
+    assert d.name(kind()) == "Kind of work: Not sorted"
+    assert d.w.rect_of(sorted_piece("sorting-note")) is .None
+    assert d.s.take_effects() == [vstack.page.Effect.Reload]
+}
+
+test "a list that opens at the end of the page comes whole into view" {
+    let d = Desk.sorted(390.0, 560.0, SORTED.clone())
+    for _ in 0u64..30u64 { if d.w.focused() != review() { d.key(.Tab, ui.Mods {}) } }
+    assert d.w.focused() == review()
+    d.key(.Enter, ui.Mods {})
+    let .Some(page) = d.w.rect_of(area()) else { assert false; return }
+    let .Some(own) = d.w.rect_of(d.w.focused()) else { assert false; return }
+    assert own.y >= page.y && own.y + own.h <= page.y + page.h
+    d.key(.End, ui.Mods {})
+    let .Some(last) = d.w.rect_of(d.w.focused()) else { assert false; return }
+    assert last.y > own.y && last.y + last.h <= page.y + page.h
+}
+
+test "the sorting is only asked for where it shows, and a late answer about another task is dropped" {
+    let d = Desk.reading(1440.0)
+    assert d.sorting_call().1 == ""
+    d.send(.Detail(.Tab(.Details)))
+    let (key, _, _) = d.sorting_call()
+    d.send(.Task("TDW-010"))
+    assert d.sorting_call().1 == "/api/tasks/TDW-010/sorting"
+    d.send(.Answered(key, 200, SORTED))
+    assert d.s.detail.sorting.held.data is .None
+}
+
+test "a snapshot has nobody to ask how a task was sorted" {
+    let d = Desk.reading(1440.0)
+    d.send(.Detail(.Channel(.None)))
+    let _ = d.asked_calls()
+    d.send(.Detail(.Tab(.Details)))
+    assert d.asked_calls().is_empty()
+    assert d.w.rect_of(sorted_piece("sorting-box")) is .None
+}
