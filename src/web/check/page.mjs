@@ -310,7 +310,7 @@ const CASES = {
     }
     walk(nodes[0], false)
     if (option("--print")) console.log(said.join("\n"))
-    const order = ["Work", "button Tasks", "button Inbox", "Insights", "button Board", "button Table", "Accepted first pass", "3 of 4", "To do", "TDW-010"]
+    const order = ["Work", "button Tasks", "button Inbox", "Agents", "button Policies", "button Models", "button Board", "button Table", "Accepted first pass", "3 of 4", "To do", "TDW-010"]
     let from = -1
     for (const word of order) {
       const at = said.findIndex((text, i) => i > from && text.startsWith(word))

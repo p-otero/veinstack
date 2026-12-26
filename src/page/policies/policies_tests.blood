@@ -1,0 +1,127 @@
+/// Policies and Models: what they show, what they save and what they do when it is not saved.
+namespace vstack.page.tests
+
+priv const WAYS: str = "{\"project\":\"TDW\",\"own\":null,\"everyProject\":\"task\"}"
+
+fn Desk.asked_calls(mut d: Desk) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for ask in d.s.take_asks() { if ask is .Call { key, path, body, .. } { out.push(("$key", "$path", "$body")) } }
+    move out
+}
+
+/// The only call the page has made since the last time.
+fn Desk.only_call(mut d: Desk) -> (str, str, str) {
+    let all = d.asked_calls()
+    assert all.len() == 1u64
+    all[0].clone()
+}
+
+fn Desk.policies(width: f32) -> Desk {
+    let d = Desk.open(width, 1100.0)
+    d.send(.Go(.Policies))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/reviews?project=TDW"
+    d.send(.Answered(key, 200, WAYS))
+    move d
+}
+
+priv fn when() -> ui.Id { vstack.page.policies_page.when_id() }
+
+test "a project says as every project until it has its own, and saves at once" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.policies(width)
+        assert d.name(when()) == "When: As every project: When each task ends"
+        d.press_id(when())
+        assert vstack.page.picks.is_open(d.s, vstack.page.policies.LIST)
+        d.key(.Down, ui.Mods {})
+        d.key(.Down, ui.Mods {})
+        d.key(.Down, ui.Mods {})
+        d.key(.Enter, ui.Mods {})
+        assert d.s.overlay is .None
+        assert d.w.focused() == when()
+        assert d.name(when()) == "When: Once, when the whole work ends"
+        let (key, path, body) = d.only_call()
+        assert path == "/api/reviews/change"
+        assert body == "{\"project\":\"TDW\",\"reviews\":\"whole\"}"
+        d.send(.Answered(key, 200, "{\"project\":\"TDW\",\"own\":\"whole\",\"everyProject\":\"task\"}"))
+        assert d.s.take_asks() == [vstack.page.Ask.Say("Saved")]
+        d.press_id(when())
+        d.key(.Home, ui.Mods {})
+        d.key(.Enter, ui.Mods {})
+        let (_, _, cleared) = d.only_call()
+        assert cleared == "{\"project\":\"TDW\",\"reviews\":null}"
+    }
+}
+
+test "every project has four choices, and the project keeps its own" {
+    let d = Desk.policies(1440.0)
+    assert d.click(vstack.page.policies_page.tab_id(1u64))
+    assert d.name(when()) == "When: When each task ends"
+    d.send(.Policies(.Pick(3u64)))
+    assert d.name(when()) == "When: Only if the coordinator thinks it is needed"
+    let (key, _, body) = d.only_call()
+    assert body == "{\"project\":null,\"reviews\":\"needed\"}"
+    d.send(.Answered(key, 200, "{\"project\":null,\"own\":null,\"everyProject\":\"needed\"}"))
+    assert d.click(vstack.page.policies_page.tab_id(0u64))
+    assert d.name(when()) == "When: As every project: Only if the coordinator thinks it is needed"
+}
+
+test "a change that is not saved goes back and says why" {
+    let d = Desk.policies(1440.0)
+    d.send(.Policies(.Pick(1u64)))
+    let (key, _, _) = d.only_call()
+    d.send(.Answered(key, 500, "{\"error\":\"the store is locked\"}"))
+    assert d.name(when()) == "When: As every project: When each task ends"
+    assert d.s.policies.ways.note() is .Some(own) && own.text.starts_with("Not saved. ")
+    assert d.s.take_asks().len() == 1u64
+    // The last of two changes is the one that counts, whenever the first is answered.
+    d.send(.Policies(.Pick(1u64)))
+    let (first, _, _) = d.only_call()
+    d.send(.Policies(.Pick(3u64)))
+    let (second, _, _) = d.only_call()
+    d.send(.Answered(first, 200, "{\"project\":\"TDW\",\"own\":\"asked\",\"everyProject\":\"task\"}"))
+    assert d.name(when()) == "When: Once, when the whole work ends"
+    d.send(.Answered(second, 0, "Nobody answers"))
+    assert d.name(when()) == "When: Only when I ask"
+}
+
+test "the same choice saves nothing, and Escape closes the list" {
+    let d = Desk.policies(1440.0)
+    d.press_id(when())
+    d.key(.Escape, ui.Mods {})
+    assert d.s.overlay is .None && d.w.focused() == when()
+    d.send(.Policies(.Pick(0u64)))
+    assert d.asked_calls().is_empty()
+}
+
+test "without an open project there is only every project" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Project(.None))
+    d.send(.Go(.Policies))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/reviews"
+    d.send(.Answered(key, 200, "{\"project\":null,\"own\":null,\"everyProject\":null}"))
+    assert d.w.rect_of(vstack.page.policies_page.tab_id(0u64)) is .None
+    assert d.name(when()) == "When: Only when I ask"
+}
+
+test "a read that fails says so and is asked again" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Go(.Policies))
+    let (key, _, _) = d.only_call()
+    d.send(.Answered(key, 500, "{\"error\":\"the store is locked\"}"))
+    assert d.s.policies.ways.error is .Some(_)
+    assert d.w.rect_of(when()) is .None
+    d.send(.Policies(.Look))
+    let (again, _, _) = d.only_call()
+    d.send(.Answered(again, 200, WAYS))
+    assert d.told(when())
+}
+
+test "nothing of the only policy can be pressed" {
+    let d = Desk.policies(1440.0)
+    let words = d.words()
+    assert words.contains("The coordinator decides who does each task.")
+    // What can be pressed has its title and its note in one name.
+    assert !words.contains("No policy. The coordinator") && !words.contains("New policy")
+}

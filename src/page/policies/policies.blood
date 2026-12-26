@@ -1,0 +1,100 @@
+/// Policies: how the coordinator gives work to the models. There is only one yet, the one without rules, and what it
+/// lets the person say is when a change is reviewed. `policies_page` draws it.
+namespace vstack.page.policies
+
+/// When a change is reviewed, as a project and every project say it.
+@derive(std.Json, Eq, Show)
+pub struct Ways {
+    pub project: Option<str>
+    pub own: Option<vstack.contracts.ReviewWhen>
+    pub everyProject: Option<vstack.contracts.ReviewWhen>
+}
+
+/// What counts where a project says nothing.
+pub fn Ways.everywhere(own: Ways) -> vstack.contracts.ReviewWhen { own.everyProject ?? .Asked }
+
+pub struct State {
+    /// The project whose settings these are, empty for none.
+    pub prefix: str = ""
+    /// Whether the tab of every project is in view.
+    pub everywhere: bool = false
+    pub ways: vstack.page.held.Held<Ways> = vstack.page.held.empty<Ways>()
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The screen comes into view, or its project changes.
+    Opened
+    /// Another program may have changed it.
+    Look
+    Show(bool)
+    Turn(ui.Id)
+    /// The choice at a place of the list in view.
+    Pick(u64)
+    /// The server's answer to an `Ask.Call` whose key began with `policies:`, without that start.
+    Answered(str, i64, str)
+}
+
+pub const PAGE: str = "policies-page"
+pub const LIST: str = "policies-when"
+priv const API: str = "/api/reviews"
+
+/// Whether it is about every project: with no project picked there is nothing else.
+pub fn is_everywhere(s: vstack.page.State) -> bool { s.policies.everywhere || s.policies.prefix == "" }
+
+priv fn read(mut s: vstack.page.State) {
+    let prefix = s.policies.prefix.clone()
+    s.asks.push(.Call { key: "policies:read:$prefix", method: "GET", path: if prefix == "" { "$API" } else { "$API?project=$prefix" }, body: "" })
+}
+
+@derive(std.Json)
+priv struct Change { project: Option<str>, reviews: Option<vstack.contracts.ReviewWhen> }
+
+priv fn pick(mut s: vstack.page.State, at: u64) {
+    let .Some(now) = s.policies.ways.data else { return }
+    let next = now.clone()
+    let everywhere = is_everywhere(s)
+    let reviews = vstack.page.reviews.of(if everywhere { at + 1u64 } else { at })
+    if everywhere {
+        if reviews == .Some(now.everywhere()) { return }
+        next.everyProject = reviews
+    } else {
+        if reviews == now.own { return }
+        next.own = reviews
+    }
+    let turn = s.policies.ways.change(next)
+    let prefix = s.policies.prefix.clone()
+    let body = std.json.encode(Change { project: if everywhere { .None } else { .Some(prefix.clone()) }, reviews })
+    s.asks.push(.Call { key: "policies:$turn:$prefix", method: "POST", path: "$API/change", body })
+}
+
+priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
+    let parts = key.split(":")
+    if parts.len() != 2 || parts[1] != s.policies.prefix { return }
+    if parts[0] == "read" { s.policies.ways.read(status, body); return }
+    // A change for every project answers without the project's own.
+    let own: Option<vstack.contracts.ReviewWhen> = if s.policies.ways.data is .Some(now) { now.own } else { .None }
+    if !s.policies.ways.saved(parts[0], status, body) { s.asks.push(.Say("Not saved. ${s.policies.ways.wrong}")); return }
+    if is_everywhere(s) && s.policies.prefix != "" { s.policies.ways.amend(|mut now: Ways| -> () { now.own = own }) }
+    s.asks.push(.Say("Saved"))
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Opened => {
+            let prefix = s.project.clone() ?? ""
+            let same = prefix == s.policies.prefix
+            let old = std.mem.replace(mut s.policies, State {})
+            s.policies.prefix = prefix
+            s.policies.everywhere = old.everywhere
+            if same { s.policies.ways = old.ways; s.policies.ways.wrong = "" }
+            s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+            read(mut s)
+        }
+        .Look => read(mut s),
+        .Show(everywhere) => { s.policies.everywhere = everywhere; s.policies.ways.wrong = "" }
+        .Turn(opener) => vstack.page.picks.turn(mut s, LIST, opener, mut cmds),
+        .Pick(at) => { vstack.page.picks.shut(mut s, mut cmds); pick(mut s, at) }
+        .Answered(key, status, body) => answered(mut s, key, status, body),
+    }
+}

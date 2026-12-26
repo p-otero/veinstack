@@ -1,0 +1,81 @@
+namespace vstack.page.tests
+
+priv const REPORT: str = "{\"providers\":[{\"id\":\"codex\",\"name\":\"Codex\",\"quota\":[{\"id\":\"weekly\",\"label\":\"Weekly\",\"kind\":\"weekly\",\"used\":84,\"resets_at\":\"2026-12-26T08:45:00.000Z\"}],\"keep\":25,\"models\":[]},{\"id\":\"zai\",\"name\":\"Z.ai\",\"quota\":[],\"keep\":0,\"models\":[]}]}"
+
+priv fn Desk.models(width: f32) -> Desk {
+    let d = Desk.open(width, 1100.0)
+    d.send(.Go(.Models))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/models"
+    d.send(.Answered(key, 200, REPORT))
+    move d
+}
+
+priv fn keep(width: f32) -> ui.Id { vstack.page.quota_page.keep_id(0u64, "Codex", width > 1000.0) }
+
+test "what the person keeps is saved at once, and one set by other means is among the choices" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.models(width)
+        assert d.name(keep(width)) == "What you keep of Codex: Keep 25 %"
+        assert vstack.page.quota.keeps(25) == [0, 5, 10, 15, 20, 25, 30, 50]
+        assert vstack.page.quota.keeps(20) == [0, 5, 10, 15, 20, 30, 50]
+        d.press_id(keep(width))
+        d.key(.Up, ui.Mods {})
+        d.key(.Enter, ui.Mods {})
+        assert d.name(keep(width)) == "What you keep of Codex: Keep 20 %"
+        assert d.w.focused() == keep(width)
+        let (key, path, body) = d.only_call()
+        assert path == "/api/models/keep" && body == "{\"provider\":\"codex\",\"keep\":20}"
+        d.send(.Answered(key, 409, "{\"error\":\"the store is locked\"}"))
+        assert d.name(keep(width)) == "What you keep of Codex: Keep 25 %"
+        assert d.s.models.report.note() is .Some(own) && own.text.starts_with("Not saved. ")
+    }
+}
+
+test "a subscription that T3 Code knows nothing of has nothing to choose" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.models(width)
+        assert d.w.rect_of(keep(width)) is .Some(_)
+        assert d.w.rect_of(vstack.page.quota_page.keep_id(1u64, "Z.ai", width > 1000.0)) is .None
+    }
+}
+
+test "without a reading of T3 Code the page says what to do" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Go(.Models))
+    let (key, _, _) = d.only_call()
+    d.send(.Answered(key, 200, "{\"providers\":[]}"))
+    assert d.s.models.report.data is .Some(own) && own.providers.is_empty()
+    assert d.w.rect_of(ui.key("vstack").child("shell").child("column").child("content").child("main").child("down").child("page").child("empty")) is .Some(_)
+}
+
+test "the limits are read again every minute while somebody looks" {
+    let d = Desk.models(1440.0)
+    d.send(.Seen(false))
+    d.wait(60_000u64)
+    assert d.asked_calls().is_empty()
+    d.send(.Seen(true))
+    assert d.only_call().1 == "/api/models"
+    d.wait(60_000u64)
+    assert d.only_call().1 == "/api/models"
+    d.send(.Go(.Tasks))
+    d.wait(120_000u64)
+    assert d.asked_calls().is_empty()
+}
+
+test "every control of Policies and Models has a name, with a list open too" {
+    for width in [1440.0f32, 390.0f32] {
+        let policies = Desk.policies(width)
+        let models = Desk.models(width)
+        for open in [false, true] {
+            if open {
+                policies.send(.Policies(.Turn(ui.Id.none())))
+                models.send(.Models(.Turn("codex", ui.Id.none())))
+            }
+            let (some, unnamed) = controls_in(policies.s, width, 1100.0)
+            assert some > 5u64 && unnamed == 0u64
+            let (all, nameless) = controls_in(models.s, width, 1100.0)
+            assert all > 5u64 && nameless == 0u64
+        }
+    }
+}

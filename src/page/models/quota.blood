@@ -1,0 +1,85 @@
+/// Models: what is left of each subscription that T3 Code has on, and how much of it the person keeps for
+/// themselves. `quota_page` draws it.
+namespace vstack.page.quota
+
+@derive(std.Json, Eq, Show)
+pub struct Report { pub providers: Vec<vstack.contracts.ModelProvider> }
+
+pub struct State {
+    pub report: vstack.page.held.Held<Report> = vstack.page.held.empty<Report>()
+    turn: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Opened
+    Look
+    Poll(u64)
+    /// Opens the list of a provider, or closes it.
+    Turn(str, ui.Id)
+    Keep(str, i64)
+    /// The server's answer to an `Ask.Call` whose key began with `models:`, without that start.
+    Answered(str, i64, str)
+}
+
+pub const PAGE: str = "models-page"
+priv const API: str = "/api/models"
+/// T3 Code reads the limits every few minutes.
+priv const POLL_MS: i64 = 60_000
+
+/// What a person can keep, in percent. One that was set by other means joins them.
+priv const KEEPS: [i64; 7] = [0, 5, 10, 15, 20, 30, 50]
+
+pub fn keeps(now: i64) -> Vec<i64> {
+    let out: Vec<i64> = [own for own in KEEPS]
+    if !out.contains(now) { out.push(now); out.sort() }
+    move out
+}
+
+/// The name of the list of a provider for `picks`.
+pub fn list_of(provider: str) -> str { "keep:$provider" }
+
+priv fn read(mut s: vstack.page.State) { s.asks.push(.Call { key: "models:read", method: "GET", path: "$API", body: "" }) }
+
+priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) { cmds.after(std.time.millis(POLL_MS), .Models(.Poll(s.models.turn))) }
+
+@derive(std.Json)
+priv struct Change { provider: str, keep: i64 }
+
+priv fn keep(mut s: vstack.page.State, id: str, percent: i64) {
+    let .Some(now) = s.models.report.data else { return }
+    let next = now.clone()
+    let changes = false
+    for own in mut next.providers {
+        if own.id != id || own.keep == percent { continue }
+        own.keep = percent
+        changes = true
+    }
+    if !changes { return }
+    let turn = s.models.report.change(next)
+    s.asks.push(.Call { key: "models:$turn", method: "POST", path: "$API/keep", body: std.json.encode(Change { provider: "$id", keep: percent }) })
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Opened => {
+            s.models.turn += 1u64
+            s.models.report.wrong = ""
+            s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+            read(mut s)
+            arm(s, mut cmds)
+        }
+        .Look => read(mut s),
+        .Poll(turn) => {
+            if turn != s.models.turn || !(s.screen is .Models) { return }
+            arm(s, mut cmds)
+            if !s.hidden && s.detail.task == "" { read(mut s) }
+        }
+        .Turn(provider, opener) => vstack.page.picks.turn(mut s, list_of(provider), opener, mut cmds),
+        .Keep(provider, percent) => { vstack.page.picks.shut(mut s, mut cmds); keep(mut s, provider, percent) }
+        .Answered(key, status, body) => {
+            if key == "read" { s.models.report.read(status, body); return }
+            if s.models.report.saved(key, status, body) { s.asks.push(.Say("Saved")) } else { s.asks.push(.Say("Not saved. ${s.models.report.wrong}")) }
+        }
+    }
+}

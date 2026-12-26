@@ -2,7 +2,7 @@
 namespace vstack.page
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Tasks, Inbox, Git, Environments, Telemetry }
+pub enum Screen { Tasks, Inbox, Git, Environments, Policies, Models, Telemetry }
 
 @derive(Copy, Eq, Show)
 pub enum TasksView { Board, Table, Backlog }
@@ -105,6 +105,8 @@ pub enum Msg {
     Inbox(inbox.Msg)
     Git(git.Msg)
     Environments(project.Msg)
+    Policies(policies.Msg)
+    Models(quota.Msg)
     Telemetry(telemetry.Msg)
     Detail(detail.Msg)
     Phone(phone.Msg)
@@ -159,6 +161,8 @@ pub struct State {
     pub inbox: inbox.State = inbox.State {}
     pub git: git.State = git.State {}
     pub environments: project.State = project.State {}
+    pub policies: policies.State = policies.State {}
+    pub models: quota.State = quota.State {}
     pub telemetry: telemetry.State = telemetry.State {}
     pub detail: detail.State = detail.State {}
     pub phone: phone.State = phone.State {}
@@ -182,8 +186,8 @@ pub fn State.freeze(mut s: State) {
     if !s.offers(s.screen) { s.screen = .Tasks }
 }
 
-/// Whether a screen can be shown: Git and Environments ask a server.
-pub fn State.offers(s: State, screen: Screen) -> bool { s.live || !(screen is .Git || screen is .Environments) }
+/// Whether a screen can be shown: most ask a server for what is not in the board.
+pub fn State.offers(s: State, screen: Screen) -> bool { s.live || screen is .Tasks || screen is .Inbox || screen is .Telemetry }
 
 pub fn State.dark(s: State) -> bool {
     match s.scheme {
@@ -291,6 +295,8 @@ priv fn answered(mut s: State, key: str, status: i64, said: str, mut cmds: ui.Cm
     match key[0u64..split] {
         "git" => git.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "project" => project.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
+        "policies" => policies.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
+        "models" => quota.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "telemetry" => telemetry.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "diff" => pieces.answered(mut s, rest, status, body),
         "task" => detail.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
@@ -378,6 +384,8 @@ pub const FOLDED_WIDTH: f32 = 42.0
 priv fn by_hand(msg: Msg) -> bool {
     if msg is .Detail(own) { return !detail.is_quiet(own) }
     if msg is .Environments(own) { return !project.is_quiet(own) }
+    if msg is .Policies(own) { return !(own is .Answered(_, _, _) || own is .Look) }
+    if msg is .Models(own) { return !(own is .Answered(_, _, _) || own is .Poll(_)) }
     if msg is .Trial(own) { return !trial.is_quiet(own) }
     if msg is .All(list) {
         for own in list { if by_hand(own) { return true } }
@@ -392,8 +400,8 @@ priv fn moves(msg: Msg) -> bool {
     match msg {
         .Piece(_) | .Focus(_) | .Pan(_) | .Task(_) | .Trial(_) | .Env(_) => true,
         .Detail(own) => detail.is_apart(own),
-        .Environments(_) => true,
-        .Answered(key, _, _) => ["git:", "project:", "diff:", "try:", "env:"].any(|own: str| -> bool { key.starts_with(own) }),
+        .Environments(_) | .Policies(_) | .Models(_) => true,
+        .Answered(key, _, _) => ["git:", "project:", "diff:", "try:", "env:", "policies:", "models:"].any(|own: str| -> bool { key.starts_with(own) }),
         .All(list) => {
             for own in list { if !moves(own) { return false } }
             true
@@ -452,6 +460,8 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Inbox => inbox.on(mut s, .Opened, mut cmds),
                 .Git => git.on(mut s, .Opened, mut cmds),
                 .Environments => project.on(mut s, .Opened, mut cmds),
+                .Policies => policies.on(mut s, .Opened, mut cmds),
+                .Models => quota.on(mut s, .Opened, mut cmds),
                 .Telemetry => telemetry.on(mut s, .Opened, mut cmds),
                 .Tasks => {},
             }
@@ -465,6 +475,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             inbox.on(mut s, .Scoped, mut cmds)
             if s.screen is .Git { git.on(mut s, .Opened, mut cmds) }
             if s.screen is .Environments { project.on(mut s, .Opened, mut cmds) }
+            if s.screen is .Policies { policies.on(mut s, .Opened, mut cmds) }
         }
         .Rail => s.rail = !s.rail,
         .Typed(text) => {
@@ -475,7 +486,11 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Untyped(at) => if at == s.typing { s.typed = "" },
         .Seen(seen) => {
             s.hidden = !seen
-            if seen { changes.seen(mut s); trial.seen(mut s, mut cmds) }
+            if !seen { return }
+            changes.seen(mut s)
+            trial.seen(mut s, mut cmds)
+            if s.screen is .Policies { policies.on(mut s, .Look, mut cmds) }
+            if s.screen is .Models { quota.on(mut s, .Look, mut cmds) }
         }
         .Open(overlay, opener, landing) => {
             if s.overlay == overlay { close(mut s, mut cmds); return }
@@ -547,6 +562,8 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Inbox(own) => inbox.on(mut s, move own, mut cmds),
         .Git(own) => git.on(mut s, move own, mut cmds),
         .Environments(own) => project.on(mut s, move own, mut cmds),
+        .Policies(own) => policies.on(mut s, move own, mut cmds),
+        .Models(own) => quota.on(mut s, move own, mut cmds),
         .Telemetry(own) => telemetry.on(mut s, move own, mut cmds),
         .Phone(own) => phone.on(mut s, move own, mut cmds),
         .Env(own) => env.on(mut s, move own, mut cmds),
@@ -565,11 +582,13 @@ pub struct Command {
     pub current: bool
 }
 
-priv const VIEWS: [(Screen, str, str, str); 5] = [
+priv const VIEWS: [(Screen, str, str, str); 7] = [
     (.Tasks, "Tasks", vstack.kit.icon.KANBAN, "board table backlog"),
     (.Inbox, "Inbox", vstack.kit.icon.INBOX, "questions answers"),
     (.Git, "Git", vstack.kit.icon.GIT_BRANCH, "history commits branches worktrees changes"),
     (.Environments, "Environments", vstack.kit.icon.APP_WINDOW, "worktrees ports env start"),
+    (.Policies, "Policies", vstack.kit.icon.LIST, "agents reviews when"),
+    (.Models, "Models", vstack.kit.icon.LAYERS, "agents quota limits subscriptions keep"),
     (.Telemetry, "Telemetry", vstack.kit.icon.CHART, "cost tokens cache"),
 ]
 

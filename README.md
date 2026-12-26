@@ -25,6 +25,8 @@ person reviews their work and the page for a browser or a phone. No Electron, no
 - **Environments**: every worktree of a project with its app, the `.env` keys they share and how the app starts.
 - **Changes**: branches, commits and worktrees, with fast diffs that load as you read them.
 - **Inbox**: questions and deliveries of the agents, answered from one place.
+- **Policies and Models**: when a change is reviewed, in one project or in all, and how much of each subscription agents
+  leave for you.
 - **Telemetry**: tokens, cost and time by model, project and task.
 - **Browser and phone**: the same interface as a web page. The phone comes in through your own Tailscale and nobody else's.
 - **Local**: the data stays in SQLite on your PC. It reads [T3 Code](https://github.com/pingdotgg/t3code) and Pi, and

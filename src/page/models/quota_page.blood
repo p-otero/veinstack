@@ -1,0 +1,241 @@
+/// The page of Models.
+namespace vstack.page.quota_page
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+/// Narrower than this each subscription is a block.
+priv const TABLE: f32 = 760.0
+priv const ROW: f32 = 56.0
+priv const KEEP: f32 = 180.0
+priv const BAR: f32 = 6.0
+priv const LONGEST_BAR: f32 = 130.0
+priv const EMPTY: f32 = 240.0
+priv const BONES: u64 = 4u64
+
+priv const TITLE: str = "What you have left"
+priv const ABOUT: str = "When only what you keep is left, agents stop using that subscription by themselves. With 0 % they use it all."
+priv const NOTHING: str = "Turn on a model in T3 Code on this computer. What is left of each subscription shows here as soon as T3 Code reads it."
+priv const UNTIL: str = "Used until it says no"
+
+priv fn page_id() -> ui.Id { ui.key("vstack").child("shell").child("column").child("content").child("main").child("down").child("page") }
+
+/// A subscription with what is told of it.
+@derive(Eq)
+priv struct Own {
+    id: str
+    name: str
+    keep: i64
+    lines: Vec<vstack.view.QuotaLine>
+}
+
+priv fn owns(s: vstack.page.State, report: vstack.page.quota.Report) -> Vec<Own> {
+    [Own { id: p.id.clone(), name: p.name.clone(), keep: p.keep, lines: vstack.view.quota_lines(p, s.now_ms, s.zone) } for p in report.providers]
+}
+
+priv fn Own.knows(own: Own) -> bool { !own.lines.is_empty() }
+
+priv fn Own.select(own: Own, s: vstack.page.State) -> vstack.kit.select.Select {
+    let keeps = vstack.page.quota.keeps(own.keep)
+    let picked = 0u64
+    for i in 0..keeps.len() { if keeps[i] == own.keep { picked = i } }
+    vstack.kit.select.Select {
+        name: "What you keep of ${own.name}", options: [if percent == 0 { "Use it all, 0 %" } else { "Keep $percent %" } for percent in keeps], picked
+        open: vstack.page.picks.is_open(s, vstack.page.quota.list_of(own.id)), bare: true
+    }
+}
+
+/// How high a limit is in the table: its name goes over it.
+priv fn line_height(own: vstack.view.QuotaLine) -> f32 { TEXT.line + (if own.label == "" { 0.0 } else { SMALL.line }) }
+
+priv fn row_height(own: Own, sp: vstack.kit.theme.Space, table: bool) -> f32 {
+    if !table { return block_height(own, sp) }
+    let lines: f32 = 0.0
+    for line in own.lines { lines += line_height(line) + sp.items }
+    ROW.max(lines + sp.items).max(sp.pressed(sp.control) + 2.0 * sp.items)
+}
+
+/// What a block has over its select.
+priv fn above_keep(own: Own, sp: vstack.kit.theme.Space) -> f32 {
+    let h = sp.group + TEXT.line
+    for line in own.lines { h += sp.items + TEXT.line + sp.items + BAR + (if line.back == "" { 0.0 } else { sp.items + TEXT.line }) }
+    h + sp.items
+}
+
+priv fn block_height(own: Own, sp: vstack.kit.theme.Space) -> f32 {
+    if !own.knows() { return 2.0 * sp.group + 2.0 * TEXT.line + sp.items }
+    above_keep(own, sp) + TEXT.line + sp.items + vstack.kit.select.bare_height(sp) + sp.group
+}
+
+priv fn heights(all: Vec<Own>, sp: vstack.kit.theme.Space, table: bool) -> Vec<f32> { [row_height(own, sp, table) for own in all] }
+
+priv fn list_height(all: Vec<Own>, sp: vstack.kit.theme.Space, table: bool) -> f32 {
+    if all.is_empty() { return EMPTY }
+    vstack.kit.lists.height(heights(all, sp, table), if table { vstack.kit.lists.HEAD } else { 0.0 })
+}
+
+/// How far down an open list reaches in the box of the subscriptions.
+priv fn reach(s: vstack.page.State, all: Vec<Own>, sp: vstack.kit.theme.Space, table: bool) -> f32 {
+    let y: f32 = 1.0 + (if table { vstack.kit.lists.HEAD } else { 0.0 })
+    let h = vstack.kit.select.bare_height(sp)
+    for own in all {
+        let tall = row_height(own, sp, table) + 1.0
+        let select = own.select(s)
+        if own.knows() && select.open {
+            let bottom = if table { (tall + h) / 2.0 } else { tall - sp.group }
+            return y + bottom + vstack.kit.select.drop_height(select.options.len(), sp)
+        }
+        y += tall
+    }
+    0.0
+}
+
+priv fn failure(why: str) -> vstack.page.git_panes.Failure { vstack.page.git_panes.Failure { title: "Could not load your subscriptions", why: "$why", retry: .Models(.Look) } }
+
+/// The select of the subscription at `at`, for the keyboard.
+pub fn keep_id(at: u64, name: str, table: bool) -> ui.Id {
+    let row = page_id().child("list").child("row").index(at).child("line")
+    vstack.kit.select.trigger_id(if table { row.child("keep") } else { row.child("block") }, "What you keep of $name")
+}
+
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, at: ui.Rect) {
+    let sp = t.space
+    let room = at.w - 2.0 * sp.section
+    let table = room >= TABLE
+    let report = s.models.report
+    let all: Vec<Own> = if report.data is .Some(own) { owns(s, own) } else { [] }
+    let top = sp.section + sp.pressed(sp.control) + sp.section + words_height(room, sp) + sp.section + (if report.note() is .Some(own) { vstack.page.marks.callout_height(own, room, sp) + sp.section } else { 0.0 })
+    let body = if report.data is .Some(_) { list_height(all, sp, table).max(reach(s, all, sp, table)) } else if report.error is .Some(why) { vstack.page.git_panes.failure_height(failure(why), room, sp) } else { BONES.to_f32() * ROW + 2.0 }
+    let whole = vstack.kit.place.on_page(v, s, "main", vstack.page.quota.PAGE, at, top + body + sp.section)
+    let first = vstack.page.last_of_bar()
+    for i in 0..all.len() { if all[i].knows() { first = keep_id(i, all[i].name, table); break } }
+    vstack.kit.place.page(mut v, "main", whole, vstack.kit.place.Ends { before: vstack.page.last_of_bar(), first }) { mut v => page(mut v, s, all, at.w, room, t.scrolling(whole)) }
+}
+
+priv fn words_height(room: f32, sp: vstack.kit.theme.Space) -> f32 { sp.title_small.line + 4.0 + vstack.kit.prose.height(ABOUT, TEXT, REGULAR, room) }
+
+priv fn page(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, all: Vec<Own>, w: f32, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let report = s.models.report
+    v.col("page", ui.Box { w: .Fixed(w), h: .Hug, gap: sp.section, style: v.style(ui.Style { pad: ui.Insets.all(sp.section) }) }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed(room), h: .Fixed(sp.pressed(sp.control)), align: .Center }) { mut v => vstack.kit.controls.heading(mut v, "text", vstack.page.screen_label(.Models), t) }
+        v.col("words", ui.Box { w: .Fixed(room), h: .Fixed(words_height(room, sp)), gap: 4.0 }) { mut v =>
+            vstack.kit.controls.line(mut v, "title", TITLE, sp.title_small.size, vstack.kit.metrics.SEMIBOLD, t.ink, sp.title_small.line)
+            vstack.kit.prose.draw(mut v, "about", ABOUT, TEXT, REGULAR, t.quiet, room)
+        }
+        if report.note() is .Some(own) { vstack.page.marks.callout(mut v, "note", own, room, t, t.page, sp) }
+        if report.data is .Some(_) {
+            if all.is_empty() { vstack.page.git_page.empty(mut v, "T3 Code has no models on yet", NOTHING, t, room, EMPTY) } else { list(mut v, s, all, room, t) }
+        } else if report.error is .Some(why) {
+            vstack.page.git_panes.failure(mut v, "failed", failure(why), room, t)
+        } else {
+            let h = BONES.to_f32() * ROW + 2.0
+            let bars: Vec<ui.Rect> = [ui.Rect.new(sp.group, i.to_f32() * ROW + 22.0, room * 0.4, 12.0) for i in 0u64..BONES]
+            vstack.page.git_panes.bones(mut v, "reading", "Reading your subscriptions…", room, h, ui.Style { bg: .Some(t.stat), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h) }, bars, t)
+        }
+    }
+}
+
+/// The columns of the table: subscription, this week, when it is back and what you keep.
+priv fn columns(room: f32, sp: vstack.kit.theme.Space) -> (f32, f32, f32, f32) {
+    let inside = room - 2.0 - vstack.kit.lists.LEAD - sp.items
+    let (name, used, back) = ((inside * 0.2).floor(), (inside * 0.27).floor(), (inside * 0.29).floor())
+    (name, used, back, inside - name - used - back)
+}
+
+priv fn list(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, all: Vec<Own>, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let table = room >= TABLE
+    let (name, used, back, keep) = columns(room, sp)
+    let tall = heights(all, sp, table)
+    vstack.kit.lists.frame(mut v, "list", room, list_height(all, sp, table), t, t.page) { mut v =>
+        if table { vstack.kit.lists.head(mut v, [("Subscription", name), ("This week", used), ("When it is back", back), ("What you keep", keep)], t) }
+        for i in 0..all.len() { row(mut v, s, all, i, tall[i], room, table, t) }
+    }
+}
+
+priv fn row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, all: Vec<Own>, i: u64, h: f32, room: f32, table: bool, t: vstack.kit.theme.Theme) {
+    vstack.kit.lists.row(mut v, i, h, i > 0u64 || table, t) { mut v => if table { cells(mut v, s, all[i], i, room, t) } else { block(mut v, s, all[i], i, room, h, t) } }
+}
+
+priv fn cells(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Own, i: u64, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let (name, used, back, keep) = columns(room, sp)
+    vstack.kit.lists.cell(mut v, "name", own.name, TEXT, MEDIUM, t.ink, name)
+    if !own.knows() {
+        vstack.kit.lists.cell(mut v, "used", "Not known", TEXT, REGULAR, t.quiet, used)
+        vstack.kit.lists.cell(mut v, "back", "T3 Code does not know it", TEXT, REGULAR, t.quiet, back)
+        vstack.kit.lists.cell(mut v, "keep", UNTIL, TEXT, REGULAR, t.quiet, keep)
+        return
+    }
+    v.col("limits", ui.Box { w: .Fixed(used + back), h: .Hug, gap: sp.items }) { mut v =>
+        for n in 0..own.lines.len() { limit(mut v, own.lines[n], n, used, back, t) }
+    }
+    v.row("keep", ui.Box { w: .Fixed(keep), h: .Fixed(vstack.kit.select.bare_height(sp)) }) { mut v => picker(mut v, s, own, i, KEEP.min(keep), true, t) }
+}
+
+/// One limit in the table, with its name over it when there are several.
+priv fn limit(mut v: ui.View<vstack.page.Msg>, own: vstack.view.QuotaLine, n: u64, used: f32, back: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    v.col_at("limit", n, ui.Box { w: .Fill, h: .Fixed(line_height(own)) }) { mut v =>
+        if own.label != "" { vstack.kit.controls.clipped(mut v, "label", own.label, SMALL.size, REGULAR, t.quiet, SMALL.line, used - vstack.kit.lists.GAP) }
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(TEXT.line), align: .Center }) { mut v =>
+            v.row("used", ui.Box { w: .Fixed(used), h: .Fixed(TEXT.line), align: .Center, gap: sp.items }) { mut v =>
+                bar(mut v, own, LONGEST_BAR.min(used * 0.45), t)
+                vstack.kit.controls.line(mut v, "text", vstack.view.quota_used(own.used), TEXT.size, REGULAR, t.ink, TEXT.line)
+            }
+            vstack.kit.lists.cell(mut v, "back", if own.back == "" { "Not known" } else { own.back }, TEXT, REGULAR, t.quiet, back)
+        }
+    }
+}
+
+/// The subscription on a phone.
+priv fn block(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Own, i: u64, room: f32, h: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let w = room - 2.0 - vstack.kit.lists.LEAD - vstack.kit.lists.LEAD
+    let style = v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top: sp.group, bottom: sp.group } })
+    v.col("block", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: sp.items, style }) { mut v =>
+        if !own.knows() {
+            pair(mut v, "name", own.name, "Not known", w, t.quiet, MEDIUM, t.ink, t)
+            vstack.kit.controls.line(mut v, "until", UNTIL, TEXT.size, REGULAR, t.quiet, TEXT.line)
+            return
+        }
+        vstack.kit.controls.clipped(mut v, "name", own.name, TEXT.size, MEDIUM, t.ink, TEXT.line, w)
+        for n in 0..own.lines.len() {
+            let line = own.lines[n]
+            v.col_at("limit", n, ui.Box { w: .Fixed(w), h: .Hug, gap: sp.items }) { mut v =>
+                pair(mut v, "used", if line.label == "" { "This week" } else { line.label }, vstack.view.quota_used(line.used), w, t.ink, REGULAR, t.quiet, t)
+                bar(mut v, line, w, t)
+                if line.back != "" { vstack.kit.controls.clipped(mut v, "back", line.back, TEXT.size, REGULAR, t.quiet, TEXT.line, w) }
+            }
+        }
+        vstack.kit.controls.line(mut v, "mine", "What you keep", TEXT.size, MEDIUM, t.ink, TEXT.line)
+        picker(mut v, s, own, i, w, false, t)
+    }
+}
+
+/// Words at each end of a line.
+priv fn pair(mut v: ui.View<vstack.page.Msg>, key: str, left: str, right: str, w: f32, right_ink: ui.Color, face: u8, left_ink: ui.Color, t: vstack.kit.theme.Theme) {
+    let taken = vstack.kit.metrics.width(right, TEXT.size, REGULAR).ceil()
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(TEXT.line), justify: .SpaceBetween }) { mut v =>
+        vstack.kit.controls.clipped(mut v, "left", left, TEXT.size, face, left_ink, TEXT.line, w - taken - t.space.items)
+        vstack.kit.controls.line(mut v, "right", right, TEXT.size, REGULAR, right_ink, TEXT.line)
+    }
+}
+
+priv fn picker(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Own, i: u64, w: f32, table: bool, t: vstack.kit.theme.Theme) {
+    let id = own.id.clone()
+    let keeps = vstack.page.quota.keeps(own.keep)
+    vstack.kit.select.draw(mut v, own.select(s), w, t, t.stat, .Models(.Turn("$id", keep_id(i, own.name, table))), |at: u64| -> vstack.page.Msg { .Models(.Keep("$id", keeps[at])) })
+}
+
+priv fn bar(mut v: ui.View<vstack.page.Msg>, own: vstack.view.QuotaLine, w: f32, t: vstack.kit.theme.Theme) {
+    let round = vstack.kit.theme.circle(BAR)
+    let part = w * (own.used / 100.0).min(1.0).to_f32()
+    let tone: vstack.kit.theme.Tone = match own.tone { .Free => .Success, .Low => .Warning, .Stopped => .Destructive }
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR), style: v.style(ui.Style { bg: .Some(t.bone_on(t.stat)), radius: round }) }) { mut v =>
+        v.decorative()
+        if own.used >= 1.0 { v.rect("used", ui.Box { w: .Fixed(part.max(BAR)), h: .Fixed(BAR), style: v.style(ui.Style { bg: .Some(t.tint(tone).solid), radius: round }) }) }
+    }
+}
