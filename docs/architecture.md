@@ -233,6 +233,8 @@ Cada diez minutos, y al acabar un intento, se leen los turnos de T3 Code y las s
 - Se escribe en transacciones de 500 sentencias como mucho: ningún comando espera a que acabe la pasada, y una primera
   lectura cortada a medias sigue donde estaba.
 - Un turno es del intento que estaba abierto en su hilo **cuando el turno terminó**.
+  Si ninguno lo estaba, es del último que estuvo abierto mientras duró: un agente que cierra su propio intento lo hace
+  antes de acabar su turno.
 - Los precios vienen de LiteLLM, de OpenRouter y de la política, por ese orden. El catálogo de OpenRouter se renueva cada
   día y un modelo se encuentra en él por su nombre, sin lista a mano. Lo que ya está guardado se vuelve a valorar en
   cada pasada.

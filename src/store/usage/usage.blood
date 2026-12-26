@@ -64,6 +64,7 @@ priv struct EventRowStored {
     priv provider: Option<str>,
     priv model: Option<str>,
     priv ts: str,
+    priv started_at: Option<str>,
     priv attempt_id: Option<str>,
     priv parent_attempt_id: Option<str>,
     priv bucket: Word<vstack.contracts.UsageBucket>,
@@ -84,6 +85,7 @@ priv struct AttributedRow {
     priv source_key: str,
     priv t3_thread_id: Option<str>,
     priv ts: str,
+    priv started_at: Option<str>,
     priv attempt_id: Option<str>,
     priv parent_attempt_id: Option<str>,
     priv bucket: Word<vstack.contracts.UsageBucket>,
@@ -150,6 +152,7 @@ priv fn existing_event(row: EventRowStored) -> ExistingEvent {
             provider: row.provider.clone(),
             model: row.model.clone(),
             ts: row.ts.clone(),
+            started_at: row.started_at.clone(),
             usage_status: row.usage_status.value,
             is_subagent: row.is_subagent == 1,
             cost_usd: row.cost_usd,
@@ -182,7 +185,7 @@ priv fn add_existing(which: sql.Query, mut existing: Map<str, ExistingEvent>) ne
     for row in rows<EventRowStored>(sql"SELECT id, source, source_key, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, usage_status, is_subagent, cost_usd,
             cost_quality, price_source, price_date, t3_thread_id, native_session_id, run_id,
-            turn_id, provider, model, ts, attempt_id, parent_attempt_id, bucket
+            turn_id, provider, model, ts, started_at, attempt_id, parent_attempt_id, bucket
         FROM usage_events WHERE $which")? {
         existing.insert(row.source_key.clone(), existing_event(row))
     }
@@ -224,6 +227,7 @@ priv fn measured(event: vstack.contracts.UsageEventInput) -> Vec<sql.Query> {
         sql"provider = ${event.provider}",
         sql"model = ${event.model}",
         sql"ts = ${event.ts}",
+        sql"started_at = ${event.started_at}",
     ]
 }
 
@@ -233,12 +237,12 @@ priv fn insert_event(stored: ExistingEvent, created_at: str) -> sql.Query needs 
     sql"INSERT INTO usage_events (id, source, source_key, machine_id, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, usage_status, is_subagent, cost_usd,
             cost_quality, price_source, price_date, t3_thread_id, native_session_id, run_id, turn_id, provider,
-            model, ts, attempt_id, parent_attempt_id, bucket, created_at)
+            model, ts, started_at, attempt_id, parent_attempt_id, bucket, created_at)
         VALUES (${stored.id}, ${event.source.text()}, ${event.source_key}, ${Records.machine()}, ${event.tokens.input_tokens},
             ${event.tokens.output_tokens}, ${event.tokens.cache_read_tokens}, ${event.tokens.cache_write_tokens},
             ${event.tokens.reasoning_tokens}, ${event.usage_status.text()}, $subagent, ${event.cost_usd},
             ${event.cost_quality.text()}, ${event.price_source}, ${event.price_date}, ${event.t3_thread_id},
-            ${event.native_session_id}, ${event.run_id}, ${event.turn_id}, ${event.provider}, ${event.model}, ${event.ts},
+            ${event.native_session_id}, ${event.run_id}, ${event.turn_id}, ${event.provider}, ${event.model}, ${event.ts}, ${event.started_at},
             ${stored.attempt_id}, ${stored.parent_attempt_id}, ${stored.bucket.text()}, $created_at)"
 }
 
@@ -248,7 +252,7 @@ pub fn persist_events(events: Vec<vstack.contracts.UsageEventInput>, mut existin
     let done = PersistedEvents { inserted: 0, updated: 0, skipped: 0, results: [] }
     let writes: Vec<sql.Query> = []
     for event in events {
-        let own = vstack.domain.attribute(pass.index, event.t3_thread_id, event.ts)
+        let own = vstack.domain.attribute(pass.index, event.t3_thread_id, event.ts, event.started_at)
         done.results.push(own.clone())
         if existing.lookup(event.source_key) is .Some(row) {
             if row.event == (vstack.contracts.UsageEventInput { source: row.event.source, ..event.clone() }) {
@@ -306,10 +310,10 @@ priv fn owned_threads(index: vstack.domain.AttributionIndex, child_attempts: Map
 pub fn reattribute_events(index: vstack.domain.AttributionIndex, child_attempts: Map<str, str>, dry_run: bool) -> Vec<PlacedEvent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let placed: Vec<PlacedEvent> = []
     let writes: Vec<sql.Query> = []
-    for row in rows<AttributedRow>(sql"SELECT id, source, source_key, t3_thread_id, ts, attempt_id, parent_attempt_id, bucket FROM usage_events
+    for row in rows<AttributedRow>(sql"SELECT id, source, source_key, t3_thread_id, ts, started_at, attempt_id, parent_attempt_id, bucket FROM usage_events
             WHERE t3_thread_id IN (SELECT value FROM json_each(${owned_threads(index, child_attempts)}))
                 OR attempt_id IS NOT NULL OR parent_attempt_id IS NOT NULL OR bucket IN ('attempt', 'coordination')")? {
-        let want = vstack.domain.attribute(index, row.t3_thread_id, row.ts)
+        let want = vstack.domain.attribute(index, row.t3_thread_id, row.ts, row.started_at)
         let parent = vstack.domain.attribute_parent(index, child_attempts, want, row.t3_thread_id)
         if !(want.bucket is .Unattributed) { placed.push(PlacedEvent { source: row.source.value, source_key: row.source_key.clone(), bucket: want.bucket }) }
         if want.attempt_id == row.attempt_id && parent == row.parent_attempt_id && want.bucket == row.bucket.value { continue }
