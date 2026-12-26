@@ -98,6 +98,47 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 | Cambios agrupados y explicados | El grupo de cada fichero y su explicación |
 | `Viewed` al volver otro día | Guardar qué ficheros vio la persona; ahora dura lo que la página |
 
+## Quién reparte y quién hace
+
+Un chat es el coordinador cuando la persona lo dice (`/vstack-meta`). Trabaja aquí mismo y queda anotado con `/vstack-direct`.
+Sin ninguna de las dos, es un chat normal y VeinStack no hace nada.
+
+```mermaid
+flowchart LR
+  P([Persona]) -->|/vstack-meta| C[Coordinador]
+  C -->|vstack coordinate| V[(VeinStack)]
+  C -->|vstack delegate| V
+  V -->|la llamada de T3 Code, ya escrita| C
+  C -->|una línea con el número de intento| A[Otro agente]
+  A -->|vstack brief| V
+  A -->|vstack attempt report| V
+  V -->|siguiente paso| C
+```
+
+- **Las instrucciones viven en el programa, no en las skills.** Una skill solo dice qué orden ejecutar. Lo que contesta
+  está al día con el proyecto, sus ajustes y lo que hay abierto, y cada orden dice cuál es la siguiente.
+- **Quien hace la tarea la pide.** Recibe una línea; `vstack brief` le da las palabras de la persona tal cual, cuándo está
+  bien, los límites y cómo informar. En una reparación, qué estaba mal. En una revisión, qué leer. El chat que lo pide queda
+  anotado como el que lo hace.
+- **Los modelos son los que están activados en T3 Code**, con su cuota y cuántas veces acertaron a la primera. VeinStack no
+  guarda otra lista. De cada suscripción se puede reservar una parte de la semana (`vstack quota keep`); viene a 0 %.
+- **Sin política**, que es como empieza un proyecto, el coordinador decide y dice por qué. Lo que nombra la persona gana.
+
+Cuándo se revisa (`vstack review when`), de la tarea al proyecto y de ahí a todos los proyectos:
+
+| Valor | Se revisa |
+|---|---|
+| `asked` | Solo cuando lo pide la persona. Es como viene |
+| `task` | Al acabar cada tarea |
+| `whole` | Una vez, al acabar el trabajo entero |
+| `needed` | Solo si el coordinador la ve necesaria |
+
+Revisa siempre otro modelo, en otro chat, y lo que encuentra vuelve a quien lo hizo. Con `task` y `whole`, VeinStack no
+deja cerrar la tarea sin esa revisión, salvo que la persona lo apruebe.
+
+`vstack mcp` ofrece lo mismo a un agente que hable MCP, con tres herramientas: `coordinate`, `brief` y `run`. T3 Code lo
+arranca en la carpeta de cada chat. Quien no tenga MCP, como Pi, usa las órdenes en su terminal.
+
 ## Los componentes
 
 Los que no saben nada de VeinStack (botones, campos, diálogos, tablas, desplazamiento, visor de registros, visor de
