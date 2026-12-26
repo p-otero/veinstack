@@ -1,0 +1,240 @@
+namespace vstack.git
+
+priv const CG_MAGIC: u32 = 0x43475048
+priv const CHUNK_OIDF: u32 = 0x4f494446
+priv const CHUNK_OIDL: u32 = 0x4f49444c
+priv const CHUNK_CDAT: u32 = 0x43444154
+priv const CHUNK_EDGE: u32 = 0x45444745
+priv const CHUNK_BASE: u32 = 0x42415345
+priv const PARENT_NONE: u32 = 0x70000000
+priv const EDGE_FLAG: u32 = 0x80000000
+priv const EDGE_MASK: u32 = 0x7fffffff
+priv const TIME_MASK: u64 = 0x3_ffff_ffff
+priv const MOST_CHAIN_LAYERS: u64 = 128
+
+struct CommitGraphLayer {
+    data: std.bytes.Bytes,
+    base_count: u64,
+    count: u64,
+    oidf: u64,
+    oidl: u64,
+    cdat: u64,
+    edge_off: u64,
+    edge_len: u64,
+    hash: git.Oid,
+}
+
+/// One `.git/objects/info/commit-graph` file or a validated split chain of layers.
+struct CommitGraph {
+    format: git.ObjectFormat,
+    hash_len: u64,
+    layers: Vec<CommitGraphLayer>,
+    total: u64,
+}
+
+priv fn hash_version(format: git.ObjectFormat) -> u8 {
+    match format {
+        .Sha1 => 1u8,
+        .Sha256 => 2u8,
+        _ => 0u8,
+    }
+}
+
+priv fn parse_layer(move raw: std.bytes.Bytes, format: git.ObjectFormat, expected_bases: Vec<git.Oid>, base_count: u64) -> Option<CommitGraphLayer> {
+    let hlen = format.hash_len()
+    let len = raw.len()
+    if len < 8 + 12 + hlen { return .None }
+    let data: [u8] = raw.view_of()
+    if std.bytes.load_u32_be(data, 0) != CG_MAGIC { return .None }
+    if data[4] != 1u8 || data[5] != hash_version(format) { return .None }
+    let chunks = data[6].to_u64()
+    let bases = data[7].to_u64()
+    if chunks < 3 || bases != expected_bases.len() { return .None }
+    let toc_end = 8 + (chunks + 1) * 12
+    let body_end = len - hlen
+    if toc_end > body_end { return .None }
+    let hash = git.Oid.try_from_bytes(format, data[body_end..len]) ?? return .None
+
+    let (oidf_off, oidf_len) = (0u64, 0u64)
+    let (oidl_off, oidl_len) = (0u64, 0u64)
+    let (cdat_off, cdat_len) = (0u64, 0u64)
+    let (edge_off, edge_len) = (0u64, 0u64)
+    let (base_off, base_len) = (0u64, 0u64)
+    let (has_oidf, has_oidl, has_cdat, has_base) = (false, false, false, false)
+
+    for i in 0..chunks {
+        let entry = 8 + i * 12
+        let cid = std.bytes.load_u32_be(data, entry)
+        let start = std.bytes.load_u64_be(data, entry + 4)
+        let next = std.bytes.load_u64_be(data, entry + 16)
+        if start < toc_end || next < start || next > body_end { return .None }
+        let clen = next - start
+        if cid == CHUNK_OIDF {
+            if has_oidf { return .None }
+            has_oidf = true; oidf_off = start; oidf_len = clen
+        } else if cid == CHUNK_OIDL {
+            if has_oidl { return .None }
+            has_oidl = true; oidl_off = start; oidl_len = clen
+        } else if cid == CHUNK_CDAT {
+            if has_cdat { return .None }
+            has_cdat = true; cdat_off = start; cdat_len = clen
+        } else if cid == CHUNK_EDGE {
+            edge_off = start; edge_len = clen
+        } else if cid == CHUNK_BASE {
+            has_base = true; base_off = start; base_len = clen
+        }
+    }
+    let sentinel = 8 + chunks * 12
+    if std.bytes.load_u32_be(data, sentinel) != 0u32 { return .None }
+    if std.bytes.load_u64_be(data, sentinel + 4) > body_end { return .None }
+    if !has_oidf || !has_oidl || !has_cdat || oidf_len != 1024 { return .None }
+
+    let prev: u32 = 0
+    for i in 0u64..256 {
+        let cur = std.bytes.load_u32_be(data, oidf_off + i * 4)
+        if cur < prev { return .None }
+        prev = cur
+    }
+    let count = prev.to_u64()
+    if oidl_len != count * hlen || cdat_len != count * (hlen + 16) { return .None }
+    if edge_len % 4 != 0 { return .None }
+    if bases > 0 {
+        if !has_base || base_len != bases * hlen { return .None }
+        for i in 0..bases {
+            let at = base_off + i * hlen
+            let got = git.Oid.try_from_bytes(format, data[at..at + hlen]) ?? return .None
+            if got != expected_bases[i] { return .None }
+        }
+    }
+    .Some(CommitGraphLayer { data: move raw, base_count, count, oidf: oidf_off, oidl: oidl_off, cdat: cdat_off, edge_off, edge_len, hash })
+}
+
+priv fn load_split(folder: str, format: git.ObjectFormat) -> Option<CommitGraph> needs { std.sys.Fs } {
+    let dir = inside(folder, "info/commit-graphs")
+    let chain = small_file(inside(dir, "commit-graph-chain")) ?? return .None
+    let hex_len = format.hex_len()
+    let layers: Vec<CommitGraphLayer> = []
+    let hashes: Vec<git.Oid> = []
+    let total: u64 = 0
+    for raw_line in std.text.split(chain, "\n") {
+        let line = if raw_line.ends_with("\r") { raw_line[..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        if line.is_empty() { continue }
+        if line.len() != hex_len || layers.len() >= MOST_CHAIN_LAYERS { return .None }
+        let expected = git.Oid.try_from_hex(line) ?? return .None
+        let bytes = (try std.sys.Fs.read_regular_bounded(inside(dir, "graph-$line.graph"), MOST_INDEX)).ok() ?? return .None
+        let layer = parse_layer(move bytes, format, hashes, total) ?? return .None
+        if layer.hash != expected { return .None }
+        total += layer.count
+        hashes.push(layer.hash)
+        layers.push(move layer)
+    }
+    if layers.is_empty() { return .None }
+    .Some(CommitGraph { format, hash_len: format.hash_len(), layers: move layers, total })
+}
+
+priv fn load_single(folder: str, format: git.ObjectFormat) -> Option<CommitGraph> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(inside(folder, "info/commit-graph"), MOST_INDEX)).ok() ?? return .None
+    let layer = parse_layer(move bytes, format, [], 0) ?? return .None
+    let total = layer.count
+    .Some(CommitGraph { format, hash_len: format.hash_len(), layers: [move layer], total })
+}
+
+fn CommitGraph.open(objects_dir: str, format: git.ObjectFormat) -> Option<CommitGraph> needs { std.sys.Fs } {
+    if load_split(objects_dir, format) is .Some(chain) { return .Some(move chain) }
+    load_single(objects_dir, format)
+}
+
+priv fn cmp_oid(id: git.Oid, data: [u8], at: u64, hlen: u64) -> i64 {
+    for i in 0..hlen {
+        let a = id.byte(i)
+        let b = data[at + i]
+        if a < b { return -1 }
+        if a > b { return 1 }
+    }
+    0
+}
+
+priv fn CommitGraphLayer.find(layer: CommitGraphLayer, id: git.Oid, hlen: u64) -> Option<u64> {
+    if layer.count == 0 { return .None }
+    let data: [u8] = layer.data.view_of()
+    let first = id.byte(0).to_u64()
+    let low: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(data, layer.oidf + (first - 1) * 4).to_u64() }
+    let high: u64 = std.bytes.load_u32_be(data, layer.oidf + first * 4).to_u64()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let cmp = cmp_oid(id, data, layer.oidl + mid * hlen, hlen)
+        if cmp == 0 { return .Some(mid) }
+        if cmp < 0 { high = mid } else { low = mid + 1 }
+    }
+    .None
+}
+
+priv fn CommitGraph.oid_at(cg: CommitGraph, pos: u64) -> Option<git.Oid> {
+    if pos >= cg.total { return .None }
+    for layer in cg.layers {
+        if pos < layer.base_count + layer.count {
+            let local = pos - layer.base_count
+            let at = layer.oidl + local * cg.hash_len
+            let data: [u8] = layer.data.view_of()
+            return git.Oid.try_from_bytes(cg.format, data[at..at + cg.hash_len])
+        }
+    }
+    .None
+}
+
+priv fn CommitGraph.locate(cg: CommitGraph, id: git.Oid) -> Option<(u64, u64)> {
+    let i = cg.layers.len()
+    while i > 0 {
+        i -= 1
+        if cg.layers[i].find(id, cg.hash_len) is .Some(local) { return .Some((i, local)) }
+    }
+    .None
+}
+
+fn CommitGraph.links(cg: CommitGraph, id: git.Oid) -> Option<Links> {
+    let (li, local) = cg.locate(id) ?? return .None
+    let layer = cg.layers[li]
+    let data: [u8] = layer.data.view_of()
+    let limit = layer.base_count + layer.count
+    let entry = layer.cdat + local * (cg.hash_len + 16)
+    let p1 = std.bytes.load_u32_be(data, entry + cg.hash_len)
+    let p2 = std.bytes.load_u32_be(data, entry + cg.hash_len + 4)
+    let gen_time = std.bytes.load_u64_be(data, entry + cg.hash_len + 8)
+    let time = (gen_time & TIME_MASK).to_i64()
+    let parents: Vec<git.Oid> = []
+    if p1 != PARENT_NONE {
+        let p = p1.to_u64()
+        if p >= limit { return .None }
+        parents.push(cg.oid_at(p) ?? return .None)
+    }
+    if p2 != PARENT_NONE {
+        if (p2 & EDGE_FLAG) == 0u32 {
+            let p = p2.to_u64()
+            if p >= limit { return .None }
+            parents.push(cg.oid_at(p) ?? return .None)
+        } else {
+            let at = (p2 & EDGE_MASK).to_u64()
+            let words = layer.edge_len / 4
+            let seen: u64 = 0
+            while true {
+                if at >= words || seen > 1_024 { return .None }
+                let word = std.bytes.load_u32_be(data, layer.edge_off + at * 4)
+                let p = (word & EDGE_MASK).to_u64()
+                if p >= limit { return .None }
+                parents.push(cg.oid_at(p) ?? return .None)
+                if (word & EDGE_FLAG) != 0u32 { break }
+                at += 1
+                seen += 1
+            }
+        }
+    }
+    .Some(Links { parents, time })
+}
+
+fn CommitGraph.tree_of(cg: CommitGraph, id: git.Oid) -> Option<git.Oid> {
+    let (li, local) = cg.locate(id) ?? return .None
+    let layer = cg.layers[li]
+    let entry = layer.cdat + local * (cg.hash_len + 16)
+    let data: [u8] = layer.data.view_of()
+    git.Oid.try_from_bytes(cg.format, data[entry..entry + cg.hash_len])
+}

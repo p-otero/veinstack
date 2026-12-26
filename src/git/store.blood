@@ -21,6 +21,7 @@ struct Places {
     folder: str,
     packs: Vec<Pack>,
     shallow: Set<git.Oid>,
+    commit_graph: Option<CommitGraph>,
 }
 
 struct Base {
@@ -37,6 +38,7 @@ struct Store {
     folder: str,
     packs: Vec<Pack>,
     shallow: Set<git.Oid>,
+    commit_graph: Option<CommitGraph>,
     /// Each pack in memory, if read. Only while an answer is made: git could not delete it otherwise.
     views: Vec<Option<std.MmapTableBacking>>,
     bases: Vec<Base>,
@@ -68,7 +70,7 @@ fn Places.of(repo: git.Repo) -> Places needs { std.sys.Fs } fails { git.Error, s
     let folder = repo.objects_dir()
     if is_there(inside(folder, "info/alternates")) { fail git.Error.UnsupportedFormat }
     let format = repo.object_format()?
-    let out = Places { format, folder, packs: [], shallow: shallow_of(repo)? }
+    let out = Places { format, folder: folder.clone(), packs: [], shallow: shallow_of(repo)?, commit_graph: CommitGraph.open(folder, format) }
     let packs = repo.packs_dir()
     let files = try { std.sys.Fs.list(packs)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return out,
@@ -98,16 +100,16 @@ priv fn shallow_of(repo: git.Repo) -> Set<git.Oid> needs { std.sys.Fs } fails { 
 fn Store.is_shallow(store: Store, id: git.Oid) -> bool { store.shallow.contains(id) }
 
 fn Store.at(move places: Places) -> Store {
-    let Places { format, folder, packs, shallow } = move places
+    let Places { format, folder, packs, shallow, commit_graph } = move places
     let views = Vec.from_fn(packs.len(), { _ => Option<std.MmapTableBacking>.None })
-    Store { format, folder, packs: move packs, shallow: move shallow, views: move views, bases: [], base_bytes: 0, piece: [], scratch: std.compress.deflate.InflateScratch.new() }
+    Store { format, folder, packs: move packs, shallow: move shallow, commit_graph: move commit_graph, views: move views, bases: [], base_bytes: 0, piece: [], scratch: std.compress.deflate.InflateScratch.new() }
 }
 
 /// Lets go of the packs and of what was kept to read them.
 fn Store.close(move store: Store) -> Places {
     for i in 0..store.views.len() { if store.views[i] is .Some(view) { if view is .Mapped { rv } { let _: Option<()> = try rv.close() } } }
-    let Store { format, folder, packs, shallow, .. } = move store
-    Places { format, folder, packs: move packs, shallow: move shallow }
+    let Store { format, folder, packs, shallow, commit_graph, .. } = move store
+    Places { format, folder, packs: move packs, shallow: move shallow, commit_graph: move commit_graph }
 }
 
 priv fn Store.find(store: Store, id: git.Oid) -> Option<(u64, u64)> {
@@ -269,7 +271,12 @@ fn Store.peel(mut store: Store, id: git.Oid) -> (git.Oid, git.ObjectKind) needs 
     fail git.Error.BadObject { at: 0 }
 }
 
+fn Store.graph_links(store: Store, commit: git.Oid) -> Option<Links> {
+    if store.commit_graph is .Some(cg) { cg.links(commit) } else { .None }
+}
+
 fn Store.tree_of(mut store: Store, commit: git.Oid) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if store.commit_graph is .Some(cg) { if cg.tree_of(commit) is .Some(tree) { return tree } }
     let found = store.read(commit)?
     let data: [u8] = found.data
     if !(found.kind is .Commit) || !std.bytes.starts_with(data, b"tree ") { fail git.Error.BadObject { at: 0 } }

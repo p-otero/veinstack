@@ -128,3 +128,41 @@ test "a commit made after the first read is seen, and one with uncommitted work 
         }
     }
 }
+
+test "commit-graph, split chain, newer commits and corrupt graphs match installed git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-cg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init("${dir.path()}/cg")?
+        let _ = commit(repo, "base.txt", "base\n")?
+        let _ = git(repo, ["switch", "-q", "-c", "b1"])?
+        let _ = commit(repo, "b1.txt", "b1\n")?
+        let _ = git(repo, ["switch", "-q", "main"])?
+        let _ = git(repo, ["switch", "-q", "-c", "b2"])?
+        let _ = commit(repo, "b2.txt", "b2\n")?
+        let _ = git(repo, ["switch", "-q", "main"])?
+        let _ = commit(repo, "m1.txt", "m1\n")?
+        let _ = git(repo, ["merge", "-q", "--no-ff", "-m", "Octopus", "b1", "b2"])?
+        let _ = git(repo, ["commit-graph", "write", "--reachable"])?
+        let _ = commit(repo, "after-single.txt", "after\n")?
+        let single_exp = provide { Git.Installed(read_only_env()) } { commit_log(repo, LogQuery { branch: .None, all: true, cursor: .None, limit: .None, stats: false })? }
+        let single_got = provide { Git.Direct(read_only_env()) } { commit_log(repo, LogQuery { branch: .None, all: true, cursor: .None, limit: .None, stats: false })? }
+        assert single_got == single_exp
+
+        let _ = git(repo, ["commit-graph", "write", "--reachable", "--split"])?
+        let _ = commit(repo, "split2.txt", "s2\n")?
+        let _ = git(repo, ["commit-graph", "write", "--reachable", "--split=no-merge"])?
+        let _ = commit(repo, "after-split.txt", "after2\n")?
+        let split_exp = provide { Git.Installed(read_only_env()) } { commit_log(repo, LogQuery { branch: .None, all: true, cursor: .None, limit: .None, stats: false })? }
+        let split_got = provide { Git.Direct(read_only_env()) } { commit_log(repo, LogQuery { branch: .None, all: true, cursor: .None, limit: .None, stats: false })? }
+        assert split_got == split_exp
+        let br_exp = provide { Git.Installed(read_only_env()) } { list_branches(repo, .None, .Some(true))? }
+        let br_got = provide { Git.Direct(read_only_env()) } { list_branches(repo, .None, .Some(true))? }
+        assert br_got == br_exp
+
+        std.sys.write_text("$repo/.git/objects/info/commit-graphs/commit-graph-chain", "not-a-valid-hash\n")?
+        std.sys.write_text("$repo/.git/objects/info/commit-graph", "CGPH\u{1}\u{1}\u{3}\u{0}corrupt")?
+        let corrupt_got = provide { Git.Direct(read_only_env()) } { commit_log(repo, LogQuery { branch: .None, all: true, cursor: .None, limit: .None, stats: false })? }
+        assert corrupt_got == split_exp
+    }
+}

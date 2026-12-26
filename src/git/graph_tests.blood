@@ -42,3 +42,117 @@ test "the distance of two commits is what each one reaches and the other does no
         }
     }
 }
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xff).to_u8())
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte((v & 0xff).to_u8())
+}
+
+priv fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    push_u32_be(mut out, ((v >> 32) & 0xffffffff).to_u32())
+    push_u32_be(mut out, (v & 0xffffffff).to_u32())
+}
+
+priv fn fake_oid(seed: u8) -> git.Oid {
+    let raw: [u8; 20] = [seed; 20]
+    git.Oid.from_sha1(raw)
+}
+
+priv fn push_oid(mut out: std.bytes.Bytes, id: git.Oid) {
+    for i in 0u64..20 { out.push_byte(id.byte(i)) }
+}
+
+/// Builds a valid minimal SHA-1 commit-graph layer for unit tests.
+priv fn build_layer(
+    commits: Vec<(git.Oid, git.Oid, u32, u32, i64)>,
+    edges: Vec<u32>,
+    bases: Vec<git.Oid>,
+    footer: git.Oid,
+) -> std.bytes.Bytes {
+    let has_edge = !edges.is_empty()
+    let has_base = !bases.is_empty()
+    let chunks: u8 = 3u8 + (if has_edge { 1u8 } else { 0u8 }) + (if has_base { 1u8 } else { 0u8 })
+    let toc_end = 8u64 + (chunks.to_u64() + 1u64) * 12u64
+    let oidf_off = toc_end
+    let oidl_off = oidf_off + 1024u64
+    let cdat_off = oidl_off + commits.len() * 20u64
+    let edge_off = cdat_off + commits.len() * 36u64
+    let base_off = edge_off + edges.len() * 4u64
+    let body_end = base_off + bases.len() * 20u64
+
+    let out = std.bytes.Bytes.new()
+    push_u32_be(mut out, CG_MAGIC)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(chunks)
+    out.push_byte(bases.len().to_u8())
+
+    push_u32_be(mut out, CHUNK_OIDF); push_u64_be(mut out, oidf_off)
+    push_u32_be(mut out, CHUNK_OIDL); push_u64_be(mut out, oidl_off)
+    push_u32_be(mut out, CHUNK_CDAT); push_u64_be(mut out, cdat_off)
+    if has_edge { push_u32_be(mut out, CHUNK_EDGE); push_u64_be(mut out, edge_off) }
+    if has_base { push_u32_be(mut out, CHUNK_BASE); push_u64_be(mut out, base_off) }
+    push_u32_be(mut out, 0u32); push_u64_be(mut out, body_end)
+
+    for b in 0u64..256 {
+        let count: u32 = 0
+        for (id, _, _, _, _) in commits { if id.byte(0).to_u64() <= b { count += 1 } }
+        push_u32_be(mut out, count)
+    }
+    for (id, _, _, _, _) in commits { push_oid(mut out, id) }
+    for (_, tree, p1, p2, ts) in commits {
+        push_oid(mut out, tree)
+        push_u32_be(mut out, p1)
+        push_u32_be(mut out, p2)
+        push_u64_be(mut out, (2u64 << 34) | (ts.to_u64() & TIME_MASK))
+    }
+    for e in edges { push_u32_be(mut out, e) }
+    for b in bases { push_oid(mut out, b) }
+    push_oid(mut out, footer)
+    out
+}
+
+test "commit-graph parses single file, split chain with octopus edges, and rejects corrupt files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-cg-unit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let objects = "${dir.path()}/objects"
+        std.sys.Fs.make_dir_all("$objects/info/commit-graphs")?
+        assert CommitGraph.open(objects, .Sha1) is .None
+
+        let (c0, c1, c2, c3, c4) = (fake_oid(0x10u8), fake_oid(0x20u8), fake_oid(0x30u8), fake_oid(0x40u8), fake_oid(0x50u8))
+        let (t0, f0, f1) = (fake_oid(0x90u8), fake_oid(0xaau8), fake_oid(0xbbu8))
+        let base_bytes = build_layer(
+            [
+                (c0, t0, PARENT_NONE, PARENT_NONE, 1000),
+                (c1, t0, 0u32, PARENT_NONE, 2000),
+                (c2, t0, 0u32, PARENT_NONE, 3000),
+                (c3, t0, 0u32, EDGE_FLAG | 0u32, 4000),
+            ],
+            [1u32, EDGE_FLAG | 2u32],
+            [],
+            f0,
+        )
+        std.sys.Fs.write("$objects/info/commit-graph", std.slice.to_vec(base_bytes.view_of()))?
+        let .Some(single) = CommitGraph.open(objects, .Sha1) else { assert false; return }
+        assert single.layers.len() == 1u64 && single.total == 4u64
+        let .Some(octo) = single.links(c3) else { assert false; return }
+        assert octo.parents == [c0, c1, c2] && octo.time == 4000
+        assert single.tree_of(c3) == .Some(t0)
+
+        let top_bytes = build_layer([(c4, t0, 3u32, PARENT_NONE, 5000)], [], [f0], f1)
+        std.sys.Fs.write("$objects/info/commit-graphs/graph-${f0.to_hex()}.graph", std.slice.to_vec(base_bytes.view_of()))?
+        std.sys.Fs.write("$objects/info/commit-graphs/graph-${f1.to_hex()}.graph", std.slice.to_vec(top_bytes.view_of()))?
+        std.sys.write_text("$objects/info/commit-graphs/commit-graph-chain", "${f0.to_hex()}\n${f1.to_hex()}\n")?
+        let .Some(split) = CommitGraph.open(objects, .Sha1) else { assert false; return }
+        assert split.layers.len() == 2u64 && split.total == 5u64
+        let .Some(top_links) = split.links(c4) else { assert false; return }
+        assert top_links.parents == [c3] && top_links.time == 5000
+
+        std.sys.write_text("$objects/info/commit-graphs/commit-graph-chain", "deadbeef\n")?
+        std.sys.write_text("$objects/info/commit-graph", "CGPH\u{1}\u{1}\u{3}\u{0}bad")?
+        assert CommitGraph.open(objects, .Sha1) is .None
+    }
+}
