@@ -15,12 +15,18 @@ pub struct State {
     /// Why the last sync this page asked for failed.
     pub failure: Option<str> = .None
     pub charts: Vec<(str, vstack.page.chart.Focus)> = []
+    /// What the server said last; the picture of a board carries its own.
+    pub data: Option<vstack.view.BoardTelemetry> = .None
+    pub error: Option<str> = .None
 }
 
 @derive(Eq, Show)
 pub enum Msg {
     /// The screen comes into view.
     Opened
+    /// The page has another board, or the board of another project is asked for.
+    Loaded
+    Scoped
     /// The server's answer to an `Ask.Call` whose key began with `telemetry:`, without that start.
     Answered(str, i64, str)
     Group(Grouping)
@@ -31,6 +37,19 @@ pub enum Msg {
 
 priv const SYNC: str = "sync"
 priv const API: str = "/api/board"
+priv const READ: str = "read"
+
+/// Asks for the numbers while someone looks at them, unless the board brought its own.
+priv fn look(mut s: vstack.page.State) {
+    if !s.telemetry.live || !(s.screen is .Telemetry) { return }
+    if s.board is .Some(board) && board.telemetry is .Some(_) { return }
+    let path = match s.project { .Some(prefix) => "/api/telemetry?project=${vstack.domain.encode_uri_component(prefix)}", .None => "/api/telemetry" }
+    s.asks.push(.Call { key: "telemetry:$READ", method: "GET", path, body: "" })
+}
+
+priv fn known(s: vstack.page.State, board: vstack.page.model.BoardData) -> Option<vstack.view.BoardTelemetry> {
+    if board.telemetry is .Some(own) { .Some(own.clone()) } else { s.telemetry.data.clone() }
+}
 
 pub fn on(mut s: vstack.page.State, move msg: Msg, mut _cmds: ui.Cmds<vstack.page.Msg>) {
     match move msg {
@@ -39,12 +58,21 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut _cmds: ui.Cmds<vstack.pag
             s.telemetry.cache = .Contexts
             s.telemetry.charts = []
             s.telemetry.failure = .None
+            look(mut s)
         }
+        .Loaded => look(mut s),
+        .Scoped => { s.telemetry.data = .None; s.telemetry.error = .None; look(mut s) }
         .Group(group) => s.telemetry.group = group,
         .Cache(by) => s.telemetry.cache = by,
         .Refresh => refresh(mut s),
         .Chart(name, act) => vstack.page.chart.act_on(mut s.telemetry.charts, name, act),
         .Answered(key, status, body) => {
+            if key == READ {
+                let got = vstack.page.project.fetched<vstack.view.BoardTelemetry>(s.telemetry.data.clone(), status, body)
+                s.telemetry.data = got.data.clone()
+                s.telemetry.error = got.error.clone()
+                return
+            }
             if key != SYNC { return }
             s.telemetry.pending = false
             if vstack.view.sync_outcome(status, body) is .Failed(why) { s.telemetry.failure = .Some(why.clone()) } else { s.effects.push(.Reload) }
@@ -91,7 +119,7 @@ pub fn body_id(screen: ui.Id) -> ui.Id { screen.child("main").child("down").chil
 
 /// What the numbers are grouped by now, if there is any.
 priv fn seen(s: vstack.page.State, board: vstack.page.model.BoardData) -> Option<vstack.contracts.TelemetryView> {
-    let .Some(all) = board.telemetry else { return .None }
+    let .Some(all) = known(s, board) else { return .None }
     let view = view_of(all, s.telemetry.group)
     if view.rows.is_empty() { .None } else { .Some(move view) }
 }
@@ -162,12 +190,21 @@ priv fn balanced(text: str, room: f32) -> f32 {
     most
 }
 
+/// What takes the place of the numbers: that they are on their way, why they did not come, or that there are none.
+priv fn said(s: vstack.page.State) -> (str, str) {
+    let own = if s.board is .Some(board) { board.telemetry is .Some(_) } else { false }
+    if s.telemetry.error is .Some(why) && s.telemetry.data is .None { return ("The telemetry could not be read", why.clone()) }
+    if s.telemetry.live && !own && s.telemetry.data is .None { return ("Reading the telemetry", "") }
+    ("No telemetry yet", EMPTY)
+}
+
 priv struct Empty { title: vstack.kit.theme.Type, inner: f32, lines: Vec<vstack.kit.metrics.Span>, h: f32 }
 
 priv fn Empty.of(s: vstack.page.State, sp: vstack.kit.theme.Space, room: f32) -> Empty {
     let title = if s.density is .Compact { EMPTY_TITLE_COMPACT } else { EMPTY_TITLE }
     let inner = (room - 2.0 * sp.surface_pad - 2.0).min(EMPTY_WIDE)
-    let lines = vstack.kit.metrics.lines(EMPTY, TEXT.size, REGULAR, balanced(EMPTY, inner))
+    let (_, words) = said(s)
+    let lines = if words == "" { [] } else { vstack.kit.metrics.lines(words, TEXT.size, REGULAR, balanced(words, inner)) }
     let h = title.line + sp.items + lines.len().to_f32() * TEXT.line + 2.0 * sp.surface_pad + 2.0
     Empty { title, inner, lines, h }
 }
@@ -178,12 +215,13 @@ priv fn nothing(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack
     let sp = t.space
     let own = Empty.of(s, sp, room)
     let (title, h) = (own.title, own.h)
+    let (name, words) = said(s)
     v.stack("empty", ui.Box { w: .Fixed(room), h: .Fixed(h) }) { mut v =>
         vstack.page.drawing.frame(mut v, room, h, t.shape.surface_at(h), t.edge)
         v.col("words", ui.Box { w: .Fill, h: .Fill, gap: sp.items, align: .Center, justify: .Center }) { mut v =>
-            vstack.kit.controls.line(mut v, "title", "No telemetry yet", title.size, SEMIBOLD, t.ink, title.line)
+            vstack.kit.controls.line(mut v, "title", name, title.size, SEMIBOLD, t.ink, title.line)
             v.col("lines", ui.Box { w: .Fixed(own.inner), h: .Hug, align: .Center }) { mut v =>
-                for i in 0..own.lines.len() { vstack.kit.controls.line(mut v, "line$i", EMPTY[own.lines[i].from..own.lines[i].to], TEXT.size, REGULAR, t.quiet, TEXT.line) }
+                for i in 0..own.lines.len() { vstack.kit.controls.line(mut v, "line$i", words[own.lines[i].from..own.lines[i].to], TEXT.size, REGULAR, t.quiet, TEXT.line) }
             }
         }
     }

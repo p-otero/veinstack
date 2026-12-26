@@ -48,18 +48,34 @@ priv fn pairs(q: sql.Query) -> Map<str, str> needs { sql.Db, vstack.sqlite.Info 
     out
 }
 
+/// The point the store is at: a task that changes later is among the `changed_tasks` since it.
+pub fn change_point() -> i64 needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    number(sql"SELECT COALESCE(MAX(seq), 0) FROM task_changes")?
+}
+
+/// The ids of the project's tasks whose records changed after `since`. A task whose dependency changed is not one.
+pub fn changed_tasks(project_id: str, since: i64) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    cells(sql"SELECT t.id AS cell FROM task_changes c JOIN tasks t ON t.id = c.task_id WHERE c.seq > $since AND t.project_id = $project_id")?
+}
+
+/// The tasks `t` of a project, or only those `only` names.
+fn board_scope(project_id: str, only: Option<Vec<str>>) -> sql.Query {
+    if only is .Some(ids) { sql"t.project_id = $project_id AND t.id IN ${sql.list(ids)}" } else { sql"t.project_id = $project_id" }
+}
+
 /// What `list_tasks`, `ready_tasks`, `list_attempts`, `list_attachments` and `list_events` answer for
-/// a project.
-pub fn select_board_records(project_id: str) -> BoardRecords needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let found = rows<TaskRow>(sql"SELECT * FROM tasks WHERE project_id = $project_id ORDER BY project_id, seq")?
+/// a project, or for some of its tasks; `ready_keys` always covers the project.
+pub fn select_board_records(project_id: str, only: Option<Vec<str>> = .None) -> BoardRecords needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let scope = board_scope(project_id, only)
+    let found = rows<TaskRow>(sql"SELECT t.* FROM tasks t WHERE $scope ORDER BY t.project_id, t.seq")?
     let ready_keys: Set<str> = Set.new()
     for key in cells(sql"SELECT t.key AS cell FROM tasks t WHERE ${ready_task(project_id)}")? { let _ = ready_keys.insert(key.clone()) }
     BoardRecords {
-        tasks: tasks_within(sql"t.project_id = $project_id", found)?,
+        tasks: tasks_within(scope, found)?,
         ready_keys,
-        attempts: board_attempts(project_id, found)?,
-        attachments: board_attachments(project_id)?,
-        ui_events: board_ui_events(project_id)?,
+        attempts: board_attempts(scope, found)?,
+        attachments: board_attachments(scope)?,
+        ui_events: board_ui_events(scope)?,
     }
 }
 
@@ -78,42 +94,42 @@ priv fn tasks_within(scope: sql.Query, found: Vec<TaskRow>) -> Vec<vstack.contra
     [task_of(row, acceptance.lookup(row.id) ?? [], dependencies.lookup(row.id) ?? [], successors.lookup(row.id)) for row in found]
 }
 
-priv fn board_attempts(project_id: str, tasks: Vec<TaskRow>) -> Map<str, Vec<vstack.contracts.Attempt>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+priv fn board_attempts(scope: sql.Query, tasks: Vec<TaskRow>) -> Map<str, Vec<vstack.contracts.Attempt>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let commits: Map<str, Vec<str>> = Map.new()
     for row in rows<PairRow>(sql"SELECT c.attempt_id AS owner, c.sha AS value FROM attempt_commits c
         JOIN attempts a ON a.id = c.attempt_id JOIN tasks t ON t.id = a.task_id
-        WHERE t.project_id = $project_id ORDER BY c.attempt_id, c.position")? { gather(mut commits, row.owner, row.value.clone()) }
+        WHERE $scope ORDER BY c.attempt_id, c.position")? { gather(mut commits, row.owner, row.value.clone()) }
     let checks: Map<str, Vec<vstack.contracts.AttemptCheck>> = Map.new()
     for row in rows<OwnedCheckRow>(sql"SELECT c.attempt_id AS owner, c.position, c.command, c.result, c.detail
         FROM attempt_checks c JOIN attempts a ON a.id = c.attempt_id JOIN tasks t ON t.id = a.task_id
-        WHERE t.project_id = $project_id ORDER BY c.attempt_id, c.position")? {
+        WHERE $scope ORDER BY c.attempt_id, c.position")? {
         gather(mut checks, row.owner, vstack.contracts.AttemptCheck { position: row.position, command: row.command.clone(), result: row.result.value, detail: row.detail.clone() })
     }
     let repaired = pairs(sql"SELECT a.id AS owner, r.key AS value FROM attempts a JOIN attempts r ON r.id = a.repair_of
-        JOIN tasks t ON t.id = a.task_id WHERE t.project_id = $project_id")?
+        JOIN tasks t ON t.id = a.task_id WHERE $scope")?
     let task_keys: Map<str, str> = Map.new()
     for task in tasks { task_keys.insert(task.id.clone(), task.key.clone()) }
     let out: Map<str, Vec<vstack.contracts.Attempt>> = Map.new()
     for row in rows<AttemptRow>(sql"SELECT a.* FROM attempts a JOIN tasks t ON t.id = a.task_id
-        WHERE t.project_id = $project_id ORDER BY a.task_id, a.seq")? {
+        WHERE $scope ORDER BY a.task_id, a.seq")? {
         let attempt = attempt_of(row, task_keys.lookup(row.task_id) ?? "", commits.lookup(row.id) ?? [], checks.lookup(row.id) ?? [], repaired.lookup(row.id))
         gather(mut out, row.task_id, attempt)
     }
     out
 }
 
-priv fn board_attachments(project_id: str) -> Map<str, Vec<vstack.contracts.AttemptAttachment>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+priv fn board_attachments(scope: sql.Query) -> Map<str, Vec<vstack.contracts.AttemptAttachment>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let out: Map<str, Vec<vstack.contracts.AttemptAttachment>> = Map.new()
     for row in rows<AttachmentRow>(sql"SELECT x.id, x.attempt_id, a.key AS attempt_key, x.kind, x.theme, x.name, x.path, x.bytes, x.sha256, x.created_at
         FROM attempt_attachments x JOIN attempts a ON a.id = x.attempt_id JOIN tasks t ON t.id = a.task_id
-        WHERE t.project_id = $project_id ORDER BY x.attempt_id, x.created_at, x.id")? { gather(mut out, row.attempt_id, attachment_of(row)) }
+        WHERE $scope ORDER BY x.attempt_id, x.created_at, x.id")? { gather(mut out, row.attempt_id, attachment_of(row)) }
     out
 }
 
-priv fn board_ui_events(project_id: str) -> Map<str, Vec<vstack.contracts.TaskEvent>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+priv fn board_ui_events(scope: sql.Query) -> Map<str, Vec<vstack.contracts.TaskEvent>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let out: Map<str, Vec<vstack.contracts.TaskEvent>> = Map.new()
     for row in rows<EventRow>(sql"SELECT e.id, e.task_id, e.attempt_id, e.kind, e.actor_role, e.from_status, e.to_status, e.note, e.created_at
         FROM task_events e JOIN tasks t ON t.id = e.task_id
-        WHERE t.project_id = $project_id AND t.ui = 1 ORDER BY e.task_id, e.id")? { gather(mut out, row.task_id, task_event(row)) }
+        WHERE $scope AND t.ui = 1 ORDER BY e.task_id, e.id")? { gather(mut out, row.task_id, task_event(row)) }
     out
 }

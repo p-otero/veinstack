@@ -1,6 +1,9 @@
 namespace vstack.board
 
 pub const BOARD_API: str = "/api/board"
+priv const TELEMETRY_PATH: str = "/api/telemetry"
+/// The answer that carries only what changed since what the asker has, as RFC 3229 has it.
+priv const CHANGES_ONLY: u16 = 226
 pub const TASKS_API: str = "/api/tasks"
 priv const SYNC_PATH: str = "/api/sync"
 priv const ANSWERS_PATH: str = "/api/answers"
@@ -439,7 +442,9 @@ priv fn read_reply(ask: Ask, site: Site, target: Target) -> Reply needs { BoardS
         return page_reply(site)
     }
     if target.path == HEALTH_API { return reply_json(ask, 200, site.health) }
-    if target.path == BOARD_API { return board_reply(ask, target.param("project"))? }
+    if target.path == BOARD_API { return board_reply(ask, target)? }
+    if target.path == TELEMETRY_PATH { return telemetry_reply(ask, target)? }
+    if task_view_reply(ask, target)? is .Some(reply) { return move reply }
     if target.path == QUESTIONS_PATH { return questions_reply(ask, target)? }
     if try_read_reply(ask, site, target) is .Some(reply) { return move reply }
     if env_read_reply(ask, site, target) is .Some(reply) { return move reply }
@@ -463,17 +468,34 @@ priv fn project_of(projects: Vec<ProjectRef>, ref: str) -> Option<ProjectRef> {
     .None
 }
 
-priv fn board_reply(ask: Ask, ref: Option<str>) -> Reply needs { BoardSource } fails { SourceError } {
-    let project_id: Option<str> = .None
-    if ref is .Some(asked) {
-        let projects = BoardSource.projects()?
-        let .Some(project) = project_of(projects, asked) else {
-            let known = std.text.join([item.prefix.clone() for item in projects], ", ")
-            return reply_error(ask, 404, "project '$asked' is not registered (known: ${if known.is_empty() { "none" } else { known }})")
-        }
-        project_id = .Some(project.id.clone())
+/// The id of the project the page asks for, none for all of them, or why there is no such one.
+priv fn project_asked(target: Target) -> Result<Option<str>, str> needs { BoardSource } fails { SourceError } {
+    let .Some(asked) = target.param("project") else { return .Ok(.None) }
+    let projects = BoardSource.projects()?
+    if project_of(projects, asked) is .Some(project) { return .Ok(.Some(project.id.clone())) }
+    let known = std.text.join([item.prefix.clone() for item in projects], ", ")
+    .Err("project '$asked' is not registered (known: ${if known.is_empty() { "none" } else { known }})")
+}
+
+priv fn telemetry_reply(ask: Ask, target: Target) -> Reply needs { BoardSource } fails { SourceError } {
+    match project_asked(target)? {
+        .Ok(project_id) => reply_encoded(ask, 200, BoardSource.telemetry(project_id)?, [header("Cache-Control", "no-store")]),
+        .Err(why) => reply_error(ask, 404, why),
     }
-    match BoardSource.board(BoardQuery { project_id, artifact_base: ARTIFACT_BASE, if_none_match: ask.header("if-none-match") })? {
+}
+
+/// `/api/tasks/KEY`: the whole of a task the page has in brief.
+priv fn task_view_reply(ask: Ask, target: Target) -> Option<Reply> needs { BoardSource } fails { SourceError } {
+    let parts: Vec<str> = [part.clone() for part in target.path.split("/")]
+    if parts.len() != 4 || parts[1] != "api" || parts[2] != "tasks" || !is_task_key(parts[3]) { return .None }
+    let view: Option<vstack.contracts.TaskView> = if BoardSource.task(parts[3])? is .Some(task) { BoardSource.view(task, ARTIFACT_BASE)? } else { .None }
+    if view is .Some(own) { .Some(reply_json(ask, 200, own)) } else { .Some(reply_error(ask, 404, "task '${parts[3]}' is not recorded")) }
+}
+
+priv fn board_reply(ask: Ask, target: Target) -> Reply needs { BoardSource } fails { SourceError } {
+    let project_id: Option<str> = match project_asked(target)? { .Ok(id) => id, .Err(why) => return reply_error(ask, 404, why) }
+    match BoardSource.board(BoardQuery { project_id, artifact_base: ARTIFACT_BASE, if_none_match: ask.header("if-none-match"), changes: is_on(target, "changes") })? {
+        .Changes { etag, body } => reply_encoded(ask, CHANGES_ONLY, body, [header("Cache-Control", "no-store"), header("ETag", etag)]),
         .Same { etag } => not_modified(etag),
         .Whole { etag, body } => if matches_etag(ask, etag) { not_modified(etag) } else {
             reply_encoded(ask, 200, body, [header("Cache-Control", "no-store"), header("ETag", etag)])

@@ -87,10 +87,14 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
       const words = (query.get("search") ?? "").toLowerCase()
       return [200, { questions: board.inbox.questions.filter((own) => own.state !== "waiting" && own.title.toLowerCase().includes(words)) }]
     }
+    if (path === "/api/telemetry") return [200, board.telemetry]
+    const [, whole] = /^\/api\/tasks\/([A-Z]+-\d+)$/.exec(path) ?? []
+    if (whole) return task(whole) ? [200, task(whole)] : [404, { error: `task '${whole}' is not recorded` }]
     if (path !== "/api/board") return null
     const prefix = query.get("project")
     if (prefix && !board.projects.some((own) => own.prefix === prefix)) return [404, { error: `project '${prefix}' is not registered` }]
     const shown = { ...board, tasks: board.tasks.filter((own) => !prefix || own.id.startsWith(`${prefix}-`)), generatedAt: "" }
+    if (query.has("changes")) delete shown.telemetry
     return [200, { ...shown, generatedAt: new Date().toISOString() }, `"${createHash("sha256").update(JSON.stringify(shown)).digest("hex")}"`]
   }
   const file = (path) => {

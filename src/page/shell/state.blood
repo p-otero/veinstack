@@ -55,8 +55,11 @@ pub enum Load { Waiting, Failed(str), Ready }
 
 @derive(Eq, Show)
 pub enum Msg {
+    /// A whole board from nowhere in particular, as in a picture.
     Load(str)
     Fail(str)
+    /// What the board's server says of the boards.
+    Board(shelf.Msg)
     Retry
     Go(Screen)
     Project(Option<str>)
@@ -126,6 +129,7 @@ pub struct State {
     pub live: bool = true
     pub load: Load = .Waiting
     pub board: Option<model.BoardData> = .None
+    pub shelf: shelf.State = shelf.State {}
     /// When the server last answered, while it does not: what is in view is from then.
     pub away_since: Option<i64> = .None
     pub now_ms: i64 = 0
@@ -395,7 +399,7 @@ priv fn by_hand(msg: Msg) -> bool {
         for own in list { if by_hand(own) { return true } }
         return false
     }
-    !(msg is .Piece(_) || msg is .Load(_) || msg is .Fail(_) || msg is .SystemDark(_) || msg is .Clock(_) || msg is .Away(_) || msg is .Zone(_) || msg is .Seen(_) || msg is .Untyped(_) || msg is .Answered(_, _, _) || msg is .Choose(_, _))
+    !(msg is .Piece(_) || msg is .Load(_) || msg is .Board(_) || msg is .Fail(_) || msg is .SystemDark(_) || msg is .Clock(_) || msg is .Away(_) || msg is .Zone(_) || msg is .Seen(_) || msg is .Untyped(_) || msg is .Answered(_, _, _) || msg is .Choose(_, _))
 }
 
 /// Whether the measures of the board survive a message: it only moves things, takes the keyboard to one of them, writes in a
@@ -425,23 +429,27 @@ priv fn take(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.pieces.colour_later(mut cmds)
 }
 
+/// There is another board in view.
+priv fn loaded(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.board is .Some(board) {
+        if !s.ticks { s.now_ms = vstack.domain.date_ms(board.generatedAt) ?? 0 }
+        s.project = model.prefix_of(board, s.project)
+    }
+    phone.loaded(mut s, mut cmds)
+    inbox.on(mut s, .Loaded, mut cmds)
+    telemetry.on(mut s, .Loaded, mut cmds)
+    if detail.loaded(mut s, mut cmds) { detail.leave(mut s, mut cmds) }
+}
+
 priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if by_hand(msg) { s.pieces.tip.hide(); s.pieces.settle() }
     match move msg {
         .Load(text) => {
-            match (try std.json.decode<model.BoardData>(text)).ok() {
-                .Some(board) => {
-                    if !s.ticks { s.now_ms = vstack.domain.date_ms(board.generatedAt) ?? 0 }
-                    s.project = model.prefix_of(board, s.project)
-                    s.board = .Some(move board)
-                    s.load = .Ready
-                    phone.loaded(mut s, mut cmds)
-                    inbox.on(mut s, .Loaded, mut cmds)
-                    if detail.loaded(mut s, mut cmds) { detail.leave(mut s, mut cmds) }
-                }
-                .None => s.load = .Failed("The board's answer is not in a form this page reads."),
-            }
+            s.shelf = shelf.State {}
+            s.board = .None
+            if shelf.on(mut s, .Whole { path: "", etag: "", text: move text }) { loaded(mut s, mut cmds) }
         }
+        .Board(own) => if shelf.on(mut s, move own) { loaded(mut s, mut cmds) },
         .Fail(why) => s.load = .Failed(move why),
         .Away(since) => { s.away_since = since; s.phone.trying = false }
         .Retry => {
@@ -478,6 +486,7 @@ priv fn act_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.rewind()
             if !(s.overlay is .None) { close(mut s, mut cmds) }
             inbox.on(mut s, .Scoped, mut cmds)
+            telemetry.on(mut s, .Scoped, mut cmds)
             if s.screen is .Git { git.on(mut s, .Opened, mut cmds) }
             if s.screen is .Environments { project.on(mut s, .Opened, mut cmds) }
             if s.screen is .Memory { memory.on(mut s, .Opened, mut cmds) }

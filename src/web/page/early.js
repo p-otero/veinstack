@@ -10,7 +10,7 @@ try {
   const source = text ? JSON.parse(text) : null
   if (source?.kind === 'live') {
     const project = new URLSearchParams(location.search).get('project')
-    const href = project ? `${source.api}?project=${encodeURIComponent(project)}` : source.api
+    const href = `${source.api}?changes=1${project ? `&project=${encodeURIComponent(project)}` : ''}`
     window.earlyBoard = { href, answer: fetch(href, { headers: { Accept: 'application/json' }, cache: 'no-store' }) }
     window.earlyBoard.answer.catch(() => {})
   }

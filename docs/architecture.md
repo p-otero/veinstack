@@ -139,7 +139,11 @@ Cuándo se revisa (`vstack review when`), de la tarea al proyecto y de ahí a to
 Revisa siempre otro modelo, en otro chat, y lo que encuentra vuelve a quien lo hizo. Con `task` y `whole`, VeinStack no
 deja cerrar la tarea sin esa revisión, salvo que la persona lo apruebe.
 
-`vstack mcp` ofrece lo mismo a un agente que hable MCP, con tres herramientas: `coordinate`, `brief` y `run`. T3 Code lo
+Cada llamada de un agente relee toda su conversación, así que lo que se puede hacer de una vez va en una orden:
+`vstack task add … --to` crea y reparte, `vstack task deliver … --accept` entrega y cierra, y la respuesta dice qué queda libre.
+
+`vstack mcp` ofrece lo mismo a un agente que hable MCP, con tres herramientas: `coordinate`, `brief` y `run`. `run` acepta varias
+órdenes seguidas (`several`) y para en la primera que falla. T3 Code lo
 arranca en la carpeta de cada chat. Quien no tenga MCP, como Pi, usa las órdenes en su terminal.
 
 ### Lo que recuerda el coordinador
@@ -196,6 +200,21 @@ paquete es [`src/kit`](../src/kit/README.md), que dice qué hay y qué falta por
 - No nombran tareas, intentos ni ningún tipo de `vstack.*`; reciben texto y datos, y valen para cualquier mensaje.
 - Se llaman como en Eskais UI cuando son lo mismo, y toman de su tema los colores, las esquinas y la densidad.
 - Cada uno lleva sus pruebas y no trae textos fijos: los pone quien lo usa.
+
+## Miles de tareas
+
+La página y la ventana preguntan cada segundo; un teléfono, cada cinco. Una pregunta sin novedades no cuesta casi nada, y un
+cambio trae solo lo que cambió.
+
+- La tabla `task_changes` numera los cambios de cada tarea, con disparadores en todo lo que se ve de ella. `BoardCache`
+  relee de la base solo las tareas cambiadas.
+- `GET /api/board?changes=1` manda el tablero entero la primera vez, con las tareas cerradas en breve (`TaskView.brief`).
+  Después, a quien dice su `ETag`, contesta 304 o **226** con las tareas que cambiaron y, si cambió, el orden. Si el
+  servidor ya no recuerda ese `ETag`, vuelve a mandarlo entero. `GET /api/board`, sin más, sigue como estaba.
+- Una tarea en breve se pide entera al abrirla: `GET /api/tasks/<TAREA>`.
+- La telemetría se pide con su pantalla a la vista: `GET /api/telemetry?project=`.
+- Durante cuatro segundos, si la base no se ha movido, el 304 no mira nada más. Git, GitHub y T3 Code se miran después.
+- La página guarda ya leídos los tableros de seis proyectos (`src/page/shell/shelf.blood`), y volver a uno es inmediato.
 
 ## Cambios grandes
 

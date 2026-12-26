@@ -222,6 +222,12 @@ const stories = {
       has((await use("brief", { attempt: "TD-010-A1" })).text, "Change no product code")
       same((await use("run", { args: ["attempt", "report", "TD-010-A1", "--kind", "result", "--done"], input: "RESULT: SUCCEEDED\nmañana\n" })).bad, false, "the input reaches the command")
       has((await use("run", { args: ["attempt", "show", "TD-010-A1", "--reports"] })).text, "mañana")
+      const both = await use("run", { several: [["task", "show", "TD-010"], ["note", "list"]] })
+      assert(!both.bad && both.text.startsWith("[1] TD-010") && both.text.includes("\n[2] "), "several in one call", both)
+      const cut = await use("run", { several: [["task", "show", "TD-010"], ["nope"], ["task", "add", "--title", "Never", "--goal", "g", "--acceptance", "a"]] })
+      assert(cut.bad && cut.text.includes("the 1 after it did not run"), "they stop at the first that fails", cut)
+      assert(!did(MAIN, ["task", "list"]).includes("Never"), "and the rest never ran")
+      assert((await use("run", { args: ["task", "list"], several: [["task", "list"]] })).bad, "one way or the other")
       for (const args of [["app"], ["serve"], ["mcp"], ["run", "--", "node"], ["setup"]]) {
         const said = await use("run", { args })
         assert(said.bad && said.text.includes("needs a terminal"), `${args[0]} is for a terminal`, said)
@@ -331,6 +337,20 @@ const stories = {
     did("chat:last", ["attempt", "report", "TD-019-A1", "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
     did(MAIN, ["task", "deliver", "TD-019", "--pass", "all"])
     has(did(MAIN, ["task", "accept", "TD-019"]), "vstack coordinate clean")
+  },
+  "one command delivers and closes, and says what it frees"() {
+    did(MAIN, ["task", "add", "--title", "First", "--goal", "g", "--acceptance", "a"])
+    did(MAIN, ["task", "add", "--title", "Second", "--goal", "g", "--acceptance", "a", "--depends-on", "TD-020", "--reviews", "task"])
+    const written = (key) => {
+      did(MAIN, ["delegate", key, "--to", "harbour:gull-5", "--why", "x"])
+      did(`chat:${key}`, ["brief", `${key}-A1`]); commit(key)
+      did(`chat:${key}`, ["attempt", "report", `${key}-A1`, "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
+      return did(MAIN, ["task", "deliver", key, "--pass", "all", "--accept"])
+    }
+    has(written("TD-020"), "TD-020  done", "now it can start: TD-021 Second")
+    const waits = written("TD-021")
+    has(waits, "TD-021  review", "next: vstack delegate TD-021 --kind review")
+    assert(!waits.includes("TD-021  done"), "a review that is due is not skipped", waits)
   },
 }
 

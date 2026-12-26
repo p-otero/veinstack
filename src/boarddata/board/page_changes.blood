@@ -1,0 +1,108 @@
+/// The board for its own page: closed tasks in brief, and once the page has a board, only what changed since.
+namespace vstack.boarddata
+
+/// What a card, a row and the filters need of an attempt: who did it and how it stands.
+priv fn brief_attempt(attempt: vstack.contracts.AttemptView) -> vstack.contracts.AttemptView {
+    vstack.contracts.AttemptView {
+        id: attempt.id.clone(), kind: "", status: attempt.status, configured: attempt.configured.clone(), executed: attempt.executed.clone(), startedAt: "",
+        liveness: attempt.liveness, blocker: attempt.blocker.clone(),
+    }
+}
+
+priv fn worker_of(attempt: vstack.contracts.AttemptView) -> str { if attempt.executed is .Some(agent) { agent.model.clone() } else { attempt.configured.model.clone() } }
+
+/// One attempt per model and the last one, which is the one a card speaks for.
+priv fn brief_attempts(attempts: Vec<vstack.contracts.AttemptView>) -> Vec<vstack.contracts.AttemptView> {
+    let out: Vec<vstack.contracts.AttemptView> = []
+    if attempts.is_empty() { return out }
+    let last = attempts.len() - 1
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(worker_of(attempts[last]))
+    for at in 0..last { if seen.insert(worker_of(attempts[at])) { out.push(brief_attempt(attempts[at])) } }
+    out.push(brief_attempt(attempts[last]))
+    out
+}
+
+/// A closed task in brief; one that is open is whole, as a person may decide on it.
+fn brief(task: vstack.contracts.TaskView) -> vstack.contracts.TaskView {
+    if !(task.status is .Done || task.status is .Cancelled) { return task.clone() }
+    let counts = task.counts
+    if counts is .Some(own) && task.attachments is .Some(files) { counts = .Some(vstack.contracts.TaskCountsView { attachments: .Some(files.len().to_i64()), ..own }) }
+    vstack.contracts.TaskView {
+        id: task.id.clone(), title: task.title.clone(), goal: task.goal.clone(), project: task.project.clone(), status: task.status, profile: task.profile.clone(),
+        analysisMode: task.analysisMode, dependsOn: task.dependsOn.clone(),
+        acceptance: [vstack.contracts.AcceptanceItemView { text: "", result: item.result, staleSince: item.staleSince.clone() } for item in task.acceptance],
+        attempts: brief_attempts(task.attempts), decisionNeeded: task.decisionNeeded.clone(), counts, acceptedFirstPass: task.acceptedFirstPass,
+        labels: task.labels.clone(), location: task.location.clone(), updatedAt: task.updatedAt.clone(), notice: task.notice.clone(),
+        brief: .Some(true), cost: if task.usage is .Some(usage) { .Some(usage.costUsd.clone()) } else { .None },
+    }
+}
+
+@derive(Copy)
+priv struct Seen { hash: u64, turn: u64 }
+
+/// What the pages that were given of one board had: enough to tell what changed since any of the last ones.
+struct Trail {
+    turn: u64 = 0,
+    tasks: Map<str, Seen> = Map.new(),
+    order: Seen = Seen { hash: 0, turn: 0 },
+    /// The turn of each page given, newest last.
+    given: Vec<(str, u64)> = [],
+}
+
+priv const MOST_GIVEN: u64 = 64
+
+priv fn hash_of(text: str) -> u64 {
+    let hash = std.hash.Xxh64.new(0)
+    hash.update(std.bytes.of_str(text))
+    hash.finish()
+}
+
+/// Takes in a page and says at which turn the page `known` was given.
+fn Trail.follow(mut trail: Trail, keys: Vec<str>, hashes: Vec<u64>, order: u64, etag: str, known: Option<str>) -> Option<u64> {
+    trail.turn += 1
+    let turn = trail.turn
+    for at in 0..keys.len() {
+        if trail.tasks.lookup(keys[at]) is .Some(seen) && seen.hash == hashes[at] { continue }
+        trail.tasks.insert(keys[at].clone(), Seen { hash: hashes[at], turn })
+    }
+    if trail.order.hash != order { trail.order = Seen { hash: order, turn } }
+    let since: Option<u64> = .None
+    for (own, at) in trail.given { if vstack.board.is_etag_of(known, own) { since = .Some(at) } }
+    if trail.given.len() >= MOST_GIVEN { let _ = try trail.given.remove(0) }
+    trail.given.push((etag.clone(), turn))
+    since
+}
+
+/// The places among `keys` of the tasks that changed after `since`, and whether the list itself did.
+fn Trail.changes(trail: Trail, keys: Vec<str>, since: u64) -> (Vec<u64>, bool) {
+    let out: Vec<u64> = []
+    for at in 0..keys.len() { if trail.tasks.lookup(keys[at]) is .Some(seen) && seen.turn > since { out.push(at) } }
+    (out, trail.order.turn > since)
+}
+
+/// The part of the page that is not its tasks. What `quiet` leaves out is no news.
+priv fn rest_text(page: BarePage, at: str, quiet: bool) -> str {
+    let sync = if quiet { vstack.contracts.SyncView { lastRunAt: page.sync.lastRunAt.clone(), running: false, error: .None, skipped: .None } } else { page.sync.clone() }
+    "\"stages\":${vstack.contracts.encode(page.stages)},\"sync\":${vstack.contracts.encode(sync)},\"inbox\":${vstack.contracts.encode(page.inbox)},\"project\":${vstack.contracts.encode(page.project)},\"projects\":${vstack.contracts.encode(page.projects)},\"generatedAt\":${vstack.contracts.encode(if quiet { "" } else { at.clone() })},\"timeZone\":${vstack.contracts.encode(page.time_zone)}}"
+}
+
+/// The answer to the page that has the board `known`: all of it, what changed since, or that nothing did.
+fn page_answer(cache: BoardCache, name: str, page: BarePage, at: str, mark: str, known: Option<str>) -> vstack.board.BoardAnswer {
+    let texts = [vstack.contracts.encode(brief(task)) for task in page.tasks]
+    let keys = [task.id.clone() for task in page.tasks]
+    let hashes = [hash_of(text) for text in texts]
+    let order = hash_of(std.text.join(keys, "\n"))
+    let sum = "$order"
+    for hash in hashes { sum.push(" $hash") }
+    sum.push(rest_text(page, at, true))
+    let etag = "\"${vstack.board.sha256_hex(sum)}\""
+    if vstack.board.is_etag_of(known, etag) { cache.keep_page(name, mark, etag); return .Same { etag } }
+    let changes = cache.follow(name, keys, hashes, order, etag, known)
+    cache.keep_page(name, mark, etag)
+    let rest = rest_text(page, at, false)
+    let .Some((changed, moved)) = changes else { return .Whole { etag, body: "{\"tasks\":[${std.text.join(texts, ",")}],$rest" } }
+    let some = [texts[place].clone() for place in changed]
+    let list = if moved { "\"order\":${vstack.contracts.encode(keys)}," } else { "" }
+    .Changes { etag, body: "{\"tasks\":[${std.text.join(some, ",")}],$list$rest" }
+}

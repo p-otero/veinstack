@@ -88,18 +88,19 @@ const branched = (server, id) => {
 }
 
 const CASES = {
-  "reads the board every five seconds, and not while hidden": async (open, server, shot) => {
+  "reads the board every second, and not while hidden": async (open, server, shot) => {
     const page = await open()
     await shows(page, "Harbour map")
     const [first] = server.heard
-    same([first.path, first.headers.accept, first.headers["x-vstack-board-token"]], ["/api/board?project=TDW", "application/json", undefined], "the read")
+    same([first.path, first.headers.accept, first.headers["x-vstack-board-token"]], ["/api/board?changes=1&project=TDW", "application/json", undefined], "the read")
     server.task("TDW-005").title = "Quay map"
     await shows(page, "Quay map")
     const [a, b] = server.heard.filter((own) => own.path.startsWith("/api/board")).map((own) => own.at)
-    assert(b - a > 4900 && b - a < 6500, "the time between two reads", b - a)
+    assert(b - a > 900 && b - a < 2000, "the time between two reads", b - a)
     await hide(page, true)
+    await sleep(500)
     const before = reads(server)
-    await sleep(6500)
+    await sleep(3000)
     same(reads(server), before, "reads while hidden")
     await hide(page, false)
     await until("a read as soon as it is seen", () => reads(server) > before, 1000)
@@ -537,7 +538,7 @@ const CASES = {
     await until("three reads", () => reads(server) >= 3, 13000)
     const boards = server.heard.filter((own) => own.path.startsWith("/api/board"))
     same(boards.slice(0, 3).map((own) => own.status), [200, 304, 304], "what the reads brought")
-    assert(boards[1].at - boards[0].at > 4500, "the time between the first two reads", boards[1].at - boards[0].at)
+    assert(boards[1].at - boards[0].at > 900, "the time between the first two reads", boards[1].at - boards[0].at)
     server.task("TDW-005").title = "Quay map"
     await shows(page, "Quay map")
     same(server.heard.filter((own) => own.path.startsWith("/api/board") && own.status === 200).length, 2, "whole boards")
@@ -903,9 +904,9 @@ const CASES = {
     await press(page, "Tidewater")
     await press(page, "All projects")
     await reaches("?view=table&look=1#here")
-    await until("the board of every project", () => reads() === "/api/board", 1000)
+    await until("the board of every project", () => reads() === "/api/board?changes=1", 1000)
     await page.evaluate("history.back()")
-    await until("the board of the project again", () => reads() === "/api/board?project=TDW", 1000)
+    await until("the board of the project again", () => reads() === "/api/board?changes=1&project=TDW", 1000)
     await page.evaluate("location.reload()")
     await sleep(500)
     await shows(page, "TDW-010")

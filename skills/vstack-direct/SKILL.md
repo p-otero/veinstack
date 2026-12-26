@@ -13,5 +13,5 @@ You do the work here; these commands only record it.
 2. `vstack attempt start <TASK> --kind implementation --mechanism direct --strategy direct --provider <yours> --model <yours> --base-commit <HEAD>`
    `vstack attempt update <ATTEMPT> --status active --thread-id "$T3CODE_THREAD_ID"` (in PowerShell, `$env:T3CODE_THREAD_ID`)
 3. `vstack brief <ATTEMPT>` says how it is reported, also in a project with a database or with screens. Do the work, commit it and report it as it says.
-4. `vstack task deliver <TASK> --pass all`, and follow its `next:` lines.
+4. `vstack task deliver <TASK> --pass all --accept`, and follow its `next:` lines. Without `--accept` while something has to be merged.
 5. `vstack task accept <TASK>` once every point passes and it is merged, if it had to be. `--approved-by-user` only after the user says so in their own words.

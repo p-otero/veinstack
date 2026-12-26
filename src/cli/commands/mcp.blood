@@ -16,18 +16,19 @@ priv struct BriefCall {
 
 @derive(std.Json)
 priv struct RunCall {
-    args: Vec<str>,
+    args: Vec<str> = [],
     input: str = "",
+    several: Vec<Vec<str>> = [],
 }
 
 priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let coordinate_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"topic":{"type":"string","enum":["recovery","integration","messages"]}}}"#)?
     let brief_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"attempt":{"type":"string"}},"required":["attempt"]}"#)?
-    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"input":{"type":"string"}},"required":["args"]}"#)?
+    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"input":{"type":"string"},"several":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}}"#)?
     mcp.Catalog.new(tools: [
         mcp.Tool.new("coordinate", "Make this chat the coordinator of the project: what it does and what is open. Only when the person asks for it. With a topic, only what to do in that case.", move coordinate_schema),
         mcp.Tool.new("brief", "The whole assignment of an attempt. Read it before anything else when you are given one.", move brief_schema),
-        mcp.Tool.new("run", "Run a vstack command, as 'coordinate', 'brief' and other answers write them. args: its words after vstack, one by one and without shell quotes, such as [\"task\",\"show\",\"APP-001\"]. input: what a <<'END' would give it.", move run_schema),
+        mcp.Tool.new("run", "Run a vstack command, as 'coordinate', 'brief' and other answers write them. args: its words after vstack, one by one and without shell quotes, such as [\"task\",\"show\",\"APP-001\"]. input: what a <<'END' would give it. several: instead of args, commands you already know you want, one after another; it stops at the first that fails.", move run_schema),
     ])?
 }
 
@@ -41,17 +42,36 @@ priv fn needs_terminal(words: Vec<str>) -> bool {
     }
 }
 
-/// One command, with what it prints as the answer.
-priv fn said_by(words: Vec<str>, input: str) -> mcp.Tool.Result needs { System } {
-    if needs_terminal(words) { return mcp.Tool.Result.error("vstack ${words[0]} needs a terminal: run it in the shell") }
+/// Whether a command worked, and what it prints.
+priv fn spoken(words: Vec<str>, input: str) -> (bool, str) needs { System } {
+    if needs_terminal(words) { return (false, "vstack ${words[0]} needs a terminal: run it in the shell") }
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
         let code = run(words)
         let out = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes())
         out.push(std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes()))
-        let text = out.trim_end().clone()
-        if code == 0 { mcp.Tool.Result.text(move text) } else { mcp.Tool.Result.error(move text) }
+        (code == 0, out.trim_end().clone())
     }
+}
+
+/// One command, with what it prints as the answer.
+priv fn said_by(words: Vec<str>, input: str) -> mcp.Tool.Result needs { System } {
+    let (good, text) = spoken(words, input)
+    if good { mcp.Tool.Result.text(move text) } else { mcp.Tool.Result.error(move text) }
+}
+
+/// One command after another, up to the first that fails.
+priv fn said_by_all(several: Vec<Vec<str>>) -> mcp.Tool.Result needs { System } {
+    let said: Vec<str> = []
+    for at in 0u64..several.len() {
+        let (good, text) = spoken(several[at], "")
+        said.push("[${at + 1u64}] $text")
+        if good { continue }
+        let left = several.len() - at - 1u64
+        if left > 0u64 { said.push("That failed, so the $left after it did not run.") }
+        return mcp.Tool.Result.error(std.text.join(said, "\n"))
+    }
+    mcp.Tool.Result.text(std.text.join(said, "\n"))
 }
 
 priv fn answer_call(call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
@@ -64,7 +84,7 @@ priv fn answer_call(call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
             "brief" => said_by(["brief", call.decode<BriefCall>()?.attempt.clone()], ""),
             _ => {
                 let asked = call.decode<RunCall>()?
-                said_by(asked.args, asked.input)
+                if asked.several.is_empty() { said_by(asked.args, asked.input) } else if asked.args.is_empty() { said_by_all(asked.several) } else { mcp.Tool.Result.error("give args or several, not both") }
             },
         }
     } catch { bad => mcp.Tool.Result.error(bad.format()) }

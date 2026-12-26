@@ -18,6 +18,8 @@ priv struct TelemetryEntry {
 priv struct RecordsEntry {
     project_id: str,
     generation: str,
+    /// The store's `change_point` just before they were read.
+    point: i64,
     records: std.sync.Shared<ProjectRecords>,
 }
 
@@ -27,9 +29,17 @@ priv struct PageEntry {
     etag: str,
 }
 
+/// When a page was last found to be `etag`, with the store at `generation`.
+priv struct SeenEntry { generation: str, etag: str, at_ms: i64 }
+
+/// For how long only the store is looked at: git, GitHub and T3 Code are not as quick.
+priv const STEADY_MS: i64 = 4_000
+
 /// What a polling board keeps between builds while the store has not changed.
 pub struct BoardCache {
-    /// Per project id, or "" for every project.
+    priv seen: std.sync.Shared<std.sync.Mutex<Map<str, SeenEntry>>>,
+    /// Per page: a project id or "" for the whole of it, and `page_name` for its own page.
+    priv trails: std.sync.Shared<std.sync.Mutex<Map<str, Trail>>>,
     priv pages: std.sync.Shared<std.sync.Mutex<Map<str, PageEntry>>>,
     /// Per project id, or "" for every project.
     priv telemetry: std.sync.Shared<std.sync.Mutex<Map<str, TelemetryEntry>>>,
@@ -40,7 +50,9 @@ pub fn BoardCache.new() -> BoardCache {
     let telemetry: Map<str, TelemetryEntry> = Map.new()
     let records: Vec<RecordsEntry> = []
     let pages: Map<str, PageEntry> = Map.new()
-    BoardCache { pages: std.sync.Shared.new_mutex(move pages), telemetry: std.sync.Shared.new_mutex(move telemetry), records: std.sync.Shared.new_mutex(move records) }
+    let trails: Map<str, Trail> = Map.new()
+    let seen: Map<str, SeenEntry> = Map.new()
+    BoardCache { seen: std.sync.Shared.new_mutex(move seen), trails: std.sync.Shared.new_mutex(move trails), pages: std.sync.Shared.new_mutex(move pages), telemetry: std.sync.Shared.new_mutex(move telemetry), records: std.sync.Shared.new_mutex(move records) }
 }
 
 fn drop_records(move records: std.sync.Shared<ProjectRecords>) { std.sync.Shared.release(move records) }
@@ -53,48 +65,113 @@ priv fn drop_entries(move entries: Vec<RecordsEntry>) {
 }
 
 pub fn BoardCache.release(move cache: BoardCache) {
-    let BoardCache { pages, telemetry, records } = move cache
+    let BoardCache { seen, trails, pages, telemetry, records } = move cache
+    std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.release_mutex(move trails)
     std.sync.Shared.release_mutex(move pages)
     std.sync.Shared.release_mutex(move telemetry)
     std.sync.Shared.release_mutex_with(move records, |move entries: Vec<RecordsEntry>| -> () { drop_entries(move entries) })
 }
 
+/// Whether the page `name` was `known` a moment ago and the store is as it was then.
+fn BoardCache.is_steady(cache: BoardCache, name: str, generation: str, known: Option<str>, at_ms: i64) -> bool {
+    cache.seen.with_mutex(|mut seen: Map<str, SeenEntry>| -> bool {
+        let .Some(own) = seen.get_view(name) else { return false }
+        own.generation == generation && vstack.board.is_etag_of(known, own.etag) && at_ms >= own.at_ms && at_ms - own.at_ms < STEADY_MS
+    })
+}
+
+fn BoardCache.keep_seen(cache: BoardCache, name: str, generation: str, etag: str, at_ms: i64) {
+    cache.seen.with_mutex(|mut seen: Map<str, SeenEntry>| -> () { seen.insert(name.clone(), SeenEntry { generation: generation.clone(), etag: etag.clone(), at_ms }) })
+}
+
 /// The ETag of the page built when `mark` was this, none when it was another.
-fn BoardCache.page_etag(cache: BoardCache, project_id: Option<str>, mark: str) -> Option<str> {
+fn BoardCache.page_etag(cache: BoardCache, name: str, mark: str) -> Option<str> {
     cache.pages.with_mutex(|mut kept: Map<str, PageEntry>| -> Option<str> {
-        let .Some(entry) = kept.get_view(project_id ?? "") else { return .None }
+        let .Some(entry) = kept.get_view(name) else { return .None }
         if entry.mark == mark { .Some(entry.etag.clone()) } else { .None }
     })
 }
 
-fn BoardCache.keep_page(cache: BoardCache, project_id: Option<str>, mark: str, etag: str) {
-    cache.pages.with_mutex(|mut kept: Map<str, PageEntry>| -> () { kept.insert(project_id.clone() ?? "", PageEntry { mark: mark.clone(), etag: etag.clone() }) })
+fn BoardCache.keep_page(cache: BoardCache, name: str, mark: str, etag: str) {
+    cache.pages.with_mutex(|mut kept: Map<str, PageEntry>| -> () { kept.insert(name.clone(), PageEntry { mark: mark.clone(), etag: etag.clone() }) })
+}
+
+/// Takes in the page called `name`. For one that has the page `known`, the places of the tasks that changed since and
+/// whether the list did; none when nobody remembers that page.
+fn BoardCache.follow(cache: BoardCache, name: str, keys: Vec<str>, hashes: Vec<u64>, order: u64, etag: str, known: Option<str>) -> Option<(Vec<u64>, bool)> {
+    cache.trails.with_mutex(|mut trails: Map<str, Trail>| -> Option<(Vec<u64>, bool)> {
+        let at = trails.update_or_insert(name.clone(), || -> Trail { Trail {} }, |mut _trail: Trail| -> () {})
+        let all = trails.values_view_mut()
+        let .Some(since) = all[at].follow(keys, hashes, order, etag, known) else { return .None }
+        .Some(all[at].changes(keys, since))
+    })
+}
+
+/// More changed tasks than this are not read one by one: the whole project is.
+priv const MOST_RENEWED: u64 = 400
+
+/// The same records with `fresh` in them, copied only while somebody else reads them.
+priv fn renewed(move was: std.sync.Shared<ProjectRecords>, move fresh: ProjectRecords) -> std.sync.Shared<ProjectRecords> {
+    match std.sync.Shared.try_unwrap(move was) {
+        .Ok(own) => {
+            let next = move own
+            next.renew(move fresh)
+            std.sync.Shared.new(move next)
+        }
+        .Err(shared) => {
+            let next = shared.with(|own: ProjectRecords| -> ProjectRecords { own.clone() })
+            drop_records(move shared)
+            next.renew(move fresh)
+            std.sync.Shared.new(move next)
+        }
+    }
+}
+
+/// Takes the project's entry out of the list.
+priv fn taken(mut entries: Vec<RecordsEntry>, project_id: str) -> Option<RecordsEntry> {
+    for at in 0..entries.len() {
+        if entries[at].project_id != project_id { continue }
+        let out: Result<RecordsEntry, std.NotFound> = try entries.swap_remove(at)
+        return match move out { .Ok(entry) => .Some(move entry), .Err(_) => .None }
+    }
+    .None
+}
+
+/// Brings the project's records up to `generation`: of those it has, only the tasks that changed are read again.
+priv fn bring_up(mut entries: Vec<RecordsEntry>, project_id: str, generation: str) -> std.sync.Shared<ProjectRecords> needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let since: Option<i64> = .None
+    for own in entries {
+        if own.project_id != project_id { continue }
+        if own.generation == generation { return own.records.share() }
+        since = .Some(own.point)
+    }
+    let point = vstack.store.change_point()?
+    let changed: Option<Vec<str>> = if since is .Some(at) { .Some(vstack.store.changed_tasks(project_id, at)?) } else { .None }
+    let few = if changed is .Some(ids) { ids.len() <= MOST_RENEWED } else { false }
+    let fresh: Option<ProjectRecords> = if few && changed is .Some(ids) && ids.is_empty() { .None } else { .Some(load_project_records(project_id, if few { changed.clone() } else { .None })?) }
+    let records = match taken(mut entries, project_id) {
+        .Some(entry) => {
+            let RecordsEntry { records: was, .. } = move entry
+            match move fresh {
+                .None => move was,
+                .Some(own) => if few { renewed(move was, move own) } else { drop_records(move was); std.sync.Shared.new(move own) },
+            }
+        }
+        .None => std.sync.Shared.new(match move fresh { .Some(own) => move own, .None => load_project_records(project_id)? }),
+    }
+    let out = records.share()
+    entries.push(RecordsEntry { project_id: project_id.clone(), generation: generation.clone(), point, records: move records })
+    move out
 }
 
 /// The project's records, reused while the store generation holds. The caller releases them.
 fn BoardCache.project_records(cache: BoardCache, project_id: str, generation: str) -> std.sync.Shared<ProjectRecords> needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
-    let known = cache.records.with_mutex(|mut entries: Vec<RecordsEntry>| -> Option<std.sync.Shared<ProjectRecords>> {
-        for at in 0..entries.len() {
-            if entries[at].project_id == project_id && entries[at].generation == generation { return .Some(entries[at].records.share()) }
-        }
-        .None
-    })
-    match move known {
-        .Some(records) => return records,
-        .None => (),
+    let done = cache.records.with_mutex(|mut entries: Vec<RecordsEntry>| -> Result<std.sync.Shared<ProjectRecords>, vstack.contracts.VstackError> { try bring_up(mut entries, project_id, generation) })
+    match move done {
+        .Ok(records) => move records,
+        .Err(e) => fail e.clone(),
     }
-    let fresh = std.sync.Shared.new(load_project_records(project_id)?)
-    cache.records.with_mutex(|mut entries: Vec<RecordsEntry>| -> () {
-        let entry = RecordsEntry { project_id: project_id.clone(), generation: generation.clone(), records: fresh.share() }
-        for at in 0..entries.len() {
-            if entries[at].project_id != project_id { continue }
-            let RecordsEntry { records, .. } = std.mem.replace(mut entries[at], move entry)
-            drop_records(move records)
-            return
-        }
-        entries.push(move entry)
-    })
-    fresh
 }
 
 /// Telemetry reads prices only through the rates of the models its events used.

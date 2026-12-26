@@ -60,6 +60,8 @@ pub struct State {
     /// Where the keyboard was, which is still in view: going back moves nothing to show it.
     from: ui.Id = ui.Id.none()
     seen: bool = false
+    /// Why the rest of the task in view did not come.
+    pub short: str = ""
     open: Vec<str> = []
     approvals: Vec<Approval> = []
     again: Vec<Again> = []
@@ -100,6 +102,8 @@ pub enum Msg {
     Channel(Option<vstack.view.WriteChannel>)
     /// From the notice that a task changed to the task.
     Look
+    /// Asks again for the task in view, which did not come.
+    Again
     /// How the task was sorted.
     Sorting(vstack.page.detail_sorting.Msg)
 }
@@ -141,6 +145,48 @@ pub fn index_of(s: vstack.page.State, id: str) -> Option<u64> {
     let .Some(board) = s.board else { return .None }
     for i in 0..board.tasks.len() { if board.tasks[i].id == id { return .Some(i) } }
     .None
+}
+
+/// The task in view, when all of it is here.
+pub fn in_view(s: vstack.page.State) -> Option<vstack.contracts.TaskView> {
+    let at = index_of(s, s.detail.task) ?? return .None
+    let .Some(board) = s.board else { return .None }
+    if vstack.page.model.is_brief(board.tasks[at]) { .None } else { .Some(board.tasks[at].clone()) }
+}
+
+/// Shows the task as it was in place of a newer one in brief, until all of that comes.
+pub fn put_back(mut s: vstack.page.State, was: vstack.contracts.TaskView) {
+    let at = index_of(s, was.id) ?? return
+    let .Some(board) = s.board else { return }
+    if !vstack.page.model.is_brief(board.tasks[at]) { return }
+    let old = was.clone()
+    old.brief = .Some(false)
+    put(mut s, at, move old)
+}
+
+priv fn put(mut s: vstack.page.State, at: u64, move task: vstack.contracts.TaskView) {
+    let board = std.mem.replace(mut s.board, .None) ?? return
+    board.tasks[at] = move task
+    s.board = .Some(move board)
+}
+
+/// Asks for all of the task in view when the board has it in brief.
+priv fn complete(mut s: vstack.page.State) {
+    if s.detail.channel is .None || s.detail.task == "" { return }
+    let at = index_of(s, s.detail.task) ?? return
+    let .Some(board) = s.board else { return }
+    if board.tasks[at].brief is .None { return }
+    s.detail.short = ""
+    s.asks.push(.Call { key: "task:whole:${s.detail.task}", method: "GET", path: "/api/tasks/${vstack.domain.encode_uri_component(s.detail.task)}", body: "" })
+}
+
+priv fn completed(mut s: vstack.page.State, id: str, status: i64, body: str) {
+    let got = vstack.page.project.fetched<vstack.contracts.TaskView>(.None, status, body)
+    let at = index_of(s, id) ?? return
+    match got.data {
+        .Some(task) => if task.id == id { put(mut s, at, task.clone()) },
+        .None => if s.detail.task == id { s.detail.short = got.error ?? "" },
+    }
 }
 
 pub fn State.is_open(s: State, key: str) -> bool {
@@ -220,6 +266,7 @@ pub fn open(mut s: vstack.page.State, move id: str, opener: ui.Id, mut cmds: ui.
         s.detail.open = []
         for name in [AREA, CHECKS, CHECK, FILES] { s.pieces.scroll(name, vstack.kit.scroller.Offset {}) }
     }
+    complete(mut s)
     look_at_branch(mut s, mut cmds)
     cmds.focus(landing(s))
 }
@@ -360,7 +407,7 @@ pub fn loaded(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) -> b
     let came = here && !s.detail.seen
     s.detail.seen = here
     if came && s.overlay is .None { cmds.focus(landing(s)) }
-    if !gone { vstack.page.detail_sorting.look(mut s) }
+    if !gone { complete(mut s); vstack.page.detail_sorting.look(mut s) }
     gone
 }
 
@@ -401,6 +448,7 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         "accept" => accepted(mut s, task, status, body, mut cmds),
         "reject" => vstack.page.reject.answered(mut s, task, status, body, mut cmds),
         "notice" => notified(mut s, task, status, body),
+        "whole" => completed(mut s, task, status, body),
         other => vstack.page.detail_sorting.answered(mut s, other, task, status, body),
     }
 }
@@ -469,6 +517,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             if s.detail.task != "" { look_at_branch(mut s, mut cmds) }
         }
         .Look => vstack.page.reject.look(mut s, mut cmds),
+        .Again => complete(mut s),
         .Sorting(own) => vstack.page.detail_sorting.on(mut s, move own, mut cmds),
     }
 }

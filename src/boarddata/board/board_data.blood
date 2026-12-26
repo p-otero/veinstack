@@ -141,6 +141,22 @@ priv fn all_views(boards: Vec<OpenBoard>, now_ms: i64, base: Option<str>) -> Vec
     out
 }
 
+/// One task of the selected project as the whole page has it.
+fn one_view(cache: BoardCache, options: BoardOptions, key: str) -> Option<vstack.contracts.TaskView> needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let page = open_page(cache, options)?
+    let out: Option<vstack.contracts.TaskView> = .None
+    for open in page.boards {
+        let .Some(at) = open.board.places.lookup(key) else { continue }
+        let context = location_context(open.board.project.root_path, open.board.project.remote_url, open.board.config)
+        let left = MAX_THUMBNAILS_BYTES
+        out = .Some(open.records.with(|records: ProjectRecords| -> vstack.contracts.TaskView {
+            task_view(open.board, records, at, task_code(open.board, records, at, context), page.now_ms, options.artifact_base, mut left)
+        }))
+    }
+    page.close()
+    out
+}
+
 /// The stages of the projects on the page, in order, one per id: a stage two share appears once.
 priv fn stage_union(boards: Vec<OpenBoard>) -> Vec<vstack.contracts.TaskStage> {
     let seen: Set<str> = Set.new()
@@ -223,22 +239,44 @@ fn OpenPage.mark(page: OpenPage, prices: str) -> str needs { Located, std.sys.Cl
     vstack.board.sha256_hex(out)
 }
 
-/// `prices` are the machine's price chain, for the cache savings.
-fn OpenPage.finish(move page: OpenPage, cache: BoardCache, options: BoardOptions, prices: vstack.sources.PriceBook) -> BoardPage needs { BoardReads } fails { vstack.contracts.VstackError } {
-    let OpenPage { now_ms, projects, selected, generation, inbox, time_zone, boards } = move page
+/// The page without what its tasks cost by strategy, model and coordinator.
+struct BarePage {
+    tasks: Vec<vstack.contracts.TaskView>,
+    stages: Vec<vstack.contracts.TaskStage>,
+    inbox: vstack.contracts.InboxView,
+    sync: vstack.contracts.SyncView,
+    project: Option<str>,
+    projects: Vec<BoardProject>,
+    time_zone: str,
+}
+
+fn OpenPage.bare(move page: OpenPage, options: BoardOptions) -> BarePage needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let OpenPage { now_ms, projects, selected, generation: _, inbox, time_zone, boards } = move page
     let tasks = all_views(boards, now_ms, options.artifact_base)
     let stages = stage_union(boards)
     close_boards(move boards)
-    BoardPage {
-        telemetry: cache.telemetry(options.project_id, options.at, prices, generation)?,
-        inbox,
+    BarePage {
+        tasks, stages, inbox, time_zone,
         sync: vstack.usage.sync_view(options.sync)?,
-        tasks,
-        stages,
         project: if selected is .Some(project) { .Some(project.prefix.clone()) } else { .None },
         projects: [BoardProject { prefix: project.prefix.clone(), name: project.name.clone() } for project in projects],
+    }
+}
+
+/// `prices` are the machine's price chain, for the cache savings.
+fn OpenPage.finish(move page: OpenPage, cache: BoardCache, options: BoardOptions, prices: vstack.sources.PriceBook) -> BoardPage needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let generation = page.generation.clone()
+    let bare = page.bare(options)?
+    BoardPage {
+        telemetry: cache.telemetry(options.project_id, options.at, prices, generation)?,
+        inbox: bare.inbox.clone(),
+        sync: bare.sync.clone(),
+        tasks: bare.tasks.clone(),
+        stages: bare.stages.clone(),
+        project: bare.project.clone(),
+        projects: bare.projects.clone(),
         generatedAt: options.at.clone(),
-        timeZone: time_zone,
+        timeZone: bare.time_zone.clone(),
     }
 }
 

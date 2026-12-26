@@ -91,14 +91,52 @@ priv fn read_board(board: LiveBoard, query: vstack.board.BoardQuery) -> vstack.b
         artifact_base: .Some(query.artifact_base.clone()),
         sync: board.scheduler.report(),
     }
-    provide { vstack.sqlite.Through } { answer_board(board.cache, options, board.prices, board.options.prices, query.if_none_match)? }
+    provide { vstack.sqlite.Through } {
+        if query.changes { steady_page(board.cache, options, query.if_none_match)? } else { answer_board(board.cache, options, board.prices, board.options.prices, query.if_none_match)? }
+    }
+}
+
+/// The answer to a page that asks every second: most of the times a look at the store is enough.
+priv fn steady_page(cache: BoardCache, options: BoardOptions, known: Option<str>) -> vstack.board.BoardAnswer needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let name = options.project_id ?? ""
+    let generation = vstack.store.generation()?
+    let now = now_ms()
+    if known is .Some(etag) && cache.is_steady(name, generation, known, now) { return .Same { etag: etag.clone() } }
+    let answer = answer_page(cache, options, known)?
+    let etag = match answer { .Whole { etag, .. } => etag.clone(), .Changes { etag, .. } => etag.clone(), .Same { etag } => etag.clone() }
+    cache.keep_seen(name, generation, etag, now)
+    answer
+}
+
+/// The same for the board's own page: closed tasks in brief, and only what changed when the page has the rest.
+fn answer_page(cache: BoardCache, options: BoardOptions, known: Option<str>) -> vstack.board.BoardAnswer needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let page = open_page(cache, options)?
+    let name = "page:${options.project_id ?? ""}"
+    let mark = page.mark("")
+    if cache.page_etag(name, mark) is .Some(etag) && vstack.board.is_etag_of(known, etag) {
+        page.close()
+        return .Same { etag }
+    }
+    page_answer(cache, name, page.bare(options)?, options.at, mark, known)
+}
+
+priv fn read_telemetry(board: LiveBoard, project_id: Option<str>) -> str needs { SharedStore, vstack.store.Connection } fails { vstack.contracts.VstackError } {
+    board.open()?
+    let prices = board.prices.load(board.options.prices)?
+    provide { vstack.sqlite.Through } { vstack.contracts.encode(board.cache.telemetry(project_id, wall_iso(), prices, vstack.store.generation()?)?) }
+}
+
+priv fn read_view(board: LiveBoard, task: vstack.board.TaskRef, base: str) -> Option<vstack.contracts.TaskView> needs { SharedStore, vstack.store.Connection, vstack.sources.Git, Located, Icu, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+    board.open()?
+    let options = BoardOptions { project_id: .Some(task.project_id.clone()), at: wall_iso(), home: board.options.store.home.clone(), t3_state: board.options.t3_state.clone(), artifact_base: .Some(base.clone()) }
+    provide { vstack.sqlite.Through } { one_view(board.cache, options, task.key)? }
 }
 
 /// The page, or only that `known` is still its ETag, which is said without building it while its mark holds.
 fn answer_board(cache: BoardCache, options: BoardOptions, memory: vstack.usage.PriceMemory, files: vstack.usage.PriceFiles, known: Option<str>) -> vstack.board.BoardAnswer needs { BoardReads } fails { vstack.contracts.VstackError } {
     let page = open_page(cache, options)?
     let mark = page.mark(vstack.usage.price_mark(files))
-    if cache.page_etag(options.project_id, mark) is .Some(etag) && vstack.board.is_etag_of(known, etag) {
+    if cache.page_etag(options.project_id ?? "", mark) is .Some(etag) && vstack.board.is_etag_of(known, etag) {
         page.close()
         return .Same { etag }
     }
@@ -112,7 +150,7 @@ fn answer_board(cache: BoardCache, options: BoardOptions, memory: vstack.usage.P
     }
     let text = page_text(page.finish(cache, options, prices)?)
     let etag = text.etag()
-    cache.keep_page(options.project_id, mark, etag)
+    cache.keep_page(options.project_id ?? "", mark, etag)
     if vstack.board.is_etag_of(known, etag) { .Same { etag } } else { .Whole { etag, body: text.body } }
 }
 
@@ -339,6 +377,8 @@ pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.b
 } {
     fn projects() -> Vec<vstack.board.ProjectRef> fails { vstack.board.SourceError } { answered(try read_projects(board))? }
     fn board(query: vstack.board.BoardQuery) -> vstack.board.BoardAnswer fails { vstack.board.SourceError } { answered(try read_board(board, query))? }
+    fn telemetry(project_id: Option<str>) -> str fails { vstack.board.SourceError } { answered(try read_telemetry(board, project_id))? }
+    fn view(task: vstack.board.TaskRef, base: str) -> Option<vstack.contracts.TaskView> fails { vstack.board.SourceError } { answered(try read_view(board, task, base))? }
     fn attachment(id: str) -> Option<vstack.board.AttachmentRef> fails { vstack.board.SourceError } { answered(try read_attachment(board, id))? }
     fn thumbnail(file: [u8]) -> Option<vstack.board.Thumbnail> { strip_copy(file) }
     fn task(key: str) -> Option<vstack.board.TaskRef> fails { vstack.board.SourceError } { answered(try read_task(board, key))? }

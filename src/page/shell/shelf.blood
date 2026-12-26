@@ -1,0 +1,98 @@
+/// The boards the page was given, already read: of the projects looked at last, the one in view first. A board that
+/// changes takes in only the tasks that did.
+namespace vstack.page.shelf
+
+/// How many projects keep their last board at hand.
+priv const KEPT: u64 = 6u64
+
+priv struct Kept { path: str, etag: str, board: vstack.page.model.BoardData }
+
+pub struct State {
+    /// Where the board in view came from, and the name the server gave it.
+    path: str = ""
+    etag: str = ""
+    others: Vec<Kept> = []
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Another place is asked for its board: shows the last one of it, or a wait.
+    Turn(str)
+    /// A whole board.
+    Whole { path: str, etag: str, text: str }
+    /// What changed since the board that `path` has.
+    Changes { path: str, etag: str, text: str }
+    /// No board came from `path`; `nobody` when there was no one to answer.
+    Nothing { path: str, nobody: bool, why: str }
+}
+
+/// The name of the last board of `path`, or none when there is no such board to add changes to.
+pub fn etag_of(s: vstack.page.State, path: str) -> Option<str> {
+    if s.board is .Some(_) && s.shelf.path == path { return .Some(s.shelf.etag.clone()) }
+    for own in s.shelf.others { if own.path == path { return .Some(own.etag.clone()) } }
+    .None
+}
+
+/// Puts `board` in view and the one that was there with the others.
+priv fn show(mut s: vstack.page.State, move next: Kept) {
+    let Kept { path, etag, board } = move next
+    let before = std.mem.replace(mut s.board, .Some(move board))
+    if before is .Some(own) && s.shelf.path != path {
+        let others: Vec<Kept> = [Kept { path: s.shelf.path.clone(), etag: s.shelf.etag.clone(), board: own.clone() }]
+        for was in s.shelf.others { if was.path != path && was.path != s.shelf.path && others.len() < KEPT - 1u64 { others.push(was.clone()) } }
+        s.shelf.others = move others
+    }
+    s.shelf.path = move path
+    s.shelf.etag = move etag
+}
+
+/// Whether there is another board in view than before. The task in view stays whole until the rest of it comes again.
+pub fn on(mut s: vstack.page.State, move msg: Msg) -> bool {
+    let whole = vstack.page.detail.in_view(s)
+    let other = take(mut s, move msg)
+    if other && whole is .Some(own) { vstack.page.detail.put_back(mut s, own) }
+    other
+}
+
+priv fn take(mut s: vstack.page.State, move msg: Msg) -> bool {
+    match move msg {
+        .Turn(path) => {
+            if s.board is .Some(_) && s.shelf.path == path { s.load = .Ready; return true }
+            for own in s.shelf.others {
+                if own.path != path { continue }
+                show(mut s, own.clone())
+                s.load = .Ready
+                return true
+            }
+            s.load = .Waiting
+            false
+        }
+        .Whole { path, etag, text } => {
+            match (try std.json.decode<vstack.page.model.BoardData>(text)).ok() {
+                .Some(board) => { show(mut s, Kept { path: move path, etag: move etag, board: move board }); s.load = .Ready; true }
+                .None => {
+                    if !(etag_of(s, path) is .Some(_)) { s.load = .Failed("The board's answer is not in a form this page reads.") }
+                    false
+                }
+            }
+        }
+        .Changes { path, etag, text } => {
+            if s.shelf.path != path { return false }
+            let taken = false
+            if (try std.json.decode<vstack.page.model.BoardChange>(text)).ok() is .Some(change) && s.board is .Some(_) {
+                let board = std.mem.replace(mut s.board, .None) ?? return false
+                taken = board.take(change)
+                s.board = .Some(move board)
+            }
+            s.shelf.etag = if taken { move etag } else { "" }
+            taken
+        }
+        .Nothing { path, nobody, why } => {
+            if etag_of(s, path) is .Some(_) { return false }
+            s.phone.silent = nobody
+            s.phone.trying = false
+            s.load = .Failed(move why)
+            false
+        }
+    }
+}

@@ -1,8 +1,8 @@
 namespace vstack.boarddata
 
 /// Everything that can change the board without its page asking for it.
-@derive(Copy)
-priv enum Mover { Nothing, OwnWrite, OtherConnection, Git, GitHub, Config, Prices, Traits, T3Turn, T3Title, Minutes, SilentMinutes, Day, Sync, FileGone, FileBack }
+@derive(Copy, Show)
+priv enum Mover { Nothing, OwnWrite, OtherConnection, Git, GitHub, Config, Prices, Traits, T3Turn, T3Title, Minutes, SilentMinutes, Day, Sync, FileGone, FileBack, Usage, Evidence, Failure, Commit, Need, Unlinked, Shot }
 
 priv const ASKING: str = "thread:0b9a1d9e-7c1f-4f0e-9d6a-1f2e3d4c5b6a"
 
@@ -69,6 +69,10 @@ priv fn run_sql(statement: str) needs { sql.Db } fails { vstack.contracts.Vstack
     let _ = try { sql.exec(statement, [])? } catch { e => fail missing("$statement: $e") }
 }
 
+priv fn elsewhere(file: str, statement: str) needs { vstack.sqlite.Sys } fails { sql.Error } {
+    provide { vstack.sqlite.Open(file, vstack.store.connection()) } { let _ = sql.exec(statement, [])? }
+}
+
 priv fn in_t3(desk: Desk, statement: str) needs { vstack.sqlite.Sys } fails { sql.Error } {
     provide { vstack.sqlite.Open(desk.state, vstack.sqlite.Options {}) } { let _ = sql.exec(statement, [])? }
 }
@@ -78,6 +82,16 @@ priv fn move_it(mover: Mover, desk: Desk, file: str, fake: std.sync.Shared<std.s
         .Nothing | .Minutes | .SilentMinutes | .Day => (),
         .OwnWrite => { let _ = new_task(desk.project, "Written here", false)? },
         .OtherConnection => provide { vstack.sqlite.Open(file, vstack.store.connection()) } { let _ = sql.exec("UPDATE tasks SET title = 'Renamed elsewhere' WHERE seq = 1", [])? },
+        .Usage => elsewhere(file, "INSERT INTO usage_events (id, source, source_key, machine_id, provider, model, ts, output_tokens, usage_status, is_subagent, cost_usd, cost_quality, attempt_id, bucket, created_at) SELECT 'e2', 'pi', 'pi:1', 'm', 'pi', 'model-x', '2026-01-01T11:30:00.000Z', 777123, 'complete', 0, NULL, 'unknown', attempt_id, 'attempt', '2026-01-01T11:30:00.000Z' FROM usage_events WHERE id = 'e1'")?,
+        .Evidence => elsewhere(file, "UPDATE task_acceptance SET evidence = 'Seen on another screen' WHERE rowid = 1")?,
+        .Failure => elsewhere(file, "UPDATE attempts SET status = 'failed', failure_detail = 'It ran out of room' WHERE status = 'active'")?,
+        .Commit => elsewhere(file, "INSERT INTO attempt_commits (attempt_id, position, sha) SELECT id, 9, 'fee1dead' FROM attempts LIMIT 1")?,
+        .Need => {
+            elsewhere(file, "INSERT INTO task_deps (task_id, depends_on_task_id, kind) SELECT a.id, b.id, 'needs' FROM tasks a JOIN tasks b ON b.seq = 1 WHERE a.seq = 2")?
+            elsewhere(file, "UPDATE tasks SET title = 'Needed by another' WHERE seq = 1")?
+        },
+        .Unlinked => elsewhere(file, "UPDATE usage_events SET attempt_id = NULL, bucket = 'unattributed' WHERE id = 'e1'")?,
+        .Shot => elsewhere(file, "DELETE FROM attempt_attachments")?,
         .Git => merge(desk.root, "feature/x", "main")?,
         .GitHub => fake.with_mutex(|mut gh: GhState| -> () { gh.list = listed([pull(9, "OPEN", "feature/x", "main", false)]) }),
         .Config => std.sys.write_text(vstack.sources.project_config_file(desk.home, "T"), "stages:\n  dev:\n    label: Staging\n    branch: develop\n")?,
@@ -104,6 +118,55 @@ priv fn later_at(mover: Mover) -> str {
     }
 }
 
+/// What the board's own page reads of an answer.
+@derive(std.Json, Eq)
+priv struct OwnPage {
+    tasks: Vec<vstack.contracts.TaskView>,
+    @std.Json(omit_empty: true) order: Option<Vec<str>> = .None,
+    stages: Vec<vstack.contracts.TaskStage>,
+    inbox: vstack.contracts.InboxView,
+}
+
+priv fn own_poll(cache: BoardCache, desk: Desk, at: str, known: Option<str>) -> vstack.board.BoardAnswer needs { BoardReads } fails { vstack.contracts.VstackError } {
+    answer_page(cache, BoardOptions { project_id: .None, at: at.clone(), home: desk.home.clone(), t3_state: desk.state.clone(), artifact_base: .Some("/artifacts") }, known)?
+}
+
+/// `was` with the changes of `next` in it.
+priv fn joined(was: OwnPage, next: OwnPage) -> OwnPage {
+    let tasks: Map<str, vstack.contracts.TaskView> = Map.new()
+    for task in was.tasks { tasks.insert(task.id.clone(), task.clone()) }
+    for task in next.tasks { tasks.insert(task.id.clone(), task.clone()) }
+    let order = next.order.clone() ?? [task.id.clone() for task in was.tasks]
+    let list: Vec<vstack.contracts.TaskView> = []
+    for key in order { if tasks.lookup(key) is .Some(task) { list.push(task) } }
+    OwnPage { tasks: list, stages: next.stages.clone(), inbox: next.inbox.clone() }
+}
+
+priv fn read_own(body: str) -> OwnPage fails { vstack.contracts.VstackError } {
+    if (try std.json.decode<OwnPage>(body)).ok() is .Some(own) { return own.clone() }
+    fail missing("not a page: $body")
+}
+
+/// Why the board that takes in the change since `known` is not the one a new page is given.
+priv fn own_wrong(kept: BoardCache, desk: Desk, at: str, before: str, known: str) -> str needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let cache = BoardCache.new()
+    let whole = try own_poll(cache, desk, at, .None)
+    BoardCache.release(move cache)
+    let .Whole { etag: expected, body: all } = whole? else { return "a new page is whole" }
+    match own_poll(kept, desk, at, .Some(known.clone()))? {
+        .Changes { etag, body } => {
+            if etag != expected { return "the changed page has another name" }
+            let (was, next, new) = (read_own(before)?, read_own(body)?, read_own(all)?)
+            if joined(was, next) != new { return "the changes do not make the new page: $body" }
+            if next.tasks.len() == new.tasks.len() { return "every task came again" }
+            if !(own_poll(kept, desk, at, .Some(etag))? is .Same { .. }) { return "the changed page is not the same afterwards" }
+            ""
+        }
+        .Same { etag } => if etag == expected { "" } else { "the page did not see the change" },
+        .Whole { .. } => "the page came whole",
+    }
+}
+
 /// A page already read is said to be the same until `mover` moves; then it is the one a new board builds, with
 /// `shows` in it, which was not there, and without `hides`, which was.
 priv fn noticed(mover: Mover, shows: str, hides: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks, vstack.sqlite.Sys, Icu, vstack.store.Notice, vstack.store.Connection, vstack.sources.Git } fails { vstack.contracts.VstackError, std.sys.IoError, std.sys.Nonzero, sql.Error } {
@@ -126,6 +189,8 @@ priv fn noticed(mover: Mover, shows: str, hides: str) -> str needs { std.sys.Fs,
             if mover is .SilentMinutes { std.sys.Fs.remove(desk.state)? }
             let .Whole { etag, body: before } = poll(kept, memory, desk, AT, .None)? else { return "the first page is whole" }
             if !(poll(kept, memory, desk, AT, .Some(etag.clone()))? is .Same { .. }) { return "an unchanged page is the same" }
+            let .Whole { etag: own_etag, body: own_before } = own_poll(kept, desk, AT, .None)? else { return "the first page is whole" }
+            if !(own_poll(kept, desk, AT, .Some(own_etag.clone()))? is .Same { .. }) { return "an unchanged page is the same" }
             move_it(mover, desk, file, fake)?
             let at = later_at(mover)
             if mover is .Git || mover is .GitHub {
@@ -140,12 +205,16 @@ priv fn noticed(mover: Mover, shows: str, hides: str) -> str needs { std.sys.Fs,
             let next = poll(kept, memory, desk, at, .Some(etag.clone()))?
             if mover is .Nothing || mover is .Traits { return if next is .Same { .. } { "" } else { "it did not change" } }
             let .Whole { etag: after, body } = next else { return "the change was not noticed" }
-            let .Whole { etag: expected, .. } = built_new(desk, at)? else { return "a new board is whole" }
+            let .Whole { etag: expected, body: built } = built_new(desk, at)? else { return "a new board is whole" }
+            for task in read_own(built)?.tasks {
+                let options = BoardOptions { project_id: .Some(desk.project.clone()), at: at.clone(), home: desk.home.clone(), t3_state: desk.state.clone(), artifact_base: .Some("/artifacts") }
+                if one_view(kept, options, task.id)? != .Some(task.clone()) { return "${task.id} alone is not as on the board" }
+            }
             if after != expected { return "it is not the page a new board builds" }
             if shows != "" && (before.contains(shows) || !body.contains(shows)) { return "'$shows' does not appear: $body" }
             if hides != "" && (!before.contains(hides) || body.contains(hides)) { return "'$hides' does not go" }
             if !(poll(kept, memory, desk, at, .Some(after))? is .Same { .. }) { return "the new page is not the same afterwards" }
-            ""
+            own_wrong(kept, desk, at, own_before, own_etag)?
         }
     }
 }
@@ -170,6 +239,22 @@ test "a write of another connection is noticed" {
     provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, Icu, vstack.store.Notice.Silent, vstack.store.Connection.Live } {
         provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
             assert noticed(.OtherConnection, "Renamed elsewhere", "")? == ""
+        }
+    }
+}
+
+test "of what another connection wrote only the tasks it touched are read again, and nothing is missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, Icu, vstack.store.Notice.Silent, vstack.store.Connection.Live } {
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            let wrong: Vec<str> = []
+            for (mover, shows, hides) in [
+                (Mover.Usage, "777123", ""), (Mover.Unlinked, "", "\"value\":500000"), (Mover.Evidence, "Seen on another screen", ""), (Mover.Failure, "It ran out of room", ""),
+                (Mover.Commit, "fee1dead", ""), (Mover.Need, "\"title\":\"Needed by another\",\"status\"", ""), (Mover.Shot, "", "\"attachments\""),
+            ] {
+                let said = noticed(mover, shows, hides)?
+                if said != "" { wrong.push("$mover: $said") }
+            }
+            assert wrong == []
         }
     }
 }
