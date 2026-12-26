@@ -59,3 +59,9 @@ Without `VSTACK_HOME` the data is in `~/.veinstack`.
 the notices after the end of the `.exe`, packed with gzip; `vstack.packed` reads them. Windows takes fonts only from
 files, so the window leaves them in
 `%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.
+
+## Release
+
+1. Write the version in `src/cli/version.blood` and its notes in `docs/releases/vVERSION.md`, and merge them.
+2. Push the tag `vVERSION`. GitHub runs every test, builds `vstack.exe` and publishes it with its SHA-256. A version with
+   a hyphen, such as `0.1.0-alpha`, is a pre-release.

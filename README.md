@@ -14,7 +14,31 @@ VeinStack is the Blood version of [NF-Stack](https://github.com/p-otero/nf-stack
 [Vein](https://github.com/p-otero/vein). One Windows program holds the commands that agents run, the window where a
 person reviews their work and the page for a browser or a phone. No Electron, no WebView, no Node.
 
-> **Not released yet.** There is nothing to download. The first version will be 0.1.0, for Windows.
+> **Alpha.** The first version, 0.1.0-alpha, is for Windows only, and commands, screens and data may still change.
+
+## Install
+
+It needs 64-bit Windows, where it has been tried on Windows 11, and [git](https://git-scm.com).
+[T3 Code](https://github.com/pingdotgg/t3code) is what lets it hand work to agents; without it you still have the board, the
+changes and the environments.
+
+1. Download `vstack.exe` from [Releases](https://github.com/p-otero/veinstack/releases) into a folder of your `PATH`. The
+   program is not signed, so Windows may warn before it opens it. To check that it is the published one, compare
+   `Get-FileHash vstack.exe` with `vstack.exe.sha256`.
+2. In a new terminal, in the folder of a project with git:
+
+```powershell
+vstack setup   # checks git and links the skills into ~/.agents and ~/.claude
+vstack init    # registers the project
+vstack app     # opens the window; vstack serve is the page for the browser
+```
+
+3. In a chat of T3 Code in that project, `/vstack-meta` makes it the coordinator, and `/vstack-direct` does the task there and
+   records it. An agent with MCP can start `vstack mcp` instead.
+
+To update, close it and replace `vstack.exe`. Your data is in `~/.veinstack`; what the program unpacks, in
+`%LOCALAPPDATA%\VeinStack`. To remove it, delete both, the program and the `vstack-*` links in `~/.agents/skills` and
+`~/.claude/skills`.
 
 ## What it does
 
