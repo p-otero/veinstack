@@ -16,7 +16,6 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
 | `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying, and the board on a phone. With an ffmpeg that has quirc it reads the QR code |
 | `node src/kit/qr/dev/qr.mjs` | The QR codes, read by ffmpeg's quirc |
-| `node --no-warnings src/cli/check/first-copy.mjs EXE` | The first copy of NF's data: with another process writing, cut off half way, several at once |
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node --no-warnings src/web/check/environments.mjs EXE` | The environment of each worktree with an invented shop and a fake Tailscale. It installs Vite from npm |
 | `node --no-warnings src/web/check/databases.mjs EXE` | Where the migrations of a branch run, with SQLite, a remote server and a fake Docker. `--docker` uses the Docker of this computer with Postgres, MariaDB, MySQL and MongoDB, or only with the one named after it; `--part NAME`, only that story |
@@ -28,8 +27,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 Tests set a temporary `VSTACK_HOME` and `LOCALAPPDATA`, and a port. Without a port, `vstack serve` takes 4674, where the
 real board may be.
 
-Without `VSTACK_HOME` the data is in `~/.veinstack`, and the first command copies `~/.nf` there. A test that wants that
-sets `USERPROFILE` to a temporary folder.
+Without `VSTACK_HOME` the data is in `~/.veinstack`.
 
 ## Rules of the code
 
