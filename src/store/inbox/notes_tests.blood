@@ -1,0 +1,92 @@
+namespace vstack.store
+
+priv fn note(project_id: str, kind: vstack.contracts.NoteKind, text: str, task: Option<str>) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    add_note(project_id, AddNoteInput { kind, text: text.clone(), task: task.clone() })?.key
+}
+
+priv fn keys(notes: Vec<vstack.contracts.Note>) -> str { std.text.join([note.key.clone() for note in notes], " ") }
+
+test "a note stays on its project or on the sheet of its task until another says it better" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = new_task(id, "shape of the harbour")?
+        assert note(id, .Goal, "a harbour people can walk", .None)? == "N1"
+        let full = add_note(id, AddNoteInput { kind: .Decision, text: " one quay ", why: .Some("ships are small"), said: .Some("un muelle"), task: .Some(key.clone()), thread_id: .Some("chat:a") })?
+        assert full.key == "N2" && full.text == "one quay" && full.why == .Some("ships are small") && full.said == .Some("un muelle") && full.task_key == .Some(key.clone()) && full.thread_id == .Some("chat:a")
+        assert keys(project_notes(id)?) == "N1"
+        let task = get_task(id, key)?
+        assert add_note(id, AddNoteInput { kind: .Decision, text: "two quays", task: .Some(key.clone()), replaces: ["n2"] })?.key == "N3"
+        assert keys(task_notes(task.id)?) == "N3"
+        assert left_notes(id, .Some(task.id.clone()))? == [LeftNote { key: "N2", text: "one quay", state: "replaced", why: .None, by: .Some("N3") }]
+        assert refused(try forget_note(id, "N2", "x", false)) == "conflict: note N2 was already replaced"
+        assert refused(try forget_note(id, "seven", "x", false)) == "invalid_value: 'seven' is not a note; they are named N1, N2…"
+        assert refused(try forget_note(id, "9", "x", false)) == "not_found: note N9 not found"
+        let topics = open_topics(id)?
+        assert topics.len() == 1 && topics[0].key == key && keys(topics[0].notes) == "N3"
+    }
+}
+
+test "only the person lifts a limit" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let limit = note(id, .Limit, "nothing is published", .None)?
+        assert refused(try forget_note(id, limit, "it is done", false)).starts_with("ask_first: N1 is a limit of the person: \"nothing is published\"")
+        assert refused(try add_note(id, AddNoteInput { kind: .Decision, text: "publish", replaces: [limit.clone()] })).starts_with("ask_first: ")
+        assert keys(project_notes(id)?) == "N1"
+        assert forget_note(id, limit, "they said yes", true)?.key == "N1"
+        assert project_notes(id)?.len() == 0
+    }
+}
+
+test "notes that do not fit are refused, never cut" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let long = ""
+        for _ in 0..500 { long.push("ten bytes.") }
+        let _ = note(id, .Decision, long, .None)?
+        assert refused(try add_note(id, AddNoteInput { kind: .Decision, text: long.clone() })).starts_with("notes_full: the notes of the project would take ")
+        assert notes_size(project_notes(id)?) == 5010
+        assert note(id, .Decision, long, .Some(new_task(id, "a")?))? == "N2"
+        assert add_note(id, AddNoteInput { kind: .Decision, text: long.clone(), replaces: ["N1"] })?.key == "N3"
+    }
+}
+
+test "a design without a sheet, or with a result nobody noted, is behind" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let _ = new_task(id, "small")?
+        let design = add_task(id, AddTaskInput { title: "shape", goal: "g", acceptance: ["a"], kind: .Some("design") })?.key.clone()
+        assert [topic.key.clone() for topic in topics_behind(id, .None)?] == [design.clone()]
+        assert topics_behind(id, .Some("2999-01-01T00:00:00.000Z"))?.len() == 0
+        let _ = note(id, .Open, "one quay or two", .Some(design.clone()))?
+        assert topics_behind(id, .None)?.len() == 0
+        exec(sql"UPDATE notes SET updated_at = '2026-01-01T00:00:00.000Z'")?
+        let attempt = start_attempt(id, design, StartAttemptInput { kind: "design", mechanism: "delegate_task", provider: .Some("pi"), model: .Some("m") })?.key
+        let _ = finish_attempt(id, attempt, FinishAttemptInput { status: "succeeded" })?
+        assert [topic.key.clone() for topic in topics_behind(id, .None)?] == [design.clone()]
+        let _ = note(id, .Decision, "one quay", .Some(design.clone()))?
+        assert topics_behind(id, .None)?.len() == 0
+    }
+}
+
+test "one chat coordinates a project and the one before is told who does" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = new_task(id, "a")?
+        let task = get_task(id, key)?
+        assert seat(id)?.thread_id is .None && seat(id)?.clean is .Whole
+        set_clean_when(id, .Asked)?
+        assert relieved_by(id, "chat:a")? is .None
+        assert take_seat(id, " chat:a ")?.thread_id == .Some("chat:a")
+        mark_looked(id)?
+        mark_cleaned(id)?
+        let again = take_seat(id, "chat:a")?
+        assert again.before is .None && again.cleaned_at is .Some(_) && again.looked_at is .None && again.clean is .Asked
+        let next = take_seat(id, "chat:b")?
+        assert next.thread_id == .Some("chat:b") && next.before == .Some("chat:a") && next.cleaned_at is .None && next.clean is .Asked
+        assert relieved_by(id, "chat:a")? == .Some("chat:b") && relieved_by(id, "chat:b")? is .None && relieved_by(id, "chat:worker")? is .None
+        assert notice_recipient(id, task.id)? == .Some("chat:b")
+        assert take_seat(id, "chat:a")?.before == .Some("chat:b")
+        assert list_coordinator_threads(id)?.len() == 2
+    }
+}

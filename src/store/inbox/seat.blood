@@ -1,0 +1,67 @@
+/// The one chat that coordinates a project now. The chats that did before keep their rows in `coordinator_threads`,
+/// because what they spent is still coordination.
+namespace vstack.store
+
+@derive(Eq, Show)
+pub struct Seat {
+    pub thread_id: Option<str>,
+    /// The chat it took the project from.
+    pub before: Option<str>,
+    pub since: Option<str>,
+    /// When it last looked at what was said and not noted.
+    pub looked_at: Option<str>,
+    pub cleaned_at: Option<str>,
+    pub clean: vstack.contracts.CleanWhen,
+}
+
+@derive(sql.Row)
+priv struct SeatRow {
+    priv thread_id: Option<str>,
+    priv before_thread_id: Option<str>,
+    priv since: Option<str>,
+    priv looked_at: Option<str>,
+    priv cleaned_at: Option<str>,
+    priv clean: Word<vstack.contracts.CleanWhen>,
+}
+
+pub fn seat(project_id: str) -> Seat needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let .Some(row) = one<SeatRow>(sql"SELECT thread_id, before_thread_id, since, looked_at, cleaned_at, clean FROM coordinators WHERE project_id = $project_id")? else {
+        return Seat { thread_id: .None, before: .None, since: .None, looked_at: .None, cleaned_at: .None, clean: .Whole }
+    }
+    Seat { thread_id: row.thread_id.clone(), before: row.before_thread_id.clone(), since: row.since.clone(), looked_at: row.looked_at.clone(), cleaned_at: row.cleaned_at.clone(), clean: row.clean.value }
+}
+
+/// `value` coordinates the project from now on; the one that has it already changes nothing.
+pub fn take_seat(project_id: str, value: str) -> Seat needs { Store } fails { vstack.contracts.VstackError } {
+    let thread = vstack.domain.text("coordinator thread", .Some(value.clone()))?
+    transaction { tx => provide { sql.InTx(tx) } {
+        let _ = register_thread(project_id, thread)?
+        let now = seat(project_id)?
+        if now.thread_id != .Some(thread.clone()) {
+            exec(sql"INSERT INTO coordinators (project_id, thread_id, since) VALUES ($project_id, $thread, ${now_text()})
+                ON CONFLICT (project_id) DO UPDATE SET before_thread_id = coordinators.thread_id, thread_id = excluded.thread_id,
+                    since = excluded.since, looked_at = NULL, cleaned_at = NULL")?
+        }
+        seat(project_id)?
+    } }?
+}
+
+/// The chat that coordinates now, when `thread` did it before and no longer does.
+pub fn relieved_by(project_id: str, thread: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let .Some(now) = seat(project_id)?.thread_id else { return .None }
+    if now == thread || !coordinator_threads(project_id)?.contains(thread) { return .None }
+    .Some(now)
+}
+
+pub fn set_clean_when(project_id: str, clean: vstack.contracts.CleanWhen) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"INSERT INTO coordinators (project_id, clean) VALUES ($project_id, ${clean.text()})
+        ON CONFLICT (project_id) DO UPDATE SET clean = excluded.clean")?
+}
+
+pub fn mark_looked(project_id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE coordinators SET looked_at = ${now_text()} WHERE project_id = $project_id")?
+}
+
+pub fn mark_cleaned(project_id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE coordinators SET cleaned_at = ${now_text()}, looked_at = NULL WHERE project_id = $project_id")?
+}

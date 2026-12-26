@@ -1,0 +1,173 @@
+/// What the coordinator of a project must not forget: notes of the whole project and, on the sheet of each task,
+/// what was talked about it. A limit takes permissions away, so only the person lifts one.
+namespace vstack.store
+
+/// Bytes the notes of a project may take, and also those of each task.
+pub const NOTES_MOST: i64 = 8192
+
+pub struct AddNoteInput {
+    pub kind: vstack.contracts.NoteKind,
+    pub text: str,
+    pub why: Option<str> = .None,
+    pub said: Option<str> = .None,
+    pub task: Option<str> = .None,
+    /// The notes this one says better, or that no longer hold because of it.
+    pub replaces: Vec<str> = [],
+    pub thread_id: Option<str> = .None,
+    /// The person said that the limits it replaces no longer hold.
+    pub allowed: bool = false,
+}
+
+@derive(sql.Row)
+priv struct MemoryRow {
+    priv id: str,
+    priv seq: i64,
+    priv kind: Word<vstack.contracts.NoteKind>,
+    priv text: str,
+    priv why: Option<str>,
+    priv said: Option<str>,
+    priv task_id: Option<str>,
+    priv task_key: Option<str>,
+    priv thread_id: Option<str>,
+    priv state: str,
+    priv created_at: str,
+}
+
+@derive(sql.Row)
+priv struct TopicRow {
+    priv id: str,
+    priv key: str,
+    priv title: str,
+    priv status: Word<vstack.contracts.TaskStatus>,
+}
+
+priv fn note_of(row: MemoryRow) -> vstack.contracts.Note {
+    vstack.contracts.Note {
+        key: "N${row.seq}",
+        kind: row.kind.value,
+        text: row.text.clone(),
+        why: row.why.clone(),
+        said: row.said.clone(),
+        task_key: row.task_key.clone(),
+        thread_id: row.thread_id.clone(),
+        created_at: row.created_at.clone(),
+    }
+}
+
+priv fn note_rows(rest: sql.Query) -> Vec<MemoryRow> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<MemoryRow>(sql"SELECT n.id, n.seq, n.kind, n.text, n.why, n.said, n.task_id, t.key AS task_key, n.thread_id, n.state, n.created_at
+        FROM notes n LEFT JOIN tasks t ON t.id = n.task_id $rest")?
+}
+
+/// The notes that hold for the whole project, in the order they were written.
+pub fn project_notes(project_id: str) -> Vec<vstack.contracts.Note> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [note_of(row) for row in note_rows(sql"WHERE n.project_id = $project_id AND n.task_id IS NULL AND n.state = 'kept' ORDER BY n.seq")?]
+}
+
+/// The sheet of a task.
+pub fn task_notes(task_id: str) -> Vec<vstack.contracts.Note> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [note_of(row) for row in note_rows(sql"WHERE n.task_id = $task_id AND n.state = 'kept' ORDER BY n.seq")?]
+}
+
+/// The notes that no longer hold, with why.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct LeftNote {
+    pub key: str,
+    pub text: str,
+    pub state: str,
+    pub why: Option<str>,
+    pub by: Option<str>,
+}
+
+pub fn left_notes(project_id: str, task_id: Option<str>) -> Vec<LeftNote> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<LeftNote>(sql"SELECT 'N' || n.seq AS key, n.text AS text, n.state AS state, n.left_why AS why, 'N' || b.seq AS by
+        FROM notes n LEFT JOIN notes b ON b.id = n.replaced_by
+        WHERE n.project_id = $project_id AND n.task_id IS $task_id AND n.state <> 'kept' ORDER BY n.seq")?
+}
+
+/// The open tasks with a sheet, the last one talked about first.
+pub fn open_topics(project_id: str) -> Vec<vstack.contracts.Topic> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<TopicRow>(sql"SELECT t.id AS id, t.key AS key, t.title AS title, t.status AS status FROM tasks t JOIN notes n ON n.task_id = t.id AND n.state = 'kept'
+        WHERE t.project_id = $project_id AND t.status NOT IN ('done','cancelled') GROUP BY t.id ORDER BY MAX(n.updated_at) DESC, t.seq DESC")?
+    let out: Vec<vstack.contracts.Topic> = []
+    for row in found { out.push(vstack.contracts.Topic { key: row.key.clone(), title: row.title.clone(), status: row.status.value, notes: task_notes(row.id)? }) }
+    out
+}
+
+/// The open tasks something was thought about since `since` that nobody wrote down: a design or a big work without
+/// a sheet, or one whose study or design ended after the last note.
+pub fn topics_behind(project_id: str, since: Option<str>) -> Vec<vstack.contracts.TaskRef> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let from = since ?? ""
+    let found = rows<TopicRow>(sql"SELECT t.id AS id, t.key AS key, t.title AS title, t.status AS status FROM tasks t
+        WHERE t.project_id = $project_id AND t.status NOT IN ('done','cancelled') AND (
+            (t.updated_at > $from AND (t.kind = 'design' OR t.work_kind = 'big')
+                AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.task_id = t.id AND n.state = 'kept'))
+            OR EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = t.id AND a.kind IN ('design','research') AND a.status = 'succeeded'
+                AND a.ended_at > $from AND a.ended_at > COALESCE((SELECT MAX(n.updated_at) FROM notes n WHERE n.task_id = t.id), '')))
+        ORDER BY t.seq")?
+    [vstack.contracts.TaskRef { key: row.key.clone(), title: row.title.clone() } for row in found]
+}
+
+/// Bytes these notes take where they are read.
+pub fn notes_size(notes: Vec<vstack.contracts.Note>) -> i64 {
+    let total: u64 = 0
+    for note in notes { total += note.key.len() + note.text.len() + (note.why.clone() ?? "").len() + (note.said.clone() ?? "").len() + 8 }
+    total.to_i64()
+}
+
+priv fn note_number(name: str) -> i64 fails { vstack.contracts.VstackError } {
+    let word = vstack.domain.js_trim(name)
+    let digits = if word.starts_with("N") || word.starts_with("n") { "${word[1..]}" } else { word.clone() }
+    std.num.parse_i64(digits) ?? fail rejection("invalid_value", "'$name' is not a note; they are named N1, N2…")
+}
+
+priv fn kept_note(project_id: str, name: str) -> MemoryRow needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let seq = note_number(name)?
+    let found = note_rows(sql"WHERE n.project_id = $project_id AND n.seq = $seq")?
+    if found.len() == 0 { fail rejection("not_found", "note N$seq not found") }
+    if found[0].state != "kept" { fail rejection("conflict", "note N$seq was already ${found[0].state}") }
+    found[0].clone()
+}
+
+priv fn only_with_a_yes(row: MemoryRow, allowed: bool) fails { vstack.contracts.VstackError } {
+    if row.kind.value is .Limit && !allowed {
+        fail rejection("ask_first", "N${row.seq} is a limit of the person: \"${row.text}\". Tell them which one it is and why you want it gone, and only after they say yes run it again with --approved-by-user")
+    }
+}
+
+pub fn add_note(project_id: str, input: AddNoteInput) -> vstack.contracts.Note needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { insert_note(project_id, input)? } }?
+}
+
+priv fn insert_note(project_id: str, input: AddNoteInput) -> vstack.contracts.Note needs { Store } fails { vstack.contracts.VstackError } {
+    let text = vstack.domain.text("text", .Some(input.text.clone()))?
+    let task_id: Option<str> = if input.task is .Some(name) { .Some(find_task_row(project_id, name)?.id.clone()) } else { .None }
+    let gone: Vec<MemoryRow> = []
+    for name in input.replaces {
+        let old = kept_note(project_id, name)?
+        only_with_a_yes(old, input.allowed)?
+        gone.push(old)
+    }
+    let id = Records.fresh_id()?
+    let at = now_text()
+    let seq = number(sql"SELECT COALESCE(MAX(seq), 0) + 1 FROM notes WHERE project_id = $project_id")?
+    let (why, said, thread) = (vstack.domain.opt_text(input.why), vstack.domain.opt_text(input.said), vstack.domain.opt_text(input.thread_id))
+    exec(sql"INSERT INTO notes (id, project_id, seq, machine_id, task_id, kind, text, why, said, thread_id, created_at, updated_at)
+        VALUES ($id, $project_id, $seq, ${Records.machine()}, $task_id, ${input.kind.text()}, $text, $why, $said, $thread, $at, $at)")?
+    for old in gone { exec(sql"UPDATE notes SET state = 'replaced', replaced_by = $id, updated_at = $at WHERE id = ${old.id}")? }
+    let beside = if task_id is .Some(own) { task_notes(own)? } else { project_notes(project_id)? }
+    let size = notes_size(beside)
+    if size > NOTES_MOST {
+        let place = if beside[0].task_key is .Some(key) { "the sheet of $key" } else { "the project" }
+        fail rejection("notes_full", "the notes of $place would take $size bytes and $NOTES_MOST is the most: join several in one with --replaces N1,N2, or drop what no longer matters with 'vstack note forget'. Nothing was saved")
+    }
+    note_of(note_rows(sql"WHERE n.id = $id")?[0])
+}
+
+pub fn forget_note(project_id: str, name: str, reason: str, allowed: bool) -> vstack.contracts.Note needs { Store } fails { vstack.contracts.VstackError } {
+    let why = vstack.domain.text("reason", .Some(reason.clone()))?
+    let old = kept_note(project_id, name)?
+    only_with_a_yes(old, allowed)?
+    exec(sql"UPDATE notes SET state = 'forgotten', left_why = $why, updated_at = ${now_text()} WHERE id = ${old.id}")?
+    note_of(old)
+}

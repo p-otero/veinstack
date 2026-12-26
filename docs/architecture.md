@@ -142,6 +142,31 @@ deja cerrar la tarea sin esa revisión, salvo que la persona lo apruebe.
 `vstack mcp` ofrece lo mismo a un agente que hable MCP, con tres herramientas: `coordinate`, `brief` y `run`. T3 Code lo
 arranca en la carpeta de cada chat. Quien no tenga MCP, como Pi, usa las órdenes en su terminal.
 
+### Lo que recuerda el coordinador
+
+Un chat largo cuesta más en cada respuesta y, cuando su proveedor lo resume, se pierden cosas sin avisar. Por eso lo que importa
+se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo entero (o solo cuando lo pide la persona).
+
+| Qué | Dónde | Cuándo se lee |
+|---|---|---|
+| Objetivo, límites, decisiones, descartes y dudas del proyecto | `vstack note add` | Al empezar y después de cada limpieza |
+| Lo hablado de cada tema: es una tarea, con su hoja | `vstack note add --task` | Al volver a ese tema. Entra también en el encargo de quien lo hace |
+| Qué está abierto, quién hace qué | El tablero | Al empezar |
+| Los últimos mensajes de la persona, palabra por palabra | La base de T3 Code, solo leída | Después de limpiar o de un relevo |
+
+- **Nada se corta en silencio.** Las notas del proyecto, y las de cada tema, caben en 8 KB: la que no cabe se rechaza y hay
+  que juntar otras. Lo que se deja fuera de los últimos mensajes se dice.
+- **Un límite solo lo quita la persona.** El coordinador avisa en el chat cuando lo anota y cuando lo aplica, con el motivo.
+- **Antes de limpiar comprueba el programa, no la memoria del modelo**: `vstack coordinate clean` enseña lo que dijo la persona
+  desde la última vez, y no sigue si un diseño abierto no tiene hoja, si acabó un estudio que nadie anotó o si la persona ha
+  escrito mientras tanto. Después imprime la llamada de T3 Code que limpia su mismo chat; la persona lo sigue viendo entero.
+- **Un proyecto, un coordinador.** Si otro chat ejecuta `vstack coordinate`, se le dice quién lo lleva y pregunta a la persona;
+  con `--take-over` lo recibe todo, y el anterior ya no puede repartir, entregar, aceptar ni anotar.
+
+«Memory» (`src/page/memory`) lo enseña y no deja editarlo: se cambia hablando con el coordinador. Las rutas están en
+`src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
+`asked`.
+
 ## Las políticas y los modelos
 
 «Policies» (`src/page/policies`) y «Models» (`src/page/models`) cambian ajustes que no ejecutan nada, así que valen también

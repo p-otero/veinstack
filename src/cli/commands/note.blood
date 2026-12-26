@@ -1,0 +1,109 @@
+/// `vstack note`: what a coordinator must not forget, of the project or of one task.
+namespace vstack
+
+@derive(std.Json)
+priv struct NoteView {
+    note: vstack.contracts.Note,
+    size: i64,
+    most: i64,
+}
+
+@derive(std.Json)
+priv struct NotesView {
+    task: Option<str>,
+    notes: Vec<vstack.contracts.Note>,
+    left: Vec<vstack.store.LeftNote>,
+    size: i64,
+    most: i64,
+}
+
+@derive(std.Json)
+priv struct PassOn {
+    threadId: str,
+    message: str,
+}
+
+/// A chat that gave the project to another decides nothing of it any more.
+priv fn refuse_relieved(project: vstack.contracts.Project, about: str) needs { Work } fails { vstack.contracts.VstackError } {
+    let .Some(own) = own_thread() else { return }
+    let .Some(now) = vstack.store.relieved_by(project.id, own)? else { return }
+    let call = PassOn { threadId: now.clone(), message: "$about is back in the chat that coordinated ${project.prefix} before you. Read it: vstack task show $about" }
+    let pass = if about.is_empty() { "" } else { " If an agent just answered here, pass it on with t3_thread_send ${vstack.contracts.encode(call)}." }
+    fail vstack.contracts.VstackError {
+        code: "relieved",
+        message: "${chat_name(now, t3_chat(now))} coordinates ${project.prefix} now, not this chat.$pass End your turn; only if the person wants this chat back: vstack coordinate --take-over",
+    }
+}
+
+/// None when T3 Code cannot say.
+priv fn t3_chat(thread: str) -> Option<vstack.sources.T3Chat> needs { Work } {
+    let found: Option<Option<vstack.sources.T3Chat>> = try vstack.sources.read_chat(vstack.sources.t3_state_path(), thread)
+    found ?? .None
+}
+
+priv fn said_in(thread: str, after: str, until: str) -> Vec<vstack.sources.SaidMessage> needs { Work } {
+    let found: Option<Vec<vstack.sources.SaidMessage>> = try vstack.sources.read_said(vstack.sources.t3_state_path(), thread, after, until)
+    found ?? []
+}
+
+priv fn note_kind(a: Args) -> vstack.contracts.NoteKind fails { UsageError, vstack.contracts.VstackError } {
+    vstack.domain.one_of<vstack.contracts.NoteKind>("kind", .Some(a.need("kind")?))?
+}
+
+priv fn note_add(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    let kind = note_kind(a)?
+    refuse_relieved(project, "")?
+    if kind is .Limit && filled(a.text("why")) is .None { fail UsageError { message: "a limit needs --why: the person has to know the reason" } }
+    let note = vstack.store.add_note(project.id, vstack.store.AddNoteInput {
+        kind,
+        text: a.need("text")?,
+        why: a.text("why"),
+        said: a.text("said"),
+        task: a.text("task"),
+        replaces: listed(a.texts("replaces")),
+        thread_id: own_thread(),
+        allowed: a.flag("approved-by-user"),
+    })?
+    let beside = if note.task_key is .Some(key) { vstack.store.task_notes(vstack.store.get_task(project.id, key)?.id)? } else { vstack.store.project_notes(project.id)? }
+    let size = vstack.store.notes_size(beside)
+    let place = if note.task_key is .Some(key) { "the sheet of $key" } else { "the notes of ${project.prefix}" }
+    let out: Vec<str> = ["${note.key} is on $place."]
+    if kind is .Limit { out.push("Tell the person now, in one line: the limit you noted and why. They do not have to answer.") }
+    put(mut out, nearly_full(size))
+    emit(cli, NoteView { note, size, most: vstack.store.NOTES_MOST }, std.text.join(out, "\n"))
+}
+
+priv fn note_list(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    let task: Option<vstack.contracts.Task> = if a.text("task") is .Some(key) { .Some(vstack.store.get_task(project.id, key)?) } else { .None }
+    let id: Option<str> = if task is .Some(own) { .Some(own.id.clone()) } else { .None }
+    let notes = if id is .Some(own) { vstack.store.task_notes(own)? } else { vstack.store.project_notes(project.id)? }
+    let left = if a.flag("all") { vstack.store.left_notes(project.id, id)? } else { [] }
+    let size = vstack.store.notes_size(notes)
+    let out: Vec<str> = []
+    if task is .Some(own) { out.push("${own.key} ${own.title}: ${topic_state(own.status)}") }
+    if notes.len() == 0 { out.push("No notes.") } else { append(mut out, memory_note_lines(notes, "")); out.push(notes_size_text(size)) }
+    if task is .Some(_) {
+        let seen: Set<str> = Set.new()
+        for note in notes {
+            let .Some(thread) = note.thread_id else { continue }
+            if seen.insert(thread.clone()) { out.push("Talked about in ${chat_name(thread, t3_chat(thread))}, thread $thread, from ${minute_of(note.created_at)} UTC") }
+        }
+    } else {
+        let topics = vstack.store.open_topics(project.id)?
+        if topics.len() > 0 { out.push("Topics open, each with its sheet (vstack note list --task <KEY>):"); append(mut out, topic_lines(topics)) }
+    }
+    for old in left {
+        let end = if old.by is .Some(key) { "now $key" } else { "forgotten: ${old.why ?? ""}" }
+        out.push("no longer: ${old.key} ${old.text} ($end)")
+    }
+    emit(cli, NotesView { task: if task is .Some(own) { .Some(own.key.clone()) } else { .None }, notes, left, size, most: vstack.store.NOTES_MOST }, std.text.join(out, "\n"))
+}
+
+priv fn note_forget(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    refuse_relieved(project, "")?
+    let note = vstack.store.forget_note(project.id, a.pos(0, "note")?, a.need("reason")?, a.flag("approved-by-user"))?
+    emit(cli, note, "${note.key} no longer holds: ${note.text}")
+}

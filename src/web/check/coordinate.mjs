@@ -5,6 +5,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { assert, same } from "./person.mjs"
 
 const exe = resolve(process.argv[2])
@@ -30,7 +31,11 @@ const has = (text, ...parts) => { for (const part of parts) assert(text.includes
 const lacks = (text, ...parts) => { for (const part of parts) assert(!text.includes(part), `it does not say ${part}`, text) }
 const call = (text) => JSON.parse(text.slice(text.indexOf("\n{") + 1))
 const commit = (text) => { writeFileSync(join(app, "tide.txt"), `${text}\n`); git("commit", "-qam", text); return git("rev-parse", "HEAD") }
-const MAIN = "chat:main", read = {}
+const MAIN = "chat:main", NEXT = "chat:next", read = {}
+// What the invented T3 Code keeps of its chats, from when a story needs it.
+const t3 = (use) => { const db = new DatabaseSync(env.VSTACK_T3_STATE); try { return use(db) } finally { db.close() } }
+const wrote = (thread, text, createdBy = "user") => t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'r', 'user', ?, ?, ?)").run(`m${Math.random()}`, thread, new Date().toISOString(), "", JSON.stringify({ createdBy, text })))
+const pause = () => new Promise((done) => setTimeout(done, 15))
 
 const stories = {
   "a project starts without a policy"() {
@@ -228,6 +233,80 @@ const stories = {
       server.stdin.end()
       same(await new Promise((done) => server.on("exit", done)), 0, "it ends when its client goes")
     }
+  },
+  "what matters is noted, and a limit is said and lifted by the person"() {
+    t3((db) => db.exec(`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+      INSERT INTO orchestration_v2_projection_threads VALUES ('chat:main', 'Tide talk', 'x', NULL, NULL, '{"modelSelection":{"model":"gull-5"}}'), ('chat:next', 'Second talk', 'x', NULL, NULL, NULL)`))
+    has(did(MAIN, ["coordinate"]), "Memory: this chat may start clean", "Starting clean: vstack coordinate clean, when a whole work ends")
+    refused(MAIN, ["note", "add", "--kind", "limit", "--text", "Never publish"], "a limit needs --why")
+    has(did(MAIN, ["note", "add", "--kind", "limit", "--text", "Never publish", "--why", "it is not reviewed", "--said", "no publiques nada"]), "N1 is on the notes of TD", "Tell the person now, in one line")
+    lacks(did(MAIN, ["note", "add", "--kind", "goal", "--text", "A tide people can read"]), "Tell the person")
+    refused(MAIN, ["note", "add", "--kind", "decision", "--text", "Publish it", "--replaces", "N1"], "Tell them which one it is and why")
+    refused(MAIN, ["note", "forget", "N1", "--reason", "it is in the way"], "is a limit of the person")
+    refused(MAIN, ["note", "add", "--kind", "wish", "--text", "x"], "goal|limit|decision|discarded|open")
+    refused(MAIN, ["note", "add", "--kind", "decision", "--text", "x".repeat(8300)], "Nothing was saved")
+    has(did(MAIN, ["coordinate"]), "Your notes (0.1 of 8 KB):", "N1 limit: Never publish  Why: it is not reviewed  They said: “no publiques nada”", "N2 goal: A tide people can read")
+  },
+  "a topic keeps its own sheet, and who builds it reads it"() {
+    did(MAIN, ["task", "add", "--title", "Shape of the harbour", "--goal", "g", "--acceptance", "a", "--kind", "design"])
+    did(MAIN, ["note", "add", "--task", "TD-011", "--kind", "decision", "--text", "One quay", "--why", "ships are small", "--said", "un muelle vale"])
+    did(MAIN, ["note", "add", "--task", "TD-011", "--kind", "discarded", "--text", "Two quays", "--why", "twice the work"])
+    did(MAIN, ["note", "add", "--task", "TD-011", "--kind", "open", "--text", "Its colour"])
+    has(did(MAIN, ["note", "list"]), "TD-011 Shape of the harbour: not started, 3 notes, 1 still open")
+    has(did(MAIN, ["note", "list", "--task", "TD-011"]), "decision: One quay  Why: ships are small", "discarded: Two quays", "Talked about in “Tide talk” (gull-5), thread chat:main")
+    has(did(MAIN, ["task", "show", "TD-011"]), "sheet:", "One quay")
+    did(MAIN, ["task", "add", "--title", "Build it", "--goal", "g", "--acceptance", "a", "--depends-on", "TD-011"])
+    did(MAIN, ["note", "add", "--task", "TD-011", "--kind", "decision", "--text", "It is blue", "--replaces", "N5"])
+    has(did(MAIN, ["note", "list", "--task", "TD-011", "--all"]), "no longer: N5 Its colour (now N6)")
+    did(MAIN, ["delegate", "TD-012", "--to", "harbour:gull-5", "--why", "x", "--override"])
+    const text = did("chat:builder", ["brief", "TD-012-A1"])
+    has(text, "Limit of the person: Never publish, because it is not reviewed", "Decided: One quay, because ships are small", "Discarded, do not bring it back: Two quays, because twice the work", "Decided: It is blue")
+    lacks(text, "Its colour")
+  },
+  async "it starts clean only when nothing would be lost"() {
+    refused(MAIN, ["coordinate", "clean", "--checked"], "run 'vstack coordinate clean' first")
+    wrote(MAIN, "lo del muelle me gusta"); wrote(MAIN, "TD-012 is back", "agent")
+    const text = did(MAIN, ["coordinate", "clean"])
+    has(text, "lo del muelle me gusta", "TD-006", "Nothing noted of these")
+    lacks(text, "TD-012 is back")
+    refused(MAIN, ["coordinate", "clean", "--checked"], "TD-006")
+    did(MAIN, ["note", "add", "--task", "TD-006", "--kind", "decision", "--text", "In two parts"])
+    has(did(MAIN, ["note", "list", "--task", "TD-009"]), "No notes.")
+    did(MAIN, ["note", "add", "--task", "TD-009", "--kind", "decision", "--text", "The moon does it"])
+    did(MAIN, ["note", "add", "--task", "TD-010", "--kind", "decision", "--text", "Tomorrow"])
+    await pause(); wrote(MAIN, "[Assistant quote](t3-citation://v1/x?text=one+quay&comment=y+azul)")
+    refused(MAIN, ["coordinate", "clean", "--checked"], "wrote after you looked")
+    await pause(); did(MAIN, ["coordinate", "clean"])
+    same(call(did(MAIN, ["coordinate", "clean", "--checked"])), { threadId: MAIN, message: call(did(MAIN, ["coordinate", "clean"]) && did(MAIN, ["coordinate", "clean", "--checked"])).message, mode: "queue", freshContext: true }, "the call that cleans its own chat")
+    const back = did(MAIN, ["coordinate"])
+    read.cleaned = back.length
+    has(back, "word for word", "lo del muelle me gusta", "(on “one quay”) y azul", "TD-011 Shape of the harbour", "Never publish")
+    lacks(back, "TD-012 is back")
+    refused("chat:builder", ["coordinate", "clean"], "does not coordinate")
+  },
+  "another chat takes over only when the person says so"() {
+    const asked = did(NEXT, ["coordinate"])
+    has(asked, "“Tide talk” (gull-5) already coordinates tide (TD)", "Being done for it now: TD-006-A1, TD-012-A1", "Ask the person")
+    lacks(asked, "You coordinate")
+    did(MAIN, ["note", "list"]); did(MAIN, ["note", "add", "--kind", "open", "--text", "Who cleans the quay"])
+    has(did(NEXT, ["coordinate", "--take-over"]), "You coordinate tide (TD)", "You took over from “Tide talk” (gull-5)", "Still answering there: TD-006-A1, TD-012-A1", "Never publish", "lo del muelle me gusta")
+    for (const words of [["task", "deliver", "TD-012"], ["task", "accept", "TD-012"], ["delegate", "TD-012", "--to", "harbour:gull-5", "--why", "x"]]) refused(MAIN, words, "“Second talk” coordinates TD now")
+    refused(MAIN, ["task", "accept", "TD-012"], '{"threadId":"chat:next"')
+    refused(MAIN, ["note", "add", "--kind", "open", "--text", "x"], "not this chat")
+    has(did("chat:builder", ["brief", "TD-012-A1"]), "One quay")
+    has(did(MAIN, ["coordinate"]), "“Second talk” already coordinates")
+    t3((db) => db.exec("UPDATE orchestration_v2_projection_threads SET archived_at = 'x' WHERE thread_id = 'chat:next'"))
+    has(did(MAIN, ["coordinate"]), "You coordinate tide (TD)", "You took over from “Second talk”")
+  },
+  "the end of a whole work offers to start clean"() {
+    for (const own of ["TD-006-A1", "TD-012-A1"]) did(MAIN, ["attempt", "finish", own, "--status", "cancelled"])
+    did(MAIN, ["task", "add", "--title", "Last", "--goal", "g", "--acceptance", "a"])
+    did(MAIN, ["delegate", "TD-013", "--to", "harbour:gull-5", "--why", "x"])
+    did("chat:last", ["brief", "TD-013-A1"]); commit("last")
+    did("chat:last", ["attempt", "report", "TD-013-A1", "--kind", "result", "--check", "1=seen"], "RESULT: SUCCEEDED\n")
+    did(MAIN, ["task", "deliver", "TD-013", "--pass", "all"])
+    has(did(MAIN, ["task", "accept", "TD-013"]), "vstack coordinate clean")
   },
 }
 

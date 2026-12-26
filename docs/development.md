@@ -16,7 +16,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
 | `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying, and the board on a phone. With an ffmpeg that has quirc it reads the QR code |
 | `node src/kit/qr/dev/qr.mjs` | The QR codes, read by ffmpeg's quirc |
-| `node src/web/check/coordinate.mjs EXE` | What a coordinator and its agents do, by command and by MCP, with an invented T3 Code: handing out, briefs, reviews, repairs. It ends with how many bytes each of them reads |
+| `node src/web/check/coordinate.mjs EXE` | What a coordinator and its agents do, by command and by MCP, with an invented T3 Code: handing out, briefs, reviews, repairs, notes, starting clean and taking over. It ends with how many bytes each of them reads |
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node --no-warnings src/web/check/environments.mjs EXE` | The environment of each worktree with an invented shop and a fake Tailscale. It installs Vite from npm |
 | `node --no-warnings src/web/check/databases.mjs EXE` | Where the migrations of a branch run, with SQLite, a remote server and a fake Docker. `--docker` uses the Docker of this computer with Postgres, MariaDB, MySQL and MongoDB, or only with the one named after it; `--part NAME`, only that story |

@@ -2,8 +2,8 @@ namespace vstack
 
 priv fn coordinate_input(argv: Vec<str>) -> Input fails { UsageError } {
     let args = parse(argv, "coordinate", 1)?
-    if args.positionals.len() > 0 && topic_text(args.positionals[0]) is .None {
-        fail UsageError { message: "unknown topic '${args.positionals[0]}' (${std.text.join(coordinate_topics(), "|")})" }
+    if args.positionals.len() > 0 && args.positionals[0] != "clean" && !coordinate_topics().contains(args.positionals[0]) {
+        fail UsageError { message: "unknown topic '${args.positionals[0]}' (${std.text.join(coordinate_topics(), "|")}|clean)" }
     }
     Input { args }
 }
@@ -22,22 +22,39 @@ priv fn app_unknown(cli: Cli, project: vstack.contracts.Project) -> bool needs {
 priv struct CoordinateView {
     project: str,
     thread: Option<str>,
+    /// The chat that has the project, when this one did not take it.
+    held_by: Option<str> = .None,
     reviews: vstack.contracts.ReviewSetting,
     text: str,
 }
 
 /// `vstack coordinate`: the chat that runs it takes the project and reads what a coordinator does. With a
 /// topic it only reads it.
-priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     if a.positionals.len() > 0 {
+        if a.positionals[0] == "clean" { clean_chat(cli, a)?; return }
         let text = topic_text(a.positionals[0]) ?? ""
         emit(cli, text, text)
         return
     }
     let project = current_project(cli)?
     let thread = a.text("thread") ?? own_thread() ?? ""
-    if !thread.is_empty() { let _ = vstack.store.register_coordinator_thread(project.id, thread)? }
     let setting = vstack.store.project_review_rule(project.id)?
+    let before = vstack.store.seat(project.id)?
+    if !thread.is_empty() && before.thread_id is .Some(held) && held != thread {
+        let other = held.clone()
+        let chat = t3_chat(other)
+        let gone = if chat is .Some(found) { found.gone } else { false }
+        if !gone && !a.flag("take-over") {
+            let text = held_text(project, chat_name(other, chat), before.since ?? "", waiting_for(project, other)?)
+            emit(cli, CoordinateView { project: project.prefix.clone(), thread: .None, held_by: .Some(other), reviews: setting, text: text.clone() }, text)
+            return
+        }
+    }
+    let own = if thread.is_empty() { before.clone() } else { vstack.store.take_seat(project.id, thread)? }
+    let taken: Option<TakenOver> = if own.since != before.since && own.before is .Some(other) {
+        .Some(TakenOver { chat: chat_name(other, t3_chat(other)), thread: other.clone(), working: waiting_for(project, other)? })
+    } else { .None }
     let waiting = vstack.store.count_waiting_questions()?
     let text = coordinate_text(Coordination {
         setting: setting.clone(),
@@ -48,7 +65,84 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.Vs
         has_policy: machine_policy(cli.home)? is .Some(_),
         app_unknown: app_unknown(cli, project),
         project: project.clone(),
+        notes: vstack.store.project_notes(project.id)?,
+        topics: vstack.store.open_topics(project.id)?,
+        said: said_before(own),
+        cleans: own.clean,
+        taken,
     })
     if thread.is_empty() { write_err("note: this is no T3 chat, so no coordinator was recorded; pass --thread <id>\n") }
     emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, text: text.clone() }, text)
+}
+
+/// The attempts whose end wakes `thread`.
+priv fn waiting_for(project: vstack.contracts.Project, thread: str) -> Vec<str> needs { Work } fails { vstack.contracts.VstackError } {
+    [attempt.key.clone() for attempt in vstack.store.live_attempts(project.id)? if attempt.coordinator_thread_id == .Some(thread.clone())]
+}
+
+/// What the person said before the chat was cleaned, and in the one it took the project from.
+priv fn said_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Work } {
+    let out: Vec<vstack.sources.SaidMessage> = []
+    if own.before is .Some(other) { for one in said_in(other, "", own.since ?? "") { out.push(one.clone()) } }
+    if own.thread_id is .Some(thread) && own.cleaned_at is .Some(at) { for one in said_in(thread, "", at) { out.push(one.clone()) } }
+    out
+}
+
+@derive(std.Json)
+priv struct CleanCall {
+    threadId: str,
+    message: str,
+    mode: str,
+    freshContext: bool,
+}
+
+@derive(std.Json)
+priv struct CleanView {
+    ready: bool,
+    behind: Vec<vstack.contracts.TaskRef>,
+    arguments: Option<CleanCall>,
+    text: str,
+}
+
+/// `vstack coordinate clean`: first what could get lost, then the call that starts the same chat clean. What is
+/// checked is checked here, not by whoever is about to forget it.
+priv fn clean_chat(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    let thread = a.text("thread") ?? own_thread() ?? ""
+    if thread.is_empty() { fail UsageError { message: "only a T3 chat starts clean: run it in the one that coordinates" } }
+    refuse_relieved(project, "")?
+    let own = vstack.store.seat(project.id)?
+    if own.thread_id != .Some(thread.clone()) { fail vstack.contracts.VstackError { code: "not_coordinator", message: "this chat does not coordinate ${project.prefix}: vstack coordinate" } }
+    let since = own.cleaned_at ?? own.since ?? ""
+    let behind = vstack.store.topics_behind(project.id, own.cleaned_at)?
+    if !a.flag("checked") {
+        let text = before_clean_text(BeforeClean {
+            since: since.clone(), behind: behind.clone(), said: said_in(thread, since, ""), size: vstack.store.notes_size(vstack.store.project_notes(project.id)?), topics: vstack.store.open_topics(project.id)?
+        })
+        vstack.store.mark_looked(project.id)?
+        emit(cli, CleanView { ready: false, behind, arguments: .None, text: text.clone() }, text)
+        return
+    }
+    let .Some(looked) = own.looked_at else { fail vstack.contracts.VstackError { code: "look_first", message: "run 'vstack coordinate clean' first: it lists what could get lost" } }
+    if said_in(thread, looked, "").len() > 0 { fail vstack.contracts.VstackError { code: "said_since", message: "the person wrote after you looked: answer them, and run 'vstack coordinate clean' again" } }
+    if behind.len() > 0 {
+        fail vstack.contracts.VstackError { code: "sheet_behind", message: "what was talked about ${std.text.join([topic.key.clone() for topic in behind], ", ")} is not on its sheet: vstack note add --task <KEY> --kind decision|discarded|open --text \"…\" --why \"…\"" }
+    }
+    vstack.store.mark_cleaned(project.id)?
+    let call = CleanCall {
+        threadId: thread,
+        message: "Your chat starts clean here; the person still sees all of it. Run `vstack coordinate` (or its MCP tool) and go on from its notes. If nothing is waiting for you, say so in one line.",
+        mode: "queue",
+        freshContext: true,
+    }
+    let text = "Everything is noted. Tell the person in one line that you start clean and go on with your notes, call t3_thread_send with exactly this, and end your turn:\n${vstack.contracts.encode(call)}"
+    emit(cli, CleanView { ready: true, behind, arguments: .Some(call), text: text.clone() }, text)
+}
+
+/// After the last task of a whole work, the chat that coordinates it can start clean.
+priv fn clean_next(project: vstack.contracts.Project, task: vstack.contracts.Task) -> str needs { Work } fails { vstack.contracts.VstackError } {
+    let own = vstack.store.seat(project.id)?
+    if !(own.clean is .Whole) || own.thread_id is .None || own.thread_id != own_thread() { return "" }
+    if vstack.store.parent_key(task.id)? is .Some(_) || vstack.store.live_attempts(project.id)?.len() > 0 { return "" }
+    "\nThe whole work ended and nothing is being done. Tell the person how it ended; then, unless they are in the middle of something with you, vstack coordinate clean"
 }

@@ -1,0 +1,112 @@
+namespace vstack.sources
+
+/// A chat as T3 shows it; `gone` once the person deleted or archived it.
+@derive(Eq, Show)
+pub struct T3Chat {
+    pub title: Option<str>,
+    pub model: Option<str>,
+    pub gone: bool,
+}
+
+/// What the person wrote in a chat, as they wrote it.
+@derive(Eq, Show)
+pub struct SaidMessage {
+    pub at: str,
+    pub text: str,
+}
+
+@derive(sql.Row)
+priv struct ChatRow {
+    priv title: Cell,
+    priv payload_json: Cell,
+    priv deleted_at: Cell,
+    priv archived_at: Cell,
+}
+
+@derive(sql.Row)
+priv struct SaidRow {
+    priv created_at: Cell,
+    priv payload_json: Cell,
+}
+
+priv fn chat_row(thread: str) -> Option<T3Chat> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if !has_table("orchestration_v2_projection_threads")? { return .None }
+    let rows: Vec<ChatRow> = source_rows(sql"SELECT title, payload_json, deleted_at, archived_at FROM orchestration_v2_projection_threads WHERE thread_id = $thread")?
+    if rows.len() == 0 { return .None }
+    let payload = object_of(rows[0].payload_json) ?? .Null
+    .Some(T3Chat {
+        title: id_of(rows[0].title),
+        model: if payload.get_view("modelSelection") is .Some(chosen) { vstack.domain.text_field(chosen, "model") } else { .None },
+        gone: rows[0].deleted_at.text is .Some(_) || rows[0].archived_at.text is .Some(_),
+    })
+}
+
+/// The chat T3 Code keeps as `thread`, read-only; none when it does not know it.
+pub fn read_chat(file: str, thread: str) -> Option<T3Chat> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(chat_row(thread)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
+
+priv fn said_rows(thread: str, after: str, until: str) -> Vec<SaidMessage> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if !has_table("orchestration_v2_projection_messages")? { return [] }
+    let rows: Vec<SaidRow> = source_rows(sql"SELECT created_at, payload_json FROM orchestration_v2_projection_messages
+        WHERE thread_id = $thread AND role = 'user' AND created_at > $after AND ($until = '' OR created_at <= $until) ORDER BY created_at, message_id")?
+    let out: Vec<SaidMessage> = []
+    for row in rows {
+        let .Some(payload) = object_of(row.payload_json) else { continue }
+        if vstack.domain.text_field(payload, "createdBy") != .Some("user") { continue }
+        let text = vstack.domain.js_trim(without_citations(vstack.domain.text_field(payload, "text") ?? ""))
+        if !text.is_empty() { out.push(SaidMessage { at: row.created_at.text.clone() ?? "", text }) }
+    }
+    out
+}
+
+/// What the person wrote in `thread` after `after` and not later than `until`, empty for now. What agents and
+/// VeinStack send to a chat is not theirs.
+pub fn read_said(file: str, thread: str, after: str, until: str) -> Vec<SaidMessage> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(said_rows(thread, after, until)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
+
+priv const CITATION: str = "[Assistant quote](t3-citation://"
+
+priv fn form_value(address: str, name: str) -> str {
+    let query = address.find("?") ?? return ""
+    for pair in "${address[query + 1..]}".split("&") {
+        if !pair.starts_with("$name=") { continue }
+        let out = ""
+        std.enc.push_percent_decode_form_lossy(mut out, "${pair[name.len() + 1..]}")
+        return vstack.domain.js_trim(out)
+    }
+    ""
+}
+
+/// T3 keeps a quoted answer as a link with everything in its address; here it is the quote and what they said of it.
+pub fn without_citations(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while rest.contains(CITATION) {
+        let at = rest.find(CITATION) ?? 0
+        out.push(rest[..at])
+        let from = "${rest[at + CITATION.len()..]}"
+        let end = from.find(")") ?? from.len()
+        let (quote, comment) = (form_value("${from[..end]}", "text"), form_value("${from[..end]}", "comment"))
+        out.push("(on “$quote”) $comment")
+        rest = if end < from.len() { "${from[end + 1..]}" } else { "" }
+        if rest.starts_with(" ") { rest = "\n${rest[1..]}" }
+    }
+    out.push(rest)
+    out
+}
