@@ -53,7 +53,7 @@ const byMcp = (thread) => {
     waiting.set(own, (said) => { clearTimeout(late); done(said.result) })
     server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: own, method, params })}\n`)
   })
-  const use = async (name, args) => { const said = await ask("tools/call", { name, arguments: args }); return { bad: said.isError === true, text: said.content[0].text } }
+  const use = async (commands, more = {}) => { const said = await ask("tools/call", { name: "run", arguments: { commands, ...more } }); return { bad: said.isError === true, text: said.content[0].text } }
   return { server, ask, use, broken }
 }
 
@@ -71,7 +71,7 @@ const stories = {
   },
   "the models are the ones that are on in T3 Code"() {
     const text = did(MAIN, ["models"])
-    has(text, "harbour  (session 40 % used", "gull-5", "crab-2", "--effort low*|high", "eel-3  NOT NOW: the session quota is spent", "fish-39", "and 20 more: 'vstack models reef'")
+    has(text, "harbour  (session 40 % used", "gull-5", "crab-2", "--effort (option effort) low*|high", "eel-3  NOT NOW: the session quota is spent", "fish-39", "and 20 more: 'vstack models reef'")
     lacks(text, "old-1", "fish-40")
     has(did(MAIN, ["models", "reef"]), "fish-59")
     lacks(did(MAIN, ["models", "gull"]), "crab-2", "reef")
@@ -88,10 +88,11 @@ const stories = {
     refused(MAIN, ["delegate", "TD-001", "--to", "harbour:gull-5", "--effort", "huge", "--why", "x"], "is one of low|high")
     refused(MAIN, ["delegate", "TD-001", "--to", "harbour:gull-5"], "missing --why")
     const said = did(MAIN, ["delegate", "TD-001", "--to", "harbour:gull-5", "--effort", "high", "--why", "small and clear"])
-    has(said, "Now call delegate_task")
+    has(said, "TD-001-A1 waits for its agent", "If you did not call delegate_task in this same turn")
     const asked = call(said)
     same([asked.role, asked.target, asked.isolation], ["implementation", { providerInstanceId: "harbour", model: "gull-5", options: { effort: "high" } }, "shared"], "the call of T3 Code")
-    assert(asked.task.length < 300 && asked.task.includes("the brief tool of the vstack MCP server with attempt TD-001-A1"), "the agent gets one line", asked.task)
+    assert(asked.task.length < 300 && asked.title === "High tide" && asked.task.includes('{"commands":[["brief"]]}'), "the agent gets one line", asked)
+    has(did(MAIN, ["coordinate"]), asked.task)
     same(JSON.parse(did(MAIN, ["attempt", "show", "TD-001-A1", "--json"])).coordinator_thread_id, MAIN, "who hands it out is who coordinates")
     did(MAIN, ["task", "add", "--title", "Low tide", "--goal", "g", "--acceptance", "a"])
     same(call(did(MAIN, ["delegate", "TD-002", "--to", "harbour:crab-2", "--why", "x"])).isolation, "worktree", "two that write at once have a checkout each")
@@ -217,30 +218,32 @@ const stories = {
       const met = await ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
       server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`)
       const { tools } = await ask("tools/list", {})
-      same(tools.map((tool) => tool.name), ["coordinate", "brief", "run"], "the tools")
+      same(tools.map((tool) => [tool.name, tool._meta]), [["run", { "anthropic/alwaysLoad": true }]], "one tool, that nobody has to look for")
       read.tools = JSON.stringify(tools).length + met.instructions.length
-      has((await use("coordinate", {})).text, "You coordinate tide (TD)")
-      has((await use("coordinate", { topic: "integration" })).text, "--kind integration")
-      const odd = `It's "$HOME" \\ año\nand more`
-      await use("run", { args: ["task", "add", "--title", "By MCP", "--goal", odd, "--acceptance", "a"] })
-      same(JSON.parse((await use("run", { args: ["task", "show", "TD-010", "--json"] })).text).goal, odd, "no shell touches the words")
-      await use("run", { args: ["delegate", "TD-010", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"] })
-      has((await use("brief", { attempt: "TD-010-A1" })).text, "Change no product code")
-      same((await use("run", { args: ["attempt", "report", "TD-010-A1", "--kind", "result", "--done"], input: "RESULT: SUCCEEDED\nmañana\n" })).bad, false, "the input reaches the command")
-      has((await use("run", { args: ["attempt", "show", "TD-010-A1", "--reports"] })).text, "mañana")
-      const both = await use("run", { several: [["task", "show", "TD-010"], ["note", "list"]] })
+      const first = (await use([["coordinate"], ["models"]])).text
+      has(first, "[1] You coordinate tide (TD)", "[2] harbour")
+      read.start = first.length
+      has((await use([["coordinate", "integration"]])).text, "--kind integration")
+      const odd = `It's "$HOME" \\ año\nand more "inputSchema":`
+      await use([["task", "add", "--title", "By MCP", "--goal", odd, "--acceptance", "a"]])
+      same(JSON.parse((await use([["task", "show", "TD-010", "--json"]])).text).goal, odd, "no shell touches the words")
+      await use([["delegate", "TD-010", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"]])
+      has((await use([["brief", "TD-010-A1"]])).text, "Change no product code")
+      same((await use([["attempt", "report", "TD-010-A1", "--kind", "result", "--done"]], { input: "RESULT: SUCCEEDED\nmañana\n" })).bad, false, "the input reaches the command")
+      has((await use([["attempt", "show", "TD-010-A1", "--reports"]])).text, "mañana")
+      const both = await use([["task", "show", "TD-010"], ["note", "list"]])
       assert(!both.bad && both.text.startsWith("[1] TD-010") && both.text.includes("\n[2] "), "several in one call", both)
-      const cut = await use("run", { several: [["task", "show", "TD-010"], ["nope"], ["task", "add", "--title", "Never", "--goal", "g", "--acceptance", "a"]] })
+      const cut = await use([["task", "show", "TD-010"], ["nope"], ["task", "add", "--title", "Never", "--goal", "g", "--acceptance", "a"]])
       assert(cut.bad && cut.text.includes("the 1 after it did not run"), "they stop at the first that fails", cut)
       assert(!did(MAIN, ["task", "list"]).includes("Never"), "and the rest never ran")
-      assert((await use("run", { args: ["task", "list"], several: [["task", "list"]] })).bad, "one way or the other")
-      for (const topic of ["direct", "setup", "policy"]) assert(!(await use("run", { args: ["guide", topic] })).bad, `it explains ${topic}`)
-      for (const args of [["app"], ["serve"], ["mcp"], ["run", "--", "node"], ["setup"]]) {
-        const said = await use("run", { args })
-        assert(said.bad && said.text.includes("needs a terminal"), `${args[0]} is for a terminal`, said)
+      assert((await use(["task", "show", "TD-010"])).text.startsWith("TD-010"), "one command without its list")
+      for (const wrong of [[], [[]], ["task", ["list"]], [[1]], "task", [{ a: 1 }]]) assert((await use(wrong)).bad, "what is no command is an error", wrong)
+      for (const topic of ["direct", "setup", "policy"]) assert(!(await use([["guide", topic]])).bad, `it explains ${topic}`)
+      for (const words of [["app"], ["serve"], ["mcp"], ["run", "--", "node"], ["setup"]]) {
+        const said = await use([words])
+        assert(said.bad && said.text.includes("needs a terminal"), `${words[0]} is for a terminal`, said)
       }
-      assert((await use("run", { args: ["nope"] })).bad, "a command that is none is an error")
-      assert((await use("run", { args: "task" })).bad, "words that are no list are an error")
+      assert((await use([["nope"]])).bad, "a command that is none is an error")
       same(broken, [], "only messages go out")
     } finally {
       server.stdin.end()
@@ -296,7 +299,7 @@ const stories = {
     lacks(did(MAIN, ["task", "list"]), "Never")
     for (const [key, role, ...more] of [["TD-016", "implementation"], ["TD-017", "research", "--work-kind", "bug"], ["TD-018", "design", "--kind", "design"]]) {
       const asked = call(did(MAIN, add(`One go ${key}`, ...more, "--to", "harbour:gull-5", "--effort", "high", "--to-why", "the person named it")))
-      same([asked.role, asked.title, asked.target.options], [role, `${key}-A1 One go ${key}`, { effort: "high" }], "what it is handed out for")
+      same([asked.role, asked.title, asked.target.options], [role, `One go ${key}`, { effort: "high" }], "what it is handed out for")
       did(MAIN, ["attempt", "finish", `${key}-A1`, "--status", "cancelled"])
       did(MAIN, ["task", "set", key, "--status", "cancelled"])
     }
@@ -364,25 +367,99 @@ const stories = {
     did(MAIN, ["task", "add", "--title", "Here", "--goal", "g", "--acceptance", "a", "--to", "harbour:gull-5", "--to-why", "x"])
     did(MAIN, ["task", "add", "--title", "Beside", "--goal", "g", "--acceptance", "a", "--to", "harbour:gull-5", "--to-why", "x"])
     git("worktree", "add", "-q", "-b", "beside", other)
+    t3((db) => db.exec(`INSERT INTO orchestration_v2_projection_threads VALUES ('chat:alone', 'Alone', 'x', NULL, NULL, '{"modelSelection":{"instanceId":"harbour","model":"gull-5"}}')`))
     const worker = byMcp("chat:beside"), own = byMcp("chat:alone")
     try {
       for (const chat of [worker, own]) await chat.ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
-      has((await worker.use("brief", { attempt: "TD-023-A1" })).text, "the run tool of the vstack MCP server", "with this as its input:")
+      has((await worker.use([["brief", "TD-023-A1"]])).text, "the run tool of the vstack MCP server", "with this as its input:")
       writeFileSync(join(other, "tide.txt"), "beside\n"); there("commit", "-qam", "beside")
-      const told = await worker.use("run", { args: ["attempt", "report", "TD-023-A1", "--kind", "result", "--check", "1=seen"], input: "RESULT: SUCCEEDED\n", folder: other })
+      const told = await worker.use([["attempt", "report", "TD-023-A1", "--kind", "result", "--check", "1=seen"]], { input: "RESULT: SUCCEEDED\n", folder: other })
       assert(!told.bad && !told.text.includes("note:"), "it reports from another checkout", told.text)
       same(JSON.parse(did(MAIN, ["attempt", "show", "TD-023-A1", "--json"])).commits, [there("rev-parse", "HEAD")], "with the commit of that checkout")
-      const none = await worker.use("run", { args: ["status"], folder: join(dir, "nowhere") })
+      const none = await worker.use([["status"]], { folder: join(dir, "nowhere") })
       assert(none.bad && none.text.includes("there is no folder"), "a folder that is none", none.text)
-      has((await own.use("run", { args: ["guide", "direct"] })).text, "--mechanism direct")
-      const made = await own.use("run", { several: [["task", "add", "--title", "Alone", "--goal", "g", "--acceptance", "a"], ["attempt", "start", "TD-024", "--kind", "implementation", "--mechanism", "direct", "--strategy", "direct", "--provider", "harbour", "--model", "gull-5", "--base-commit", git("rev-parse", "HEAD")]] })
-      assert(!made.bad, "it writes down what it is going to do", made.text)
-      await own.use("brief", { attempt: "TD-024-A1" })
-      has(did(MAIN, ["attempt", "show", "TD-024-A1"]), "TD-024-A1  active", "thread: chat:alone")
+      has((await own.use([["guide", "direct"]])).text, "vstack task add --here")
+      const add = ["task", "add", "--title", "Alone", "--goal", "g", "--acceptance", "a", "--here"]
+      assert((await own.use([[...add, "--to", "harbour:gull-5"]])).bad, "this chat or another, not both")
+      const made = await own.use([add])
+      assert(!made.bad, "it starts it and says how", made.text)
+      has(made.text, "TD-024-A1: you do this yourself.", "vstack attempt report TD-024-A1", "vstack task deliver TD-024 --pass all --accept")
+      has(did(MAIN, ["attempt", "show", "TD-024-A1"]), "TD-024-A1  active", "thread: chat:alone", "harbour", "gull-5")
+      const done = commit("alone")
+      const closed = await own.use([["attempt", "report", "TD-024-A1", "--kind", "result", "--check", "1=seen"], ["task", "deliver", "TD-024", "--pass", "all", "--accept"]], { input: "RESULT: SUCCEEDED\n" })
+      assert(!closed.bad && closed.text.includes("TD-024  done"), "it reports and closes in one call", closed.text)
+      same(JSON.parse(did(MAIN, ["attempt", "show", "TD-024-A1", "--json"])).commits, [done], "with its commit")
     } finally {
       await Promise.all([worker, own].map(({ server }) => new Promise((done) => { server.on("exit", done); server.stdin.end() })))
       git("worktree", "remove", "--force", other)
     }
+  },
+  async "what is handed out in one turn finds its attempt, and its last message is its report"() {
+    t3((db) => db.exec(`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT, thread_id TEXT, child_thread_id TEXT, started_at TEXT, payload_json TEXT)`))
+    const line = call(did(MAIN, ["delegate", "TD-022", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])).task
+    for (const old of ["TD-022-A1", "TD-022-A2", "TD-023-A1"]) did(MAIN, ["attempt", "finish", old, "--status", "cancelled"])
+    const now = () => new Date().toISOString()
+    const sent = (name, title, model, tree = null) => {
+      const thread = `thread:delegated-task:${name}`
+      t3((db) => {
+        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'x', NULL, NULL, ?)").run(thread, title, JSON.stringify({ modelSelection: { instanceId: "harbour", model }, worktreePath: tree }))
+        db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?)").run(`s:${name}`, MAIN, thread, now(), JSON.stringify({ prompt: line, title, model }))
+        db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'running', ?, NULL, '{}')").run(`run:${name}`, thread, now())
+      })
+      return thread
+    }
+    const ended = (name, text) => t3((db) => {
+      db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'assistant', ?, ?, ?)").run(`last:${name}`, `thread:delegated-task:${name}`, `run:${name}`, now(), now(), JSON.stringify({ text }))
+      db.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = ?").run(now(), `run:${name}`)
+    })
+    const attempt = (key) => JSON.parse(did(MAIN, ["attempt", "show", key, "--json"]))
+
+    const quay = sent("quay", "Paint the quay", "gull-5")
+    const waits = chat(quay, ["brief"])
+    assert(waits.status !== 0 && waits.stderr.includes("nothing is recorded for this chat"), "without its record it does nothing", waits)
+    const late = byMcp(quay)
+    await late.ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
+    const asked = late.use([["brief"]])
+    did(MAIN, ["task", "add", "--title", "Paint the quay", "--goal", "It is blue", "--acceptance", "blue", "--acceptance", "dry", "--to", "harbour:gull-5", "--to-why", "x"])
+    const text = (await asked).text
+    await new Promise((done) => { late.server.on("exit", done); late.server.stdin.end() })
+    has(text, "TD-025-A1: you do this yourself.", "RESULT: SUCCEEDED | BLOCKED | FAILED\n  1: cmd: ", "your last message is the report")
+    lacks(text, "attempt report", "MIGRATIONS")
+    read.worker = text.length
+    has(did(MAIN, ["attempt", "show", "TD-025-A1"]), "TD-025-A1  active", `thread: ${quay}`)
+    const head = commit("blue")
+    has(did(MAIN, ["task", "show", "TD-025"]), "TD-025-A1")
+    same(attempt("TD-025-A1").reports, [], "while it works nothing is taken")
+    ended("quay", "RESULT: SUCCEEDED\n1: cmd: cat tide.txt\n2: it is dry\n\nPainted.")
+    const closed = did(MAIN, ["task", "deliver", "TD-025", "--pass", "all", "--accept"])
+    has(closed, "TD-025  done")
+    same([attempt("TD-025-A1").commits, attempt("TD-025-A1").reports.length], [[head], 1], "its commit and its report, once")
+
+    did(MAIN, ["task", "add", "--title", "Paint it", "--goal", "g", "--acceptance", "a", "--to", "harbour:gull-5", "--to-why", "x"])
+    const other = join(dir, "aside")
+    has(did(MAIN, ["task", "add", "--title", "Paint it", "--goal", "h", "--acceptance", "a", "--to", "harbour:crab-2", "--to-why", "x"]), "so its isolation is worktree", '"isolation":"worktree"')
+    git("worktree", "add", "-q", "-b", "aside", other)
+    const crab = sent("crab", "Paint it", "crab-2", other), gull = sent("gull", "Paint it", "gull-5")
+    has(did(crab, ["brief"]), "TD-027-A1"); has(did(gull, ["brief"]), "TD-026-A1")
+    writeFileSync(join(other, "tide.txt"), "aside\n")
+    execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", "commit", "-qam", "aside"], { cwd: other })
+    ended("crab", "Done.\n\n**RESULT: SUCCEEDED**\n- 1: seen\n"); ended("gull", "I could not find the paint.")
+    const both = did(MAIN, ["attempt", "reconcile"])
+    has(both, "TD-026-A1", "TD-027-A1")
+    same([attempt("TD-027-A1").branch, attempt("TD-027-A1").checks.length, attempt("TD-026-A1").reports], ["aside", 1, []], "each from its own checkout, and what is no report is left alone")
+    did(MAIN, ["attempt", "finish", "TD-026-A1", "--status", "cancelled"])
+    did(MAIN, ["task", "deliver", "TD-027", "--pass", "all"])
+
+    did(MAIN, ["delegate", "TD-027", "--kind", "review", "--to", "harbour:gull-5", "--why", "x"])
+    const judge = sent("judge", "Paint it", "gull-5")
+    const review = did(judge, ["brief"])
+    has(review, "TD-027-A2: you review", "VERDICT: accept | changes")
+    read.reviewer = review.length
+    ended("judge", "VERDICT: changes\n1 FAIL\nBLOCKER tide.txt:1 it is not blue")
+    refused(MAIN, ["task", "accept", "TD-027"], "--repair-of TD-027-A1")
+    has(did(MAIN, ["attempt", "show", "TD-027-A2"]), "TD-027-A2  succeeded", "verdict: changes")
+    git("worktree", "remove", "--force", other)
   },
 }
 

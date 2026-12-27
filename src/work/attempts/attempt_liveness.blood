@@ -56,8 +56,8 @@ priv fn push_new(mut list: Vec<str>, mut seen: Set<str>, text: str) {
 }
 
 /// Reads T3 for `live`. `held_threads` are threads that attempts outside `live` hold, which no
-/// dispatch here can be.
-priv fn read_t3_judgement(live: Vec<vstack.contracts.Attempt>, t3_state: str, held_threads: Vec<str>) -> T3Judgement needs { T3State } fails { vstack.contracts.VstackError } {
+/// dispatch here can be; `titles` are those of their tasks, by attempt.
+priv fn read_t3_judgement(live: Vec<vstack.contracts.Attempt>, t3_state: str, held_threads: Vec<str>, titles: Map<str, str>) -> T3Judgement needs { T3State } fails { vstack.contracts.VstackError } {
     let ids: Vec<str> = []
     let known: Set<str> = Set.new()
     let dispatches: Vec<Dispatch> = []
@@ -65,9 +65,15 @@ priv fn read_t3_judgement(live: Vec<vstack.contracts.Attempt>, t3_state: str, he
     let parents_seen: Set<str> = Set.new()
     let sends: Vec<str> = []
     let sends_seen: Set<str> = Set.new()
+    let sent_to: Vec<str> = []
+    let sent_anywhere = false
     for attempt in live {
         if attempt.thread_id is .Some(id) { push_new(mut ids, mut known, id) }
-        if attempt.client_request_id is .Some(id) { push_new(mut sends, mut sends_seen, id) }
+        // Only a message to a chat that was there leaves its id on a message.
+        if attempt.client_request_id is .Some(id) && !(attempt.mechanism is .DelegateTask) && !(attempt.mechanism is .Direct) {
+            push_new(mut sends, mut sends_seen, id)
+            if attempt.thread_id is .Some(thread) { sent_to.push(thread.clone()) } else { sent_anywhere = true }
+        }
         if dispatch_of(attempt) is .Some(dispatch) {
             if dispatch.coordinator_thread_id is .Some(parent) { push_new(mut parents, mut parents_seen, parent) }
             dispatches.push(dispatch.clone())
@@ -80,11 +86,11 @@ priv fn read_t3_judgement(live: Vec<vstack.contracts.Attempt>, t3_state: str, he
         let read = vstack.sources.read_delegations(t3_state, vstack.sources.DelegationQuery { client_request_ids: wanted, parent_thread_ids: parents })?
         let claimed = known.clone()
         for thread in held_threads { let _ = claimed.insert(thread.clone()) }
-        judgement.bound = delegated_bindings(dispatches, read.threads, read.delegated, claimed)
+        judgement.bound = delegated_bindings(dispatches, read.threads, read.delegated, claimed, titles)
         if !read.subagent_projection { judgement.warnings.push("T3 subagent projection is missing; a dispatched attempt cannot bind to its delegated thread") }
     }
     if sends.len() > 0 {
-        let sent = vstack.sources.read_sent_runs(t3_state, sends)?
+        let sent = vstack.sources.read_sent_runs(t3_state, sends, if sent_anywhere { [] } else { sent_to })?
         for attempt in live {
             let .Some(request) = attempt.client_request_id.clone() else { continue }
             let .Some(send) = sent.lookup(request) else { continue }
@@ -156,9 +162,9 @@ priv fn judge(attempt: vstack.contracts.Attempt, read: T3Judgement, options: Att
 }
 
 /// Judges `live` from T3's projections, with the thread behind each attempt that recorded none.
-priv fn judge_attempts(live: Vec<vstack.contracts.Attempt>, options: AttemptLivenessOptions, held_threads: Vec<str>) -> Judged needs { T3State } fails { vstack.contracts.VstackError } {
+priv fn judge_attempts(live: Vec<vstack.contracts.Attempt>, options: AttemptLivenessOptions, held_threads: Vec<str>, titles: Map<str, str>) -> Judged needs { T3State } fails { vstack.contracts.VstackError } {
     let now = options.now_ms ?? now_ms()
-    let read = try { read_t3_judgement(live, options.t3_state, held_threads)? } catch {
+    let read = try { read_t3_judgement(live, options.t3_state, held_threads, titles)? } catch {
         e => {
             if !options.best_effort { fail e }
             T3Judgement { threads: Map.new(), warnings: ["T3 state unavailable: ${e.message}"], available: false, bound: Map.new(), runs: Map.new() }
@@ -189,9 +195,20 @@ pub fn delegated_thread_binding(project_id: str, attempt: vstack.contracts.Attem
     if dispatch_of(attempt) is .None { return .None }
     let candidates = vstack.store.live_attempts(project_id)?
     if index_of(attempt, candidates) is .None { candidates.push(attempt.clone()) }
-    let judged = judge_attempts(candidates, AttemptLivenessOptions { t3_state: t3_state.clone(), best_effort: true }, vstack.store.attempt_threads(project_id)?)?
+    let judged = judge_attempts(candidates, AttemptLivenessOptions { t3_state: t3_state.clone(), best_effort: true }, vstack.store.attempt_threads(project_id)?, vstack.store.live_titles(project_id)?)?
     for entry in judged.entries {
         if entry.attempt.key == attempt.key { return binding_of(entry) }
+    }
+    .None
+}
+
+/// The attempt that waits for the chat `thread`, handed out before anyone knew which one it was.
+pub fn attempt_of_thread(thread: str, t3_state: str) -> Option<vstack.contracts.Attempt> needs { sql.Db, vstack.sqlite.Info, T3State } fails { vstack.contracts.VstackError } {
+    for project in vstack.store.list_projects()? {
+        let live = vstack.store.live_attempts(project.id)?
+        if !live.any({ attempt => dispatch_of(attempt) is .Some(_) }) { continue }
+        let judged = judge_attempts(live, AttemptLivenessOptions { t3_state: t3_state.clone(), best_effort: true }, vstack.store.attempt_threads(project.id)?, vstack.store.live_titles(project.id)?)?
+        for entry in judged.entries { if entry.bound_thread == .Some(thread.clone()) { return .Some(entry.attempt.clone()) } }
     }
     .None
 }
@@ -231,7 +248,7 @@ priv fn apply_to(project_id: str, entry: JudgedAttempt) -> Option<vstack.contrac
 /// T3 created for it. Never a success and never the task's status.
 pub fn attempt_liveness(project_id: str, options: AttemptLivenessOptions) -> vstack.contracts.AttemptLivenessReport needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
     let project = vstack.store.get_project(project_id)?
-    let judged = judge_attempts(vstack.store.live_attempts(project_id)?, options, [])?
+    let judged = judge_attempts(vstack.store.live_attempts(project_id)?, options, vstack.store.attempt_threads(project_id)?, vstack.store.live_titles(project_id)?)?
     let views: Vec<vstack.contracts.AttemptLivenessView> = []
     let changes: Vec<vstack.contracts.AttemptLivenessChange> = []
     for entry in judged.entries {

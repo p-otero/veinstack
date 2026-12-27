@@ -123,11 +123,11 @@ Sin ninguna de las dos, es un chat normal y VeinStack no hace nada.
 flowchart LR
   P([Persona]) -->|/vstack| C[Coordinador]
   C -->|coordinate| V[(VeinStack)]
-  C -->|vstack delegate| V
-  V -->|la llamada de T3 Code, ya escrita| C
-  C -->|una línea con el número de intento| A[Otro agente]
+  C -->|"task add --to"| V
+  C -->|delegate_task, en el mismo turno| A[Otro agente]
   A -->|brief| V
-  A -->|vstack attempt report| V
+  A -->|"su último mensaje, por T3 Code"| C
+  C -->|task deliver| V
   V -->|siguiente paso| C
 ```
 
@@ -152,15 +152,29 @@ Cuándo se revisa (`vstack review when`), de la tarea al proyecto y de ahí a to
 Revisa siempre otro modelo, en otro chat, y lo que encuentra vuelve a quien lo hizo. Con `task` y `whole`, VeinStack no
 deja cerrar la tarea sin esa revisión, salvo que la persona lo apruebe.
 
-Cada llamada de un agente relee toda su conversación, así que lo que se puede hacer de una vez va en una orden:
-`vstack task add … --to` crea y reparte, `vstack task deliver … --accept` entrega y cierra, y la respuesta dice qué queda libre.
+### Cuántas llamadas cuesta
 
-Los agentes no usan la terminal: `vstack mcp` les da tres herramientas, `coordinate`, `brief` y `run`. Las respuestas nombran
-las órdenes como `vstack task show`, y `run` las ejecuta. Acepta varias seguidas (`several`), para en la primera que falla, y
-`folder` dice de qué copia del proyecto se habla cuando no es la carpeta del chat.
+Cada llamada de un agente relee toda su conversación, y eso pesa mucho más que lo que VeinStack contesta. Así que se quitan
+llamadas, no palabras:
+
+- **Una orden hace todo lo que va junto.** `vstack task add … --to` crea y reparte, `vstack task deliver … --accept` entrega y
+  cierra, y la respuesta dice qué queda libre. `vstack task add … --here` crea la tarea, la empieza en este chat y contesta
+  cómo se hace.
+- **El encargo va en un turno.** El coordinador llama a la vez a `run` y a `delegate_task` de T3 Code. El agente no sabe
+  todavía qué intento es: `vstack brief`, sin más, lo encuentra por el título de la tarea entre los que mandó ese coordinador
+  (`delegated_bindings`), y espera unos segundos si su registro aún no está.
+- **El último mensaje del agente es el informe.** T3 Code ya se lo entrega al coordinador. VeinStack lo lee de T3 Code cuando el
+  coordinador vuelve a mirar el trabajo (`take_reports`), con sus comprobaciones, sus commits y el veredicto si es una
+  revisión. Empieza por `RESULT:` o `VERDICT:`; sin esa línea no se anota nada. `vstack attempt report` sigue ahí para quien
+  no trabaja en un chat de T3 Code y para la tarea que hace el propio chat.
+
+Los agentes no usan la terminal: `vstack mcp` les da una herramienta, `run`. Las respuestas nombran las órdenes como
+`vstack task show`, y `run` las ejecuta. Acepta varias seguidas (`commands`), para en la primera que falla, y `folder` dice de
+qué copia del proyecto se habla cuando no es la carpeta del chat. Va marcada para que Claude la tenga desde el principio, sin
+un turno para buscarla.
 
 - T3 Code lo arranca en la carpeta de cada chat, con el identificador del chat en `T3CODE_THREAD_ID`. Así VeinStack sabe
-  quién coordina y quién hace cada intento. Vale para Claude, Codex y Antigravity.
+  quién coordina y quién hace cada intento. Está comprobado con Claude y Antigravity; con Codex, aún no.
 - A Pi, T3 Code solo le pasa sus propias herramientas. Lee `~/.pi/agent/mcp.json`, y el identificador también le llega.
 - `vstack guide direct|setup|policy` es lo que lee un agente para hacer la tarea en su chat, proponer cómo arranca un
   proyecto o proponer una política. Antes eran skills. `vstack skills link` y `vstack setup` quitan los enlaces viejos.

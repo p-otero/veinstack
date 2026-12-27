@@ -268,11 +268,30 @@ priv fn attempt_report_input(argv: Vec<str>) -> Input needs { std.sys.Fs, std.sy
     Input { args, text }
 }
 
+/// The migrations of the branch in `checkout`, when a report does not mention the database of a project that has one.
+priv fn unsaid_names(cli: Cli, project: vstack.contracts.Project, body: str, checkout: str) -> Option<Vec<str>> needs { Work } {
+    if vstack.domain.told_migrations(body) is .Some(_) { return .None }
+    let found: Option<Option<Vec<str>>> = try vstack.boarddata.migrations_at(cli.home, project.prefix, checkout)
+    found ?? .None
+}
+
+/// What the agents that ended left as the last message of their chat, recorded before a command reads the work. It
+/// never stops the command.
+priv fn take_reports(cli: Cli) needs { Work } {
+    let found: Option<vstack.contracts.Project> = try current_project(cli)
+    let .Some(project) = found else { return }
+    let read: Result<Vec<vstack.work.TakenReport>, vstack.contracts.VstackError> = try vstack.work.take_reports(project.id, vstack.work.TakeReportsInput { t3_state: vstack.sources.t3_state_path(), default_branch: project_config(cli, project).default_branch })
+    let .Ok(taken) = read else { return }
+    for one in taken {
+        for note in one.notes { write_err("note: ${one.attempt}: $note\n") }
+        if !one.writes { continue }
+        if unsaid_names(cli, project, one.body, one.cwd) is .Some(names) && !names.is_empty() { write_err("note: ${one.attempt}: its branch changes the database (${std.text.join(names, ", ")}) and its report does not say so\n") }
+    }
+}
+
 /// What the agent did not say of the branch it works in; nothing to say is no reason to fail.
 priv fn unsaid_migrations(cli: Cli, project: vstack.contracts.Project, body: str) -> Option<str> needs { Work } {
-    if vstack.domain.told_migrations(body) is .Some(_) { return .None }
-    let found: Option<Option<Vec<str>>> = try vstack.boarddata.migrations_at(cli.home, project.prefix, vstack.sources.resolve_path("."))
-    let .Some(.Some(names)) = found else { return .None }
+    let .Some(names) = unsaid_names(cli, project, body, vstack.sources.resolve_path(".")) else { return .None }
     let list = std.text.join(names, ", ")
     .Some(if names.is_empty() { "this project has a database and the result does not say whether the branch changes it; report it again with --migrations \"<names>\", or --migrations none" } else { "this branch changes the database ($list) and the result does not say so; report it again with --migrations \"$list\"" })
 }
@@ -281,17 +300,6 @@ priv fn unsaid_migrations(cli: Cli, project: vstack.contracts.Project, body: str
 priv fn refuse_ending(a: Args, attempt: vstack.contracts.Attempt) fails { UsageError } {
     if a.has("verdict") && !(attempt.kind is .Review) { fail UsageError { message: "--verdict is of a review; ${attempt.key} is ${attempt.kind.text()}" } }
     if a.flag("done") && (attempt.kind.is_writing() || attempt.kind is .Review) { fail UsageError { message: "--done ends research or a design; ${attempt.key} is ${attempt.kind.text()}" } }
-}
-
-/// The commit a review read: the one it names, else the last one of the work, else its checkout's.
-priv fn end_reported(cli: Cli, a: Args, project: vstack.contracts.Project, key: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
-    let head = a.text("reviewed-head")
-    if a.has("verdict") && head is .None {
-        let task = vstack.store.get_task(project.id, vstack.store.get_attempt(project.id, key)?.task_key)?
-        if vstack.work.subject_of(vstack.store.list_attempts(project.id, task.key)?) is .Some(subject) { head = vstack.work.reported_head(project.root_path, subject) }
-        if head is .None { head = vstack.work.resolve_commit(vstack.sources.resolve_path("."), "HEAD") }
-    }
-    let _ = vstack.store.finish_attempt(project.id, key, vstack.store.FinishAttemptInput { status: "succeeded", verdict: a.text("verdict"), reviewed_head: head, actor: a.actor(.Worker)? })?
 }
 
 /// Worker-facing: evidence for exactly one attempt. It never changes the task or its acceptance, and only
@@ -312,7 +320,7 @@ priv fn attempt_report(cli: Cli, input: Input) needs { Work } fails { UsageError
     })?
     for note in done.notes { write_err("note: $note\n") }
     if done.report.kind is .Result && unsaid_migrations(cli, project, input.text) is .Some(note) { write_err("note: $note\n") }
-    if a.has("verdict") || a.flag("done") { end_reported(cli, a, project, key)? }
+    if a.has("verdict") || a.flag("done") { vstack.work.end_reported(project, key, a.text("verdict"), a.text("reviewed-head"), vstack.sources.resolve_path("."))? }
     emit(cli, done.report, "reported ${done.report.kind.text()} for ${done.report.attempt_key}")
 }
 

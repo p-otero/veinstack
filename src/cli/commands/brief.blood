@@ -40,14 +40,42 @@ priv fn project_of_attempt(cli: Cli, key: str) -> vstack.contracts.Project needs
     current_project(cli)?
 }
 
+/// How long a chat waits for its record: who hands it out asks for both in the same turn.
+priv const RECORD_TRIES: u64 = 40
+priv const RECORD_PAUSE_MS: i64 = 250
+
+/// The attempt of the chat that asks, when its assignment did not name one.
+priv fn own_attempt_key() -> str needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let .Some(thread) = own_thread() else { fail UsageError { message: "this is no T3 chat, so say which attempt: vstack brief APP-001-A1" } }
+    let known = t3_chat(thread) is .Some(_)
+    for turn in 0u64..RECORD_TRIES {
+        if vstack.store.attempt_in_thread(thread)? is .Some(key) { return key.clone() }
+        if vstack.work.attempt_of_thread(thread, vstack.sources.t3_state_path())? is .Some(attempt) { return attempt.key.clone() }
+        if !known { break }
+        if turn + 1 < RECORD_TRIES { std.sys.Clock.sleep(std.time.millis(RECORD_PAUSE_MS)) }
+    }
+    fail vstack.contracts.VstackError { code: "no_assignment", message: "nothing is recorded for this chat. If your assignment names an attempt: vstack brief <ATTEMPT>. If not, do nothing and say so: whoever sent you has to hand it out again" }
+}
+
+/// Where T3 put the work, when it is not where whoever handed it out said.
+priv fn moved_checkout(attempt: vstack.contracts.Attempt, chat: Option<vstack.sources.T3Chat>) -> Option<str> needs { Work } {
+    if !(attempt.mechanism is .DelegateTask) || !attempt.kind.is_writing() { return .None }
+    let .Some(said) = attempt.worktree.clone() else { return .None }
+    let .Some(found) = chat else { return .None }
+    let .Some(place) = found.worktree.clone() else { return .None }
+    let same = vstack.sources.path_key(vstack.sources.real_path(said)) == vstack.sources.path_key(vstack.sources.real_path(place))
+    if same || !vstack.sources.path_exists(place) { .None } else { .Some(vstack.sources.normalize_path(place)) }
+}
+
 /// The chat that reads a brief is the one that does it: nobody has to record it by hand.
 priv fn take_attempt(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt) -> vstack.contracts.Attempt needs { Work } fails { vstack.contracts.VstackError } {
     let .Some(thread) = own_thread() else { return attempt.clone() }
     if !attempt.status.is_live() || (attempt.thread_id is .Some(_) && !(attempt.status is .Dispatching)) { return attempt.clone() }
     if attempt.thread_id is .None && !(attempt.mechanism is .Direct) && attempt.coordinator_thread_id == .Some(thread.clone()) { return attempt.clone() }
     vstack.store.update_attempt(project.id, attempt.key, vstack.store.AttemptPatch {
-        thread_id: if attempt.thread_id is .None { .Some(.Some(thread)) } else { .None },
+        thread_id: if attempt.thread_id is .None { .Some(.Some(thread.clone())) } else { .None },
         status: if attempt.status is .Dispatching { .Some("active") } else { .None },
+        worktree: if moved_checkout(attempt, t3_chat(thread)) is .Some(place) { .Some(.Some(place.clone())) } else { .None },
         actor: .Worker,
     })?
 }
@@ -116,9 +144,19 @@ priv fn talked_over(project: vstack.contracts.Project, task: vstack.contracts.Ta
     out
 }
 
-/// `vstack brief <attempt>`: the assignment of whoever does it.
+/// Whether T3 will hand the last message of this chat to whoever coordinates, so that it is the report.
+priv fn reports_by_message(attempt: vstack.contracts.Attempt) -> bool needs { Work } {
+    let .Some(thread) = own_thread() else { return false }
+    if attempt.mechanism is .Direct || attempt.thread_id != .Some(thread.clone()) { return false }
+    t3_chat(thread) is .Some(chat) && !chat.gone
+}
+
+/// `vstack brief [attempt]`: the assignment of whoever does it.
 priv fn brief(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
-    let key = a.pos(0, "attempt")?
+    say_brief(cli, if a.positionals.len() > 0 { a.positionals[0].clone() } else { own_attempt_key()? })?
+}
+
+priv fn say_brief(cli: Cli, key: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let project = project_of_attempt(cli, key)?
     let attempt = take_attempt(project, vstack.store.get_attempt(project.id, key)?)?
     let task = vstack.store.get_task(project.id, attempt.task_key)?
@@ -145,6 +183,7 @@ priv fn brief(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contr
         changes,
         themes: if task.ui { vstack.sources.load_project_config(cli.home, project.prefix)?.themes } else { [] },
         has_database: database is .Some(.Some(_)),
+        by_message: reports_by_message(attempt),
         task,
     })
     emit(cli, BriefView { attempt: attempt.key.clone(), brief: text.clone() }, text)

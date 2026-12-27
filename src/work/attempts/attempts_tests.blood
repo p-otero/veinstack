@@ -166,3 +166,69 @@ test "liveness reads T3, and only apply records what it says" {
         }
     }
 }
+
+priv fn handed(parent: str, title: str, thread: str, model: str, at: str) -> vstack.sources.DelegatedThread {
+    vstack.sources.DelegatedThread { thread_id: thread.clone(), parent_thread_id: parent.clone(), client_request_id: .None, prompt: "First call vstack with brief", title: title.clone(), model: .Some(model.clone()), started_at: .Some(at.clone()) }
+}
+
+test "a chat handed out in the same turn is bound by the title of its task" {
+    let one = Dispatch { attempt: "APP-001-A1", client_request_id: "r1", coordinator_thread_id: .Some("lead"), model: .Some("gull"), started_at: "2026-01-01T10:00:00.000Z" }
+    let two = Dispatch { attempt: "APP-002-A1", client_request_id: "r2", coordinator_thread_id: .Some("lead"), model: .Some("crab"), started_at: "2026-01-01T10:00:00.000Z" }
+    let titles: Map<str, str> = Map.new()
+    titles.insert("APP-001-A1", "Paint it")
+    titles.insert("APP-002-A1", "paint it ")
+    let now = "2026-01-01T09:59:58.000Z"
+    let chats = [handed("lead", "Paint it", "old", "gull", "2026-01-01T09:00:00.000Z"), handed("other", "Paint it", "theirs", "gull", now), handed("lead", "Paint it", "a", "crab", now), handed("lead", "T Paint it", "b", "gull", now), handed("lead", "Sand it", "c", "gull", now)]
+    let bound = delegated_bindings([one.clone(), two.clone()], Map.new(), chats.to_vec(), Set.new(), titles)
+    assert (bound.lookup("APP-001-A1"), bound.lookup("APP-002-A1")) == (Option<str>.Some("b"), Option<str>.Some("a"))
+    let taken: Set<str> = Set.new()
+    let _ = taken.insert("b")
+    let _ = taken.insert("a")
+    assert delegated_bindings([one.clone()], Map.new(), chats.to_vec(), taken, titles).len() == 0
+    assert delegated_bindings([one], Map.new(), chats.to_vec(), Set.new()).len() == 0
+}
+
+priv fn ran(thread: str, at: str, text: str, tree: str) -> Vec<str> {
+    [
+        "INSERT INTO orchestration_v2_projection_threads VALUES ('$thread', 'x', 'x', NULL, NULL, '{\"worktreePath\":${vstack.contracts.encode(tree)}}')",
+        "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at) VALUES ('r-$thread', '$thread', 1, 'completed', '$at', '$at')",
+        "INSERT INTO orchestration_v2_projection_messages VALUES ('m-$thread', '$thread', 'r-$thread', 'assistant', '$at', '$at', '${vstack.contracts.encode(SaidPayload { text: text.clone() }).replace("'", "''")}'), ('n-$thread', '$thread', 'r-$thread', 'assistant', '${at.replace("00.000Z", "01.000Z")}', '$at', '{\"text\":\"a process ended\"}')",
+    ]
+}
+
+@derive(std.Json)
+priv struct SaidPayload { text: str }
+
+test "the last message of who ended is its report, recorded once" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-taken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let Checkout { root, work, base } = new_checkout(dir.path())?
+                let project = new_project(root)?
+                let task = new_task(project, ["one", "two"])?
+                let attempt = started(project, task, .Some(base))?
+                let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { thread_id: .Some(.Some("w")), status: .Some("active") })?
+                let head = commit(work, "one.txt")?
+                let rows = ran("w", "2099-01-01T10:00:00.000Z", "RESULT: SUCCEEDED\n1: cmd: look\n7: nothing\n\nIt's done", work)
+                for row in ran("r", "2099-01-01T11:00:00.000Z", "**VERDICT: changes**\n1 FAIL", "") { rows.push(row.clone()) }
+                let input = TakeReportsInput { t3_state: t3_state(dir.path(), rows)? }
+                assert take_reports(project, TakeReportsInput { t3_state: at(dir.path(), "none.sqlite") })?.len() == 0
+                let taken = take_reports(project, input)?
+                assert taken.len() == 1 && taken[0].attempt == attempt.key && taken[0].writes && taken[0].notes.len() == 0 && taken[0].body.ends_with("It's done")
+                let known = vstack.store.get_attempt(project, attempt.key)?
+                assert known.status is .Active && known.commits == [head.clone()] && known.checks.len() == 1
+                assert vstack.domain.proposed_evidence(known.checks, 1, "one") == .Some("cmd: look")
+                assert vstack.store.list_reports(project, attempt.key)?.len() == 1
+                let _ = vstack.store.finish_attempt(project, attempt.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                let review = vstack.store.start_attempt(project, task, vstack.store.StartAttemptInput { kind: "review", mechanism: "delegate_task", provider: .Some("codex"), model: .Some("other"), reason: .Some("x") })?
+                let _ = vstack.store.update_attempt(project, review.key, vstack.store.AttemptPatch { thread_id: .Some(.Some("r")), status: .Some("active") })?
+                assert take_reports(project, input)?.len() == 1
+                let judged = vstack.store.get_attempt(project, review.key)?
+                assert judged.status is .Succeeded && judged.verdict is .Some(.Changes) && judged.reviewed_head == .Some(head)
+                assert take_reports(project, input)?.len() == 0
+            }
+        }
+    }
+}

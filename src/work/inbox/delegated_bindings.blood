@@ -6,12 +6,14 @@ pub struct Dispatch {
     pub attempt: str,
     pub client_request_id: str,
     pub coordinator_thread_id: Option<str>,
+    pub model: Option<str> = .None,
+    pub started_at: str = "",
 }
 
 pub fn dispatch_of(attempt: vstack.contracts.Attempt) -> Option<Dispatch> {
     if attempt.thread_id is .Some(_) || !(attempt.mechanism is .DelegateTask) { return .None }
     let .Some(client_request_id) = attempt.client_request_id.clone() else { return .None }
-    .Some(Dispatch { attempt: attempt.key.clone(), client_request_id, coordinator_thread_id: attempt.coordinator_thread_id.clone() })
+    .Some(Dispatch { attempt: attempt.key.clone(), client_request_id, coordinator_thread_id: attempt.coordinator_thread_id.clone(), model: attempt.model.clone(), started_at: attempt.started_at.clone() })
 }
 
 priv fn is_key_character(raw: [u8], at: u64) -> bool {
@@ -35,10 +37,43 @@ priv fn names_attempt(prompt: str, attempt_key: str) -> bool {
     false
 }
 
+/// How much earlier than its record a dispatch may have started: a coordinator asks for both at once.
+priv const TOGETHER_MS: i64 = 120_000
+
+/// Whether an assignment sends its reader to ask which one it is.
+priv fn asks_which(prompt: str) -> bool { prompt.contains("vstack") && prompt.contains("brief") }
+
+priv fn has_title(delegation: vstack.sources.DelegatedThread, title: str) -> bool {
+    let own = vstack.domain.js_lower(vstack.domain.js_trim(delegation.title))
+    let wanted = vstack.domain.js_lower(vstack.domain.js_trim(title))
+    !wanted.is_empty() && (own == wanted || own.ends_with(" $wanted"))
+}
+
+priv fn started_with(delegation: vstack.sources.DelegatedThread, dispatch: Dispatch) -> bool {
+    let .Some(at) = delegation.started_at.clone() else { return true }
+    let .Some(started) = vstack.domain.date_ms(at) else { return true }
+    let .Some(recorded) = vstack.domain.date_ms(dispatch.started_at) else { return true }
+    started >= recorded - TOGETHER_MS
+}
+
+/// The conversation handed out in the same turn as the record, before anyone knew its key: that of its title, and
+/// among several the one with its model, the oldest first.
+priv fn by_title(dispatch: Dispatch, title: str, delegations: Vec<vstack.sources.DelegatedThread>, taken: Set<str>) -> Option<str> {
+    let found: Option<str> = .None
+    for delegation in delegations {
+        if dispatch.coordinator_thread_id != .Some(delegation.parent_thread_id.clone()) || taken.contains(delegation.thread_id) { continue }
+        if !has_title(delegation, title) || !asks_which(delegation.prompt) || !started_with(delegation, dispatch) { continue }
+        if dispatch.model is .Some(_) && delegation.model == dispatch.model { return .Some(delegation.thread_id.clone()) }
+        if found is .None { found = .Some(delegation.thread_id.clone()) }
+    }
+    found
+}
+
 /// The thread T3 created for each dispatch: an exact client request id wins, else the one
-/// conversation under the attempt's own coordinator whose brief names the attempt key. Anything
-/// else stays unbound rather than binding the wrong thread; the caller reports it in flight.
-pub fn delegated_bindings(dispatches: Vec<Dispatch>, exact: Map<str, str>, delegations: Vec<vstack.sources.DelegatedThread>, claimed: Set<str>) -> Map<str, str> {
+/// conversation under the attempt's own coordinator whose brief names the attempt key, else the one with the title
+/// of its task, in `titles` by attempt. Anything else stays unbound rather than binding the wrong thread; the
+/// caller reports it in flight.
+pub fn delegated_bindings(dispatches: Vec<Dispatch>, exact: Map<str, str>, delegations: Vec<vstack.sources.DelegatedThread>, claimed: Set<str>, titles: Map<str, str> = Map.new()) -> Map<str, str> {
     let bindings: Map<str, str> = Map.new()
     let taken = claimed.clone()
     let unresolved: Vec<Dispatch> = []
@@ -70,6 +105,15 @@ pub fn delegated_bindings(dispatches: Vec<Dispatch>, exact: Map<str, str>, deleg
             bindings.insert(dispatch.attempt.clone(), candidates[0].clone())
             let _ = taken.insert(candidates[0].clone())
         }
+    }
+    for dispatch in unresolved {
+        if bindings.contains(dispatch.attempt) { continue }
+        let .Some(title) = titles.lookup(dispatch.attempt) else { continue }
+        let free = taken.clone()
+        for thread in named.keys() { let _ = free.insert(thread.clone()) }
+        let .Some(thread) = by_title(dispatch, title, delegations, free) else { continue }
+        let _ = taken.insert(thread.clone())
+        bindings.insert(dispatch.attempt.clone(), thread)
     }
     bindings
 }

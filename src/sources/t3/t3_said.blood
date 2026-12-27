@@ -6,6 +6,17 @@ pub struct T3Chat {
     pub title: Option<str>,
     pub model: Option<str>,
     pub gone: bool,
+    /// The instance of T3 that serves it.
+    pub provider: Option<str> = .None,
+    /// Its checkout, none for the folder of its project.
+    pub worktree: Option<str> = .None,
+}
+
+/// What the agent of a chat said, the last first.
+@derive(Eq, Show)
+pub struct SaidByAgent {
+    pub worktree: Option<str>,
+    pub messages: Vec<str>,
 }
 
 /// What the person wrote in a chat, as they wrote it.
@@ -38,6 +49,8 @@ priv fn chat_row(thread: str) -> Option<T3Chat> needs { sql.Db, vstack.sqlite.In
         title: id_of(rows[0].title),
         model: if payload.get_view("modelSelection") is .Some(chosen) { vstack.domain.text_field(chosen, "model") } else { .None },
         gone: rows[0].deleted_at.text is .Some(_) || rows[0].archived_at.text is .Some(_),
+        provider: if payload.get_view("modelSelection") is .Some(chosen) { vstack.domain.text_field(chosen, "instanceId") } else { .None },
+        worktree: vstack.domain.text_id(vstack.domain.text_field(payload, "worktreePath")),
     })
 }
 
@@ -73,6 +86,33 @@ pub fn read_said(file: str, thread: str, after: str, until: str) -> Vec<SaidMess
     read_source(file) {
         try {
             provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(said_rows(thread, after, until)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
+
+/// How many messages back a report is looked for: a chat may say something else after it, such as that a process ended.
+priv const LAST_MESSAGES: i64 = 5
+
+priv fn agent_rows(thread: str, since: str) -> Option<SaidByAgent> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let .Some(chat) = chat_row(thread)? else { return .None }
+    let out = SaidByAgent { worktree: chat.worktree.clone(), messages: [] }
+    if !has_table("orchestration_v2_projection_messages")? { return .Some(out) }
+    let rows: Vec<SaidRow> = source_rows(sql"SELECT created_at, payload_json FROM orchestration_v2_projection_messages
+        WHERE thread_id = $thread AND role = 'assistant' AND created_at >= $since ORDER BY created_at DESC, message_id DESC LIMIT $LAST_MESSAGES")?
+    for row in rows {
+        if object_of(row.payload_json) is .Some(payload) && vstack.domain.text_field(payload, "text") is .Some(text) { out.messages.push(text.clone()) }
+    }
+    .Some(out)
+}
+
+/// The last that the agent of `thread` said since `since`; none when T3 does not know the chat.
+pub fn read_agent(file: str, thread: str, since: str) -> Option<SaidByAgent> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(agent_rows(thread, since)?) }
         } catch {
             vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
             e => .Err(open_error(e)),

@@ -39,10 +39,9 @@ priv fn delegate_kind(a: Args) -> vstack.contracts.AttemptKind fails { vstack.co
     vstack.domain.one_of<vstack.contracts.AttemptKind>("kind", given)?
 }
 
-/// A child knows nothing of this chat: one line leads it to its brief, whoever serves its model.
-priv fn assignment(attempt: str) -> str {
-    "You are ${attempt} of VeinStack. Before anything else, call the brief tool of the vstack MCP server with attempt $attempt: it answers your whole assignment, how to report it included. If you do not have it, `vstack brief $attempt` in the shell says the same; if neither works, say so and stop."
-}
+/// A child knows nothing of this chat: one line leads it to its brief, whoever serves its model. It names no attempt,
+/// so whoever coordinates can say it in the same turn in which the attempt is recorded.
+priv const ASSIGNMENT: str = "You do a task of VeinStack. First call the run tool of the vstack MCP server with {\"commands\":[[\"brief\"]]}: it answers your whole assignment. If you do not have that tool, `vstack brief` in the shell says the same; if neither works, say so and stop."
 
 priv fn role_of(kind: vstack.contracts.AttemptKind) -> str {
     match kind {
@@ -168,6 +167,7 @@ priv fn hand_out(cli: Cli, a: Args, project: vstack.contracts.Project, task: vst
         options: options.clone(),
         reason: .Some(why.clone()),
         instructions: a.text("do"),
+        coordinator_thread: own_thread(),
         repair_of: repair_of.clone(),
         branch: a.text("branch"),
         base_commit: if kind.is_writing() { start_of(a, project, task, repair_of)? } else { .None },
@@ -178,14 +178,17 @@ priv fn hand_out(cli: Cli, a: Args, project: vstack.contracts.Project, task: vst
     let isolation = isolation_of(project, attempt, a.flag("worktree"))?
     if isolation == "shared" && kind.is_writing() { assign_here(project, attempt.key)? }
     let call = WorkerCall {
-        task: assignment(attempt.key),
-        title: "${attempt.key} ${task.title}",
+        task: ASSIGNMENT,
+        title: task.title.clone(),
         role: role_of(kind),
         target: WorkerTarget { providerInstanceId: route.provider, model: route.model, options },
-        isolation,
+        isolation: isolation.clone(),
         clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
     }
-    emit_call(cli, attempt, "delegate_task", json_of(call), sheets_line(task.key, talked_over(project, task)?))
+    let apart = if isolation == "worktree" && !a.flag("worktree") { "Another one writes now, so its isolation is worktree. " } else { "" }
+    let first = "$apart${sheets_line(task.key, talked_over(project, task)?)}"
+    let human = "${attempt.key} waits for its agent. ${first}If you did not call delegate_task in this same turn, call it now with exactly this. Then end your turn.\n${vstack.contracts.encode(call)}"
+    emit(cli, DelegateView { attempt, tool: "delegate_task", arguments: json_of(call) }, human)
 }
 
 /// The commit a writer starts from: the work it repairs, or the checkout of whoever delegates.
@@ -218,16 +221,18 @@ priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, ta
         repair_of: .Some(source.clone()),
         reason: .Some(a.text("why") ?? "goes on with what it did in ${before.key}"),
         instructions: a.text("do"),
+        coordinator_thread: own_thread(),
         override: a.flag("override"),
         actor: a.actor(.Coordinator)?,
     })?
     if before.worktree is .Some(place) { let _ = vstack.store.update_attempt(project.id, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some(place.clone())), actor: .Coordinator })? }
     let call = RepairCall {
         threadId: found.source_thread,
-        message: "Your work in ${before.key} is not right yet, and you go on with it as ${attempt.key}. Call the brief tool of the vstack MCP server with attempt ${attempt.key}: it says what is wrong and how to report it.",
+        message: "Your work in ${before.key} is not right yet, and you go on with it as ${attempt.key}. Call the run tool of the vstack MCP server with {\"commands\":[[\"brief\",\"${attempt.key}\"]]}: it says what is wrong and how to report it.",
         clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
     }
-    emit_call(cli, attempt, "t3_thread_send", json_of(call), "")
+    let human = "${attempt.key} is recorded. Now call t3_thread_send with exactly this, and end your turn:\n${vstack.contracts.encode(call)}"
+    emit(cli, DelegateView { attempt, tool: "t3_thread_send", arguments: json_of(call) }, human)
 }
 
 /// What was talked over that its brief carries, so that a missing link shows before anyone starts.
@@ -235,9 +240,4 @@ priv fn sheets_line(key: str, talked: TalkedOver) -> str {
     if talked.others.len() == 0 { return "" }
     let with = if talked.from.len() > 0 { "With it go the sheets of ${std.text.join(talked.from, ", ")}" } else { "No sheet goes with it" }
     "$with, not those of ${topic_names(talked.others)}. If it builds on one: vstack task depend $key --on <KEY>, before you start it.\n"
-}
-
-priv fn emit_call(cli: Cli, attempt: vstack.contracts.Attempt, tool: str, arguments: std.json.Value, first: str) needs { std.sys.Stdio } {
-    let human = "${attempt.key} is recorded. ${first}Now call $tool with exactly this, and end your turn:\n${vstack.contracts.encode(arguments)}"
-    emit(cli, DelegateView { attempt: attempt.clone(), tool: tool.clone(), arguments: arguments.clone() }, human)
 }

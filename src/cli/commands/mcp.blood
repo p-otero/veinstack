@@ -2,35 +2,47 @@
 /// program and never from a copy of a skill.
 namespace vstack
 
-priv const MCP_ABOUT: str = "VeinStack keeps the tasks of this project and who does each one. Use it when the person asks you to coordinate (coordinate), to do a task here and keep it on the board (run with guide direct), or when your assignment names an attempt such as APP-001-A1 (brief). Otherwise leave it alone. What it answers names commands as vstack task show: give them to run, never to the shell."
+priv const MCP_ABOUT: str = "VeinStack keeps the tasks of this project and who does each one. Use it when your assignment is from VeinStack (brief), when the person asks you to coordinate (coordinate and models, in one call), or to do a task here and keep it on the board (guide direct). Otherwise leave it alone. What it answers names commands as vstack task show: give them to its run tool, never to the shell."
 
-@derive(std.Json)
-priv struct CoordinateCall {
-    topic: str = "",
-}
-
-@derive(std.Json)
-priv struct BriefCall {
-    attempt: str,
-}
+priv const RUN_ABOUT: str = "Run vstack commands. commands: each one is its words after vstack, one by one and without shell quotes, such as [[\"task\",\"show\",\"APP-001\"],[\"models\"]]. Put in one call all those you already know you want: they run one after another and stop at the first that fails. input: the text that one of them asks for, such as a report. folder: the checkout they are about, when it is not the folder of this chat."
 
 @derive(std.Json)
 priv struct RunCall {
-    args: Vec<str> = [],
+    commands: Vec<std.json.Value> = [],
     input: str = "",
-    several: Vec<Vec<str>> = [],
     folder: str = "",
 }
 
+/// The tools of a server may wait until an agent looks for them, which costs it a turn. With this mark they do not,
+/// and `mcp.Tool` has no place for it.
+priv const TOOL_MARK: str = r#""_meta":{"anthropic/alwaysLoad":true},"#
+priv const TOOL_SCHEMA: str = r#""inputSchema":"#
+
+/// The list of tools with the mark. In any other message those words are inside a text, with their quotes escaped.
+priv fn marked(frame: str) -> str { frame.replace(TOOL_SCHEMA, "$TOOL_MARK$TOOL_SCHEMA") }
+
 priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
-    let coordinate_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"topic":{"type":"string","enum":["recovery","integration","messages"]}}}"#)?
-    let brief_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"attempt":{"type":"string"}},"required":["attempt"]}"#)?
-    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"input":{"type":"string"},"several":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"folder":{"type":"string"}}}"#)?
-    mcp.Catalog.new(tools: [
-        mcp.Tool.new("coordinate", "Make this chat the coordinator of the project: what it does and what is open. Only when the person asks for it. With a topic, only what to do in that case.", move coordinate_schema),
-        mcp.Tool.new("brief", "The whole assignment of an attempt. Read it before anything else when you are given one.", move brief_schema),
-        mcp.Tool.new("run", "Run a vstack command, as 'coordinate', 'brief' and other answers write them. args: its words after vstack, one by one and without shell quotes, such as [\"task\",\"show\",\"APP-001\"]. input: the text it asks for, such as a report. several: instead of args, commands you already know you want, one after another; it stops at the first that fails. folder: the checkout it is about, when it is not the folder of this chat.", move run_schema),
-    ])?
+    let schema = mcp.Schema.parse(r#"{"type":"object","properties":{"commands":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"input":{"type":"string"},"folder":{"type":"string"}},"required":["commands"]}"#)?
+    mcp.Catalog.new(tools: [mcp.Tool.new("run", RUN_ABOUT.clone(), move schema)])?
+}
+
+/// The commands of a call; a list of words alone is one.
+priv fn asked_commands(given: Vec<std.json.Value>) -> Option<Vec<Vec<str>>> {
+    if given.len() == 0 { return .None }
+    let loose: Vec<str> = []
+    let out: Vec<Vec<str>> = []
+    for one in given {
+        if one.as_str() is .Some(word) { loose.push(word.clone()); continue }
+        let words: Vec<str> = []
+        for at in 0..one.len() {
+            let .Some(item) = one.at_view(at) else { return .None }
+            let .Some(word) = item.as_str() else { return .None }
+            words.push(word.clone())
+        }
+        if words.len() == 0 { return .None }
+        out.push(words)
+    }
+    if loose.len() == 0 { .Some(out) } else if out.len() == 0 { .Some([loose]) } else { .None }
 }
 
 /// Commands that hold a terminal, a window or this very channel.
@@ -82,20 +94,14 @@ priv fn spoken(own: Served, words: Vec<str>, input: str, folder: str) -> (bool, 
     }
 }
 
-/// One command, with what it prints as the answer.
-priv fn said_by(own: Served, words: Vec<str>, input: str, folder: str) -> mcp.Tool.Result needs { System } {
-    let (good, text) = spoken(own, words, input, folder)
-    if good { mcp.Tool.Result.text(move text) } else { mcp.Tool.Result.error(move text) }
-}
-
-/// One command after another, up to the first that fails.
-priv fn said_by_all(own: Served, several: Vec<Vec<str>>, folder: str) -> mcp.Tool.Result needs { System } {
+/// One command after another, up to the first that fails; each answer has its number when there are several.
+priv fn said_by(own: Served, commands: Vec<Vec<str>>, input: str, folder: str) -> mcp.Tool.Result needs { System } {
     let said: Vec<str> = []
-    for at in 0u64..several.len() {
-        let (good, text) = spoken(own, several[at], "", folder)
-        said.push("[${at + 1u64}] $text")
+    for at in 0u64..commands.len() {
+        let (good, text) = spoken(own, commands[at], input, folder)
+        said.push(if commands.len() == 1 { text } else { "[${at + 1u64}] $text" })
         if good { continue }
-        let left = several.len() - at - 1u64
+        let left = commands.len() - at - 1u64
         if left > 0u64 { said.push("That failed, so the $left after it did not run.") }
         return mcp.Tool.Result.error(std.text.join(said, "\n"))
     }
@@ -104,37 +110,48 @@ priv fn said_by_all(own: Served, several: Vec<Vec<str>>, folder: str) -> mcp.Too
 
 priv fn answer_call(own: Served, call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
     try {
-        match call.name {
-            "coordinate" => {
-                let asked = call.decode<CoordinateCall>()?
-                said_by(own, if asked.topic.is_empty() { ["coordinate"] } else { ["coordinate", asked.topic.clone()] }, "", "")
-            },
-            "brief" => said_by(own, ["brief", call.decode<BriefCall>()?.attempt.clone()], "", ""),
-            _ => {
-                let asked = call.decode<RunCall>()?
-                if asked.several.is_empty() { said_by(own, asked.args, asked.input, asked.folder) } else if asked.args.is_empty() { said_by_all(own, asked.several, asked.folder) } else { mcp.Tool.Result.error("give args or several, not both") }
-            },
-        }
+        let asked = call.decode<RunCall>()?
+        let .Some(commands) = asked_commands(asked.commands) else { return mcp.Tool.Result.error("commands is a list of commands, each one a list of its words, such as [[\"task\",\"show\",\"APP-001\"]]") }
+        said_by(own, commands, asked.input, asked.folder)
     } catch { bad => mcp.Tool.Result.error(bad.format()) }
 }
 
+/// Everything the session has to say, a line for each message; `false` when nobody listens any more.
+priv fn say_all(mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
+    for frame in session.take_outbound() {
+        let line = "${marked(std.text.from_utf8_lossy(frame.bytes.view_of()))}\n"
+        let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out_no_sigpipe(line)
+        if written is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn mcp_failed(message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "mcp_failed", message: message.clone() } }
+
 priv fn mcp_server(argv: Vec<str>) needs { System } fails { UsageError, vstack.contracts.VstackError } {
     let _ = parse(argv, "mcp", 0)?
-    try {
-        let config = mcp.Session.Config.new("vstack", VERSION.clone())
-        config.instructions = .Some(MCP_ABOUT)
-        let session = mcp.Session.new(move config, mcp_catalog()?)?
-        let program = own_program()
-        let own = Served { program, mark: vstack.update.mark_of(program) }
-        let runner = mcp.stdio.Runner.new()
-        while runner.next(mut session)? is .Some(event) {
+    let config = mcp.Session.Config.new("vstack", VERSION.clone())
+    config.instructions = .Some(MCP_ABOUT)
+    let session = try { mcp.Session.new(move config, mcp_catalog()?)? } catch { mcp.Error { message, .. } => fail mcp_failed(message) }
+    let program = own_program()
+    let own = Served { program, mark: vstack.update.mark_of(program) }
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(session.max_message_bytes()))
+    loop {
+        let next: Option<Vec<u8>> = try { lines.next_line_bytes()? } catch {
+            std.io.TooLong { .. } => {
+                session.reject_oversized()
+                if !say_all(mut session) { return }
+                continue
+            },
+            std.sys.IoError { kind, .. } => fail mcp_failed(kind.message()),
+        }
+        let .Some(line) = next else { return }
+        if session.feed(line) is .Some(event) {
             match move event {
                 .CallTool(call) => { let _ = session.reply_tool(call.id, answer_call(own, call)) },
                 _ => (),
             }
         }
-    } catch {
-        mcp.Error { message, .. } => fail vstack.contracts.VstackError { code: "mcp_failed", message },
-        mcp.stdio.Error { message, .. } => fail vstack.contracts.VstackError { code: "mcp_failed", message },
+        if !say_all(mut session) { return }
     }
 }
