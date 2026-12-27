@@ -14,7 +14,7 @@ VeinStack is the Blood version of [NF-Stack](https://github.com/p-otero/nf-stack
 [Vein](https://github.com/p-otero/vein). One Windows program holds the commands that agents run, the window where a
 person reviews their work and the page for a browser or a phone. No Electron, no WebView, no Node.
 
-> **Alpha.** The first version, 0.1.0-alpha, is for Windows only, and commands, screens and data may still change.
+> **Alpha.** It is for Windows only, and commands, screens and data may still change.
 
 ## Install
 
