@@ -1,0 +1,476 @@
+namespace vstack.diff
+
+/// Git's quick square root: the power of two above it.
+priv fn rough_root(size: u64) -> i64 {
+    let (out, left) = (1i64, size)
+    while left > 0 {
+        out *= 2
+        left >>= 2
+    }
+    out
+}
+
+/// A line that repeats this often in the other text may be left out.
+priv const MOST_REPEATS: i64 = 1_024
+/// How far around a repeated line git looks before it leaves it out.
+priv const LOOK_AROUND: u64 = 100
+
+/// What the other text has of a line.
+@derive(Eq, Copy)
+priv enum Seen { Nowhere, Some, Often }
+
+priv fn seen_in(ids: Vec<i64>, counts: Vec<i64>) -> Vec<Seen> {
+    let limit = std.num.min(rough_root(ids.len()), MOST_REPEATS)
+    let out: Vec<Seen> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let count = counts[id.to_u64()]
+        out.push(if count == 0 { .Nowhere } else if count >= limit { .Often } else { .Some })
+    }
+    out
+}
+
+/// Whether a line that repeats a lot stands among lines that are only here, so that matching it would
+/// split a change in two for nothing.
+priv fn is_lost(seen: Vec<Seen>, at: u64, from: u64, to: u64) -> bool {
+    let (missing, common) = (0u64, 2u64)
+    let first = if at - from > LOOK_AROUND { at - LOOK_AROUND } else { from }
+    let i = at
+    while i > first {
+        i -= 1
+        if seen[i] == .Some { break }
+        if seen[i] == .Nowhere { missing += 1 } else { common += 1 }
+    }
+    if missing == 0 { return false }
+    let before = missing
+    let last = std.num.min(at + LOOK_AROUND + 1, to)
+    i = at + 1
+    while i < last && seen[i] != .Some {
+        if seen[i] == .Nowhere { missing += 1 } else { common += 1 }
+        i += 1
+    }
+    missing > before && missing > 3 * common
+}
+
+priv fn compared_lines(seen: Vec<Seen>, from: u64, to: u64, mut changed: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to {
+        if seen[i] == .Nowhere || (seen[i] == .Often && is_lost(seen, i, from, to)) { changed[i] = true } else { out.push(i) }
+    }
+    out
+}
+
+/// Steps after which a search that found a long run may stop there.
+priv const LONG_SEARCH: i64 = 256
+priv const LONG_RUN: i64 = 20
+
+priv struct Sides {
+    a: Vec<i64>,
+    b: Vec<i64>,
+    /// How far each diagonal got, from the start and from the end.
+    ahead: Vec<i64>,
+    back: Vec<i64>,
+    offset: i64,
+    most_cost: i64,
+}
+
+@derive(Copy)
+priv struct Box {
+    a_from: i64,
+    a_to: i64,
+    b_from: i64,
+    b_to: i64,
+    /// The search goes on however long it takes.
+    exact: bool,
+}
+
+@derive(Copy)
+priv struct Split {
+    x: i64,
+    y: i64,
+    exact_before: bool,
+    exact_after: bool,
+}
+
+priv fn run_before(sides: Sides, x: i64, y: i64) -> bool {
+    for k in 1..LONG_RUN + 1 { if sides.a[(x - k).to_u64()] != sides.b[(y - k).to_u64()] { return false } }
+    true
+}
+
+priv fn run_after(sides: Sides, x: i64, y: i64) -> bool {
+    for k in 0..LONG_RUN { if sides.a[(x + k).to_u64()] != sides.b[(y + k).to_u64()] { return false } }
+    true
+}
+
+/// The place farthest from a corner that ends in a long run, if it is far enough for what it cost.
+priv fn good_split(sides: Sides, box: Box, cost: i64, ahead: (i64, i64), back: (i64, i64)) -> Option<Split> {
+    let (best, x_best, y_best) = (0i64, 0i64, 0i64)
+    let middle = box.a_from - box.b_from
+    let d = ahead.1
+    while d >= ahead.0 {
+        let x = sides.ahead[(d + sides.offset).to_u64()]
+        let y = x - d
+        let score = (x - box.a_from) + (y - box.b_from) - std.num.max(d - middle, middle - d)
+        if score > 4 * cost && score > best && box.a_from + LONG_RUN <= x && x < box.a_to && box.b_from + LONG_RUN <= y && y < box.b_to && run_before(sides, x, y) {
+            best = score
+            x_best = x
+            y_best = y
+        }
+        d -= 2
+    }
+    if best > 0 { return .Some(Split { x: x_best, y: y_best, exact_before: true, exact_after: false }) }
+    middle = box.a_to - box.b_to
+    d = back.1
+    while d >= back.0 {
+        let x = sides.back[(d + sides.offset).to_u64()]
+        let y = x - d
+        let score = (box.a_to - x) + (box.b_to - y) - std.num.max(d - middle, middle - d)
+        if score > 4 * cost && score > best && box.a_from < x && x <= box.a_to - LONG_RUN && box.b_from < y && y <= box.b_to - LONG_RUN && run_after(sides, x, y) {
+            best = score
+            x_best = x
+            y_best = y
+        }
+        d -= 2
+    }
+    if best > 0 { .Some(Split { x: x_best, y: y_best, exact_before: false, exact_after: true }) } else { .None }
+}
+
+/// Where the farthest of both searches got.
+priv fn farthest(sides: Sides, box: Box, ahead: (i64, i64), back: (i64, i64)) -> Split {
+    let (ahead_best, ahead_x) = (-1i64, -1i64)
+    let d = ahead.1
+    while d >= ahead.0 {
+        let x = std.num.min(sides.ahead[(d + sides.offset).to_u64()], box.a_to)
+        if x - d > box.b_to { x = box.b_to + d }
+        if ahead_best < x + x - d {
+            ahead_best = x + x - d
+            ahead_x = x
+        }
+        d -= 2
+    }
+    let (back_best, back_x) = (FAR, FAR)
+    d = back.1
+    while d >= back.0 {
+        let x = std.num.max(sides.back[(d + sides.offset).to_u64()], box.a_from)
+        if x - d < box.b_from { x = box.b_from + d }
+        if x + x - d < back_best {
+            back_best = x + x - d
+            back_x = x
+        }
+        d -= 2
+    }
+    if box.a_to + box.b_to - back_best < ahead_best - (box.a_from + box.b_from) {
+        Split { x: ahead_x, y: ahead_best - ahead_x, exact_before: true, exact_after: false }
+    } else {
+        Split { x: back_x, y: back_best - back_x, exact_before: false, exact_after: true }
+    }
+}
+
+priv fn split_of(mut sides: Sides, box: Box) -> Split {
+    let offset = sides.offset
+    let lowest = box.a_from - box.b_to
+    let highest = box.a_to - box.b_from
+    let ahead_middle = box.a_from - box.b_from
+    let back_middle = box.a_to - box.b_to
+    let odd = (ahead_middle - back_middle) % 2 != 0
+    let (ahead_min, ahead_max) = (ahead_middle, ahead_middle)
+    let (back_min, back_max) = (back_middle, back_middle)
+    sides.ahead[(ahead_middle + offset).to_u64()] = box.a_from
+    sides.back[(back_middle + offset).to_u64()] = box.a_to
+    let cost: i64 = 1
+    loop {
+        let long_run = false
+        if ahead_min > lowest {
+            ahead_min -= 1
+            sides.ahead[(ahead_min - 1 + offset).to_u64()] = -1
+        } else {
+            ahead_min += 1
+        }
+        if ahead_max < highest {
+            ahead_max += 1
+            sides.ahead[(ahead_max + 1 + offset).to_u64()] = -1
+        } else {
+            ahead_max -= 1
+        }
+        let d = ahead_max
+        while d >= ahead_min {
+            let at = (d + offset).to_u64()
+            let (low, high) = (sides.ahead[at - 1], sides.ahead[at + 1])
+            let x = if low >= high { low + 1 } else { high }
+            let start = x
+            while x < box.a_to && x - d < box.b_to && sides.a[x.to_u64()] == sides.b[(x - d).to_u64()] { x += 1 }
+            if x - start > LONG_RUN { long_run = true }
+            sides.ahead[at] = x
+            if odd && back_min <= d && d <= back_max && sides.back[at] <= x { return Split { x, y: x - d, exact_before: true, exact_after: true } }
+            d -= 2
+        }
+        if back_min > lowest {
+            back_min -= 1
+            sides.back[(back_min - 1 + offset).to_u64()] = FAR
+        } else {
+            back_min += 1
+        }
+        if back_max < highest {
+            back_max += 1
+            sides.back[(back_max + 1 + offset).to_u64()] = FAR
+        } else {
+            back_max -= 1
+        }
+        d = back_max
+        while d >= back_min {
+            let at = (d + offset).to_u64()
+            let (low, high) = (sides.back[at - 1], sides.back[at + 1])
+            let x = if low < high { low } else { high - 1 }
+            let start = x
+            while x > box.a_from && x - d > box.b_from && sides.a[(x - 1).to_u64()] == sides.b[(x - d - 1).to_u64()] { x -= 1 }
+            if start - x > LONG_RUN { long_run = true }
+            sides.back[at] = x
+            if !odd && ahead_min <= d && d <= ahead_max && x <= sides.ahead[at] { return Split { x, y: x - d, exact_before: true, exact_after: true } }
+            d -= 2
+        }
+        if !box.exact {
+            if long_run && cost > LONG_SEARCH && good_split(sides, box, cost, (ahead_min, ahead_max), (back_min, back_max)) is .Some(found) { return found }
+            if cost >= sides.most_cost { return farthest(sides, box, (ahead_min, ahead_max), (back_min, back_max)) }
+        }
+        cost += 1
+    }
+}
+
+/// Marks the lines of each side that the other one does not have.
+priv fn mark_changed(a: Vec<i64>, b: Vec<i64>, mut a_changed: Vec<bool>, mut b_changed: Vec<bool>) {
+    let (a_to, b_to) = (a.len(), b.len())
+    let from: u64 = 0
+    while from < a_to && from < b_to && a[from] == b[from] { from += 1 }
+    while a_to > from && b_to > from && a[a_to - 1] == b[b_to - 1] {
+        a_to -= 1
+        b_to -= 1
+    }
+    let highest: i64 = 0
+    for id in a { highest = std.num.max(highest, id) }
+    for id in b { highest = std.num.max(highest, id) }
+    let in_a: Vec<i64> = [0 for _ in 0..highest.to_u64() + 1]
+    let in_b = in_a.clone()
+    for id in a { in_a[id.to_u64()] += 1 }
+    for id in b { in_b[id.to_u64()] += 1 }
+    let a_lines = compared_lines(seen_in(a, in_b), from, a_to, mut a_changed)
+    let b_lines = compared_lines(seen_in(b, in_a), from, b_to, mut b_changed)
+    let diagonals = a_lines.len() + b_lines.len() + 3
+    let sides = Sides {
+        a: [a[i] for i in a_lines],
+        b: [b[i] for i in b_lines],
+        ahead: [0 for _ in 0..diagonals],
+        back: [0 for _ in 0..diagonals],
+        offset: b_lines.len().to_i64() + 1,
+        most_cost: std.num.max(rough_root(diagonals), LONG_SEARCH),
+    }
+    let left: Vec<Box> = [Box { a_from: 0, a_to: a_lines.len().to_i64(), b_from: 0, b_to: b_lines.len().to_i64(), exact: false }]
+    while left.len() > 0 {
+        let box = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        while box.a_from < box.a_to && box.b_from < box.b_to && sides.a[box.a_from.to_u64()] == sides.b[box.b_from.to_u64()] {
+            box.a_from += 1
+            box.b_from += 1
+        }
+        while box.a_from < box.a_to && box.b_from < box.b_to && sides.a[(box.a_to - 1).to_u64()] == sides.b[(box.b_to - 1).to_u64()] {
+            box.a_to -= 1
+            box.b_to -= 1
+        }
+        if box.a_from == box.a_to || box.b_from == box.b_to {
+            for i in box.a_from..box.a_to { a_changed[a_lines[i.to_u64()]] = true }
+            for i in box.b_from..box.b_to { b_changed[b_lines[i.to_u64()]] = true }
+            continue
+        }
+        let split = split_of(mut sides, box)
+        left.push(Box { a_from: split.x, a_to: box.a_to, b_from: split.y, b_to: box.b_to, exact: split.exact_after })
+        left.push(Box { a_from: box.a_from, a_to: split.x, b_from: box.b_from, b_to: split.y, exact: split.exact_before })
+    }
+}
+
+/// How far a line starts from the margin as git sees it, a tab going to the next eighth; -1 for a line of only spaces.
+pub fn git_indent(line: [u8]) -> i64 {
+    let width: i64 = 0
+    for c in line {
+        match c {
+            ' ' => { width += 1 },
+            '\t' => { width += 8 - width % 8 },
+            '\n' | '\r' => {},
+            _ => { return width },
+        }
+        if width >= MOST_INDENT { return MOST_INDENT }
+    }
+    -1
+}
+
+priv const MOST_INDENT: i64 = 200
+priv const MOST_BLANKS: i64 = 20
+priv const MOST_SLIDING: i64 = 100
+/// What a smaller indentation is worth against everything else.
+priv const INDENT_WORTH: i64 = 60
+
+@derive(Copy)
+priv struct Score { indent: i64, penalty: i64 }
+
+/// How badly a change that starts or ends before a line reads.
+priv fn edge_score(count: i64, at: i64, indent: |i64| -> i64) -> Score {
+    let ends = at >= count
+    let own = if ends { -1 } else { indent(at) }
+    let (blanks_before, before) = (0i64, -1i64)
+    let i = at - 1
+    while i >= 0 {
+        before = indent(i)
+        if before != -1 { break }
+        blanks_before += 1
+        if blanks_before == MOST_BLANKS {
+            before = 0
+            break
+        }
+        i -= 1
+    }
+    let (blanks_after, after) = (0i64, -1i64)
+    i = at + 1
+    while i < count {
+        after = indent(i)
+        if after != -1 { break }
+        blanks_after += 1
+        if blanks_after == MOST_BLANKS {
+            after = 0
+            break
+        }
+        i += 1
+    }
+    let penalty: i64 = 0
+    if before == -1 && blanks_before == 0 { penalty += 1 }
+    if ends { penalty += 21 }
+    let own_blanks = if own == -1 { blanks_after + 1 } else { 0 }
+    let blanks = blanks_before + own_blanks
+    penalty += 6 * own_blanks - 30 * blanks
+    let shown = if own == -1 { after } else { own }
+    if shown != -1 && before != -1 {
+        if shown > before {
+            penalty += if blanks != 0 { 10 } else { -4 }
+        } else if shown < before {
+            penalty += if blanks != 0 { 17 } else if after > shown { 24 } else { 23 }
+        }
+    }
+    Score { indent: shown, penalty }
+}
+
+/// A run of changed lines, or the empty one between two lines that stay.
+@derive(Copy)
+priv struct Group { start: i64, end: i64 }
+
+priv fn is_changed(changed: Vec<bool>, at: i64) -> bool { at >= 0 && at < changed.len().to_i64() && changed[at.to_u64()] }
+
+priv fn group_from(changed: Vec<bool>, start: i64) -> Group {
+    let end = start
+    while is_changed(changed, end) { end += 1 }
+    Group { start, end }
+}
+
+priv fn group_until(changed: Vec<bool>, end: i64) -> Group {
+    let start = end
+    while is_changed(changed, start - 1) { start -= 1 }
+    Group { start, end }
+}
+
+priv fn slides_up(ids: Vec<i64>, of: Group) -> bool { of.start > 0 && ids[(of.start - 1).to_u64()] == ids[(of.end - 1).to_u64()] }
+
+priv fn slid_up(mut changed: Vec<bool>, of: Group) -> Group {
+    changed[(of.start - 1).to_u64()] = true
+    changed[(of.end - 1).to_u64()] = false
+    let start = group_until(changed, of.start - 1).start
+    Group { start, end: of.end - 1 }
+}
+
+priv fn slides_down(ids: Vec<i64>, of: Group) -> bool { of.end < ids.len().to_i64() && ids[of.start.to_u64()] == ids[of.end.to_u64()] }
+
+priv fn slid_down(mut changed: Vec<bool>, of: Group) -> Group {
+    changed[of.start.to_u64()] = false
+    changed[of.end.to_u64()] = true
+    let end = group_from(changed, of.end + 1).end
+    Group { start: of.start + 1, end }
+}
+
+/// Where a block that can slide reads best: where it ends.
+priv fn best_end(count: i64, of: Group, earliest: i64, indent: |i64| -> i64) -> i64 {
+    let size = of.end - of.start
+    let end = std.num.max(earliest, std.num.max(of.end - size - 1, of.end - MOST_SLIDING))
+    let (best, best_score) = (-1i64, Score { indent: 0, penalty: 0 })
+    while end <= of.end {
+        let (last, first) = (edge_score(count, end, indent), edge_score(count, end - size, indent))
+        let score = Score { indent: last.indent + first.indent, penalty: last.penalty + first.penalty }
+        let worse = if score.indent > best_score.indent { INDENT_WORTH } else if score.indent < best_score.indent { -INDENT_WORTH } else { 0 }
+        if best == -1 || worse + score.penalty - best_score.penalty <= 0 {
+            best = end
+            best_score = score
+        }
+        end += 1
+    }
+    best
+}
+
+/// Slides each block of one side: next to a change of the other side when it can, and otherwise to where it reads best.
+priv fn settle_blocks(ids: Vec<i64>, mut changed: Vec<bool>, other_changed: Vec<bool>, indent: |i64| -> i64) {
+    let count = ids.len().to_i64()
+    let of = group_from(changed, 0)
+    let other = group_from(other_changed, 0)
+    loop {
+        if of.end > of.start {
+            let (earliest, beside) = (of.end, false)
+            loop {
+                let size = of.end - of.start
+                while slides_up(ids, of) {
+                    of = slid_up(mut changed, of)
+                    other = group_until(other_changed, other.start - 1)
+                }
+                earliest = of.end
+                beside = other.end > other.start
+                while slides_down(ids, of) {
+                    of = slid_down(mut changed, of)
+                    other = group_from(other_changed, other.end + 1)
+                    if other.end > other.start { beside = true }
+                }
+                if size == of.end - of.start { break }
+            }
+            if of.end != earliest {
+                let end = if beside { -1 } else { best_end(count, of, earliest, indent) }
+                while if beside { other.end == other.start } else { of.end > end } {
+                    of = slid_up(mut changed, of)
+                    other = group_until(other_changed, other.start - 1)
+                }
+            }
+        }
+        if of.end == count { return }
+        of = group_from(changed, of.end + 1)
+        other = group_from(other_changed, other.end + 1)
+    }
+}
+
+/// The way from `a` to `b` that git prints, where equal ids are equal lines. It is not always the
+/// shortest: git leaves out lines that repeat a lot and settles for a good split when the search gets
+/// long. `placed` then slides each block to where it reads best, which changes no count. The rules
+/// follow imara-diff; where it and git differ, git.
+pub fn git_steps(a: Vec<i64>, b: Vec<i64>, placed: bool, old_indent: |i64| -> i64, new_indent: |i64| -> i64) -> Vec<Step> {
+    let a_changed: Vec<bool> = [false for _ in 0..a.len()]
+    let b_changed: Vec<bool> = [false for _ in 0..b.len()]
+    mark_changed(a, b, mut a_changed, mut b_changed)
+    if placed {
+        settle_blocks(a, mut a_changed, b_changed, old_indent)
+        settle_blocks(b, mut b_changed, a_changed, new_indent)
+    }
+    let steps: Vec<Step> = Vec.with_capacity(a.len() + b.len())
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() || j < b.len() {
+        if i < a.len() && a_changed[i] {
+            steps.push(.Removed)
+            i += 1
+        } else if j < b.len() && b_changed[j] {
+            steps.push(.Added)
+            j += 1
+        } else {
+            steps.push(.Same)
+            i += 1
+            j += 1
+        }
+    }
+    steps
+}

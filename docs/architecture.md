@@ -223,6 +223,8 @@ cambio trae solo lo que cambió.
 - Los padres y las fechas salen del `commit-graph` de git cuando existe, y si no, de los commits.
 - Las carpetas con repositorios se recuerdan un minuto; `repos?refresh=1` las busca de nuevo.
 - Un repositorio con una opción que VeinStack no sabe leer lo contesta `git.exe`: igual de bien, más despacio.
+- Los parches y sus recuentos son los de `git diff`, letra a letra: `git_steps` sigue sus reglas, aunque a veces quite y ponga
+  alguna línea de más. El resaltado dentro de una línea usa su propio comparador.
 
 ## El uso y su coste
 
