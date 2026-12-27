@@ -186,3 +186,42 @@ test "contexts and models carry the cache totals of the stats, and the days add 
         assert close(all.totals.coordination.cost.value, 0.75) && close(all.daily[0].coordination.value, 0.75)
     }
 }
+
+priv fn waiting() -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT COUNT(*) FROM usage_stale", [])? }
+
+priv fn every_way(id: str) -> Vec<vstack.contracts.TelemetryView> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let ways: Vec<vstack.contracts.TelemetryGroupBy> = [.Strategy, .Model, .Coordinator, .Profile, .Task]
+    let out: Vec<vstack.contracts.TelemetryView> = []
+    for way in ways { out.push(telemetry_view(.Some(id.clone()), way, AT, .None)?) }
+    out
+}
+
+test "what is added up beforehand gives the figures of the events, also when they change afterwards" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, vstack.store.Notice.Silent, vstack.store.Migrated(vstack.store.Options { home: "" }), vstack.store.Records.Live("m") } {
+        let id = demo()?
+        let task = new_task(id, "added up", .Some("cheap"))?
+        let attempt = started(id, task.key, on_route("pi", "model-a"))?
+        let other = started(id, new_task(id, "other", .None)?.key, on_route("pi", "model-b"))?
+        stored(Turn { cache_read: .Some(100), ..spent("s1", attempt, "model-a", .Some(0.25)) })?
+        stored(Turn { at: "2026-01-02T10:00:00Z", ..spent("s2", attempt, "model-a", .None) })?
+        stored(spent("s3", other, "model-b", .Some(0.5)))?
+        stored(coordinated(0.75, 100, 10))?
+        assert waiting()? == 3
+        let from_events = every_way(id)?
+        vstack.store.add_up_usage()?
+        assert waiting()? == 0 && every_way(id)? == from_events
+
+        // A turn that is corrected, one that changes hands and one that goes away each leave their old owner behind.
+        run(sql"UPDATE usage_events SET cost_usd = 2.0 WHERE id = 'row-s1'")?
+        run(sql"UPDATE usage_events SET attempt_id = ${other.id} WHERE id = 'row-s2'")?
+        run(sql"DELETE FROM usage_events WHERE bucket = 'coordination'")?
+        let changed = every_way(id)?
+        assert waiting()? == 3 && changed != from_events && changed[0].totals.coordination.cost.value is .None
+        assert close(changed[0].daily[0].workers.value, 2.5) && changed[0].unpriced.events == 1
+        vstack.store.add_up_usage()?
+        assert waiting()? == 0 && every_way(id)? == changed
+        run(sql"DELETE FROM usage_groups")?
+        run(sql"INSERT INTO usage_stale (owner) SELECT DISTINCT attempt_id FROM usage_events")?
+        assert every_way(id)? == changed
+    }
+}

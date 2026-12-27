@@ -8,9 +8,9 @@ struct TelemetryIndex {
     priv task_of: Vec<u64>,
     /// Whether a task of each key was accepted.
     priv done: Vec<bool>,
-    /// The key of each event that belongs to a task of the scope.
-    priv event_keys: Vec<Option<u64>>,
-    /// Whether each event is a coordinator's own turn.
+    /// The key of each group of events that belongs to a task of the scope.
+    priv group_keys: Vec<Option<u64>>,
+    /// Whether each group is a coordinator's own turns.
     priv coordination: Vec<bool>,
     /// Spawns of the attempts of the task of each key.
     priv spawns: Vec<i64>,
@@ -36,14 +36,14 @@ priv fn index_of(inputs: TelemetryInputs) -> TelemetryIndex {
     }
     let threads: Set<str> = Set.new()
     for thread in inputs.coordinator_threads { threads.insert(thread.clone()) }
-    let event_keys: Vec<Option<u64>> = []
+    let group_keys: Vec<Option<u64>> = []
     let coordination: Vec<bool> = []
-    for event in inputs.events {
-        event_keys.push(if event.task_key is .Some(key) { places.lookup(key) } else { .None })
+    for group in inputs.groups {
+        group_keys.push(if group.task_key is .Some(key) { places.lookup(key) } else { .None })
         // Across projects every coordination thread belongs to the view; one project's view takes only its own.
-        coordination.push(event.bucket.value is .Coordination && (!inputs.scoped || (event.t3_thread_id is .Some(thread) && threads.contains(thread))))
+        coordination.push(group.bucket.value is .Coordination && (!inputs.scoped || (group.t3_thread_id is .Some(thread) && threads.contains(thread))))
     }
-    TelemetryIndex { spawns: spawns_by_key(inputs, task_of), task_keys, task_of, done, event_keys, coordination }
+    TelemetryIndex { spawns: spawns_by_key(inputs, task_of), task_keys, task_of, done, group_keys, coordination }
 }
 
 priv fn spawns_by_key(inputs: TelemetryInputs, task_of: Vec<u64>) -> Vec<i64> {
@@ -76,7 +76,13 @@ struct DateRange {
     priv to: Option<i64> = .None,
 }
 
-fn DateRange.add(mut range: DateRange, ts: str) {
+/// Takes in what lies from `first` to `last`.
+fn DateRange.add(mut range: DateRange, first: str, last: str) {
+    range.reach(first)
+    range.reach(last)
+}
+
+fn DateRange.reach(mut range: DateRange, ts: str) {
     let .Some(at) = vstack.domain.date_ms(ts) else { return }
     if range.from is .None || at < (range.from ?? at) { range.from = .Some(at) }
     if range.to is .None || at > (range.to ?? at) { range.to = .Some(at) }
@@ -112,26 +118,26 @@ pub fn telemetry_groupings(move inputs: TelemetryInputs, at: str, prices: Option
     let rates = RateMemo.new()
     let daily = DailyTally.new()
     let layers = PriceLayers.new()
-    for place in 0..inputs.events.len() {
-        let key = index.event_keys[place]
+    for place in 0..inputs.groups.len() {
+        let key = index.group_keys[place]
         if key is .Some(task) {
-            work.add(inputs.events[place], key, index.done[task])
-            cache.add(inputs.events[place], rates.rates(prices, inputs.events[place].model))
-            daily.add_work(inputs.events[place])
-            if inputs.events[place].cost_usd is .None {
-                unpriced_events += 1
-                unpriced.add(inputs.events[place])
+            work.add(inputs.groups[place], key, index.done[task])
+            cache.add(inputs.groups[place], rates.rates(prices, inputs.groups[place].model))
+            daily.add_work(inputs.groups[place])
+            if inputs.groups[place].cost_usd is .None {
+                unpriced_events += inputs.groups[place].events
+                unpriced.add(inputs.groups[place])
             }
         }
         if index.coordination[place] {
-            coordinated += 1
-            let task = if key is .Some(_) { key } else { foreign_key(mut foreign, inputs.events[place].task_key, index.task_of.len()) }
-            turns.add(inputs.events[place], task, true)
-            daily.add_coordination(inputs.events[place])
+            coordinated += inputs.groups[place].events
+            let task = if key is .Some(_) { key } else { foreign_key(mut foreign, inputs.groups[place].task_key, index.task_of.len()) }
+            turns.add(inputs.groups[place], task, true)
+            daily.add_coordination(inputs.groups[place])
         }
         if key is .None && !index.coordination[place] { continue }
-        range.add(inputs.events[place].ts)
-        layers.add(inputs.events[place].cost_usd, inputs.events[place].price_source)
+        range.add(inputs.groups[place].first_ts, inputs.groups[place].last_ts)
+        layers.add(inputs.groups[place].cost_usd, inputs.groups[place].price_source)
     }
     let count = TaskCount {}
     for task in inputs.tasks { count.add(task) }
@@ -237,19 +243,19 @@ pub fn TelemetryGroupings.view(groupings: TelemetryGroupings, group_by: vstack.c
             let _ = buckets.list[place].keys.insert(key)
         }
     }
-    for at in 0..groupings.inputs.events.len() {
+    for at in 0..groupings.inputs.groups.len() {
         if index.coordination[at] { continue }
-        let .Some(key) = index.event_keys[at] else { continue }
+        let .Some(key) = index.group_keys[at] else { continue }
         let place: u64 = 0
         if by_event {
-            let id = if group_by is .Model { groupings.inputs.events[at].model.clone() ?? NO_MODEL } else { groupings.inputs.events[at].attempt_coordinator_model.clone() ?? NO_COORDINATOR }
+            let id = if group_by is .Model { groupings.inputs.groups[at].model.clone() ?? NO_MODEL } else { groupings.inputs.groups[at].attempt_coordinator_model.clone() ?? NO_COORDINATOR }
             place = buckets.place(id, id)
             let _ = buckets.list[place].keys.insert(key)
         } else {
             place = bucket_of[key]
         }
         let accepted = groupings.inputs.tasks[index.task_of[key]].status.value is .Done
-        buckets.list[place].tally.add(groupings.inputs.events[at], .Some(key), accepted)
+        buckets.list[place].tally.add(groupings.inputs.groups[at], .Some(key), accepted)
     }
     let colors = vstack.domain.color_indexes([bucket.id.clone() for bucket in buckets.list])
     let rows = [groupings.row(bucket, group_by, colors.lookup(bucket.id)) for bucket in buckets.list]

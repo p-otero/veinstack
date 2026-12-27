@@ -1,0 +1,88 @@
+namespace vstack.store
+
+/// Events of one owner that only differ in what they measure, added up and joined with their attempt and task.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct UsageGroupRow {
+    pub attempt_id: Option<str>,
+    pub parent_attempt_id: Option<str>,
+    /// Only of a coordinator's own turns.
+    pub t3_thread_id: Option<str>,
+    pub bucket: Word<vstack.contracts.UsageBucket>,
+    pub model: Option<str>,
+    /// The UTC day, as `2026-01-31`.
+    pub day: str,
+    pub cost_quality: Word<vstack.contracts.CostQuality>,
+    pub price_source: Option<str>,
+    /// Whether they are T3's totals of a subagent, which carry no cache split.
+    pub aggregate: i64,
+    pub events: i64,
+    pub first_ts: str,
+    pub last_ts: str,
+    /// None when no price was known for any: priced events and the others are never in one group.
+    pub cost_usd: Option<f64>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    /// How many of the events read something from the cache.
+    pub cached: i64,
+    /// The task of the attempt, or of the attempt that spawned it; the next fields alike.
+    pub task_key: Option<str>,
+    pub attempt_coordinator_model: Option<str>,
+    pub attempt_repair_of: Option<str>,
+    pub context_mode: Option<Word<vstack.contracts.ContextMode>>,
+}
+
+priv const GROUP_COLUMNS: str = "attempt_id, parent_attempt_id, t3_thread_id, bucket, model, day, cost_quality, price_source, priced, aggregate,
+    events, first_ts, last_ts, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cached"
+
+/// The groups of the owners whose events changed since they were added up, from the events themselves.
+priv fn stale_groups() -> sql.Query {
+    let start = vstack.contracts.AGGREGATE_SOURCE_PREFIX.clone()
+    // `+` keeps SQLite from looking for the events without a thread, which are most of them.
+    sql"SELECT COALESCE(attempt_id, parent_attempt_id, t3_thread_id, '') AS owner, attempt_id, parent_attempt_id,
+            CASE WHEN bucket = 'coordination' THEN t3_thread_id END AS t3_thread_id, bucket, model, substr(ts, 1, 10) AS day,
+            cost_quality, price_source, cost_usd IS NOT NULL AS priced, substr(source_key, 1, length($start)) = $start AS aggregate,
+            COUNT(*) AS events, MIN(ts) AS first_ts, MAX(ts) AS last_ts, SUM(cost_usd) AS cost_usd,
+            SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens,
+            SUM(cache_write_tokens) AS cache_write_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) AS cached
+        FROM usage_events
+        WHERE attempt_id IN (SELECT owner FROM usage_stale)
+            OR (attempt_id IS NULL AND parent_attempt_id IN (SELECT owner FROM usage_stale))
+            OR (attempt_id IS NULL AND parent_attempt_id IS NULL AND bucket = 'coordination' AND t3_thread_id IN (SELECT owner FROM usage_stale))
+            OR (bucket = 'coordination' AND +attempt_id IS NULL AND +parent_attempt_id IS NULL AND +t3_thread_id IS NULL AND '' IN (SELECT owner FROM usage_stale))
+        GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+}
+
+/// Adds up again what changed. It writes nothing when nothing did.
+pub fn add_up_usage() needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if number(sql"SELECT EXISTS (SELECT 1 FROM usage_stale)")? == 0 { return }
+    exec(sql"DELETE FROM usage_groups WHERE owner IN (SELECT owner FROM usage_stale)")?
+    exec(sql"INSERT INTO usage_groups (owner, ${sql.frag(GROUP_COLUMNS)}) ${stale_groups()}")?
+    exec(sql"DELETE FROM usage_stale")?
+}
+
+/// The usage of the attempts of a project and of its coordinators, or of every project.
+pub fn select_usage_groups(scope: Scope, coordinator_threads: Vec<str>) -> Vec<UsageGroupRow> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let filter = match scope {
+        .All => sql"",
+        .Project { id } => {
+            let parts: Vec<sql.Query> = [sql"t.project_id = $id", sql"pt.project_id = $id"]
+            if coordinator_threads.len() > 0 { parts.push(sql"g.bucket = 'coordination' AND g.t3_thread_id IN ${sql.list(coordinator_threads)}") }
+            sql.where_clause(sql.or_all(parts))
+        }
+    }
+    let columns = sql.frag(GROUP_COLUMNS)
+    rows<UsageGroupRow>(sql"SELECT g.attempt_id, g.parent_attempt_id, g.t3_thread_id, g.bucket, g.model, g.day, g.cost_quality, g.price_source, g.aggregate,
+            g.events, g.first_ts, g.last_ts, g.cost_usd, g.input_tokens, g.output_tokens, g.cache_read_tokens, g.cache_write_tokens, g.cached,
+            COALESCE(t.key, pt.key) AS task_key,
+            COALESCE(a.coordinator_model, pa.coordinator_model) AS attempt_coordinator_model,
+            COALESCE(a.repair_of, pa.repair_of) AS attempt_repair_of,
+            COALESCE(a.context_mode, pa.context_mode) AS context_mode
+        FROM (SELECT $columns FROM usage_groups WHERE owner NOT IN (SELECT owner FROM usage_stale)
+            UNION ALL SELECT $columns FROM (${stale_groups()})) g
+        LEFT JOIN attempts a ON a.id = g.attempt_id
+        LEFT JOIN tasks t ON t.id = a.task_id
+        LEFT JOIN attempts pa ON pa.id = g.parent_attempt_id
+        LEFT JOIN tasks pt ON pt.id = pa.task_id $filter")?
+}
