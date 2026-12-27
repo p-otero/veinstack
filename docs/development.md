@@ -11,7 +11,9 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `blood test --dev` | The tests of the commands, the server and the interface |
 | `blood test --dev --all-reaching vstack.desktop` | Those of the window |
 | `blood lint` | Advice; nothing refused may remain |
-| `python src/pack/pack.py OUT.exe` | The program with its page, fonts and skills. `--quick` skips the slow optimizations |
+| `python src/pack/pack.py OUT.exe` | The program with its page, fonts and skill. `--quick` skips the slow optimizations |
+| `python src/pack/installer.py EXE [FOLDER]` | The installer of that program. It needs Inno Setup 6 |
+| `node src/web/check/update.mjs EXE NEWER` | How a program changes while it is used: the board, an agent's MCP and the installer |
 | `node src/web/build.mjs FOLDER` | Only the page |
 | `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
 | `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying, and the board on a phone. With an ffmpeg that has quirc it reads the QR code |
@@ -55,7 +57,7 @@ Without `VSTACK_HOME` the data is in `~/.veinstack`.
 
 ## One program
 
-`pack.py` gives the program its icon and its version, and puts the page, the fonts, the skills, the model traits and
+`pack.py` gives the program its icon and its version, and puts the page, the fonts, the skill, the model traits and
 the notices after the end of the `.exe`, packed with gzip; `vstack.packed` reads them. Windows takes fonts only from
 files, so the window leaves them in
 `%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.
@@ -63,5 +65,8 @@ files, so the window leaves them in
 ## Release
 
 1. Write the version in `src/cli/version.blood` and its notes in `docs/releases/vVERSION.md`, and merge them.
-2. Push the tag `vVERSION`. GitHub runs every test, builds `vstack.exe` and publishes it with its SHA-256. A version with
-   a hyphen, such as `0.1.0-alpha`, is a pre-release.
+2. Push the tag `vVERSION`. GitHub runs every test, builds `vstack.exe` and its installer and publishes them with their
+   SHA-256. A version with a hyphen, such as `0.1.0-alpha`, is a pre-release: only who runs a pre-release is offered it.
+
+The programs that are out there update from the newest release: it needs an asset named `vstack.exe`, whose digest GitHub
+gives. The name of the installer in the applications of Windows, `AppId` in `src/pack/vstack.iss`, never changes.

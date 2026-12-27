@@ -1,0 +1,196 @@
+/// A new version of the program: what the page knows of it, and the button at the foot of the sidebar that brings it
+/// and starts it. While there is nothing new nothing is drawn.
+namespace vstack.page.update
+
+priv const API: str = "/api/update"
+/// The server looks on its own when it starts, and its answer comes a moment after the page.
+priv const SOON_MS: i64 = 20_000
+priv const LATER_MS: i64 = 30 * 60_000
+/// While something is on its way.
+priv const MOVING_MS: i64 = 500
+
+pub struct State {
+    /// Whoever draws the page wants to know what is new once the board is in.
+    pub curious: bool = false
+    report: Option<vstack.contracts.UpdateReport> = .None
+    /// The version this page came with: the server may be of a later one by now.
+    came_with: str = ""
+    asking: bool = false
+    /// The person pressed, and its answer is still to come.
+    pressed: bool = false
+    looks: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Look
+    /// The look planned as that number, unless another came before.
+    Due(u64)
+    Install
+    StartAgain
+    /// The server's answer to an `Ask.Call` whose key began with `update:`.
+    Answered(str, i64, str)
+}
+
+@derive(Eq, Show)
+pub enum Stage {
+    Nothing
+    /// That version can be brought, or why it did not come the last time.
+    Offered(str, str)
+    Coming(i64)
+    /// It is in place: pressing starts it.
+    Ready
+    /// The server starts again by itself.
+    Starting
+    /// The server is in a terminal of the person.
+    ByHand
+}
+
+pub fn stage(s: vstack.page.State) -> Stage {
+    let own = s.update
+    let .Some(report) = own.report else { return .Nothing }
+    if own.came_with != report.version { return .Ready }
+    if own.pressed { return .Coming(0) }
+    match report.state {
+        .Current => .Nothing,
+        .Available => .Offered("${report.latest ?? ""}", "${report.trouble ?? ""}"),
+        .Downloading => .Coming(report.percent ?? 0),
+        .Restart => .Ready,
+        .Restarting => .Starting,
+        .ByHand => .ByHand,
+    }
+}
+
+priv fn moves(own: Stage) -> bool { match own { .Coming(_) | .Starting => true, _ => false } }
+
+/// The page that says what is new.
+priv fn news(s: vstack.page.State) -> Option<str> {
+    if stage(s) is .Nothing { return .None }
+    if s.update.report is .Some(report) { report.page.clone() } else { .None }
+}
+
+/// The board is in.
+pub fn loaded(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if !s.update.curious { return }
+    s.update.curious = false
+    look(mut s)
+    plan(mut s, SOON_MS, mut cmds)
+}
+
+priv fn plan(mut s: vstack.page.State, wait_ms: i64, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.update.looks += 1u64
+    cmds.after(std.time.millis(wait_ms), .Update(.Due(s.update.looks)))
+}
+
+priv fn look(mut s: vstack.page.State) {
+    if !s.live || s.update.asking || s.away_since is .Some(_) { return }
+    s.update.asking = true
+    s.asks.push(.Call { key: "update:look", method: "GET", path: "$API", body: "" })
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Look => if s.update.report is .Some(_) { look(mut s) },
+        .Due(at) => if at == s.update.looks { look(mut s); plan(mut s, if moves(stage(s)) { MOVING_MS } else if s.away_since is .Some(_) { SOON_MS } else { LATER_MS }, mut cmds) },
+        .Install => {
+            if !(stage(s) is .Offered(_, _)) { return }
+            s.update.pressed = true
+            s.asks.push(.Call { key: "update:install", method: "POST", path: "$API/install", body: "" })
+            s.asks.push(.Say("Downloading the update"))
+        }
+        .StartAgain => s.asks.push(.StartAgain),
+        .Answered(key, status, body) => {
+            if key == "install" { s.update.pressed = false } else { s.update.asking = false }
+            let was = stage(s)
+            let read: Option<vstack.contracts.UpdateReport> = try std.json.decode<vstack.contracts.UpdateReport>(body)
+            if status == 200 && read is .Some(report) {
+                if s.update.came_with == "" { s.update.came_with = report.version.clone() }
+                s.update.report = .Some(report.clone())
+            } else if key == "install" && s.update.report is .Some(before) {
+                s.update.report = .Some(vstack.contracts.UpdateReport { trouble: .Some("the board did not answer"), ..before.clone() })
+            }
+            let now = stage(s)
+            if now is .Ready && !(was is .Ready) && !(was is .Nothing) { s.asks.push(.Say("The update is ready")) }
+            if now is .Offered(_, trouble) && trouble != "" && moves(was) { s.asks.push(.Say("The update did not come: $trouble")) }
+            if moves(now) { plan(mut s, MOVING_MS, mut cmds) }
+        }
+    }
+}
+
+/// What the button says, what it does when it can be pressed, and its mark.
+priv fn face(s: vstack.page.State) -> Option<(str, Option<Msg>, str)> {
+    match stage(s) {
+        .Nothing => .None,
+        .Offered(version, trouble) => .Some((if trouble == "" { "Update to $version" } else { "Try the update again" }, .Some(.Install), vstack.kit.icon.DOWNLOAD)),
+        .Coming(percent) => .Some(("Downloading $percent %", .None, vstack.kit.icon.DOWNLOAD)),
+        .Ready => .Some(("Restart to update", .Some(.StartAgain), vstack.kit.icon.REFRESH)),
+        .Starting => .Some(("Restarting the board", .None, vstack.kit.icon.REFRESH)),
+        .ByHand => .Some(("Restart vstack serve", .None, vstack.kit.icon.REFRESH)),
+    }
+}
+
+/// The same, for the search.
+pub fn command(s: vstack.page.State) -> Option<(str, vstack.page.Msg, str)> {
+    let .Some((label, msg, mark)) = face(s) else { return .None }
+    let .Some(own) = msg else { return .None }
+    .Some((label, .Update(own.clone()), mark))
+}
+
+priv fn about(s: vstack.page.State) -> str {
+    match stage(s) {
+        .Offered(_, trouble) => if trouble == "" { "" } else { "It did not come: $trouble." },
+        .ByHand => "The new version is in place. Start it again in the terminal where it runs.",
+        _ => "",
+    }
+}
+
+/// The foot of the sidebar and of the drawer, `w` wide on `base`: only the button's mark when there are no `words`.
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, base: ui.Color, w: f32, words: bool) {
+    let .Some((label, msg, mark)) = face(s) else { return }
+    let sp = t.space
+    let h = sp.pressed(sp.control)
+    let round = t.shape.control_at(h)
+    v.col("update", ui.Box { w: .Fixed(w), h: .Hug, gap: sp.inline }) { mut v =>
+        let said = about(s)
+        if words && said != "" { vstack.kit.prose.draw(mut v, "about", said, vstack.kit.theme.SMALL, vstack.kit.metrics.REGULAR, t.quiet, w) }
+        if msg is .Some(own) {
+            let skin = vstack.kit.controls.Skin.outline(t, base, round)
+            if words {
+                vstack.kit.controls.pressable(mut v, "go", label, w, h, skin, .Update(own.clone()), 0u8) { mut v => inside(mut v, label, mark, t, w) }
+            } else {
+                vstack.kit.controls.icon_button(mut v, "go", label, mark, w.min(h), t.ink, skin, .Update(own.clone()))
+            }
+        } else {
+            let still = v.style(ui.Style { bg: .Some(vstack.kit.theme.over(base, t.muted, 0.6)), radius: round })
+            v.row("still", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, style: still }) { mut v =>
+                if words { inside(mut v, label, mark, t, w) } else {
+                    vstack.kit.controls.gap_w(mut v, "lead", (w - 16.0) / 2.0)
+                    vstack.kit.controls.glyph(mut v, "icon", mark, 16.0, t.quiet)
+                    vstack.kit.controls.hidden(mut v, "label", label)
+                }
+            }
+        }
+        if words && news(s) is .Some(page) {
+            let small = sp.control_small
+            vstack.kit.controls.pressable(mut v, "news", "What is new", w, small, vstack.kit.controls.Skin.ghost(t, base, t.shape.control_at(small)), .Link(page.clone()), 0u8) { mut v =>
+                vstack.kit.controls.gap_w(mut v, "lead", ((w - vstack.kit.metrics.width("What is new", 12.0, vstack.kit.metrics.REGULAR)) / 2.0).round())
+                vstack.kit.controls.line(mut v, "text", "What is new", 12.0, vstack.kit.metrics.REGULAR, t.quiet, 16.0)
+            }
+        }
+    }
+}
+
+priv fn inside(mut v: ui.View<vstack.page.Msg>, label: str, mark: str, t: vstack.kit.theme.Theme, w: f32) {
+    let sp = t.space
+    vstack.kit.controls.gap_w(mut v, "lead", sp.item_pad_x)
+    vstack.kit.controls.glyph(mut v, "icon", mark, 16.0, t.ink)
+    vstack.kit.controls.gap_w(mut v, "gap", sp.inline)
+    vstack.kit.controls.clipped(mut v, "text", label, sp.body.size, vstack.kit.metrics.MEDIUM, t.ink, sp.body.line, w - 2.0 * sp.item_pad_x - 16.0 - sp.inline)
+}
+
+/// Where the keyboard ends in the drawer, when there is something to press here.
+pub fn last(s: vstack.page.State) -> Option<ui.Id> {
+    let foot = ui.key("vstack").child("overlay").child("drawer").child("update")
+    if news(s) is .Some(_) { return .Some(foot.child("news").child("hit")) }
+    if command(s) is .Some(_) { .Some(foot.child("go").child("hit")) } else { .None }
+}

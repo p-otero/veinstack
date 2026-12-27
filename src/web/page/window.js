@@ -172,6 +172,7 @@ export async function openWindow(bytes, width, height, reduced) {
     Say: ({ text }) => { spoken.textContent = text },
     Keep: ({ key, value }) => keep(key, value),
     Link: ({ href }) => { if (/^https?:/.test(href)) openLink(href) },
+    StartAgain: () => location.reload(),
   }
   /** Carries out what the page asks for, now and when it says that it has more. */
   const settle = () => {
@@ -192,7 +193,8 @@ export async function openWindow(bytes, width, height, reduced) {
     place.follow(named)
     pictures.look(JSON.parse(named).task ?? '')
     for (const line of asked) {
-      const [[name, value]] = Object.entries(JSON.parse(line))
+      const errand = JSON.parse(line)
+      const [[name, value]] = typeof errand === 'string' ? [[errand]] : Object.entries(errand)
       errands[name]?.(value)
     }
   }

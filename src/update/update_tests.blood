@@ -1,0 +1,132 @@
+namespace vstack.update
+
+bundle Machine = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live }
+
+/// Releases that nobody published: what they list and the bytes of the program.
+priv layer Releases.Told(listed: str, program: str): Releases needs { std.sys.Fs } {
+    fn list() -> str fails { Trouble } { if listed.is_empty() { fail Trouble { message: "GitHub could not be reached" } } else { listed.clone() } }
+    fn bring(_address: str, path: str, seen: |u64| -> bool) -> u64 fails { Trouble } {
+        try { std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(program)))? } catch { _ => fail Trouble { message: "not written" } }
+        if !seen(program.len) { fail Trouble { message: "it was stopped" } }
+        program.len
+    }
+}
+
+priv layer Applications.Untold: Applications {
+    fn tell(_program: str, _version: str) {}
+}
+
+priv fn sum_of(text: str) -> str {
+    let sum = std.crypto.Sha256.new()
+    sum.update(std.bytes.of_str(text))
+    hex_of(sum.finish())
+}
+
+priv fn release(tag: str, size: u64, sum: str, draft: bool = false) -> str {
+    "{\"tag_name\":\"$tag\",\"draft\":$draft,\"prerelease\":false,\"html_url\":\"https://example.test/$tag\",\"author\":{\"login\":\"x\"},\"assets\":[{\"name\":\"vstack.exe.sha256\",\"size\":80,\"browser_download_url\":\"https://example.test/sum\"},{\"name\":\"vstack.exe\",\"size\":$size,\"digest\":\"sha256:$sum\",\"browser_download_url\":\"https://example.test/$tag/vstack.exe\"}]}"
+}
+
+priv fn versions_of(tags: Vec<str>) -> str { "[${std.text.join([release(tag, 9, sum_of("x")) for tag in tags], ",")}]" }
+
+priv fn found(tags: Vec<str>, running: str) -> str {
+    let offer: Result<Option<Offer>, Trouble> = try newest(versions_of(tags), running)
+    match offer { .Ok(.Some(own)) => own.version.clone(), .Ok(.None) => "none", .Err(e) => e.message.clone() }
+}
+
+test "versions go in the order of semver" {
+    let ordered: [str; 8] = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.10"]
+    for i in 1u64..ordered.len {
+        let (.Some(before), .Some(after)) = (read_version(ordered[i - 1]), read_version("v${ordered[i]}")) else { assert false; return }
+        assert after.is_after(before) && !before.is_after(after) && !after.is_after(after)
+    }
+    for bad in ["1.0", "1.0.0.0", "01.0.0", "1.0.x", "", "latest", "1.0.0-"] { assert read_version(bad) is .None }
+}
+
+test "only a later version is offered, and an early one only to who runs one" {
+    assert found(["v0.1.0-alpha"], "0.1.0-alpha") == "none"
+    assert found(["v0.2.0-alpha", "v0.3.0-alpha", "v0.1.0"], "0.1.0-alpha") == "0.3.0-alpha"
+    assert found(["v0.4.0-alpha", "v0.3.0", "v0.2.0"], "0.1.0") == "0.3.0"
+    assert found(["nightly", "v0.0.9"], "0.1.0") == "none"
+    assert (try newest("<html>", "0.1.0")) is .Err(_)
+    assert (newest("[${release("v0.2.0", 9, sum_of("x"), true)}]", "0.1.0")?) is .None
+    assert (newest("[${release("v0.2.0", 9, "short")}]", "0.1.0")?) is .None
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? []) }
+
+/// Waits for a report that `good` likes.
+priv fn wait_for(desk: UpdateDesk, good: |vstack.contracts.UpdateReport| -> bool) -> vstack.contracts.UpdateReport needs { std.sys.Fs, std.sys.Clock } {
+    for _look in 0u64..500 {
+        let own = desk.report()
+        if good(own) { return own }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    desk.report()
+}
+
+test "a desk finds a version, brings it, puts it in place and asks to start again" {
+    provide { Machine, Applications.Untold } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-update-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = sibling("${dir.path()}\\x", "vstack.exe")
+        std.sys.Fs.write(program, std.slice.to_vec(std.bytes.of_str("MZ the old one")))?
+        std.sys.Fs.write(sibling(program, "vstack.old-1.exe"), std.slice.to_vec(std.bytes.of_str("MZ older")))?
+        let fresh = "MZ the new one"
+        let desk = UpdateDesk.open("${dir.path()}", program, "0.1.0", .Window, true)
+        defer UpdateDesk.release(move desk)
+        provide { std.tasks.PoolTasks, Releases.Told("[${release("v0.2.0", fresh.len, sum_of(fresh))}]", fresh), Updates.AtDesk(desk) } {
+            assert Updates.report() == vstack.contracts.UpdateReport { version: "0.1.0" }
+            scope {
+                let work = fork { desk.run() }
+                let told = wait_for(desk) { own => own.state is .Available }
+                assert told.latest == .Some("0.2.0") && told.page == .Some("https://example.test/v0.2.0")
+                assert !(std.sys.Fs.exists(sibling(program, "vstack.old-1.exe")) ?? true)
+                assert Updates.install().state is .Downloading
+                let done = wait_for(desk) { own => own.state is .Restart }
+                assert done.state is .Restart && done.trouble is .None
+                desk.close()
+                let _ = std.tasks.Task.join(move work)
+            }
+        }
+        assert text_at(program) == fresh
+        assert !(std.sys.Fs.exists(sibling(program, "vstack.new.exe"))?)
+        let after = UpdateDesk.open("${dir.path()}", program, "0.2.0", .Background, true)
+        defer UpdateDesk.release(move after)
+        let quiet = UpdateDesk.report(after)
+        assert quiet.state is .Current
+    }
+}
+
+test "what is not the published program never takes its place" {
+    provide { Machine, Applications.Untold } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-update-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = sibling("${dir.path()}\\x", "vstack.exe")
+        std.sys.Fs.write(program, std.slice.to_vec(std.bytes.of_str("MZ the old one")))?
+        for (came, size) in [("MZ another one", 14u64), ("no program", 10u64), ("MZ cut", 14u64)] {
+            let offer = Offer { version: "0.2.0", page: "", program: "", size, sha256: if size == 14 { sum_of("MZ the new one") } else { sum_of(came) } }
+            provide { Releases.Told("", came) } { assert (try install(program, offer, { _ => true })) == .Err(Trouble { message: "what came is not the published program" }) }
+        }
+        let good = Offer { version: "0.2.0", page: "", program: "", size: 14, sha256: sum_of("MZ the new one") }
+        provide { Releases.Told("", "MZ the new one") } { assert (try install(program, good, { _ => false })) == .Err(Trouble { message: "it was stopped" }) }
+        assert text_at(program) == "MZ the old one"
+        assert std.sys.Fs.list("${dir.path()}")?.len() == 1
+    }
+}
+
+test "a look that fails is not repeated at once and keeps what was known" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-update-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let desk = UpdateDesk.open("${dir.path()}", "nowhere.exe", "0.1.0", .Terminal, true)
+        defer UpdateDesk.release(move desk)
+        assert UpdateDesk.is_time(desk)
+        provide { Releases.Told(versions_of(["v0.2.0"]), "") } { assert look_now("${dir.path()}", "0.1.0")? is .Some(_) }
+        provide { Releases.Told("", "") } { assert (try look_now("${dir.path()}", "0.1.0")) is .Err(_) }
+        assert !desk.is_time() && desk.report().latest == .Some("0.2.0")
+        let quiet = UpdateDesk.open("${dir.path()}", "nowhere.exe", "0.1.0", .Terminal, false)
+        defer UpdateDesk.release(move quiet)
+        std.sys.Fs.remove(known_file("${dir.path()}"))?
+        assert desk.is_time() && !quiet.is_time()
+    }
+}

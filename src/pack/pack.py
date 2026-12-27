@@ -61,11 +61,12 @@ def build_program(folder, out, quick):
 
 def carried(page):
     files = {f"page/{path.relative_to(page).as_posix()}": path for path in page.rglob("*") if path.is_file() and path.name != "board.json"}
-    for folder in sorted((ROOT / "skills").glob("vstack-*")):
+    for folder in sorted((ROOT / "skills").glob("vstack*")):
         files |= {f"files/skills/{path.relative_to(ROOT / 'skills').as_posix()}": path for path in folder.rglob("*") if path.is_file()}
     notices = ROOT / "src/assets/notices"
     files |= {f"files/notices/{path.relative_to(notices).as_posix()}": path for path in notices.rglob("*") if path.is_file()}
-    files["files/model-traits.yaml"] = ROOT / "src/assets/model-traits.yaml"
+    for name in ("model-traits.yaml", "policy.example.yaml"):
+        files[f"files/{name}"] = ROOT / "src/assets" / name
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
         files[f"files/{name}"] = ROOT / name
     return files
@@ -175,4 +176,5 @@ def main():
     print(f"{out} ({out.stat().st_size:,} bytes)")
 
 
-main()
+if __name__ == "__main__":
+    main()

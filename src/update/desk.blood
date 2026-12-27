@@ -1,0 +1,198 @@
+/// Who looks for new versions and brings them, apart from whoever asks.
+namespace vstack.update
+
+/// How often it looks by itself, among all the programs of one home.
+priv const EVERY_MS: i64 = 24 * 60 * 60_000
+/// After a look that failed.
+priv const AGAIN_MS: i64 = 60 * 60_000
+/// How often it sees whether it is time, or whether another program found something.
+priv const LOOK_NS: u64 = 10 * 60_000_000_000
+
+/// What the program that asks does once another version is in its place.
+@derive(Eq, Copy, Show)
+pub enum Host { Window, Background, Terminal }
+
+/// What is known of the versions, for every program of a home.
+@derive(std.Json, Eq, Show)
+priv struct Known {
+    checked_ms: i64 = 0,
+    failed: bool = false,
+    @std.Json(omit_empty: true) offer: Option<Offer> = .None,
+}
+
+priv fn known_file(home: str) -> str { std.path.join_in(std.path.host_flavor(), home, "update.json") }
+
+priv fn read_known(home: str) -> Known needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(known_file(home))
+    let .Some(own) = bytes else { return Known {} }
+    (try std.json.decode<Known>(std.text.from_utf8_lossy(own))).ok() ?? Known {}
+}
+
+/// Looks for a version newer than `running` and leaves what it finds for the others.
+pub fn look_now(home: str, running: str) -> Option<Offer> needs { Releases, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let found: Result<Option<Offer>, Trouble> = try { newest(Releases.list()?, running)? }
+    let before = read_known(home)
+    let offer = match found { .Ok(own) => own.clone(), .Err(_) => before.offer.clone() }
+    let known = Known { checked_ms: std.sys.Clock.wall().ns / 1_000_000, failed: found is .Err(_), offer }
+    let _ = try std.sys.Fs.write_atomic(known_file(home), std.json.encode(known))
+    found?
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out = std.text.Builder.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.finish()
+}
+
+/// Whether the file is a program of Windows and the one that was published.
+priv fn is_published(path: str, offer: Offer) -> bool needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(own) = bytes else { return false }
+    if own.len() != offer.size || own.len() < 2 || own[0] != 'M' || own[1] != 'Z' { return false }
+    let sum = std.crypto.Sha256.new()
+    sum.update(own.view_of())
+    hex_of(sum.finish()) == std.text.ascii_lower_str(offer.sha256)
+}
+
+/// Brings that version and puts it in the place of `program`. `seen` hears how many bytes have come and may stop it.
+pub fn install(program: str, offer: Offer, seen: |u64| -> bool) needs { Applications, Releases, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let fresh = sibling(program, "vstack.new.exe")
+    let done: Result<(), Trouble> = try {
+        let _ = Releases.bring(offer.program, fresh, seen)?
+        if !is_published(fresh, offer) { fail Trouble { message: "what came is not the published program" } }
+        replace(program, fresh)?
+    }
+    if done is .Err(_) { let _ = try std.sys.Fs.remove(fresh) }
+    done?
+    Applications.tell(program, offer.version)
+}
+
+@derive(Eq, Copy, Show)
+priv enum Order { Look, Install }
+
+@derive(Eq, Show)
+priv struct Doing {
+    come: Option<u64> = .None,
+    trouble: Option<str> = .None,
+    closing: bool = false,
+}
+
+/// Where a page leaves its orders and `UpdateDesk.run` says how they go.
+pub struct UpdateDesk {
+    priv orders: std.sync.Channel<Order>,
+    priv doing: std.sync.Shared<std.sync.Mutex<Doing>>,
+    priv home: str,
+    priv program: str,
+    priv version: str,
+    priv host: Host,
+    /// The program as it was when this one started.
+    priv mark: Option<str>,
+    /// Whether it looks without being asked.
+    priv alone: bool,
+}
+
+pub fn UpdateDesk.open(home: str, program: str, version: str, host: Host, alone: bool) -> UpdateDesk needs { std.sys.Fs } {
+    UpdateDesk { orders: std.sync.Channel.new(1), doing: std.sync.Shared.new_mutex(Doing {}), home: home.clone(), program: program.clone(), version: version.clone(), host, mark: mark_of(program), alone }
+}
+
+pub fn UpdateDesk.close(desk: UpdateDesk) {
+    std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| { own.closing = true })
+    desk.orders.close()
+}
+
+pub fn UpdateDesk.release(move desk: UpdateDesk) {
+    let UpdateDesk { orders, doing, .. } = move desk
+    std.sync.Channel.release(move orders)
+    std.sync.Shared.release_mutex(move doing)
+}
+
+priv fn UpdateDesk.say(desk: UpdateDesk, come: Option<u64>, trouble: Option<str>) {
+    std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| { own.come = come; own.trouble = trouble.clone() })
+}
+
+/// What another version found is no news once it runs.
+priv fn UpdateDesk.offer(desk: UpdateDesk) -> Option<Offer> needs { std.sys.Fs } {
+    let .Some(own) = read_known(desk.home).offer else { return .None }
+    let (.Some(theirs), .Some(ours)) = (read_version(own.version), read_version(desk.version)) else { return .None }
+    if theirs.is_after(ours) { .Some(own.clone()) } else { .None }
+}
+
+/// Whether another program is in place of the one that runs.
+priv fn UpdateDesk.changed(desk: UpdateDesk) -> bool needs { std.sys.Fs } {
+    let now = mark_of(desk.program)
+    now is .Some(_) && desk.mark is .Some(_) && now != desk.mark
+}
+
+fn UpdateDesk.is_time(desk: UpdateDesk) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !desk.alone || desk.changed() { return false }
+    let known = read_known(desk.home)
+    let since = std.sys.Clock.wall().ns / 1_000_000 - known.checked_ms
+    // A clock that was set back must not stop it for good.
+    since < 0 || since >= (if known.failed { AGAIN_MS } else { EVERY_MS })
+}
+
+priv fn UpdateDesk.bring(desk: UpdateDesk) needs { Applications, Releases, std.sys.Clock, std.sys.Fs } {
+    let .Some(offer) = desk.offer() else { desk.say(.None, .None); return }
+    let done: Result<(), Trouble> = try install(desk.program, offer) { come =>
+        std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| -> bool { own.come = .Some(come); !own.closing })
+    }
+    desk.say(.None, if done is .Err(e) { .Some(e.message.clone()) } else { .None })
+}
+
+/// Looks once a day and does what the page asks, until the desk closes.
+pub fn UpdateDesk.run(desk: UpdateDesk) needs { Applications, Releases, std.sys.Clock, std.sys.Fs } {
+    loop {
+        sweep(desk.program)
+        if desk.is_time() { let _ = try look_now(desk.home, desk.version) }
+        match desk.orders.recv_timeout(LOOK_NS) {
+            .Ok(.Install) => desk.bring(),
+            .Ok(.Look) => { let found: Result<Option<Offer>, Trouble> = try look_now(desk.home, desk.version); desk.say(.None, if found is .Err(e) { .Some(e.message.clone()) } else { .None }) }
+            .Err(.Timeout) => (),
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+/// What a page knows of new versions, and what it can ask for.
+pub shareable service Updates {
+    fn report() -> vstack.contracts.UpdateReport
+    /// Brings the version it told of. It answers at once; `report` says how it goes.
+    fn install() -> vstack.contracts.UpdateReport
+}
+
+/// For a server that nobody updates, as those of the tests.
+pub layer Updates.Never(version: str): Updates {
+    fn report() -> vstack.contracts.UpdateReport { vstack.contracts.UpdateReport { version: version.clone() } }
+    fn install() -> vstack.contracts.UpdateReport { vstack.contracts.UpdateReport { version: version.clone() } }
+}
+
+fn UpdateDesk.report(desk: UpdateDesk) -> vstack.contracts.UpdateReport needs { std.sys.Fs } {
+    let doing = std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| -> Doing { own.clone() })
+    let offer = desk.offer()
+    let out = vstack.contracts.UpdateReport { version: desk.version.clone(), trouble: doing.trouble.clone() }
+    if offer is .Some(own) {
+        out.latest = .Some(own.version.clone())
+        out.page = .Some(own.page.clone())
+        out.state = .Available
+        if doing.come is .Some(come) {
+            out.state = .Downloading
+            out.percent = .Some(std.num.min(come * 100 / own.size, 100).to_i64())
+        }
+    }
+    if doing.come is .None && desk.changed() { out.state = match desk.host { .Window => .Restart, .Background => .Restarting, .Terminal => .ByHand } }
+    out
+}
+
+pub layer Updates.AtDesk(desk: UpdateDesk): Updates needs { std.sys.Fs } {
+    fn report() -> vstack.contracts.UpdateReport { desk.report() }
+    fn install() -> vstack.contracts.UpdateReport {
+        let starts = std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| -> bool {
+            if own.come is .Some(_) || own.closing { return false }
+            own.come = .Some(0)
+            own.trouble = .None
+            true
+        })
+        if starts { let _ = desk.orders.try_send(Order.Install) }
+        desk.report()
+    }
+}

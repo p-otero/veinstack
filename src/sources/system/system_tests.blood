@@ -10,8 +10,9 @@ test "the machine config sets the interval and rejects what it does not know" {
     assert parse_machine_config("sync:\n  intervalMinutes: 3\n", "c")?.sync_interval_ms == .Some(180_000i64)
     assert parse_machine_config("sync:\n  intervalMinutes: 0\n", "c")?.sync_interval_ms == .None
     assert parse_machine_config("serve:\n  autoStart: false\n", "c")?.serve_auto_start == .Some(false)
+    assert !parse_machine_config("update:\n  check: false\n", "c")?.update_check && parse_machine_config("update: {}\n", "c")?.update_check
     let heading = "invalid_machine_config: invalid machine config config.yaml:\n  "
-    assert machine_error("telemetry: {}\n") == "${heading}telemetry: unknown key (one of sync|serve|try)"
+    assert machine_error("telemetry: {}\n") == "${heading}telemetry: unknown key (one of sync|serve|try|update)"
     assert machine_error("sync:\n  minutes: 4\n") == "${heading}sync.minutes: unknown key (one of intervalMinutes)"
     assert machine_error("sync:\n  intervalMinutes: -5\n") == "${heading}sync.intervalMinutes: must not be negative"
     assert machine_error("sync:\n  intervalMinutes: soon\n") == "${heading}sync.intervalMinutes: Expected number"
@@ -48,7 +49,7 @@ test "linking skills is repeatable and never deletes a real folder" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = std.r#test.TempDir.path(dir)
         let skills = child(base, "skills & 100%")
-        for name in ["vstack-b", "vstack-a"] {
+        for name in ["vstack-b", "vstack-a", "vstack-meta"] {
             std.sys.Fs.make_dir_all(child(skills, name))?
             std.sys.write_text(child(child(skills, name), "SKILL.md"), "---\nname: $name\n---\n")?
         }
@@ -58,15 +59,27 @@ test "linking skills is repeatable and never deletes a real folder" {
         let theirs = child(child(child(base, ".claude"), "skills"), "their-meta")
         std.sys.Fs.make_dir_all(theirs)?
         std.sys.write_text(child(theirs, "SKILL.md"), "of another program")?
+        let olds: Vec<str> = [child(child(child(base, owner), "skills"), "vstack-meta") for owner in [".agents", ".claude"]]
+        std.sys.Fs.make_dir_all(child(child(base, ".agents"), "skills"))?
+        for old in olds { link_folder(child(skills, "vstack-meta"), old)? }
+        std.sys.Fs.remove(child(child(skills, "vstack-meta"), "SKILL.md"))?
+        std.sys.Fs.remove(child(skills, "vstack-meta"))?
         let first = link_skills(LinkOptions { home: base.clone(), skills_dir: skills.clone() })?
         assert [r.action for r in first] == [LinkAction.Created, LinkAction.Created, LinkAction.Created, LinkAction.Skipped]
         assert path_exists(child(child(child(child(base, ".agents"), "skills"), "vstack-a"), "SKILL.md"))
+        for old in olds { let left: Option<std.sys.Stat> = try std.sys.Fs.lstat(old); assert left is .None }
         let again = link_skills(LinkOptions { home: base.clone(), skills_dir: skills.clone(), force: true })?
         assert [r.action for r in again] == [LinkAction.Linked, LinkAction.Linked, LinkAction.Linked, LinkAction.Replaced]
         let aside = (again[3].note ?? "").replace("previous folder kept at ", "")
         assert std.sys.Fs.read_text(child(aside, "mine.txt"))? == "kept"
         assert path_exists(child(mine, "SKILL.md"))
         assert std.sys.Fs.read_text(child(theirs, "SKILL.md"))? == "of another program"
+        std.sys.Fs.remove(mine)?
+        std.sys.Fs.make_dir_all(mine)?
+        let gone = unlink_skills(base, skills)?
+        assert gone.len() == 3 && unlink_skills(base, skills)? == []
+        assert !path_exists(child(child(child(base, ".agents"), "skills"), "vstack-a")) && path_exists(mine)
+        assert path_exists(child(child(skills, "vstack-a"), "SKILL.md"))
     }
 }
 
@@ -257,21 +270,6 @@ test "a proposal may bring its Compose file, without a secret in it, and only a 
     }
     check_compose_needs(file, ["redis"])?
     assert match (try check_compose_needs(file, ["mail"])) { .Ok(_) => false, .Err(e) => e.code == "invalid_try_proposal" }
-}
-
-test "the cards that the skill teaches are ones that vstack takes" {
-    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("skills/vstack-setup/SKILL.md")? }
-    let cards: Vec<vstack.contracts.TrySettings> = []
-    let blocks = text.split("```yaml\n")
-    for i in 1u64..blocks.len() { cards.push(parse_proposal("${blocks[i][0u64..blocks[i].find("```") ?? 0u64]}", "skill")?) }
-    assert cards.len() == 3u64
-    assert cards[2].services == .Some(vstack.contracts.TryServices { compose: "compose.yaml", needs: .Some(["db", "redis"]) })
-    let of_engine = cards[1].database.clone() ?? vstack.contracts.TryDatabase {}
-    assert of_engine.image == .Some("mysql:8.4") && (of_engine.imageEnv ?? Map.new()).lookup("MYSQL_DATABASE") == .Some("{name}")
-    let settings = cards[0].clone()
-    let database = settings.database ?? vstack.contracts.TryDatabase {}
-    assert database.variable == .Some("API_DATABASE_URL") && database.migrate == .Some("npm run db:migrate")
-    assert (settings.parts ?? []).len() == 1u64
 }
 
 test "what a proposal does not say stays as it is, and what waits is only what vstack would have written" {

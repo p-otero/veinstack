@@ -247,9 +247,9 @@ repetirla. Las órdenes se aceptan con las demás de la app.
 
 ### Quién la escribe y quién la acepta
 
-1. Un agente la propone con la skill `vstack-setup` y `vstack try setup --propose <fichero>` (`-` lee la entrada). La
-   skill solo lee el proyecto: no arranca, no migra y no copia secretos. Si hay un fichero de Compose, lo señala; si no lo
-   hay y hace falta, puede proponer uno. `vstack-meta` la encarga si falta la ficha.
+1. Un agente la propone con lo que dice `vstack guide setup` y con `vstack try setup --propose <fichero>` (`-` lee la entrada).
+   Solo lee el proyecto: no arranca, no migra y no copia secretos. Si hay un fichero de Compose, lo señala; si no lo
+   hay y hace falta, puede proponer uno. El coordinador la encarga si falta la ficha.
 2. VeinStack la comprueba y la guarda en `~/.veinstack/projects/<PREFIJO>.proposal.json`. No cambia nada más. Lo que la
    propuesta no dice se queda como está.
 3. La persona la ve en «How it starts», con lo que cambiaría y a dónde lleva la variable de la base. La acepta, la

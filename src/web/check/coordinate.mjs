@@ -37,6 +37,26 @@ const t3 = (use) => { const db = new DatabaseSync(env.VSTACK_T3_STATE); try { re
 const wrote = (thread, text, createdBy = "user") => t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'r', 'user', ?, ?, ?)").run(`m${Math.random()}`, thread, new Date().toISOString(), "", JSON.stringify({ createdBy, text })))
 const pause = () => new Promise((done) => setTimeout(done, 15))
 
+// A chat that has the MCP server of VeinStack.
+const byMcp = (thread) => {
+  const server = spawn(exe, ["mcp"], { cwd: app, env: { ...env, T3CODE_THREAD_ID: thread } })
+  let left = "", id = 0
+  const waiting = new Map(), broken = []
+  server.stdout.on("data", (bytes) => {
+    left += bytes
+    for (let end; (end = left.indexOf("\n")) >= 0; left = left.slice(end + 1)) {
+      try { const said = JSON.parse(left.slice(0, end)); waiting.get(said.id)?.(said) } catch { broken.push(left.slice(0, end)) }
+    }
+  })
+  const ask = (method, params) => new Promise((done, failed) => {
+    const own = ++id, late = setTimeout(() => failed(Error(`no answer to ${method}`)), 15_000)
+    waiting.set(own, (said) => { clearTimeout(late); done(said.result) })
+    server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: own, method, params })}\n`)
+  })
+  const use = async (name, args) => { const said = await ask("tools/call", { name, arguments: args }); return { bad: said.isError === true, text: said.content[0].text } }
+  return { server, ask, use, broken }
+}
+
 const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
@@ -71,7 +91,7 @@ const stories = {
     has(said, "Now call delegate_task")
     const asked = call(said)
     same([asked.role, asked.target, asked.isolation], ["implementation", { providerInstanceId: "harbour", model: "gull-5", options: { effort: "high" } }, "shared"], "the call of T3 Code")
-    assert(asked.task.length < 300 && asked.task.includes("vstack brief TD-001-A1"), "the agent gets one line", asked.task)
+    assert(asked.task.length < 300 && asked.task.includes("the brief tool of the vstack MCP server with attempt TD-001-A1"), "the agent gets one line", asked.task)
     same(JSON.parse(did(MAIN, ["attempt", "show", "TD-001-A1", "--json"])).coordinator_thread_id, MAIN, "who hands it out is who coordinates")
     did(MAIN, ["task", "add", "--title", "Low tide", "--goal", "g", "--acceptance", "a"])
     same(call(did(MAIN, ["delegate", "TD-002", "--to", "harbour:crab-2", "--why", "x"])).isolation, "worktree", "two that write at once have a checkout each")
@@ -192,21 +212,7 @@ const stories = {
     has(did(MAIN, ["attempt", "show", "TD-009-A1", "--reports"]), "TD-009-A1  succeeded", "The moon.")
   },
   async "an agent does the same by MCP"() {
-    const server = spawn(exe, ["mcp"], { cwd: app, env: { ...env, T3CODE_THREAD_ID: MAIN } })
-    let left = "", id = 0
-    const waiting = new Map(), broken = []
-    server.stdout.on("data", (bytes) => {
-      left += bytes
-      for (let end; (end = left.indexOf("\n")) >= 0; left = left.slice(end + 1)) {
-        try { const said = JSON.parse(left.slice(0, end)); waiting.get(said.id)?.(said) } catch { broken.push(left.slice(0, end)) }
-      }
-    })
-    const ask = (method, params) => new Promise((done, failed) => {
-      const own = ++id, late = setTimeout(() => failed(Error(`no answer to ${method}`)), 15_000)
-      waiting.set(own, (said) => { clearTimeout(late); done(said.result) })
-      server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: own, method, params })}\n`)
-    })
-    const use = async (name, args) => { const said = await ask("tools/call", { name, arguments: args }); return { bad: said.isError === true, text: said.content[0].text } }
+    const { server, ask, use, broken } = byMcp(MAIN)
     try {
       const met = await ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
       server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`)
@@ -228,6 +234,7 @@ const stories = {
       assert(cut.bad && cut.text.includes("the 1 after it did not run"), "they stop at the first that fails", cut)
       assert(!did(MAIN, ["task", "list"]).includes("Never"), "and the rest never ran")
       assert((await use("run", { args: ["task", "list"], several: [["task", "list"]] })).bad, "one way or the other")
+      for (const topic of ["direct", "setup", "policy"]) assert(!(await use("run", { args: ["guide", topic] })).bad, `it explains ${topic}`)
       for (const args of [["app"], ["serve"], ["mcp"], ["run", "--", "node"], ["setup"]]) {
         const said = await use("run", { args })
         assert(said.bad && said.text.includes("needs a terminal"), `${args[0]} is for a terminal`, said)
@@ -351,6 +358,31 @@ const stories = {
     const waits = written("TD-021")
     has(waits, "TD-021  review", "next: vstack delegate TD-021 --kind review")
     assert(!waits.includes("TD-021  done"), "a review that is due is not skipped", waits)
+  },
+  async "over MCP an agent works in its own checkout, and a chat does a task by itself"() {
+    const other = join(dir, "beside"), there = (...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", ...args], { cwd: other, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+    did(MAIN, ["task", "add", "--title", "Here", "--goal", "g", "--acceptance", "a", "--to", "harbour:gull-5", "--to-why", "x"])
+    did(MAIN, ["task", "add", "--title", "Beside", "--goal", "g", "--acceptance", "a", "--to", "harbour:gull-5", "--to-why", "x"])
+    git("worktree", "add", "-q", "-b", "beside", other)
+    const worker = byMcp("chat:beside"), own = byMcp("chat:alone")
+    try {
+      for (const chat of [worker, own]) await chat.ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
+      has((await worker.use("brief", { attempt: "TD-023-A1" })).text, "the run tool of the vstack MCP server", "with this as its input:")
+      writeFileSync(join(other, "tide.txt"), "beside\n"); there("commit", "-qam", "beside")
+      const told = await worker.use("run", { args: ["attempt", "report", "TD-023-A1", "--kind", "result", "--check", "1=seen"], input: "RESULT: SUCCEEDED\n", folder: other })
+      assert(!told.bad && !told.text.includes("note:"), "it reports from another checkout", told.text)
+      same(JSON.parse(did(MAIN, ["attempt", "show", "TD-023-A1", "--json"])).commits, [there("rev-parse", "HEAD")], "with the commit of that checkout")
+      const none = await worker.use("run", { args: ["status"], folder: join(dir, "nowhere") })
+      assert(none.bad && none.text.includes("there is no folder"), "a folder that is none", none.text)
+      has((await own.use("run", { args: ["guide", "direct"] })).text, "--mechanism direct")
+      const made = await own.use("run", { several: [["task", "add", "--title", "Alone", "--goal", "g", "--acceptance", "a"], ["attempt", "start", "TD-024", "--kind", "implementation", "--mechanism", "direct", "--strategy", "direct", "--provider", "harbour", "--model", "gull-5", "--base-commit", git("rev-parse", "HEAD")]] })
+      assert(!made.bad, "it writes down what it is going to do", made.text)
+      await own.use("brief", { attempt: "TD-024-A1" })
+      has(did(MAIN, ["attempt", "show", "TD-024-A1"]), "TD-024-A1  active", "thread: chat:alone")
+    } finally {
+      await Promise.all([worker, own].map(({ server }) => new Promise((done) => { server.on("exit", done); server.stdin.end() })))
+      git("worktree", "remove", "--force", other)
+    }
   },
 }
 

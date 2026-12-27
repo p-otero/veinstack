@@ -2,7 +2,7 @@
 /// program and never from a copy of a skill.
 namespace vstack
 
-priv const MCP_ABOUT: str = "VeinStack keeps the tasks of this project and who does each one. Use it when the person asks you to coordinate, when a skill says so, or when your assignment names an attempt such as APP-001-A1. Otherwise leave it alone."
+priv const MCP_ABOUT: str = "VeinStack keeps the tasks of this project and who does each one. Use it when the person asks you to coordinate (coordinate), to do a task here and keep it on the board (run with guide direct), or when your assignment names an attempt such as APP-001-A1 (brief). Otherwise leave it alone. What it answers names commands as vstack task show: give them to run, never to the shell."
 
 @derive(std.Json)
 priv struct CoordinateCall {
@@ -19,16 +19,17 @@ priv struct RunCall {
     args: Vec<str> = [],
     input: str = "",
     several: Vec<Vec<str>> = [],
+    folder: str = "",
 }
 
 priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let coordinate_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"topic":{"type":"string","enum":["recovery","integration","messages"]}}}"#)?
     let brief_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"attempt":{"type":"string"}},"required":["attempt"]}"#)?
-    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"input":{"type":"string"},"several":{"type":"array","items":{"type":"array","items":{"type":"string"}}}}}"#)?
+    let run_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"}},"input":{"type":"string"},"several":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"folder":{"type":"string"}}}"#)?
     mcp.Catalog.new(tools: [
         mcp.Tool.new("coordinate", "Make this chat the coordinator of the project: what it does and what is open. Only when the person asks for it. With a topic, only what to do in that case.", move coordinate_schema),
         mcp.Tool.new("brief", "The whole assignment of an attempt. Read it before anything else when you are given one.", move brief_schema),
-        mcp.Tool.new("run", "Run a vstack command, as 'coordinate', 'brief' and other answers write them. args: its words after vstack, one by one and without shell quotes, such as [\"task\",\"show\",\"APP-001\"]. input: what a <<'END' would give it. several: instead of args, commands you already know you want, one after another; it stops at the first that fails.", move run_schema),
+        mcp.Tool.new("run", "Run a vstack command, as 'coordinate', 'brief' and other answers write them. args: its words after vstack, one by one and without shell quotes, such as [\"task\",\"show\",\"APP-001\"]. input: the text it asks for, such as a report. several: instead of args, commands you already know you want, one after another; it stops at the first that fails. folder: the checkout it is about, when it is not the folder of this chat.", move run_schema),
     ])?
 }
 
@@ -42,9 +43,36 @@ priv fn needs_terminal(words: Vec<str>) -> bool {
     }
 }
 
+/// The program this one was started from. An agent keeps it for as long as its chat is open, so another version may
+/// take its place meanwhile.
+priv struct Served {
+    program: str,
+    mark: Option<str>,
+}
+
+/// The same command in a process of its own: in another folder, or by the version that is now in the place of this
+/// one, whose store this one may not know.
+priv fn by_another(own: Served, words: Vec<str>, input: str, folder: str) -> Option<(bool, str)> needs { System } {
+    let now = vstack.update.mark_of(own.program)
+    if folder.is_empty() && (now is .None || now == own.mark) { return .None }
+    let command = std.sys.command(own.program)
+    command.args = words.clone()
+    if !folder.is_empty() { command.cwd = folder.clone() }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })
+    let .Ok(child) = move started else { return if folder.is_empty() { .None } else { .Some((false, "vstack could not run in $folder")) } }
+    // One that does not read it closes its end.
+    let _ = try child.write_all(input)
+    child.close_stdin()
+    let ended: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+    let .Ok(output) = ended else { return .Some((false, "vstack ${words[0]} did not end")) }
+    .Some((output.status is .Code(0), "${output.stdout}${output.stderr}".trim_end().clone()))
+}
+
 /// Whether a command worked, and what it prints.
-priv fn spoken(words: Vec<str>, input: str) -> (bool, str) needs { System } {
-    if needs_terminal(words) { return (false, "vstack ${words[0]} needs a terminal: run it in the shell") }
+priv fn spoken(own: Served, words: Vec<str>, input: str, folder: str) -> (bool, str) needs { System } {
+    if needs_terminal(words) { return (false, "vstack ${words[0]} needs a terminal: it is for the person") }
+    if !folder.is_empty() && !vstack.sources.path_exists(folder) { return (false, "there is no folder $folder") }
+    if by_another(own, words, input, folder) is .Some(said) { return said.clone() }
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
         let code = run(words)
@@ -55,16 +83,16 @@ priv fn spoken(words: Vec<str>, input: str) -> (bool, str) needs { System } {
 }
 
 /// One command, with what it prints as the answer.
-priv fn said_by(words: Vec<str>, input: str) -> mcp.Tool.Result needs { System } {
-    let (good, text) = spoken(words, input)
+priv fn said_by(own: Served, words: Vec<str>, input: str, folder: str) -> mcp.Tool.Result needs { System } {
+    let (good, text) = spoken(own, words, input, folder)
     if good { mcp.Tool.Result.text(move text) } else { mcp.Tool.Result.error(move text) }
 }
 
 /// One command after another, up to the first that fails.
-priv fn said_by_all(several: Vec<Vec<str>>) -> mcp.Tool.Result needs { System } {
+priv fn said_by_all(own: Served, several: Vec<Vec<str>>, folder: str) -> mcp.Tool.Result needs { System } {
     let said: Vec<str> = []
     for at in 0u64..several.len() {
-        let (good, text) = spoken(several[at], "")
+        let (good, text) = spoken(own, several[at], "", folder)
         said.push("[${at + 1u64}] $text")
         if good { continue }
         let left = several.len() - at - 1u64
@@ -74,17 +102,17 @@ priv fn said_by_all(several: Vec<Vec<str>>) -> mcp.Tool.Result needs { System } 
     mcp.Tool.Result.text(std.text.join(said, "\n"))
 }
 
-priv fn answer_call(call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
+priv fn answer_call(own: Served, call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
     try {
         match call.name {
             "coordinate" => {
                 let asked = call.decode<CoordinateCall>()?
-                said_by(if asked.topic.is_empty() { ["coordinate"] } else { ["coordinate", asked.topic.clone()] }, "")
+                said_by(own, if asked.topic.is_empty() { ["coordinate"] } else { ["coordinate", asked.topic.clone()] }, "", "")
             },
-            "brief" => said_by(["brief", call.decode<BriefCall>()?.attempt.clone()], ""),
+            "brief" => said_by(own, ["brief", call.decode<BriefCall>()?.attempt.clone()], "", ""),
             _ => {
                 let asked = call.decode<RunCall>()?
-                if asked.several.is_empty() { said_by(asked.args, asked.input) } else if asked.args.is_empty() { said_by_all(asked.several) } else { mcp.Tool.Result.error("give args or several, not both") }
+                if asked.several.is_empty() { said_by(own, asked.args, asked.input, asked.folder) } else if asked.args.is_empty() { said_by_all(own, asked.several, asked.folder) } else { mcp.Tool.Result.error("give args or several, not both") }
             },
         }
     } catch { bad => mcp.Tool.Result.error(bad.format()) }
@@ -96,10 +124,12 @@ priv fn mcp_server(argv: Vec<str>) needs { System } fails { UsageError, vstack.c
         let config = mcp.Session.Config.new("vstack", VERSION.clone())
         config.instructions = .Some(MCP_ABOUT)
         let session = mcp.Session.new(move config, mcp_catalog()?)?
+        let program = own_program()
+        let own = Served { program, mark: vstack.update.mark_of(program) }
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
-                .CallTool(call) => { let _ = session.reply_tool(call.id, answer_call(call)) },
+                .CallTool(call) => { let _ = session.reply_tool(call.id, answer_call(own, call)) },
                 _ => (),
             }
         }

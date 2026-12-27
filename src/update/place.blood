@@ -1,0 +1,85 @@
+/// Putting a new program where the old one is. Windows lets a program that runs change its name, so the old one
+/// steps aside, goes on until it ends, and is deleted once nobody runs it.
+namespace vstack.update
+
+pub shareable extern service Registry {
+    priv fn text(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
+    priv fn set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW";
+}
+
+priv const CURRENT_USER: u64 = 0xFFFFFFFF80000001
+priv const TEXT_ONLY: u32 = 2
+priv const TEXT: u32 = 1
+/// What the installer leaves in the list of applications of Windows. Its name is the `AppId` of `src/pack/vstack.iss`.
+priv const INSTALLED: str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C2B0E57-6F0C-4E0B-9B43-5D7E3A1C9F26}_is1"
+priv const RENAMES: u64 = 20
+priv const RENAME_WAIT_MS: i64 = 100
+
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+priv fn folder_of(program: str) -> str { std.path.parent_in(std.path.host_flavor(), program) ?? "." }
+
+priv fn sibling(program: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder_of(program), name) }
+
+/// What changes when another program takes that place; none while there is none.
+pub fn mark_of(program: str) -> Option<str> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(program)
+    if stat is .Some(found) { .Some("${found.len} ${found.modified.ns}") } else { .None }
+}
+
+/// An antivirus may still be looking at a file that has just been written.
+priv fn renamed(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _try in 0u64..RENAMES {
+        if (try std.sys.Fs.rename(from, to)) is .Ok(_) { return true }
+        std.sys.Clock.sleep(std.time.millis(RENAME_WAIT_MS))
+    }
+    false
+}
+
+/// The programs that stepped aside, by the name `replace` and the installer give them.
+priv fn is_old(name: str) -> bool { name.starts_with("vstack.old-") && name.ends_with(".exe") }
+
+/// Deletes the old programs that nobody runs any more.
+pub fn sweep(program: str) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder_of(program))
+    for entry in listed ?? [] { if is_old(entry.name) { let _ = try std.sys.Fs.remove(sibling(program, entry.name)) } }
+}
+
+/// Puts the program at `fresh` in the place of `program`, whether or not that one runs.
+pub fn replace(program: str, fresh: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    sweep(program)
+    let old = sibling(program, "vstack.old-${std.sys.Clock.wall().ns / 1_000_000}.exe")
+    if !renamed(program, old) { fail Trouble { message: "Windows does not let $program change" } }
+    if renamed(fresh, program) { return }
+    let _ = renamed(old, program)
+    fail Trouble { message: "Windows does not let the new version into its place" }
+}
+
+/// The list of applications of Windows.
+pub shareable service Applications {
+    /// Tells it the version it has to show, when `program` is the installed one.
+    fn tell(program: str, version: str)
+}
+
+pub layer Applications.OfWindows: Applications needs { Registry } {
+    fn tell(program: str, version: str) { tell_windows(program, version) }
+}
+
+priv fn tell_windows(program: str, version: str) needs { Registry } {
+    let key = wide(INSTALLED)
+    let place: [u16; 1024] = [0; 1024]
+    let size: [u32; 1] = [2048]
+    if Registry.text(CURRENT_USER, key.view_of(), wide("InstallLocation").view_of(), TEXT_ONLY, 0, mut place, mut size) != 0 { return }
+    let end: u64 = 0
+    while end < place.len && place[end] != 0 { end += 1 }
+    let folder = std.utf16.utf16_to_utf8_lossy(place[0..end])
+    if std.text.lower(trimmed(folder)) != std.text.lower(folder_of(program)) { return }
+    let value = wide(version)
+    let _ = Registry.set(CURRENT_USER, key.view_of(), wide("DisplayVersion").view_of(), TEXT, value.view_of(), (value.len() * 2).to_u32())
+}
+
+priv fn trimmed(folder: str) -> str { if folder.ends_with("\\") { folder[0..folder.len - 1].clone() } else { folder.clone() } }

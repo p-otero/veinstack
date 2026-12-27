@@ -1,0 +1,92 @@
+/// A new version from the page: what the sidebar says, what a press asks for and when it looks again.
+namespace vstack.page.tests
+
+priv fn update_foot() -> ui.Id { ui.key("vstack").child("shell").child("sidebar").child("inside").child("update") }
+
+priv fn Desk.updating() -> Desk {
+    let d = Desk { w: ui.Scene.open<vstack.page.Msg>(4096u64, 1440.0, 900.0), s: vstack.page.State.open(.Some("TDW")), sh: ui.FakeShell {} }
+    d.w.prefer(.Instant)
+    d.s.update.curious = true
+    d.send(.Load(board()))
+    move d
+}
+
+priv fn Desk.update_calls(mut d: Desk) -> str {
+    let out: Vec<str> = []
+    for ask in d.s.take_asks() {
+        if ask is .Call { key, method, path, .. } && key.starts_with("update:") { out.push("$method $path") }
+        if ask is .Say(text) { out.push("say $text") }
+        if ask is .StartAgain { out.push("start again") }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn Desk.hears(mut d: Desk, key: str, state: str, more: str = "") {
+    d.send(.Answered("update:$key", 200, "{\"state\":\"$state\",\"version\":\"0.1.0\",\"latest\":\"0.2.0\",\"page\":\"https://example.test/v0.2.0\"$more}"))
+}
+
+priv fn Desk.offers(d: Desk) -> str { if d.w.rect_of(update_foot()) is .None { "nothing" } else if d.w.rect_of(update_foot().child("go")) is .Some(_) { d.name(update_foot().child("go").child("hit")) } else { "busy" } }
+
+test "nothing shows until there is a newer version, and the search finds it too" {
+    let d = Desk.updating()
+    assert d.update_calls() == "GET /api/update" && d.offers() == "nothing"
+    d.send(.Answered("update:look", 200, "{\"state\":\"current\",\"version\":\"0.1.0\"}"))
+    assert d.offers() == "nothing"
+    d.send(.Seen(true))
+    assert d.update_calls() == "GET /api/update"
+    d.hears("look", "available")
+    assert d.offers() == "Update to 0.2.0"
+    d.send(.Find("upgrade"))
+    assert vstack.page.commands(d.s).any({ own => own.label == "Update to 0.2.0" })
+    d.send(.Rail)
+    assert d.offers() == "Update to 0.2.0"
+}
+
+test "a press brings it, the button follows it and starts the page again" {
+    let d = Desk.updating()
+    d.hears("look", "available")
+    let _ = d.update_calls()
+    assert d.click(update_foot().child("go").child("hit"))
+    assert d.update_calls() == "POST /api/update/install, say Downloading the update" && d.offers() == "busy"
+    d.hears("install", "downloading", ",\"percent\":0")
+    d.hears("look", "downloading", ",\"percent\":45")
+    assert d.offers() == "busy" && d.words().contains("Downloading 45 %")
+    d.hears("look", "restart")
+    assert d.offers() == "Restart to update" && d.update_calls() == "say The update is ready"
+    assert d.click(update_foot().child("go").child("hit")) && d.update_calls() == "start again"
+}
+
+test "nobody asks for a new version while the server does not answer" {
+    let d = Desk.updating()
+    d.hears("look", "current")
+    let _ = d.update_calls()
+    d.send(.Away(.Some(1_700_000_000_000)))
+    d.send(.Seen(true))
+    assert d.update_calls() == ""
+    d.send(.Away(.None))
+    d.send(.Seen(true))
+    assert d.update_calls() == "GET /api/update"
+}
+
+test "one that does not come says why and is tried again" {
+    let d = Desk.updating()
+    d.hears("look", "available")
+    assert d.click(update_foot().child("go").child("hit"))
+    let _ = d.update_calls()
+    d.hears("install", "downloading", ",\"percent\":3")
+    d.hears("look", "available", ",\"trouble\":\"GitHub could not be reached\"")
+    assert d.offers() == "Try the update again" && d.words().contains("It did not come: GitHub could not be reached.")
+    assert d.update_calls() == "say The update did not come: GitHub could not be reached"
+    assert d.click(update_foot().child("go").child("hit"))
+    d.send(.Answered("update:install", 0, "nobody"))
+    assert d.offers() == "Try the update again"
+}
+
+test "a browser loads the page again once the board is of another version" {
+    let d = Desk.updating()
+    d.hears("look", "available")
+    d.hears("look", "restarting")
+    assert d.offers() == "busy" && d.words().contains("Restarting the board")
+    d.send(.Answered("update:look", 200, "{\"state\":\"current\",\"version\":\"0.2.0\"}"))
+    assert d.offers() == "Restart to update"
+}

@@ -1,6 +1,6 @@
 # Arquitectura de VeinStack
 
-VeinStack es el nombre de la app (P). La orden es `vstack` y las skills, `vstack-*`.
+VeinStack es el nombre de la app (P). La orden es `vstack` y la skill, `/vstack`.
 
 Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pablo el 2026-12-24 va marcado con (P).
 
@@ -32,6 +32,19 @@ Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pa
 - **La ventana no transmite nada.** Encender el acceso desde el móvil arranca el `vstack serve` en segundo plano que ya
   existe. Quien no lo use no paga su memoria.
 - **Los datos se quedan en el PC.** No hay nube propia: si el PC está apagado o suspendido, el móvil no entra.
+
+## Versiones nuevas
+
+1. El servidor en segundo plano y la ventana preguntan a GitHub una vez al día, entre los dos. Lo que encuentran queda en
+   `update.json`, y la página lo ofrece al pie de la barra. `update.check: false` lo apaga; con `VSTACK_OFFLINE` no se
+   pregunta nunca. Una versión previa solo se ofrece a quien ya usa una.
+2. Un clic la baja junto al programa, comprueba el tamaño y el SHA-256 que da GitHub y la pone en su sitio. Windows deja
+   cambiar de nombre un programa en marcha: el viejo pasa a `vstack.old-….exe`, sigue hasta que acaba y luego se borra.
+3. El servidor en segundo plano se reinicia solo. La ventana y la página del navegador ofrecen reiniciarse. Un `vstack mcp`
+   abierto no se cierra: pasa cada orden al programa nuevo, así que ningún chat se corta.
+
+El instalador hace lo mismo si hay uno en marcha. Desinstalar para el servidor y quita la skill, el PATH y lo
+desempaquetado, y nunca toca `~/.veinstack`. El móvil no oye de versiones nuevas: se actualiza en el PC.
 
 ## El móvil
 
@@ -103,24 +116,24 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 
 ## Quién reparte y quién hace
 
-Un chat es el coordinador cuando la persona lo dice (`/vstack-meta`). Trabaja aquí mismo y queda anotado con `/vstack-direct`.
+Un chat es el coordinador cuando la persona lo dice (`/vstack`, o con sus palabras). Trabaja aquí mismo y queda anotado con `/vstack direct`.
 Sin ninguna de las dos, es un chat normal y VeinStack no hace nada.
 
 ```mermaid
 flowchart LR
-  P([Persona]) -->|/vstack-meta| C[Coordinador]
-  C -->|vstack coordinate| V[(VeinStack)]
+  P([Persona]) -->|/vstack| C[Coordinador]
+  C -->|coordinate| V[(VeinStack)]
   C -->|vstack delegate| V
   V -->|la llamada de T3 Code, ya escrita| C
   C -->|una línea con el número de intento| A[Otro agente]
-  A -->|vstack brief| V
+  A -->|brief| V
   A -->|vstack attempt report| V
   V -->|siguiente paso| C
 ```
 
-- **Las instrucciones viven en el programa, no en las skills.** Una skill solo dice qué orden ejecutar. Lo que contesta
-  está al día con el proyecto, sus ajustes y lo que hay abierto, y cada orden dice cuál es la siguiente.
-- **Quien hace la tarea la pide.** Recibe una línea; `vstack brief` le da las palabras de la persona tal cual, cuándo está
+- **Las instrucciones viven en el programa, no en una skill.** Hay una sola, `/vstack`, y solo dice a qué herramienta
+  llamar. Lo que contesta está al día con el proyecto, sus ajustes y lo que hay abierto, y cada orden dice cuál es la siguiente.
+- **Quien hace la tarea la pide.** Recibe una línea; `brief` le da las palabras de la persona tal cual, cuándo está
   bien, los límites y cómo informar. En una reparación, qué estaba mal. En una revisión, qué leer. El chat que lo pide queda
   anotado como el que lo hace.
 - **Los modelos son los que están activados en T3 Code**, con su cuota y cuántas veces acertaron a la primera. VeinStack no
@@ -142,9 +155,15 @@ deja cerrar la tarea sin esa revisión, salvo que la persona lo apruebe.
 Cada llamada de un agente relee toda su conversación, así que lo que se puede hacer de una vez va en una orden:
 `vstack task add … --to` crea y reparte, `vstack task deliver … --accept` entrega y cierra, y la respuesta dice qué queda libre.
 
-`vstack mcp` ofrece lo mismo a un agente que hable MCP, con tres herramientas: `coordinate`, `brief` y `run`. `run` acepta varias
-órdenes seguidas (`several`) y para en la primera que falla. T3 Code lo
-arranca en la carpeta de cada chat. Quien no tenga MCP, como Pi, usa las órdenes en su terminal.
+Los agentes no usan la terminal: `vstack mcp` les da tres herramientas, `coordinate`, `brief` y `run`. Las respuestas nombran
+las órdenes como `vstack task show`, y `run` las ejecuta. Acepta varias seguidas (`several`), para en la primera que falla, y
+`folder` dice de qué copia del proyecto se habla cuando no es la carpeta del chat.
+
+- T3 Code lo arranca en la carpeta de cada chat, con el identificador del chat en `T3CODE_THREAD_ID`. Así VeinStack sabe
+  quién coordina y quién hace cada intento. Vale para Claude, Codex y Antigravity.
+- A Pi, T3 Code solo le pasa sus propias herramientas. Lee `~/.pi/agent/mcp.json`, y el identificador también le llega.
+- `vstack guide direct|setup|policy` es lo que lee un agente para hacer la tarea en su chat, proponer cómo arranca un
+  proyecto o proponer una política. Antes eran skills. `vstack skills link` y `vstack setup` quitan los enlaces viejos.
 
 ### Lo que recuerda el coordinador
 

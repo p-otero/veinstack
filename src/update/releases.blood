@@ -1,0 +1,97 @@
+namespace vstack.update
+
+/// Why there is no new version, in words for the person.
+@derive(Eq, Show)
+pub struct Trouble { pub message: str }
+
+/// Where the published versions are.
+pub shareable service Releases {
+    /// The newest releases, as GitHub lists them.
+    fn list() -> str fails { Trouble }
+    /// The bytes of a program into the file at `path`, telling `seen` how many have come. It gives up when `seen` says no.
+    fn bring(address: str, path: str, seen: |u64| -> bool) -> u64 fails { Trouble }
+}
+
+priv const LIST: str = "https://api.github.com/repos/p-otero/veinstack/releases?per_page=20"
+priv const PART: u64 = 64 * 1024
+priv const MOST_LIST: u64 = 4 * 1024 * 1024
+priv const MOST_REDIRECTS: u64 = 5
+
+priv fn said(e: http.ClientError) -> Trouble {
+    match e {
+        .Response { status, .. } => if status == 403 || status == 429 { Trouble { message: "GitHub does not answer more questions for now" } } else { Trouble { message: "GitHub answered $status" } },
+        .Request { .. } => Trouble { message: "GitHub could not be reached" },
+    }
+}
+
+priv fn asked(address: str, kind: str) -> http.ClientRequest fails { Trouble } {
+    let request = try { http.ClientRequest.get(address).with_header("accept", kind)?.with_header("user-agent", "vstack")? } catch { _ => fail Trouble { message: "$address is not an address" } }
+    request.with_timeout(http.ClientTimeout.streaming()).with_max_response_bytes(LARGEST)
+}
+
+/// Opens an address after its redirects. The answer is the bytes of a file that goes well.
+priv fn opened(address: str, kind: str) -> http.BodyHandle needs { http.Client } fails { Trouble } {
+    let next = address.clone()
+    for _hop in 0u64..MOST_REDIRECTS {
+        let response = try { http.Client.open(asked(next, kind)?)? } catch { Trouble { message } => fail Trouble { message }, e => fail said(e) }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+        if status == 200 { return move body }
+        let _ = try http.Client.close_body(move body)
+        if status < 300 || status >= 400 { fail Trouble { message: if status == 403 || status == 429 { "GitHub does not answer more questions for now" } else { "GitHub answered $status" } } }
+        next = headers.get("location") ?? ""
+        if !next.starts_with("https://") { fail Trouble { message: "GitHub sent it to an address that is not safe" } }
+    }
+    fail Trouble { message: "GitHub sent it from one address to another too many times" }
+}
+
+priv fn read_list(mut body: http.BodyHandle) -> str needs { http.Client } fails { Trouble } {
+    let bytes: Vec<u8> = []
+    loop {
+        let part = try { http.Client.read_body(mut body, PART)? } catch { e => fail said(e) }
+        bytes.append_cloned(part.data)
+        if bytes.len() > MOST_LIST { fail Trouble { message: "the list of versions is too long" } }
+        if part.done { return std.text.from_utf8_lossy(bytes) }
+    }
+}
+
+priv fn read_file(mut body: http.BodyHandle, file: std.os.Fd, seen: |u64| -> bool) -> u64 needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let come: u64 = 0
+    loop {
+        let part = try { http.Client.read_body(mut body, PART)? } catch { _ => fail Trouble { message: "the connection was cut before it was all here" } }
+        try { std.sys.Fs.write_all(file, part.data.view_of())? } catch { e => fail Trouble { message: "it could not be written: $e" } }
+        come += part.data.len()
+        if come > LARGEST { fail Trouble { message: "it is too large" } }
+        if !seen(come) { fail Trouble { message: "it was stopped" } }
+        if part.done { return come }
+    }
+}
+
+priv fn listed() -> str needs { http.Client } fails { Trouble } {
+    let body = opened(LIST, "application/vnd.github+json")?
+    let read: Result<str, Trouble> = try read_list(mut body)
+    let _ = try http.Client.close_body(move body)
+    read?
+}
+
+priv fn brought(address: str, path: str, seen: |u64| -> bool) -> u64 needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let body = opened(address, "application/octet-stream")?
+    let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Truncate)
+    let read: Result<u64, Trouble> = match move made {
+        .Ok(file) => {
+            let own: Result<u64, Trouble> = try read_file(mut body, file, seen)
+            std.sys.Fs.close_quiet(move file)
+            own
+        }
+        .Err(e) => .Err(Trouble { message: "its folder cannot be written: $e" }),
+    }
+    let _ = try http.Client.close_body(move body)
+    read?
+}
+
+/// What it takes to ask over HTTPS.
+pub bundle Online = { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+
+pub layer Releases.GitHub: Releases needs { Online, std.sys.Fs } {
+    fn list() -> str fails { Trouble } { provide { http.Client.Live } { listed()? } }
+    fn bring(address: str, path: str, seen: |u64| -> bool) -> u64 fails { Trouble } { provide { http.Client.Live } { brought(address, path, seen)? } }
+}
