@@ -38,7 +38,7 @@ const agent = (exe) => {
   const ask = (method, params) => new Promise((done) => { waiting.set(++last, done); child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: last, method, params })}\n`) })
   return {
     ready: () => ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "check", version: "1" } }),
-    run: async (args, input) => { const { result } = await ask("tools/call", { name: "run", arguments: { args, ...(input && { input }) } }); return { good: !result.isError, text: result.content[0].text } },
+    run: async (words, input) => { const { result } = await ask("tools/call", { name: "run", arguments: { commands: [words], ...(input && { input }) } }); return { good: !result.isError, text: result.content[0].text } },
     leave: () => new Promise((done) => { child.on("exit", done); child.stdin.end() }),
   }
 }
