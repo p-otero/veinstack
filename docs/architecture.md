@@ -44,7 +44,8 @@ Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pa
    abierto no se cierra: pasa cada orden al programa nuevo, así que ningún chat se corta.
 
 El instalador hace lo mismo si hay uno en marcha. Desinstalar para el servidor y quita la skill, el PATH y lo
-desempaquetado, y nunca toca `~/.veinstack`. El móvil no oye de versiones nuevas: se actualiza en el PC.
+desempaquetado, y nunca toca `~/.veinstack`. También se puede pedir desde el móvil de quien es dueño del PC, que solo
+envía la orden: el PC baja la versión publicada y su servidor se reinicia.
 
 ## El móvil
 
