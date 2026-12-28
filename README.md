@@ -38,11 +38,14 @@ vstack app     # opens the window; vstack serve is the page for the browser
 4. In a chat of that project, `/vstack` and what you want makes it the coordinator, and `/vstack direct` does the task there
    and records it. Asking for it in your own words does the same.
 
+If you had a `vstack.exe` of your own somewhere else, the installer says where: its folder goes first in your `PATH`, but
+an agent set up with the full path of the old one keeps using it.
+
 Without an installer, put the `vstack.exe` of the same page in a folder of your `PATH` and run `vstack setup`.
 
-**Update.** Once a day the board asks GitHub whether there is a new version, and offers it at the foot of the sidebar: one
+**Update.** When the window opens and every hour, VeinStack asks GitHub whether there is a new version, and offers it at the foot of the sidebar: one
 press brings it, checks it and puts it in place, and another starts it. `vstack update` does the same in a terminal. Your
-tasks and the chats that are open go on. `update.check: false` in `~/.veinstack/config.yaml` stops the daily question.
+tasks and the chats that are open go on. `update.check: false` in `~/.veinstack/config.yaml` stops that question.
 
 **Remove.** From the applications of Windows. Your tasks stay in `~/.veinstack` until you delete that folder. If you did
 not use the installer, run `vstack setup --undo`, which stops the board and unlinks the skill, and delete the program and

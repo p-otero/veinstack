@@ -44,6 +44,8 @@ english.LinkingSkills=Linking the skill...
 spanish.LinkingSkills=Enlazando la skill...
 english.InUse=Windows does not let the vstack.exe that is there change. Close VeinStack and try again.
 spanish.InUse=Windows no deja cambiar el vstack.exe que ya hay. Cierra VeinStack y vuelve a intentarlo.
+english.Another=There is another vstack.exe in your PATH. Terminals will use the one just installed, but an agent set up with this path keeps using the old one, which may not open your tasks:
+spanish.Another=Hay otro vstack.exe en tu PATH. Las terminales usarán el que se acaba de instalar, pero un agente configurado con esta ruta seguirá usando el antiguo, que quizá no pueda abrir tus tareas:
 english.StillOpen=An open window or chat still uses VeinStack, so its program stays in this folder. You can delete it once they are closed:
 spanish.StillOpen=Una ventana o un chat abierto sigue usando VeinStack, así que su programa se queda en esta carpeta. Puedes borrarla cuando los cierres:
 
@@ -126,16 +128,34 @@ begin
   end;
 end;
 
+{ First, so that a vstack.exe left anywhere else does not answer in its place. }
 procedure AddToPath;
 var
-  Path: String;
+  Path, Others: String;
   Found: Boolean;
 begin
   if not RegQueryStringValue(HKCU, Variables, 'Path', Path) then Path := '';
-  OtherFolders(Path, Found);
-  if Found then exit;
-  if (Path <> '') and (Path[Length(Path)] <> ';') then Path := Path + ';';
-  RegWriteExpandStringValue(HKCU, Variables, 'Path', Path + ExpandConstant('{app}'));
+  Others := OtherFolders(Path, Found);
+  if Others <> '' then Others := ';' + Others;
+  RegWriteExpandStringValue(HKCU, Variables, 'Path', ExpandConstant('{app}') + Others);
+end;
+
+{ The programs called vstack that are in other folders of the PATH. }
+function OtherPrograms: String;
+var
+  Path, Program_, Rest: String;
+  At: Integer;
+  Found: Boolean;
+begin
+  Result := '';
+  if not RegQueryStringValue(HKCU, Variables, 'Path', Path) then exit;
+  Rest := OtherFolders(Path, Found) + ';';
+  while Rest <> '' do begin
+    At := Pos(';', Rest);
+    Program_ := AddBackslash(Trim(Copy(Rest, 1, At - 1))) + 'vstack.exe';
+    Delete(Rest, 1, At);
+    if (Program_ <> 'vstack.exe') and (Program_ <> '\vstack.exe') and FileExists(Program_) then Result := Result + #13#10 + Program_;
+  end;
 end;
 
 procedure TakeFromPath;
@@ -151,6 +171,8 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('path') then AddToPath;
+  if (CurStep = ssPostInstall) and not WizardSilent and (OtherPrograms <> '') then
+    MsgBox(CustomMessage('Another') + #13#10 + OtherPrograms, mbInformation, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
