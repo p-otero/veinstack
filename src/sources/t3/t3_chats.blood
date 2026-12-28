@@ -1,0 +1,69 @@
+namespace vstack.sources
+
+/// A chat as the board tells of it: how it is called and what it does now.
+@derive(Eq, Show)
+pub struct T3ChatNow {
+    pub title: Option<str>,
+    /// None once its turn has ended.
+    pub liveness: Option<vstack.contracts.Liveness>,
+    pub last_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct ChatNowRow {
+    priv thread_id: Cell,
+    priv title: Cell,
+}
+
+@derive(sql.Row)
+priv struct LastRunRow {
+    priv status: Cell,
+    priv requested_at: Cell,
+    priv completed_at: Cell,
+}
+
+@derive(sql.Row)
+priv struct OpenRow {
+    priv thread_id: Cell,
+}
+
+/// The run states in which a turn goes on.
+priv const GOES_ON: [str; 5] = ["queued", "preparing", "starting", "running", "waiting"]
+
+priv fn chat_now_rows(ids: Vec<str>) -> Map<str, T3ChatNow> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, T3ChatNow> = Map.new()
+    if ids.is_empty() || !has_table("orchestration_v2_projection_threads")? { return out }
+    let runs = has_table("orchestration_v2_projection_runs")?
+    let asking: Set<str> = Set.new()
+    if has_table("orchestration_v2_projection_runtime_requests")? {
+        for row in source_rows<OpenRow>(sql"SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests WHERE thread_id IN ${sql.list(ids)} AND resolved_at IS NULL")? {
+            if row.thread_id.text is .Some(id) { asking.insert(id.clone()) }
+        }
+    }
+    for row in source_rows<ChatNowRow>(sql"SELECT thread_id, title FROM orchestration_v2_projection_threads WHERE thread_id IN ${sql.list(ids)} AND deleted_at IS NULL AND archived_at IS NULL")? {
+        let .Some(id) = row.thread_id.text else { continue }
+        let now = T3ChatNow { title: id_of(row.title), liveness: .None, last_at: .None }
+        if runs {
+            for last in source_rows<LastRunRow>(sql"SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = $id ORDER BY requested_at DESC, ordinal DESC LIMIT 1")? {
+                let ended = time_of(last.completed_at)
+                now.last_at = if ended is .Some(_) { ended } else { time_of(last.requested_at) }
+                let status = id_of(last.status) ?? ""
+                if GOES_ON.any({ own => own == status }) { now.liveness = .Some(if asking.contains(id) { .WaitingInput } else { .Running }) }
+            }
+        }
+        out.insert(id.clone(), move now)
+    }
+    out
+}
+
+/// What T3 Code's `statev2.sqlite` says of these chats now, read-only. One that the person deleted or archived is left out.
+pub fn read_chats_now(file: str, thread_ids: Vec<str>) -> Map<str, T3ChatNow> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(chat_now_rows(unique(thread_ids))?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}

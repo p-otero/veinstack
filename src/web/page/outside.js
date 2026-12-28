@@ -42,3 +42,6 @@ export const openLink = href => {
   // A program may refuse the window and open the link by itself, which takes the keyboard away from here.
   setTimeout(() => { if (document.hasFocus() && !document.hidden) location.assign(href) }, OPENING_MS)
 }
+
+/** Opens a chat in the T3 Code of this device, which is another program: the page stays where it is. */
+export const openChat = href => { location.assign(href) }

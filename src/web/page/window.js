@@ -2,7 +2,8 @@ import { openWindow as openSurface } from './surface.js'
 import { EV } from './abi.js'
 import { contrasted, onContrast } from './contrast.js'
 import { boardServer } from './server.js'
-import { copy, openLink } from './outside.js'
+import { copy, openChat, openLink } from './outside.js'
+import { glass } from './glass.js'
 import { firstFrame, isFilm, isPlaying, play } from './film.js'
 import { address } from './address.js'
 import { pictureShelf } from './pictures.js'
@@ -158,6 +159,7 @@ export async function openWindow(bytes, width, height, reduced) {
     }
   }
   const words = textLayer(surface, blood, handle, scrollBy, (id, source) => { if (!pictures.has(id)) loadPicture(id, source) }, () => relay())
+  const panes = glass(surface, blood, handle)
   const withText = (text, call) => {
     const data = encoder.encode(text)
     const size = Math.max(data.length, 1)
@@ -177,7 +179,10 @@ export async function openWindow(bytes, width, height, reduced) {
     Copy: ({ text }) => copy(text),
     Say: ({ text }) => { spoken.textContent = text },
     Keep: ({ key, value }) => keep(key, value),
-    Link: ({ href }) => { if (/^(https?:|\/artifacts\/)/.test(href)) openLink(href) },
+    Link: ({ href }) => {
+      if (/^t3code:\/\/threads\//.test(href)) openChat(href)
+      else if (/^(https?:|\/artifacts\/)/.test(href)) openLink(href)
+    },
     Play: ({ href }) => play(href),
     StartAgain: () => location.reload(),
   }
@@ -214,6 +219,7 @@ export async function openWindow(bytes, width, height, reduced) {
   /** Runs once the frame is painted: what it calls may move the memory the frame is read from. */
   const placed = (at, length) => () => {
     words.sync(() => new Uint8Array(blood.memory.buffer, at, length))
+    panes()
     settle()
     pictures.release()
   }
@@ -277,6 +283,9 @@ export async function openWindow(bytes, width, height, reduced) {
   blood.touch_page(handle, finger.matches)
   withText(JSON.stringify(localZone()), (ptr, len) => blood.zone_page(handle, ptr, len))
   withText(JSON.stringify(visitor()), (ptr, len) => blood.visitor_page(handle, ptr, len))
+  const strip = () => blood.strip_page(handle, parseFloat(getComputedStyle(surface).scrollPaddingBottom) || 0)
+  strip()
+  window.addEventListener('resize', () => { if (!ui.dead) strip() })
   choose(kept())
   place.visit()
   window.addEventListener('popstate', () => {

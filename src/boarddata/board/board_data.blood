@@ -4,6 +4,7 @@ namespace vstack.boarddata
 pub struct BoardProject {
     pub prefix: str,
     pub name: str,
+    @std.Json(omit_empty: true) pub coordinator: Option<vstack.contracts.BoardChat> = .None,
 }
 
 /// Everything the board page shows, for one project or every project in the store.
@@ -186,6 +187,7 @@ struct OpenPage {
     selected: Option<vstack.contracts.Project>,
     generation: str,
     inbox: vstack.contracts.InboxView,
+    chats: Map<str, vstack.contracts.BoardChat>,
     time_zone: str,
     boards: Vec<OpenBoard>,
 }
@@ -210,14 +212,15 @@ priv fn open_inbox(boards: Vec<OpenBoard>, projects: Vec<vstack.contracts.Projec
 
 fn open_page(cache: BoardCache, options: BoardOptions) -> OpenPage needs { BoardReads } fails { vstack.contracts.VstackError } {
     let now_ms = snapshot_ms(options.at)?
-    let projects = vstack.store.list_projects()?
-    let selected: Option<vstack.contracts.Project> = if options.project_id is .Some(id) { .Some(vstack.store.get_project(id)?) } else { .None }
+    let projects = located(vstack.store.list_projects()?, options.t3_state)
+    let selected: Option<vstack.contracts.Project> = if options.project_id is .Some(id) { .Some(located([vstack.store.get_project(id)?], options.t3_state)[0].clone()) } else { .None }
     let included: Vec<vstack.contracts.Project> = if selected is .Some(project) { [project.clone()] } else { projects.clone() }
     let generation = vstack.store.generation()?
     let boards = open_boards(cache, included, options, now_ms, generation)?
     let inbox: Result<vstack.contracts.InboxView, vstack.contracts.VstackError> = try open_inbox(boards, projects, options)
+    let chats: Option<Map<str, vstack.contracts.BoardChat>> = try chats_of(boards, projects, options.t3_state)
     match move inbox {
-        .Ok(inbox) => OpenPage { now_ms, projects, selected, generation, inbox: move inbox, time_zone: machine_time_zone(), boards: move boards },
+        .Ok(inbox) => OpenPage { now_ms, projects, selected, generation, inbox: move inbox, chats: chats ?? Map.new(), time_zone: machine_time_zone(), boards: move boards },
         .Err(e) => {
             close_boards(move boards)
             fail e
@@ -236,6 +239,7 @@ fn OpenPage.close(move page: OpenPage) {
 fn OpenPage.mark(page: OpenPage, prices: str) -> str needs { Located, std.sys.Clock } {
     let roots: Vec<str> = [open.board.project.root_path.clone() for open in page.boards]
     let out = "${page.generation}\n${Located.mark(roots)}\n${page.time_zone}\n$prices\n${vstack.contracts.encode(page.inbox)}\n"
+    for project in page.projects { if page.chats.lookup(project.id) is .Some(chat) { out.push("${project.prefix} ${vstack.contracts.encode(chat)}\n") } }
     for open in page.boards { out.push(open.records.with(|own: ProjectRecords| -> str { open.board.mark(own, page.now_ms) })) }
     vstack.board.sha256_hex(out)
 }
@@ -252,7 +256,7 @@ struct BarePage {
 }
 
 fn OpenPage.bare(move page: OpenPage, options: BoardOptions) -> BarePage needs { BoardReads } fails { vstack.contracts.VstackError } {
-    let OpenPage { now_ms, projects, selected, generation: _, inbox, time_zone, boards } = move page
+    let OpenPage { now_ms, projects, selected, generation: _, inbox, chats, time_zone, boards } = move page
     let tasks = all_views(boards, now_ms, options.artifact_base)
     let stages = stage_union(boards)
     close_boards(move boards)
@@ -260,7 +264,7 @@ fn OpenPage.bare(move page: OpenPage, options: BoardOptions) -> BarePage needs {
         tasks, stages, inbox, time_zone,
         sync: vstack.usage.sync_view(options.sync)?,
         project: if selected is .Some(project) { .Some(project.prefix.clone()) } else { .None },
-        projects: [BoardProject { prefix: project.prefix.clone(), name: project.name.clone() } for project in projects],
+        projects: [BoardProject { prefix: project.prefix.clone(), name: project.name.clone(), coordinator: chats.lookup(project.id) } for project in projects],
     }
 }
 
