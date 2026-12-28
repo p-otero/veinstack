@@ -12,6 +12,8 @@ priv struct FakeState {
     /// Turns private access off in this home while `serve --bg` runs.
     turned_off: str = "",
     signed_out: bool = false,
+    /// How many times `status` says that Tailscale is still starting.
+    starting: u64 = 0,
     calls: Vec<str> = [],
 }
 
@@ -38,6 +40,10 @@ priv layer StatefulTailscale(state: std.sync.Shared<std.sync.Mutex<FakeState>>):
         })
         if late { fail std.sys.io(.TimedOut, cmd.program) }
         std.sync.Shared.with_mutex(state, |mut s: FakeState| -> std.sys.Output {
+            if args == "status --json" && s.starting > 0 {
+                s.starting -= 1
+                return scripted(0, status_json("NoState", "null"), "")
+            }
             if args == "status --json" { return scripted(0, status_json(if s.signed_out { "NeedsLogin" } else { "Running" }, "null"), "") }
             if args == "serve status --json" { return scripted(0, serve_json(s), "") }
             if !s.refusal.is_empty() { return scripted(1, "", s.refusal) }
@@ -78,7 +84,7 @@ test "the retry delays come from the environment, at least a second each" {
     let given: Vec<EnvEntry> = [EnvEntry { name: "VSTACK_TAILSCALE_RETRY_MS", value: "5, x,2500,-1" }]
     assert retry_delays(given) == [1000, 2500]
     let none: Vec<EnvEntry> = []
-    assert retry_delays(none) == [30_000, 60_000, 120_000, 300_000]
+    assert retry_delays(none) == [5_000, 15_000, 30_000, 60_000, 120_000, 300_000]
 }
 
 test "a claim publishes the board, moves a changed port and pauses on release" {
@@ -150,6 +156,35 @@ test "the board retries a claim nobody answered and removes the entry when it st
         assert log.contains("pid 7 private access at http://$BOX:5151/\n")
         assert log.contains("pid 7 private access paused until the board starts again\n")
         assert entry_left(state) is .None
+    }
+}
+
+test "the board waits for a Tailscale that starts after it, and says so once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-claim-early-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = bench_in(dir.path(), "1000")?
+        let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex(FakeState { starting: 2 })
+        defer std.sync.Shared.release_mutex(move state)
+        write_private(bench.home, PrivateRecord { host: "$BOX", port: 5151 })?
+        let stopping: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move stopping)
+        provide { StatefulTailscale(state) } {
+            let entry = BoardEntry { home: bench.home.clone(), env: bench.env.clone(), port: 5151, background: true }
+            scope {
+                let running = fork { entry.run(stopping) }
+                assert await_private_claim(bench.home, .Some(7), 5151, 5000) == .Retrying
+                assert read_private_retry(bench.home) == .Some(PrivateRetryRecord { port: 5151, reason: "tailscale is still starting", code: "tailscale_not_ready" })
+                let until = now_ms() + 8000
+                while entry_left(state) is .None && now_ms() < until { pause_ms(20) }
+                assert entry_left(state) == .Some("$BOX")
+                stopping.close()
+                let _ = std.tasks.Task.join(move running)
+            }
+        }
+        let log = read_log(bench.home)
+        assert log.split("private access is not available").len() == 2
+        assert log.contains("pid 7 private access at http://$BOX:5151/\n")
     }
 }
 

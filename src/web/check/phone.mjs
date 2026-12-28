@@ -1,7 +1,7 @@
 // node --no-warnings src/web/check/phone.mjs VSTACK_EXE : the way in from the phone against the real program, with a fake Tailscale, a home and
 // a port of its own. A request from the phone is one with the tailnet's name and the login that Tailscale adds.
-import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { request } from "node:http"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -14,9 +14,9 @@ import { assert, same } from "./person.mjs"
 const exe = resolve(process.argv[2])
 const dir = mkdtempSync(join(tmpdir(), "vstack-phone-")), tailscale = fakeTailscale()
 const home = join(dir, "home")
-for (const name of ["home", "local", "pi"]) mkdirSync(join(dir, name))
+for (const name of ["home", "local", "pi", "startup"]) mkdirSync(join(dir, name))
 const env = {
-  ...process.env, ...tailscale.env, VSTACK_HOME: home, LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"), VSTACK_DOCKER_CLI: join(dir, "no-docker.exe"),
+  ...process.env, ...tailscale.env, VSTACK_HOME: home, VSTACK_STARTUP_DIR: join(dir, "startup"), VSTACK_TAILSCALE_RETRY_MS: "1000", LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "nobody.sqlite"), VSTACK_PI_SESSIONS: join(dir, "pi"), VSTACK_DOCKER_CLI: join(dir, "no-docker.exe"),
 }
 const port = await new Promise((done) => {
   const probe = createServer().listen(0, "127.0.0.1", () => {
@@ -36,6 +36,7 @@ const ask = (method, path, headers = {}, body = "") => new Promise((done, failed
   sent.on("error", failed).end(body)
 })
 const phone = (login = OWNER_LOGIN) => ({ host: far, "tailscale-user-login": login })
+const shortcut = join(dir, "startup", "VeinStack.lnk")
 const vstack = (...args) => execFileSync(exe, [...args, "--json"], { env, cwd: dir, encoding: "utf8" })
 
 try {
@@ -101,6 +102,7 @@ try {
   same((await ask("GET", "/api/phone")).json, { state: "on", url, port, trouble: null }, "and it is")
   same(JSON.parse(vstack("serve", "--private", "status")).url, url, "the terminal agrees")
   same(Object.keys(tailscale.serveConfig().Web), [far], "what Tailscale serves")
+  assert(existsSync(shortcut), "it starts with Windows")
   console.log("ok   turns on")
 
   const page = await ask("GET", "/", phone())
@@ -135,11 +137,25 @@ try {
 
   same((await press("/api/phone/off")).json, { state: "off", url: null, port, trouble: null }, "turned off")
   same([tailscale.serveConfig().Web, (await ask("GET", "/", phone())).status, (await ask("GET", "/api/health")).status], [{}, 403, 200], "no entry, no phone, and the server goes on")
+  assert(!existsSync(shortcut), "nor does it start with Windows")
   console.log("ok   turns off, and the server goes on")
+
+  same((await press("/api/phone/on")).json.state, "on", "turned on before the computer restarts")
+  await stopAll()
+  tailscale.set({ status: statusJson("NoState"), serve: tailscale.serveConfig() })
+  spawn("cmd.exe", ["/d", "/c", "start", "", shortcut], { env, cwd: dir, stdio: "ignore", windowsHide: true })
+  const health = () => ask("GET", "/api/health").then(({ json }) => json, () => null)
+  await until("the shortcut to start the board", async () => (await health())?.background === true, 30_000)
+  await until("the page to say what it waits for", async () => (await ask("GET", "/api/phone")).json.state === "retrying", 10_000)
+  same((await ask("GET", "/api/phone")).json.trouble.code, "tailscale_not_ready", "why it waits")
+  tailscale.set({ serve: tailscale.serveConfig() })
+  await until("the phone to come in", async () => (await ask("GET", "/api/phone")).json.state === "on" && (await ask("GET", "/", phone())).status === 200, 15_000)
+  console.log("ok   comes back by itself after a restart, though Tailscale starts later")
 } catch (error) {
   console.log(`FAIL ${error.message}`)
   process.exitCode = 1
 } finally {
+  try { vstack("serve", "stop") } catch {}
   stopAll()
   for (const folder of [dir, tailscale.dir]) {
     await until("the server to leave its folder", () => {

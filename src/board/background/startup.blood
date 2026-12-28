@@ -1,0 +1,57 @@
+/// Starting with Windows, which a phone needs: after a restart nobody is at the computer to open anything.
+namespace vstack.board
+
+priv const SHORTCUT: str = "VeinStack.lnk"
+priv const SHORTCUT_NS: u64 = 20_000_000_000
+
+/// The data travels in the environment: nothing here is parsed as PowerShell. Window style 7 is minimized, since
+/// the command has a console while it starts the board.
+priv const MAKE_SHORTCUT: str = r##"$ErrorActionPreference = 'Stop'; $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:VSTACK_LINK_FILE); $link.TargetPath = $env:VSTACK_LINK_PROGRAM; $link.Arguments = 'serve --background --unless-stopped'; $link.WorkingDirectory = $env:VSTACK_LINK_DIRECTORY; $link.WindowStyle = 7; $link.Description = 'Starts the VeinStack board that your phone opens'; $link.Save()"##
+
+/// The person's Startup folder; none for a home of its own, which is a test or a trial.
+priv fn startup_folder(caller: Caller) -> Option<str> {
+    if env_value(caller.env, "VSTACK_STARTUP_DIR") is .Some(given) && !given.is_empty() { return .Some("$given") }
+    if !is_windows() || !(env_value(caller.env, "VSTACK_HOME") ?? "").is_empty() { return .None }
+    let .Some(data) = env_value(caller.env, "APPDATA") else { return .None }
+    if data.is_empty() { .None } else { .Some("$data\\Microsoft\\Windows\\Start Menu\\Programs\\Startup") }
+}
+
+priv fn make_shortcut(caller: Caller, file: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let env: Vec<EnvEntry> = [entry.clone() for entry in caller.env]
+    env.push(EnvEntry { name: "VSTACK_LINK_FILE", value: "$file" })
+    env.push(EnvEntry { name: "VSTACK_LINK_PROGRAM", value: caller.program.clone() })
+    env.push(EnvEntry { name: "VSTACK_LINK_DIRECTORY", value: caller.home.clone() })
+    let command = std.sys.command(powershell_path(caller.env))
+    command.args = ["-NoProfile", "-NonInteractive", "-Command", MAKE_SHORTCUT]
+    command.cwd = caller.home.clone()
+    command.env = .Some(env_lines(env))
+    command.timeout_ns = SHORTCUT_NS
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+    let .Some(output) = ran else { return false }
+    !output.timed_out && output.status is .Code { code: 0 } && exists(file)
+}
+
+/// Makes the board start with Windows while private access is on. A shortcut that the person removed comes back only
+/// when they turn the access on again, which is `asked`.
+pub fn start_with_windows(caller: Caller, asked: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if caller.auto_start == .Some(false) || read_private(caller.home) is .None { return false }
+    let .Some(folder) = startup_folder(caller) else { return false }
+    let file = child_path(folder, SHORTCUT)
+    let known = read_startup(caller.home) == .Some(StartupRecord { program: caller.program.clone(), file: file.clone() })
+    if known && (exists(file) || !asked) { return exists(file) }
+    if !exists(folder) || !make_shortcut(caller, file) { return false }
+    let _ = try write_startup(caller.home, StartupRecord { program: caller.program.clone(), file })
+    true
+}
+
+/// Whether Windows starts the board.
+priv fn starts_with_windows(home: str) -> bool needs { std.sys.Fs } {
+    if read_startup(home) is .Some(record) { exists(record.file) } else { false }
+}
+
+/// Takes away the shortcut that `start_with_windows` made.
+pub fn stay_out_of_windows(home: str) needs { std.sys.Fs } {
+    let .Some(record) = read_startup(home) else { return }
+    let removed: Result<(), vstack.contracts.VstackError> = try remove_file(record.file)
+    if removed is .Ok(_) { let _ = try clear_startup(home) }
+}

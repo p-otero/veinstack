@@ -128,10 +128,10 @@ export async function openWindow(bytes, width, height, reduced) {
   let pointer = [-16, -16], back = 0
   const putBack = () => surface.dispatchEvent(new PointerEvent('pointermove', { clientX: pointer[0], clientY: pointer[1], isPrimary: true, bubbles: true }))
   /** Scrolls what the app has in a box as a wheel over it would, and then puts the pointer back where it was. */
-  const scrollBy = ([left, top, right, bottom], deltaX, deltaY) => {
+  const scrollBy = ([left, top, right, bottom], [across, down], deltaX, deltaY) => {
     const { x, y } = surface.getBoundingClientRect()
     surface.dispatchEvent(new WheelEvent('wheel', {
-      deltaX, deltaY, bubbles: true, cancelable: true, clientX: x + (left + Math.min(innerWidth, right)) / 2, clientY: y + (top + Math.min(innerHeight, bottom)) / 2,
+      deltaX, deltaY, bubbles: true, cancelable: true, clientX: x + left + (Math.min(innerWidth, right) - left) * across, clientY: y + top + (Math.min(innerHeight, bottom) - top) * down,
     }))
     clearTimeout(back)
     back = setTimeout(putBack, 120)

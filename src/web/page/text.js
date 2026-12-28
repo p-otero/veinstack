@@ -94,6 +94,9 @@ export const selectedText = (selection, itemOf) => {
   return parts.reduce((all, part, at) => all + (at ? separator(parts[at - 1], part) : '') + part.text, '')
 }
 
+/** Where in an area a wheel is tried, as parts of its box: what lies at one of them may keep the wheel for itself. */
+const SPOTS = [[0.5, 0.5], [0.995, 0.5], [0.005, 0.5], [0.5, 0.25], [0.5, 0.75]]
+
 /**
  * Transparent HTML text exactly over the painted one. It mirrors the app's scroll areas as real ones,
  * so selecting, finding, touch scrolling and reading aloud are the browser's own. They have to be `overflow: auto`:
@@ -388,7 +391,13 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
     moved.top = moved.box.scrollTop
     const dx = moved.left - moved.x, dy = moved.top - moved.y
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
-    scrollBy(boxOf(moved), Math.abs(dx) < 1 ? 0 : dx, Math.abs(dy) < 1 ? 0 : dy)
+    const { x, y, group } = moved
+    const goes = (from, by, room) => Math.abs(by) >= 1 && Math.abs(Math.min(Math.max(from + by, 0), Math.max(room, 0)) - from) >= 1
+    const heard = goes(x, dx, group.sizeW - group.w) || goes(y, dy, group.sizeH - group.h) ? SPOTS : SPOTS.slice(0, 1)
+    for (const spot of heard) {
+      scrollBy(boxOf(moved), spot, Math.abs(dx) < 1 ? 0 : dx, Math.abs(dy) < 1 ? 0 : dy)
+      if (moved.x !== x || moved.y !== y) break
+    }
     if (Math.abs(moved.left - moved.x) >= 1) moved.box.scrollLeft = moved.left = moved.x
     if (Math.abs(moved.top - moved.y) >= 1) moved.box.scrollTop = moved.top = moved.y
   }, { capture: true, passive: true })

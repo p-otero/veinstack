@@ -3,6 +3,19 @@ namespace vstack.board
 /// Removing the entry delays a stopping board at most this long.
 priv const RELEASE_MS: u64 = 15_000
 priv const RETRY_REASON: str = "tailscale did not answer"
+
+priv fn Cause.waiting_for(cause: Cause) -> str {
+    match cause {
+        .NotRunning => "tailscale is not running",
+        .TurnedOff => "tailscale is turned off",
+        .SignedOut => "tailscale is signed out",
+        .NeedsApproval => "this machine waits for approval",
+        .NotReady => "tailscale is still starting",
+        .NoOwner => "tailscale does not say whose machine this is",
+        _ => RETRY_REASON,
+    }
+}
+
 priv const MIN_RETRY_MS: i64 = 1_000
 priv const OWNER_TTL_MS: i64 = 60_000
 priv const OWNER_RETRY_MS: i64 = 10_000
@@ -12,7 +25,7 @@ priv fn retry_delays(env: Vec<EnvEntry>) -> Vec<i64> {
     for part in (env_value(env, "VSTACK_TAILSCALE_RETRY_MS") ?? "").split(",") {
         if override_ms(.Some("$part"), MIN_RETRY_MS) is .Some(ms) { out.push(ms) }
     }
-    if out.is_empty() { [30_000, 60_000, 120_000, 300_000] } else { out }
+    if out.is_empty() { [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] } else { out }
 }
 
 pub fn private_url(host: str, port: i64) -> str { "http://$host:$port/" }
@@ -36,7 +49,8 @@ pub fn withdraw_board(home: str, cli: TailscaleCli, host: str, port: i64) -> Ser
 
 priv struct ClaimOutcome {
     line: Option<str> = .None,
-    retry: bool = false,
+    /// What to wait for before another try.
+    retry: Option<Cause> = .None,
 }
 
 priv fn claim_entry(home: str, cli: TailscaleCli, port: i64, before: i64) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable, vstack.contracts.VstackError } {
@@ -58,7 +72,10 @@ priv fn attempt_claim(home: str, cli: TailscaleCli, port: i64, background: bool)
     let .Some(before) = read_private(home) else { return ClaimOutcome {} }
     if !background && before.port != port { return ClaimOutcome {} }
     try { ClaimOutcome { line: claim_entry(home, cli, port, before.port)? } } catch {
-        Unavailable { message, timed_out, .. } => ClaimOutcome { line: .Some("private access is not available: $message"), retry: timed_out },
+        Unavailable { message, timed_out, cause } => ClaimOutcome {
+            line: .Some("private access is not available: $message"),
+            retry: if timed_out { .Some(.NoAnswer) } else if cause.passes() { .Some(cause) } else { .None },
+        },
         vstack.contracts.VstackError { message, .. } => ClaimOutcome { line: .Some("private access is not available: $message") },
     }
 }
@@ -128,7 +145,7 @@ pub struct BoardEntry {
     pub home: str,
     pub env: Vec<EnvEntry>,
     pub port: i64,
-    /// Tries again when Tailscale does not answer, and notes to the log instead of the terminal.
+    /// Tries again when Tailscale is not ready, and notes to the log instead of the terminal.
     pub background: bool,
 }
 
@@ -137,16 +154,17 @@ priv fn BoardEntry.note(entry: BoardEntry, line: Option<str>) needs { std.sys.Cl
     if entry.background { log_line(entry.home, "pid ${own_pid()} $text") } else { note(text) }
 }
 
-/// One claim. Answers whether to try again.
-priv fn BoardEntry.claim(entry: BoardEntry, stopping: std.sync.Channel<bool>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// One claim. Answers whether to try again; `said` is the last line it noted, which it does not repeat.
+priv fn BoardEntry.claim(entry: BoardEntry, stopping: std.sync.Channel<bool>, mut said: Option<str>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let outcome = attempt_claim(entry.home, TailscaleCli { env: entry.env.clone() }, entry.port, entry.background)
-    let retrying = entry.background && outcome.retry && !stopping.is_closed() && read_private(entry.home) is .Some(_)
-    if retrying {
-        let _ = try write_private_retry(entry.home, PrivateRetryRecord { port: entry.port, reason: RETRY_REASON })
+    let retrying = entry.background && outcome.retry is .Some(_) && !stopping.is_closed() && read_private(entry.home) is .Some(_)
+    if retrying && outcome.retry is .Some(cause) {
+        let _ = try write_private_retry(entry.home, PrivateRetryRecord { port: entry.port, reason: cause.waiting_for(), code: cause.code() })
     } else if entry.background {
         clear_own_retry(entry.home, entry.port)
     }
-    entry.note(outcome.line)
+    if outcome.line != said { entry.note(outcome.line) }
+    said = outcome.line.clone()
     retrying
 }
 
@@ -155,7 +173,8 @@ priv fn BoardEntry.claim(entry: BoardEntry, stopping: std.sync.Channel<bool>) ->
 pub fn BoardEntry.run(entry: BoardEntry, stopping: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let delays = retry_delays(entry.env)
     let failures: u64 = 0
-    while entry.claim(stopping) {
+    let said: Option<str> = .None
+    while entry.claim(stopping, mut said) {
         let wait = delays[if failures < delays.len() { failures } else { delays.len() - 1 }]
         failures += 1
         let _ = stopping.recv_timeout(wait.to_u64() * 1_000_000)

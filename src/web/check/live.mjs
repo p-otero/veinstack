@@ -543,6 +543,31 @@ const CASES = {
     await shows(page, "Quay map")
     same(server.heard.filter((own) => own.path.startsWith("/api/board") && own.status === 200).length, 2, "whole boards")
   },
+  "a finger takes the details of a task to their end and back, whatever is under it": async (open, server, shot) => {
+    const page = await open({ ...PHONE, query: "?project=TDW&task=TDW-005&tab=details", height: 600 })
+    await until("the task", async () => VIEWS.details.test(await holder(page)), 3000)
+    const area = () => page.evaluate("(own => [own.scrollTop, own.scrollHeight - own.clientHeight])(mainArea())")
+    const swipe = async (from, by) => {
+      await page.touch("touchStart", [[195, from]])
+      for (let i = 1; i <= 8; i++) { await page.touch("touchMove", [[195, from + (by * i) / 8]]); await sleep(16) }
+      await page.touch("touchEnd", [])
+      await page.settle(250)
+    }
+    const [top] = await area()
+    const walk = async (by, end) => {
+      for (let i = 0; i < 60; i++) {
+        const [before, last] = await area()
+        if (Math.abs(before - end(last)) < 1.5) return
+        await swipe(by < 0 ? 430 : 250, by)
+        const [after] = await area()
+        assert(Math.abs(after - before) > 1, "the finger moves the page", { before, after, last })
+      }
+      throw Error("the end is too far")
+    }
+    await walk(-150, (last) => last)
+    await shot(page, "details-end")
+    await walk(150, () => top)
+  },
   "says that nobody answers, asks ever less often and is back at once when seen": async (open, server, shot) => {
     const page = await open({ width: 390, height: 844, scale: 2, touch: true })
     await shows(page, "Harbour map")
