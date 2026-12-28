@@ -134,7 +134,9 @@ export async function openWindow(bytes, width, height, reduced) {
       deltaX, deltaY, bubbles: true, cancelable: true, clientX: x + left + (Math.min(innerWidth, right) - left) * across, clientY: y + top + (Math.min(innerHeight, bottom) - top) * down,
     }))
     clearTimeout(back)
-    back = setTimeout(putBack, 120)
+    // A finger points at nothing: what the wheel passes over must not light up, not even for a frame.
+    if (finger.matches) putBack()
+    else back = setTimeout(putBack, 120)
   }
   const loadPicture = async (id, source) => {
     const put = pictures.wait(id)

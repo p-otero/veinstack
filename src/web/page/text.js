@@ -392,6 +392,11 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
     const dx = moved.left - moved.x, dy = moved.top - moved.y
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
     const { x, y, group } = moved
+    if (Math.abs(dx) < 1 && blood.roll_text(handle, groups.indexOf(group), dy)) {
+      redraw()
+      if (Math.abs(moved.top - moved.y) >= 1) moved.box.scrollTop = moved.top = moved.y
+      return
+    }
     const goes = (from, by, room) => Math.abs(by) >= 1 && Math.abs(Math.min(Math.max(from + by, 0), Math.max(room, 0)) - from) >= 1
     const heard = goes(x, dx, group.sizeW - group.w) || goes(y, dy, group.sizeH - group.h) ? SPOTS : SPOTS.slice(0, 1)
     for (const spot of heard) {
