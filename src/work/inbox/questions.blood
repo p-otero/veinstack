@@ -6,6 +6,13 @@ pub struct AskOption {
     pub detail: Option<str> = .None,
 }
 
+/// A picture needed to answer: its file, and what it shows when the name of the file does not say it.
+@derive(Eq, Show)
+pub struct AskPicture {
+    pub file: str,
+    pub name: Option<str> = .None,
+}
+
 pub struct AskQuestionInput {
     pub project_id: str,
     /// The T3 thread that asks; its answer goes there and nowhere else.
@@ -21,6 +28,9 @@ pub struct AskQuestionInput {
     pub why: Option<str> = .None,
     /// Task keys of the project the question blocks.
     pub blocks: Vec<str> = [],
+    /// What has to be seen to answer; each file is copied into the artifact tree of `home`.
+    pub pictures: Vec<AskPicture> = [],
+    pub home: str = "",
     /// T3 Code's `statev2.sqlite`, read-only, for the asking thread's title.
     pub t3_state: Option<str> = .None,
 }
@@ -73,6 +83,39 @@ priv fn thread_title_of(t3_state: Option<str>, thread: str) -> Option<str> needs
     found.title.clone()
 }
 
+priv struct ReadPicture {
+    name: str,
+    extension: str,
+    source: vstack.sources.ArtifactSource,
+}
+
+/// The pictures read, before anything is written: one that cannot be shown leaves no question behind.
+priv fn read_pictures(pictures: Vec<AskPicture>) -> Vec<ReadPicture> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out: Vec<ReadPicture> = []
+    for picture in pictures {
+        if media_problem(.Screenshot, picture.file) is .Some(needed) { fail invalid("--picture needs $needed; ${picture.file} is not one") }
+        let name = vstack.domain.text("picture name", .Some(vstack.domain.opt_text(picture.name) ?? bare_name(picture.file)))?
+        out.push(ReadPicture { name, extension: vstack.domain.attachment_extension(picture.file), source: vstack.sources.read_artifact_source(picture.file)? })
+    }
+    move out
+}
+
+/// Copies the pictures of one question into a folder of their own.
+priv fn keep_pictures(home: str, project: str, move pictures: Vec<ReadPicture>) -> Vec<vstack.store.NewPicture> needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if pictures.is_empty() { return [] }
+    let folder = vstack.domain.artifact_directory(home, vstack.store.get_project(project)?.name, "questions", vstack.store.Records.fresh_id()?)
+    let out: Vec<vstack.store.NewPicture> = []
+    for picture in move pictures {
+        let ReadPicture { name, extension, source } = picture
+        let vstack.sources.ArtifactSource { bytes, size, sha256 } = source
+        let path = std.path.join_in(std.path.host_flavor(), folder, vstack.domain.attachment_file_name(name, extension, sha256))
+        let written: Result<(), std.sys.IoError> = try vstack.sources.write_artifact(path, move bytes)
+        if written is .Err(_) { fail vstack_error("artifact_unwritable", "$path cannot be written") }
+        out.push(vstack.store.NewPicture { name, path, bytes: size, sha256 })
+    }
+    move out
+}
+
 /// Records a coordinator's question for the board, with the machine it was asked on.
 pub fn ask_question(input: AskQuestionInput) -> vstack.contracts.Question needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
     let thread = vstack.domain.text("asking thread", .Some(input.thread_id.clone()))?
@@ -84,6 +127,7 @@ pub fn ask_question(input: AskQuestionInput) -> vstack.contracts.Question needs 
     if why is .Some(_) && recommended is .None { fail invalid("--why explains --recommend; give the recommended option too") }
     let blocks: Vec<str> = []
     for ref_text in input.blocks { blocks.push(vstack.store.get_task(input.project_id, ref_text)?.id.clone()) }
+    let pictures = keep_pictures(input.home, input.project_id, read_pictures(input.pictures)?)?
     vstack.store.insert_question(vstack.store.InsertQuestionInput {
         project_id: input.project_id.clone(),
         machine_id: vstack.store.Records.machine(),
@@ -96,6 +140,7 @@ pub fn ask_question(input: AskQuestionInput) -> vstack.contracts.Question needs 
         recommended,
         recommendation_reason: why,
         blocks,
+        pictures,
     })?
 }
 

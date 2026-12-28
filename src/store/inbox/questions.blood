@@ -13,6 +13,15 @@ pub struct InsertQuestionInput {
     pub recommendation_reason: Option<str> = .None,
     /// Task ids, already resolved in the project.
     pub blocks: Vec<str> = [],
+    /// Pictures already in the artifact tree, in the order they are shown.
+    pub pictures: Vec<NewPicture> = [],
+}
+
+pub struct NewPicture {
+    pub name: str,
+    pub path: str,
+    pub bytes: i64,
+    pub sha256: str,
 }
 
 pub struct QuestionQuery {
@@ -79,6 +88,20 @@ priv struct BlockRow {
 }
 
 @derive(sql.Row)
+priv struct PictureRow {
+    priv id: str,
+    priv question_id: str,
+    priv name: str,
+    priv path: str,
+    priv bytes: i64,
+    priv sha256: str,
+}
+
+priv fn picture_of(row: PictureRow) -> vstack.contracts.QuestionPicture {
+    vstack.contracts.QuestionPicture { id: row.id.clone(), name: row.name.clone(), path: row.path.clone(), bytes: row.bytes, sha256: row.sha256.clone() }
+}
+
+@derive(sql.Row)
 priv struct MessageRow {
     priv id: str,
     priv project_id: str,
@@ -109,7 +132,7 @@ priv fn question_options(stored: str) -> Vec<vstack.contracts.QuestionOption> {
     match read { .Ok(options) => options, .Err(_) => [] }
 }
 
-priv fn question_of(row: QuestionRow, blocks: Vec<str>) -> vstack.contracts.Question {
+priv fn question_of(row: QuestionRow, blocks: Vec<str>, pictures: Vec<vstack.contracts.QuestionPicture>) -> vstack.contracts.Question {
     vstack.contracts.Question {
         id: row.id.clone(),
         key: row.key.clone(),
@@ -134,6 +157,7 @@ priv fn question_of(row: QuestionRow, blocks: Vec<str>) -> vstack.contracts.Ques
         asked_at: row.asked_at.clone(),
         closed_at: row.closed_at.clone(),
         updated_at: row.updated_at.clone(),
+        pictures: [own.clone() for own in pictures],
     }
 }
 
@@ -152,7 +176,14 @@ priv fn questions(rest: sql.Query) -> Vec<vstack.contracts.Question> needs { sql
         keys.push(row.key.clone())
         blocks.insert(row.question_id.clone(), keys)
     }
-    [question_of(row, blocks.lookup(row.id) ?? []) for row in found]
+    let pictures: Map<str, Vec<vstack.contracts.QuestionPicture>> = Map.new()
+    for row in rows<PictureRow>(sql"SELECT id, question_id, name, path, bytes, sha256 FROM question_files
+        WHERE kind = 'screenshot' AND question_id IN ${sql.list([row.id.clone() for row in found])} ORDER BY rowid")? {
+        let own = pictures.lookup(row.question_id) ?? []
+        own.push(picture_of(row))
+        pictures.insert(row.question_id.clone(), own)
+    }
+    [question_of(row, blocks.lookup(row.id) ?? [], pictures.lookup(row.id) ?? []) for row in found]
 }
 
 priv fn load_question(id: str) -> vstack.contracts.Question needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
@@ -178,6 +209,10 @@ priv fn record_question(input: InsertQuestionInput) -> vstack.contracts.Question
     let seen: Set<str> = Set.new()
     for task_id in input.blocks {
         if seen.insert(task_id.clone()) { exec(sql"INSERT INTO question_blocks (question_id, task_id) VALUES ($id, $task_id)")? }
+    }
+    for picture in input.pictures {
+        exec(sql"INSERT INTO question_files (id, machine_id, question_id, kind, name, path, bytes, sha256, created_at)
+            VALUES (${Records.fresh_id()?}, ${input.machine_id}, $id, 'screenshot', ${picture.name}, ${picture.path}, ${picture.bytes}, ${picture.sha256}, $at)")?
     }
     load_question(id)?
 }
@@ -284,6 +319,18 @@ pub fn close_question(id: str, input: CloseQuestionInput) -> vstack.contracts.Qu
     if closed { return question }
     let who = if question.closed_by is .Some(role) { " by the ${role.text()}" } else { "" }
     fail rejection("conflict", "${question.key} was already ${closed_as(question.state)}$who at ${question.closed_at.clone() ?? question.updated_at.clone()}")
+}
+
+/// One picture of a question by its id.
+pub fn find_question_picture(id: str) -> Option<vstack.contracts.QuestionPicture> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<PictureRow>(sql"SELECT id, question_id, name, path, bytes, sha256 FROM question_files WHERE id = $id")?
+    if found.len() == 0 { .None } else { .Some(picture_of(found[0])) }
+}
+
+/// Forgets pictures of questions. The files stay on disk.
+pub fn remove_question_pictures(ids: Vec<str>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if ids.len() == 0 { return }
+    exec(sql"DELETE FROM question_files WHERE id IN ${sql.list(ids)}")?
 }
 
 /// Record which message carried these questions' answers.

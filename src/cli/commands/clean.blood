@@ -146,6 +146,23 @@ priv fn attachment_item(home: str, project: vstack.contracts.Project, task: vsta
     })
 }
 
+/// The pictures of a question that was closed before the cutoff: nothing shows them any more.
+priv fn picture_item(home: str, project: vstack.contracts.Project, question: vstack.contracts.Question, cutoff: i64) -> Option<CleanItem> needs { Work } {
+    if question.state is .Waiting || question.pictures.is_empty() { return .None }
+    let closed = vstack.domain.date_ms(question.closed_at.clone() ?? question.updated_at.clone()) ?? 0
+    if closed >= cutoff { return .None }
+    let dir = parent_folder(question.pictures[0].path)
+    if !vstack.sources.path_exists(dir) || !really_inside(home, dir) { return .None }
+    let files: Vec<str> = [own.path.clone() for own in question.pictures if vstack.sources.path_exists(own.path)]
+    let bytes: i64 = 0
+    for file in files { bytes += bytes_of(file) }
+    .Some(CleanItem {
+        kind: .Attachments, path: dir, bytes: .Some(bytes), files, dirs: [dir.clone(), parent_folder(dir)]
+        project: .Some(project.name.clone()), closed_at: .Some(vstack.domain.iso_text(closed))
+        records: .Some(question.pictures.len().to_i64()), question: .Some(question.key.clone()), pictures: [own.id.clone() for own in question.pictures]
+    })
+}
+
 priv fn candidate_at(path: str) -> Candidate needs { std.sys.Fs } {
     let dot_git = child_path(path, ".git")
     let git: GitEntry = if !vstack.sources.path_exists(dot_git) { .Absent } else if is_folder(dot_git) { .Folder } else { .File(read_file(dot_git) ?? "") }
@@ -202,6 +219,9 @@ priv fn clean_items(home: str, projects: Vec<vstack.contracts.Project>, limits: 
         for task in vstack.store.list_tasks(.Some(project.id.clone()), .None)? {
             if attachment_item(home, project, task, cutoff)? is .Some(item) { items.push(item) }
         }
+        for question in vstack.store.list_questions(vstack.store.QuestionQuery { project_id: .Some(project.id.clone()) })? {
+            if picture_item(home, project, question, cutoff) is .Some(item) { items.push(item) }
+        }
     }
     let backups = folder_plan(home, normal_path(vstack.store.backups_dir(home)), limits.keep_backups, .Backup)
     let boards = folder_plan(home, child_path(home, "boards"), limits.keep_boards, .Board)
@@ -233,6 +253,11 @@ priv fn remove_item(home: str, item: CleanItem) -> Removal needs { Work } {
 
 /// Removes the rows whose files are gone, so the board no longer links them.
 priv fn detach_removed(item: CleanItem) -> u64 needs { Work } fails { vstack.contracts.VstackError } {
+    if item.question is .Some(_) {
+        if item.files.any({ file => vstack.sources.path_exists(file) }) { return 0 }
+        vstack.store.remove_question_pictures(item.pictures)?
+        return item.pictures.len()
+    }
     let .Some(project_id) = item.project_id else { return 0 }
     let .Some(task) = item.task else { return 0 }
     let detached = 0u64

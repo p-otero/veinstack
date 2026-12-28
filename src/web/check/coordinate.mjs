@@ -2,10 +2,12 @@
 // invented project, with an invented T3 Code and a home of their own. It says who may do what, when a change is reviewed, what each agent
 // is told and that nobody is asked to do more than the person set. The last lines are what each of them has to read, in bytes.
 import { execFileSync, spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { start, stopAll } from "../../board/fixtures/servers.mjs"
+import { freePort } from "./harbour.mjs"
 import { assert, same } from "./person.mjs"
 
 const exe = resolve(process.argv[2])
@@ -61,7 +63,7 @@ const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
     const text = did(MAIN, ["coordinate"])
-    has(text, "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "only when the person asks for one (as it comes)", "Nothing is open.")
+    has(text, "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
     read.coordinator = text.length
     has(did(MAIN, ["policy", "show"]), "No policy")
     assert(!existsSync(join(home, "policy.yaml")), "looking at the policy makes none")
@@ -220,8 +222,24 @@ const stories = {
       const { tools } = await ask("tools/list", {})
       same(tools.map((tool) => [tool.name, tool._meta]), [["run", { "anthropic/alwaysLoad": true }]], "one tool, that nobody has to look for")
       has(met.instructions, "every question for the person goes to the inbox", "whole in the chat the first time")
-      has((await use([["question", "ask", "--title", "Red or blue?", "--option", "Red", "--option", "Blue"]])).text, "asked TD-Q1", "Put it whole in the chat now, this once", "shown in that same message")
+      has((await use([["question", "ask", "--title", "Red or blue?", "--option", "Red", "--option", "Blue"]])).text, "asked TD-Q1", "Put it whole in the chat now, this once", "show it in that same message", "--picture")
       has((await use([["question", "answered", "TD-Q1", "--text", "Red"]])).text, "answered in chat")
+      writeFileSync(join(app, "kira.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"))
+      const asked = (await use([["question", "ask", "--title", "Is this Kira?", "--picture", "kira.png :: Kira [front]"]])).text
+      const shown = asked.match(/!\[Kira \(front\)\]\(<?([^>)]+)>?\)/)
+      assert(shown && existsSync(shown[1]) && !shown[1].includes("\\") && shown[1].includes("/questions/"), "the answer shows the copy of the picture", asked)
+      const port = await freePort()
+      await start(exe, ["serve", "--port", String(port)], { cwd: app, env })
+      try {
+        const get = (path) => fetch(`http://127.0.0.1:${port}${path}`)
+        const [picture] = (await (await get("/api/board")).json()).inbox.questions.find((one) => one.title === "Is this Kira?").pictures
+        same([picture.name, picture.kind], ["Kira [front]", "image"], "the inbox has it")
+        const file = await get(picture.src)
+        same([file.status, file.headers.get("content-type"), Buffer.from(await file.arrayBuffer()).equals(readFileSync(join(app, "kira.png")))], [200, "image/png", true], "the board gives its file")
+      } finally { await stopAll() }
+      await use([["question", "answered", "TD-Q2", "--text", "Yes"]])
+      has(did(MAIN, ["clean", "--older-than", "0", "--yes"]), "TD-Q2 closed")
+      assert(!existsSync(shown[1]) && existsSync(join(app, "kira.png")), "clean takes the copy once the question is closed")
       read.tools = JSON.stringify(tools).length + met.instructions.length
       const first = (await use([["coordinate"], ["models"]])).text
       has(first, "[1] You coordinate tide (TD)", "[2] harbour")
