@@ -185,6 +185,40 @@ priv fn acceptance_views(items: Vec<vstack.contracts.AcceptanceItem>) -> Vec<vst
     } for item in items]
 }
 
+/// What the last attempt that said something of its result said, for a person.
+priv fn handover_view(attempts: [vstack.contracts.Attempt], records: ProjectRecords) -> Option<vstack.contracts.HandoverView> {
+    let found: Option<vstack.contracts.Report> = .None
+    for attempt in attempts {
+        if attempt.kind is .Review { continue }
+        if records.records.results.lookup(attempt.id) is .Some(report) { found = .Some(report) }
+    }
+    let .Some(report) = found else { return .None }
+    let told = vstack.domain.last_report(report.body) ?? vstack.domain.LastReport { end: .Succeeded, rest: report.body.clone() }
+    let (says, rest) = if told.says == "" { vstack.domain.first_paragraph(told.rest) } else { (told.says.clone(), told.rest.clone()) }
+    let attached: Vec<vstack.contracts.AttemptAttachment> = records.records.attachments.lookup(report.attempt_id) ?? []
+    let unseen: Vec<str> = []
+    for show in told.shows {
+        let name = vstack.domain.show_name(show)
+        if !attached.any({ own => own.name == name }) { unseen.push(name) }
+    }
+    .Some(vstack.contracts.HandoverView {
+        attempt: report.attempt_key.clone(), at: report.created_at.clone(), advice: told.advice, says, gaps: told.gaps.clone(), rest: if rest == "" { .None } else { .Some(rest) }, unseen,
+    })
+}
+
+/// Where the last work that says where it is is.
+priv fn place_view(project: vstack.contracts.Project, attempts: [vstack.contracts.Attempt]) -> Option<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
+    let found: Option<vstack.contracts.Attempt> = .None
+    for attempt in attempts { if attempt.kind.is_writing() && (attempt.worktree is .Some(_) || attempt.branch is .Some(_) || !attempt.commits.is_empty()) { found = .Some(attempt.clone()) } }
+    let .Some(own) = found else { return .None }
+    let commit: Option<str> = if own.commits.is_empty() { .None } else { .Some(own.commits[own.commits.len() - 1].clone()) }
+    let repo = if own.worktree is .Some(folder) { vstack.sources.repository_of_checkout(folder) ?? project.root_path } else { project.root_path.clone() }
+    let elsewhere = vstack.sources.path_key(repo) != vstack.sources.path_key(project.root_path)
+    .Some(vstack.contracts.WorkPlaceView {
+        attempt: own.key.clone(), repo: vstack.sources.last_part(repo), elsewhere: if elsewhere { .Some(true) } else { .None }, folder: own.worktree.clone(), branch: own.branch.clone(), commit,
+    })
+}
+
 fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCode, now_ms: i64, base: Option<str>, mut remaining: u64) -> vstack.contracts.TaskView needs { std.sys.Clock, std.sys.Fs } {
     let task = records.records.tasks[at]
     let views: Vec<vstack.contracts.AttemptView> = []
@@ -210,6 +244,12 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
             if attempt.repair_of is .Some(_) { counts.repairs += 1 }
             if attempt.kind is .Review { counts.reviews += 1 }
         }
+    }
+    let handover: Option<vstack.contracts.HandoverView> = .None
+    let place: Option<vstack.contracts.WorkPlaceView> = .None
+    if records.records.attempts.get_view(task.id) is .Some(attempts) {
+        handover = handover_view(attempts.view_of(), records)
+        place = place_view(board.project, attempts.view_of())
     }
     let depends_on: Vec<vstack.contracts.TaskDependencyView> = []
     for key in task.depends_on {
@@ -244,6 +284,8 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         attachments: if attachments.is_empty() { .None } else { .Some(attachments) },
         links: if code.evidence.links.is_empty() { .None } else { .Some(code.evidence.links.clone()) },
         location: code.evidence.location.clone(),
+        handover,
+        place,
         updatedAt: task.updated_at.clone(),
         notice: board.notices.lookup(task.key),
     }

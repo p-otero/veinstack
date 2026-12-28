@@ -710,25 +710,68 @@ priv fn is_inside(path: str, folder: str) -> bool {
 }
 
 priv fn file_reply(kind: str, etag: str, move body: Vec<u8>) -> Reply {
-    Reply { status: 200, headers: [header("Content-Type", kind), header("Cache-Control", "private, max-age=3600"), header("ETag", etag)], body }
+    Reply { status: 200, headers: [header("Content-Type", kind), header("Cache-Control", "private, max-age=3600"), header("ETag", etag), header("Accept-Ranges", "bytes")], body }
+}
+
+/// Where the file of an attachment is, none when it is not among those that VeinStack keeps.
+priv fn kept_path(home: str, attachment: AttachmentRef) -> Option<str> {
+    let path = normal_path(attachment.path)
+    if is_inside(path, normal_path(child_path(home, "artifacts"))) { .Some(path) } else { .None }
+}
+
+/// The file of an attachment, for a window of this computer.
+pub fn attachment_file(home: str, id: str) -> Option<str> needs { BoardSource } {
+    let found: Option<Option<AttachmentRef>> = try BoardSource.attachment(id)
+    let .Some(.Some(own)) = found else { return .None }
+    kept_path(home, own)
+}
+
+/// The most that one answer carries of a video: its player asks for the next part.
+priv const MOST_PART: u64 = 4_194_304
+
+/// The first and last byte that `bytes=from-to`, `bytes=from-` or `bytes=-last` name in a file of `len`.
+fn range_of(text: str, len: u64) -> Option<(u64, u64)> {
+    if !text.starts_with("bytes=") || text.contains(",") || len == 0 { return .None }
+    let named = text["bytes=".len()..].clone()
+    let parts = std.text.split(named, "-")
+    if parts.len() != 2 { return .None }
+    let (from, to) = ((try std.text.parse_u64(vstack.domain.js_trim(parts[0]))).ok(), (try std.text.parse_u64(vstack.domain.js_trim(parts[1]))).ok())
+    let first = if from is .Some(at) { at } else if to is .Some(last) { len - std.num.min(last, len) } else { return .None }
+    let last = if from is .Some(_) && to is .Some(at) { std.num.min(at, len - 1) } else { len - 1 }
+    if first > last { return .None }
+    .Some((first, std.num.min(last, first + MOST_PART - 1)))
+}
+
+/// A part of a file. The players of a phone read a video only so.
+priv fn part_reply(path: str, range: str, kind: str, etag: str) -> Option<Reply> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(own) = stat else { return .None }
+    let .Some((first, last)) = range_of(range, own.len) else { return .None }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Read)
+    let .Ok(file) = opened else { return .None }
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read_exact_at(file, first, last - first + 1)
+    (try std.sys.Fs.close(file)).ok()
+    let .Some(body) = move bytes else { return .None }
+    let reply = file_reply(kind, etag, move body)
+    reply.status = 206
+    reply.headers.push(header("Content-Range", "bytes $first-$last/${own.len}"))
+    .Some(move reply)
 }
 
 /// A file never changes under its hash, so one the page has is neither read nor made small again.
 priv fn artifact_reply(ask: Ask, home: str, id: str, small: bool) -> Reply needs { BoardSource, std.sys.Fs } fails { SourceError } {
     let .Some(attachment) = BoardSource.attachment(id)? else { return reply_error(ask, 404, "attachment '$id' is not recorded") }
-    let path = normal_path(attachment.path)
-    if !is_inside(path, normal_path(child_path(home, "artifacts"))) {
-        return reply_error(ask, 404, "attachment '$id' is outside the artifact tree")
-    }
+    let .Some(path) = kept_path(home, attachment) else { return reply_error(ask, 404, "attachment '$id' is outside the artifact tree") }
     let etag = "\"${attachment.sha256}\""
     let small_etag = "\"${attachment.sha256}-$THUMBNAIL\""
     if exists(path) {
         if small && matches_etag(ask, small_etag) { return not_modified(small_etag) }
         if matches_etag(ask, etag) { return not_modified(etag) }
     }
+    let kind = media_type(path)
+    if ask.header("range") is .Some(range) && part_reply(path, range, kind, etag) is .Some(part) { return move part }
     let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
     let .Some(found) = move bytes else { return reply_error(ask, 404, "attachment '$id' cannot be read") }
-    let kind = media_type(path)
     if small && kind.starts_with("image/") {
         let made = BoardSource.thumbnail(found.view_of())
         if move made is .Some(own) {

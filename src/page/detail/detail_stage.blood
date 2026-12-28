@@ -1,0 +1,237 @@
+/// What there is to see of a task: its pictures as large as they fit, before and after in the same place, and its videos.
+namespace vstack.page.detail_stage
+
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const MARK: f32 = 16.0
+
+/// The part that shows every picture of an attempt, and how many there are without it.
+pub const MORE: str = "more-screens"
+pub const MOST_SCREENS: u64 = 8
+
+/// How high a picture is at most on a wide page, and its shape until its own is known.
+priv const TALL: f32 = 600.0
+priv const SHAPE: f32 = 0.75
+/// The shape of a video until its first frame is there.
+priv const WIDE_SHAPE: f32 = 0.5625
+/// A picture this much wider than high is lost in half a narrow page.
+priv const TOO_WIDE: f32 = 1.25
+/// And this much, also in half a wide one.
+priv const FAR_TOO_WIDE: f32 = 2.2
+/// What a finger needs to hit something.
+priv const FINGER: f32 = 44.0
+priv const PLAY: f32 = 56.0
+
+/// Pictures that go together, by their number: one, or the same view before and after.
+@derive(Copy)
+priv struct Block {
+    at: u64
+    after: Option<u64>
+}
+
+priv fn is_break(c: u8) -> bool { c == ' ' || c == '_' || c == '-' }
+
+/// The words of a name without the one that says before or after, and which it was.
+fn side_of(name: str) -> Option<(str, bool)> {
+    let raw: [u8] = name
+    let kept: Vec<str> = []
+    let side: Option<bool> = .None
+    let from: u64 = 0
+    for at in 0..raw.len + 1 {
+        if at < raw.len && !is_break(raw[at]) { continue }
+        if at > from {
+            let word = name[from..at].clone()
+            let bare = vstack.domain.js_lower(word.replace(",", "").replace("(", "").replace(")", "").replace(":", "").replace(".", ""))
+            let own: Option<bool> = match bare { "before" | "antes" => .Some(false), "after" | "después" | "despues" => .Some(true), _ => .None }
+            if own is .Some(_) && side is .None { side = own } else { kept.push(word) }
+        }
+        from = at + 1
+    }
+    let .Some(after) = side else { return .None }
+    let rest = std.text.join(kept, " ")
+    while rest.ends_with(",") || rest.ends_with(":") { rest = rest[..rest.len() - 1].clone() }
+    .Some((rest, after))
+}
+
+fn blocks(names: Vec<str>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let at: u64 = 0
+    while at < names.len() {
+        if at + 1 < names.len() && side_of(names[at]) is .Some(first) && side_of(names[at + 1]) is .Some(second) && first.0 == second.0 && first.1 != second.1 {
+            out.push(if second.1 { Block { at, after: .Some(at + 1) } } else { Block { at: at + 1, after: .Some(at) } })
+            at += 2
+            continue
+        }
+        out.push(Block { at, after: .None })
+        at += 1
+    }
+    out
+}
+
+priv fn words_of(own: vstack.contracts.AttachmentView) -> str { if own.alt == "" { "${own.name}" } else { "${own.alt}" } }
+
+/// The attachments of the last attempt that has any.
+priv fn latest(task: vstack.contracts.TaskView) -> Option<vstack.view.AttachmentGroup> {
+    let groups = vstack.view.attachment_groups(task)
+    if groups.is_empty() { .None } else { .Some(groups[0].clone()) }
+}
+
+/// Whether there is something to see, or a file to open.
+pub fn has_any(task: vstack.contracts.TaskView) -> bool { latest(task) is .Some(_) }
+
+priv fn screen_key(nth: u64) -> str { "screen$nth" }
+
+/// The part that shows how it was, in place of how it is.
+priv fn before_key(attempt: str, nth: u64) -> str { "before:$attempt:$nth" }
+
+/// The picture of a block that is in sight.
+priv fn shown_at(s: vstack.page.State, attempt: str, own: Block) -> u64 {
+    let .Some(after) = own.after else { return own.at }
+    if s.detail.is_open(before_key(attempt, own.at)) { own.at } else { after }
+}
+
+/// Where the picture `nth` of an attempt is, for the keyboard to come back to it.
+pub fn picture_id(s: vstack.page.State, attempt: str, nth: u64) -> ui.Id {
+    let .Some(at) = vstack.page.detail.index_of(s, s.detail.task) else { return ui.Id.none() }
+    let .Some(board) = s.board else { return ui.Id.none() }
+    let list = vstack.page.detail_files.pictures(board.tasks[at], attempt)
+    for own in blocks([words_of(one) for one in list]) {
+        if own.at == nth || own.after == .Some(nth) { return vstack.page.detail_sheet.hit_id(vstack.page.detail.body_home(), screen_key(shown_at(s, attempt, own))) }
+    }
+    ui.Id.none()
+}
+
+pub fn stage(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color, compact: bool) -> f32 {
+    let sp = t.space
+    let .Some(own) = latest(task) else {
+        if task.attempts.is_empty() { return 0.0 }
+        out.glyph("no-screens-mark", at.x, at.y + (TEXT.line - MARK) / 2.0, vstack.kit.icon.EYE_OFF, MARK, t.quiet)
+        return out.text("no-screens", vstack.page.detail_sheet.Slot { x: at.x + MARK + sp.items, y: at.y, w: at.w - MARK - sp.items }, "No pictures or video attached.", TEXT, REGULAR, t.quiet)
+    }
+    let name = own.attempt ?? vstack.page.detail_files.NO_ATTEMPT
+    let list = vstack.page.detail_files.pictures(task, name)
+    let films: Vec<vstack.contracts.AttachmentView> = [file.clone() for file in own.attachments if file.kind is .Video]
+    let files: Vec<vstack.contracts.AttachmentView> = [file.clone() for file in own.attachments if file.kind is .File]
+    let y: f32 = 0.0
+    for film in films { y += video(mut out, s, film, at.down(y), t, base, compact) + sp.group }
+    if !list.is_empty() { y += pictures(mut out, s, list, name, at.down(y), t, base, compact) }
+    if !files.is_empty() {
+        if y > 0.0 { y += sp.group }
+        y += vstack.page.detail_files.tiles(mut out, files, at.down(y), t, base)
+    }
+    y
+}
+
+/// A block measured: how wide its place is, and how large its picture.
+@derive(Copy)
+priv struct Cell {
+    w: f32
+    picture_w: f32
+    picture_h: f32
+    words: f32
+}
+
+priv fn pictures(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, list: Vec<vstack.contracts.AttachmentView>, name: str, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color, compact: bool) -> f32 {
+    let sp = t.space
+    let open = s.detail.is_open(MORE)
+    let all = blocks([words_of(own) for own in list])
+    let some: Vec<Block> = [own for own in all if open || own.at < MOST_SCREENS]
+    let half = ((at.w - sp.group) / 2.0).floor()
+    let cells: Vec<Cell> = []
+    let sizes: Vec<(f32, f32)> = []
+    for i in 0..some.len() {
+        let own = list[shown_at(s, name, some[i])].clone()
+        let (wide, high) = shape_of(s, own, at.w, t)
+        let whole = if compact { i == 0u64 || some[i].after is .Some(_) || wide > TOO_WIDE * high } else { some.len() <= 2 || wide > FAR_TOO_WIDE * high }
+        let w = if whole { at.w } else { half }
+        let scale = (w / wide).min((if compact { 1.5 * at.w } else { TALL }) / high)
+        if is_known(s, own, t) { scale = scale.min(1.0) }
+        let (picture_w, picture_h) = ((wide * scale).round().max(FINGER), (high * scale).round().max(FINGER))
+        let words = if some[i].after is .Some(_) { sp.pressed(sp.control_small) } else { vstack.kit.prose.height(words_of(own), TEXT, REGULAR, w) }
+        cells.push(Cell { w, picture_w, picture_h, words })
+        sizes.push((w, picture_h + sp.items + words))
+    }
+    let places = vstack.page.detail_sheet.flow(sizes, at.w, sp.group, sp.section, false)
+    for i in 0..some.len() {
+        let (x, y) = places.at[i]
+        block(mut out, s, list, name, some[i], cells[i], at.x + x, at.y + y, t, base)
+    }
+    if all.len() == some.len() && !open || all.len() == some.len() && list.len() <= MOST_SCREENS { return places.h }
+    let text = if open { "Show fewer pictures" } else { "Show ${list.len() - MOST_SCREENS} more" }
+    out.fold(MORE, at.x, at.y + places.h + sp.items, vstack.page.detail_sheet.Fold { name: "$text", text: "$text", face: MEDIUM, open, msg: .Detail(.Toggle("$MORE")), ink: t.ink }, t, base)
+    places.h + sp.items + vstack.page.detail_sheet.fold_height(sp)
+}
+
+priv fn is_known(s: vstack.page.State, own: vstack.contracts.AttachmentView, t: vstack.kit.theme.Theme) -> bool { vstack.page.detail_files.size_of(s, vstack.page.detail_files.source_of(own, t.dark, false)) is .Some(_) }
+
+/// How large a picture is. Until it comes it has the shape of its thumbnail, or of any picture.
+priv fn shape_of(s: vstack.page.State, own: vstack.contracts.AttachmentView, room: f32, t: vstack.kit.theme.Theme) -> (f32, f32) {
+    vstack.page.detail_files.size_of(s, vstack.page.detail_files.source_of(own, t.dark, false)) ?? vstack.page.detail_files.size_of(s, vstack.page.detail_files.source_of(own, t.dark, true)) ?? (room, room * SHAPE)
+}
+
+priv fn block(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, list: Vec<vstack.contracts.AttachmentView>, name: str, own: Block, cell: Cell, x: f32, y: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let sp = t.space
+    let nth = shown_at(s, name, own)
+    let one = list[nth].clone()
+    let key = screen_key(nth)
+    let round = t.shape.choice_at(cell.picture_h)
+    let skin = vstack.kit.controls.Skin { fill: t.muted, hover: t.muted, edge: .Some(t.edge_on(base)), radius: round }
+    out.add(key, x, y, cell.picture_w, cell.picture_h, .Press(vstack.page.detail_sheet.Press { name: "Open ${words_of(one)}", skin, msg: .Detail(.View("$name", nth)), ring: .Some(t.ring) }))
+    // The other one is under it, so it is there at once when it is asked for.
+    if own.after is .Some(after) { picture(mut out, s, list[if nth == after { own.at } else { after }], "$key-other", "", cell, x, y, round, t) }
+    picture(mut out, s, one, "$key-picture", one.alt, cell, x, y, round, t)
+    let under = y + cell.picture_h + sp.items
+    let .Some(after) = own.after else {
+        let _ = out.text("$key-name", vstack.page.detail_sheet.Slot { x, y: under, w: cell.w }, words_of(one), TEXT, REGULAR, t.ink)
+        return
+    }
+    let w = turn(mut out, before_key(name, own.at), nth == after, x, under, t, base)
+    let said = if side_of(words_of(one)) is .Some(found) { found.0 } else { "" }
+    let _ = out.clipped("$key-name", x + w + sp.items, under + (cell.words - TEXT.line) / 2.0, said, TEXT, REGULAR, t.ink, cell.w - w - sp.items)
+}
+
+priv fn picture(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, own: vstack.contracts.AttachmentView, key: str, alt: str, cell: Cell, x: f32, y: f32, round: f32, t: vstack.kit.theme.Theme) {
+    let source = vstack.page.detail_files.source_of(own, t.dark, false)
+    let size = vstack.page.detail_files.size_of(s, source)
+    out.add(key, x + 1.0, y + 1.0, cell.picture_w - 2.0, cell.picture_h - 2.0, .Picture { source, alt: "$alt", radius: (round - 1.0).max(0.0), size })
+}
+
+/// Before and After, side by side: the picture over them changes in its place.
+priv fn turn(mut out: vstack.page.detail_sheet.Sheet, key: str, after: bool, x: f32, y: f32, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let sp = t.space
+    let h = sp.pressed(sp.control_small)
+    let round = t.shape.control_at(h)
+    let at = x
+    for (text, picked) in [("Before", !after), ("After", after)] {
+        let w = vstack.kit.metrics.width(text, TEXT.size, MEDIUM) + 2.0 * sp.control_pad
+        let fill = t.picked(base)
+        let skin = if picked { vstack.kit.controls.Skin { fill, hover: fill, edge: .Some(t.picked_edge(base)), radius: round } } else { vstack.kit.controls.Skin.ghost(t, base, round) }
+        out.add("$key-$text", at, y, w, h, .Press(vstack.page.detail_sheet.Press { name: "$text", skin, msg: if picked { .All([]) } else { .Detail(.Toggle("$key")) }, flags: ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }) }))
+        let _ = out.line("$key-$text-text", at + sp.control_pad, y + (h - TEXT.line) / 2.0, text, TEXT, MEDIUM, if picked { t.ink } else { t.quiet })
+        at += w + APART
+    }
+    at - APART - x
+}
+
+priv const APART: f32 = 2.0
+
+/// A video, which plays over the page.
+priv fn video(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, own: vstack.contracts.AttachmentView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color, compact: bool) -> f32 {
+    let sp = t.space
+    let href = own.href ?? own.src
+    let source = "$href${vstack.page.detail_files.FILM}"
+    let size = vstack.page.detail_files.size_of(s, source)
+    let (wide, high) = size ?? (1.0, WIDE_SHAPE)
+    let scale = (at.w / wide).min((if compact { 1.5 * at.w } else { TALL }) / high)
+    let (w, h) = ((wide * scale).round().max(PLAY), (high * scale).round().max(PLAY))
+    let key = "film-${own.id}"
+    let round = t.shape.choice_at(h)
+    let skin = vstack.kit.controls.Skin { fill: t.muted, hover: t.hover(t.muted), edge: .Some(t.edge_on(base)), radius: round }
+    out.add(key, at.x, at.y, w, h, .Press(vstack.page.detail_sheet.Press { name: "Play ${words_of(own)}", skin, msg: .Play("$href"), ring: .Some(t.ring) }))
+    out.add("$key-frame", at.x + 1.0, at.y + 1.0, w - 2.0, h - 2.0, .Picture { source, alt: "", radius: (round - 1.0).max(0.0), size })
+    out.add("$key-back", at.x + (w - PLAY) / 2.0, at.y + (h - PLAY) / 2.0, PLAY, PLAY, .Box { fill: t.primary, edge: .None, wide: 0.0, radius: PLAY / 2.0 })
+    out.glyph("$key-play", at.x + (w - 24.0) / 2.0, at.y + (h - 24.0) / 2.0, vstack.kit.icon.PLAY, 24.0, t.primary_ink)
+    h + sp.items + out.text("$key-name", vstack.page.detail_sheet.Slot { x: at.x, y: at.y + h + sp.items, w: at.w }, words_of(own), TEXT, REGULAR, t.ink)
+}

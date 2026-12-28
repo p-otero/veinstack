@@ -3,6 +3,7 @@ import { EV } from './abi.js'
 import { contrasted, onContrast } from './contrast.js'
 import { boardServer } from './server.js'
 import { copy, openLink } from './outside.js'
+import { firstFrame, isFilm, isPlaying, play } from './film.js'
 import { address } from './address.js'
 import { pictureShelf } from './pictures.js'
 import { onPaper } from './print.js'
@@ -23,6 +24,11 @@ const LINE = 40
 const PAGE_BYTES = 65536
 const CHOICES = 'vstack-board.'
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
+const pictureOf = async source => {
+  const response = await fetch(source)
+  if (!response.ok) throw Error(`HTTP ${response.status}`)
+  return createImageBitmap(await response.blob())
+}
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 
 const isTyping = node => node?.tagName === 'INPUT' || node?.tagName === 'TEXTAREA'
@@ -141,9 +147,7 @@ export async function openWindow(bytes, width, height, reduced) {
   const loadPicture = async (id, source) => {
     const put = pictures.wait(id)
     try {
-      const response = await fetch(source)
-      if (!response.ok) throw Error(`HTTP ${response.status}`)
-      const picture = await createImageBitmap(await response.blob())
+      const picture = isFilm(source) ? await firstFrame(source) : await pictureOf(source)
       if (ui.dead) return picture.close()
       const { width, height } = picture
       put(picture)
@@ -173,7 +177,8 @@ export async function openWindow(bytes, width, height, reduced) {
     Copy: ({ text }) => copy(text),
     Say: ({ text }) => { spoken.textContent = text },
     Keep: ({ key, value }) => keep(key, value),
-    Link: ({ href }) => { if (/^https?:/.test(href)) openLink(href) },
+    Link: ({ href }) => { if (/^(https?:|\/artifacts\/)/.test(href)) openLink(href) },
+    Play: ({ href }) => play(href),
     StartAgain: () => location.reload(),
   }
   /** Carries out what the page asks for, now and when it says that it has more. */
@@ -227,7 +232,7 @@ export async function openWindow(bytes, width, height, reduced) {
   }
 
   window.addEventListener('keydown', e => {
-    if (e.key === RELAY || e.isComposing || e.defaultPrevented) return
+    if (e.key === RELAY || e.isComposing || e.defaultPrevented || isPlaying()) return
     if (e.shiftKey && !getSelection().isCollapsed && !isTyping(e.target)) return
     const item = relayed(e, (code, mods) => blood.takes_key(handle, code, mods))
     if (!item) return
