@@ -9,16 +9,19 @@ pub struct Outbox {
     pub t3_state: str,
     /// Timer period, so a test does not wait for the production one.
     pub interval_ms: i64 = OUTBOX_INTERVAL_MS,
+    /// The last reading of the limits it compared.
+    priv limits_mark: std.sync.Shared<std.sync.Atomic<i64>>,
     /// Held during a pass, by the timer or by a person's request.
     priv pass: std.sync.Shared<std.sync.Mutex<()>>,
 }
 
 pub fn Outbox.new(t3_state: str, interval_ms: i64) -> Outbox {
-    Outbox { t3_state: t3_state.clone(), interval_ms, pass: std.sync.Shared.new_mutex(()) }
+    Outbox { t3_state: t3_state.clone(), interval_ms, limits_mark: std.sync.Shared.new(std.sync.Atomic.new(0i64)), pass: std.sync.Shared.new_mutex(()) }
 }
 
 pub fn Outbox.release(move outbox: Outbox) {
-    let Outbox { t3_state: _, interval_ms: _, pass } = move outbox
+    let Outbox { t3_state: _, interval_ms: _, limits_mark, pass } = move outbox
+    std.sync.Shared.release(move limits_mark)
     std.sync.Shared.release_mutex(move pass)
 }
 
@@ -54,6 +57,16 @@ pub fn Outbox.retry_now(outbox: Outbox) needs { Delivery } {
     let _ = try outbox.drain(DrainLimits.now())
 }
 
+/// Looks for what a coordinator should hear of without asking. Nothing here stops what waits to be sent.
+priv fn Outbox.look(outbox: Outbox) needs { Delivery } {
+    let _ = try note_places(outbox.t3_state)
+    let _ = try tell_of_stopped_agents(outbox.t3_state)
+    let mark = vstack.sources.t3_models_mark(outbox.t3_state)
+    if mark == outbox.limits_mark.with(|own: std.sync.Atomic<i64>| -> i64 { own.load(.Acquire) }) { return }
+    let told: Result<(), vstack.contracts.VstackError> = try tell_of_early_quota(outbox.t3_state)
+    if told is .Ok(_) { outbox.limits_mark.with(|own: std.sync.Atomic<i64>| { own.store(mark, .Release) }) }
+}
+
 priv fn Outbox.due_step(outbox: Outbox) -> i64 needs { Delivery } fails { vstack.contracts.VstackError } {
     let period = outbox.interval_ms
     let .Some(wait) = outbox_wait()? else { return period }
@@ -64,7 +77,10 @@ priv fn Outbox.due_step(outbox: Outbox) -> i64 needs { Delivery } fails { vstack
 }
 
 /// One look of the timer: sends what is due and answers how many milliseconds to sleep.
-pub fn Outbox.step(outbox: Outbox) -> i64 needs { Delivery } { outbox.due_step() ?? outbox.interval_ms }
+pub fn Outbox.step(outbox: Outbox) -> i64 needs { Delivery } {
+    outbox.look()
+    outbox.due_step() ?? outbox.interval_ms
+}
 
 /// The timer, until `stopping` closes.
 pub fn Outbox.run(outbox: Outbox, stopping: std.sync.Channel<bool>) needs { Delivery } {

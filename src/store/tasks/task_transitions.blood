@@ -78,8 +78,11 @@ priv fn evidence_attempt(task_id: str) -> Option<AttemptRefRow> needs { sql.Db, 
         ORDER BY kind IN ('implementation','integration') DESC, seq DESC LIMIT 1")?
 }
 
-/// A `ui` task closes with a screenshot per theme, or with what its report shows, and, unless its change is small, with
-/// a person's approval.
+/// How a screenshot reaches an attempt.
+priv fn attach_hint(attempt: str, theme: str) -> str { "vstack attempt attach $attempt --file <png> --kind screenshot$theme --name <screen>" }
+
+/// A `ui` task closes with a screenshot per theme, with one alone where there are no two themes to tell apart, or with
+/// what its report shows, and, unless its change is small, with a person's approval.
 priv fn require_ui_evidence(row: TaskRow, opts: TransitionOptions) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let themes = opts.themes.clone() ?? [.Light, .Dark]
     let missing: Vec<str> = []
@@ -87,18 +90,22 @@ priv fn require_ui_evidence(row: TaskRow, opts: TransitionOptions) needs { sql.D
         let shown = cells(sql"SELECT DISTINCT theme AS cell FROM attempt_attachments
             WHERE attempt_id = ${attempt.id} AND kind = 'screenshot' AND theme IS NOT NULL")?
         let loose = cells(sql"SELECT path AS cell FROM attempt_attachments WHERE attempt_id = ${attempt.id} AND theme IS NULL")?
-        let is_shown = loose.any({ path => vstack.domain.is_screenshot_file(path) || vstack.domain.is_recording_file(path) })
-        for theme in themes {
-            let name = theme.text()
-            if !is_shown && !shown.contains(name) { missing.push("a $name screenshot on ${attempt.key} (vstack attempt attach ${attempt.key} --file <png> --kind screenshot --theme $name --name <screen>)") }
+        let is_shown = loose.any({ path => vstack.domain.is_screenshot_file(path) || vstack.domain.is_recording_file(path) }) || (themes.len() < 2 && shown.len() > 0)
+        if themes.len() < 2 && !is_shown { missing.push("a picture of what changed on ${attempt.key} (${attach_hint(attempt.key, "")})") }
+        if themes.len() > 1 && !is_shown {
+            for theme in themes {
+                let name = theme.text()
+                if !shown.contains(name) { missing.push("a $name screenshot on ${attempt.key} (${attach_hint(attempt.key, " --theme $name")})") }
+            }
         }
     } else {
-        missing.push("an attempt with a screenshot per project theme (${std.text.join([theme.text() for theme in themes], ", ")})")
+        missing.push(if themes.len() < 2 { "an attempt with a picture of what changed" } else { "an attempt with a screenshot per project theme (${std.text.join([theme.text() for theme in themes], ", ")})" })
     }
+    if missing.len() > 0 { missing.push("if nothing that can be seen changed, take the mark off with 'vstack task set ${row.key} --no-ui --reason \"…\"'${if themes.len() > 1 { ", and if this project has no such themes say so once with 'vstack project set --themes none'" } else { "" }}") }
     let large = if opts.ui_change is .Some(change) { change.size is .Large } else { true }
     if large && !opts.approved_by_user {
         let sized = if opts.ui_change is .Some(change) { change.text.clone() } else { "not sized; VeinStack sizes it for a task already marked ui in a project with ui.review" }
-        missing.push("a person's approval (UI change: $sized): use Approve on the board or 'vstack task accept ${row.key} --approved-by-user'")
+        missing.push("a person's approval (UI change: $sized): if they already said so in the chat, 'vstack task accept ${row.key} --said \"<their words>\"'; else show it to them there and ask, or let them use Approve on the board")
     }
     if missing.len() > 0 { fail rejection("ui_not_approved", "${row.key} is a UI task; acceptance is missing ${std.text.join(missing, "; ")}") }
 }
@@ -110,7 +117,7 @@ priv fn require_ui_evidence(row: TaskRow, opts: TransitionOptions) needs { sql.D
 priv fn require_accept_checks(row: TaskRow, opts: TransitionOptions) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let design = row.kind.value is .Design || opts.previous_kind is .Some(.Design)
     if design && !opts.person_approved {
-        fail rejection("design_needs_approval", "${row.key} is a design task; a person accepts it: use Approve on the board or 'vstack task accept ${row.key} --approved-by-user'")
+        fail rejection("design_needs_approval", "${row.key} is a design task; a person accepts it: if they already said so in the chat, 'vstack task accept ${row.key} --said \"<their words>\"'; else ask them there, or let them use Approve on the board")
     }
     let open = vstack.domain.unfinished_children(vstack.domain.children_gating_accept(row.status.value, dependents_of(row.id)?))
     let refusals: Vec<str> = []

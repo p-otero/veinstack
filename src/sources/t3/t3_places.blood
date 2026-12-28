@@ -1,0 +1,69 @@
+namespace vstack.sources
+
+/// Where the agent of a chat works, and which model each of its turns ran on, the oldest first.
+@derive(Eq, Show)
+pub struct T3Place {
+    pub worktree: Option<str>,
+    pub branch: Option<str>,
+    pub turns: Vec<(str, str)>,
+}
+
+@derive(sql.Row)
+priv struct ChatPlaceRow {
+    priv thread_id: Cell,
+    priv payload_json: Cell,
+}
+
+@derive(sql.Row)
+priv struct TurnModelRow {
+    priv thread_id: Cell,
+    priv requested_at: Cell,
+    priv model: Cell,
+}
+
+priv fn place_rows(ids: Vec<str>) -> Map<str, T3Place> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, T3Place> = Map.new()
+    if ids.is_empty() || !has_table("orchestration_v2_projection_threads")? { return out }
+    let turns: Map<str, Vec<(str, str)>> = Map.new()
+    if has_table("orchestration_v2_projection_runs")? && exists_column("orchestration_v2_projection_runs", "payload_json")? {
+        for row in source_rows<TurnModelRow>(sql"""
+            SELECT thread_id, requested_at, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$$.modelSelection.model') END AS model
+            FROM orchestration_v2_projection_runs WHERE thread_id IN ${sql.list(ids)} ORDER BY requested_at, ordinal
+        """)? {
+            if row.thread_id.text is .Some(id) && time_of(row.requested_at) is .Some(at) && id_of(row.model) is .Some(model) {
+                let own = turns.remove(id) ?? []
+                own.push((at.clone(), model.clone()))
+                turns.insert(id.clone(), own)
+            }
+        }
+    }
+    for row in source_rows<ChatPlaceRow>(sql"SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE thread_id IN ${sql.list(ids)}")? {
+        let .Some(id) = row.thread_id.text else { continue }
+        let payload = object_of(row.payload_json) ?? .Null
+        out.insert(id.clone(), T3Place {
+            worktree: vstack.domain.text_id(vstack.domain.text_field(payload, "worktreePath")),
+            branch: vstack.domain.text_id(vstack.domain.text_field(payload, "branch")),
+            turns: turns.remove(id) ?? [],
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct HasColumnRow { priv found: i64 }
+
+priv fn exists_column(table: str, column: str) -> bool needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    source_rows<HasColumnRow>(sql"SELECT 1 AS found FROM pragma_table_info($table) WHERE name = $column")?.len() > 0
+}
+
+/// What T3 Code's `statev2.sqlite` knows of where these chats work, read-only. One it does not know is left out.
+pub fn read_places(file: str, thread_ids: Vec<str>) -> Map<str, T3Place> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(place_rows(unique(thread_ids))?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}

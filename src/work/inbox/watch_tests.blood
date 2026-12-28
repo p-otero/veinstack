@@ -1,0 +1,147 @@
+namespace vstack.work
+
+priv fn minutes_ago(minutes: i64) -> str needs { std.sys.Clock } { vstack.domain.iso_text(now_ms() - minutes * 60_000) }
+
+/// A chat with one run, ended or not.
+priv fn chat_of(thread: str, status: str, asked: str, ended: Option<str>) -> Vec<str> {
+    let at = if ended is .Some(text) { "'$text'" } else { "NULL" }
+    [
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, title, created_at, payload_json) VALUES ('$thread', '$thread', '$asked', '{}')",
+        "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at) VALUES ('run-$thread', '$thread', 1, '$status', '$asked', $at)",
+    ]
+}
+
+/// An attempt of a new task that works in the chat `thread`.
+priv fn at_work(project: str, thread: str) -> vstack.contracts.Attempt needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let attempt = started(project, new_task(project, ["one"])?, .None)?
+    vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { thread_id: .Some(.Some(thread.clone())), status: .Some("active") })?
+}
+
+priv fn waiting_texts() -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [notice.text.clone() for notice in vstack.store.list_drainable_notices()?]
+}
+
+test "a coordinator hears once, in one message, of the agents nobody picked up" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rows: Vec<str> = []
+        for row in chat_of(THREAD, "completed", minutes_ago(30), .Some(minutes_ago(20))) { rows.push(row.clone()) }
+        for row in chat_of("thread-done", "completed", minutes_ago(30), .Some(minutes_ago(8))) { rows.push(row.clone()) }
+        for row in chat_of("thread-failed", "failed", minutes_ago(30), .Some(minutes_ago(9))) { rows.push(row.clone()) }
+        for row in chat_of("thread-recent", "completed", minutes_ago(30), .Some(minutes_ago(2))) { rows.push(row.clone()) }
+        for row in chat_of("thread-busy", "running", minutes_ago(3), .None) { rows.push(row.clone()) }
+        let state = t3_state(dir.path(), rows)?
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                for thread in ["thread-done", "thread-failed", "thread-recent", "thread-busy"] { let _ = at_work(project, thread)? }
+                tell_of_stopped_agents(state)?
+                assert waiting_texts()?.is_empty()
+                let _ = vstack.store.take_seat(project, THREAD)?
+                tell_of_stopped_agents(state)?
+                let texts = waiting_texts()?
+                assert texts.len() == 1
+                assert texts[0] is "2 agents stopped and nobody has picked them up.\n- T-001-A1 (A task). Run 1 completed 8 minutes ago. It finished: read its result and deliver it.\n- T-002-A1 (A task). Run 1 failed 9 minutes ago. It failed (failed). Close it and choose who goes on."
+                tell_of_stopped_agents(state)?
+                assert waiting_texts()?.len() == 1
+                provide { Later(4 * 60_000) } { tell_of_stopped_agents(state)? }
+                assert waiting_texts()?.len() == 2
+            }
+        }
+    }
+}
+
+test "where an agent works and what it runs on is written down without anybody saying it" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-places")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rows: Vec<str> = []
+        for row in chat_of("mine", "running", minutes_ago(0), .None) { rows.push(row.clone()) }
+        rows.push("UPDATE orchestration_v2_projection_threads SET payload_json = '{\"worktreePath\":\"C:/work/trees/mine\",\"branch\":\"feat/mine\"}'")
+        rows.push("UPDATE orchestration_v2_projection_runs SET payload_json = '{\"modelSelection\":{\"model\":\"gull-5\"}}'")
+        let state = t3_state(dir.path(), rows)?
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let key = at_work(project, "mine")?.key.clone()
+                let lost = at_work(project, "elsewhere")?.key.clone()
+                note_places(state)?
+                assert vstack.store.get_attempt(project, key)?.environment_id is .None
+                std.sys.write_text(at(dir.path(), "environment-id"), "env-1\n")?
+                note_places(state)?
+                let own = vstack.store.get_attempt(project, key)?
+                assert own.environment_id == .Some("env-1") && own.worktree == .Some("C:/work/trees/mine")
+                assert own.branch == .Some("feat/mine") && own.executed_model == .Some("gull-5")
+                assert vstack.store.get_attempt(project, lost)?.environment_id is .None
+            }
+        }
+    }
+}
+
+test "a coordinator at work, without quota or asking the person is left alone" {
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rows: Vec<str> = []
+        for row in chat_of("busy", "running", minutes_ago(3), .None) { rows.push(row.clone()) }
+        for row in chat_of("idle", "completed", minutes_ago(9), .Some(minutes_ago(3))) { rows.push(row.clone()) }
+        for row in chat_of("cut", "interrupted", minutes_ago(9), .Some(minutes_ago(3))) { rows.push(row.clone()) }
+        for row in chat_of("asking", "running", minutes_ago(9), .None) { rows.push(row.clone()) }
+        for row in chat_of("spent", "failed", minutes_ago(9), .Some(minutes_ago(3))) { rows.push(row.clone()) }
+        rows.push("INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status, created_at) VALUES ('r', 'asking', 'user_input', 'pending', '${minutes_ago(3)}')")
+        rows.push("INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, type, updated_at, payload_json) VALUES ('e', 'spent', 'run-spent', 'error', '${minutes_ago(3)}', '{\"failure\":{\"class\":\"x\",\"message\":\"usage limit\"}}')")
+        let state = t3_state(dir.path(), rows)?
+        let now = now_ms()
+        assert [is_reachable(state, thread, now) for thread in ["busy", "idle", "cut", "asking", "spent", "gone"]] == [false, true, true, false, false, false]
+        assert is_reachable(state, "spent", now + 6 * 3_600_000)
+        assert !is_reachable(at(dir.path(), "none.sqlite"), "idle", now)
+    }
+}
+
+priv fn limits_file(used: i64, back: str) -> str {
+    "{\"instanceId\":\"codex\",\"displayName\":\"Codex\",\"enabled\":true,\"installed\":true,\"models\":[{\"slug\":\"model-x\",\"name\":\"Model X\"}],\"usageLimits\":{\"windows\":[{\"id\":\"secondary\",\"kind\":\"weekly\",\"label\":\"Weekly\",\"usedPercent\":$used,\"resetsAt\":\"$back\"}]}}"
+}
+
+priv fn blocked(id: str, model: str, source: vstack.contracts.RouteBlockSource) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let at = vstack.domain.iso_text(now_ms())
+    let _ = vstack.store.block_route(vstack.store.BlockRouteInput { id: id.clone(), attempt_id: .None, at, block: vstack.contracts.RouteBlock {
+        provider_instance_id: "codex", model: model.clone(), reason: .Quota, source, attempt: .None, reset_at: .None, ends_at: .None, probe_after: .None, evidence: .None, blocked_at: at.clone(),
+    } })?
+}
+
+test "a quota back before its time frees its models and tells who had stopped for it" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.create_dir(at(dir.path(), "caches"))?
+        std.sys.Fs.create_dir(at(dir.path(), "userdata"))?
+        let state = at(at(dir.path(), "userdata"), "statev2.sqlite")
+        let file = at(at(dir.path(), "caches"), "codex.json")
+        let due = vstack.domain.iso_text(now_ms() + 2 * 86_400_000)
+        let next = vstack.domain.iso_text(now_ms() + 7 * 86_400_000)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let attempt = started(project, new_task(project, ["one"])?, .None)?
+                let _ = vstack.store.finish_attempt(project, attempt.key, vstack.store.FinishAttemptInput { status: "failed", failure_class: .Some("quota") })?
+                blocked("b1", "model-x", .Auto)?
+                blocked("b2", "model-y", .Manual)?
+                std.sys.write_text(file, limits_file(100, due))?
+                assert vstack.sources.t3_models_mark(state) > 0
+                assert said(try tell_of_early_quota(state)) == "accepted"
+                assert waiting_texts()?.is_empty() && vstack.store.list_active_route_blocks(vstack.domain.iso_text(now_ms()))?.len() == 2
+                std.sys.write_text(file, limits_file(1, next))?
+                assert said(try tell_of_early_quota(state)) == "accepted"
+                let texts = waiting_texts()?
+                assert texts.len() == 1
+                let day = vstack.domain.short_time(due) ?? ""
+                assert texts[0] == "Codex is back before its time: weekly quota (it was due $day).\nYou can use model-x again; it had left T-001 for want of quota. Tell the person in one line. Leave whoever is at work on it now."
+                assert [block.model.clone() for block in vstack.store.list_active_route_blocks(vstack.domain.iso_text(now_ms() + 1_000))?] == ["model-y"]
+                assert said(try tell_of_early_quota(state)) == "accepted"
+                assert waiting_texts()?.len() == 1 && vstack.store.list_seen_windows()?.len() == 1
+            }
+        }
+    }
+}

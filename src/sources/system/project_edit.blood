@@ -38,26 +38,41 @@ priv fn inner_end(text: str, end: u64, column: u64) -> u64 {
     out
 }
 
-/// The text with `try` saying exactly that, in its place or at the end.
-priv fn with_try(text: str, settings: vstack.contracts.TrySettings) -> str fails { Unfollowed } {
-    let value = vstack.contracts.parse_json(vstack.contracts.encode(settings)) ?? std.json.object().finish()
-    if (settings.database ?? vstack.contracts.TryDatabase {}).is_none() { value = with_member(value, "database", .Str { value: vstack.contracts.NO_TRY_DATABASE.clone() }) }
+/// The text with the entry `name` saying exactly `value`, in its place or at the end; none takes it out.
+priv fn with_entry(text: str, name: str, value: Option<std.json.Value>) -> str fails { Unfollowed } {
     let written = ""
-    nested_yaml(value, 0, mut written)
+    if value is .Some(given) { nested_yaml(given, 0, mut written) }
     written = written.replace("\n", line_break(text))
-    let empty = settings == vstack.contracts.TrySettings {}
     let root = document_span(text)?
     if root.flow { fail Unfollowed { at: root.from } }
-    if entry_of(root, "try") is .Some(entry) {
+    if entry_of(root, name) is .Some(entry) {
         let end = inner_end(text, span_end(entry.value, entry.after), root.column)
-        if !empty { return splice(text, entry.after, end, written) }
+        if value is .Some(_) { return splice(text, entry.after, end, written) }
         let from = line_start(text, entry.after)
         let to = line_end(text, end)
         return splice(text, from, if to < text.len() { to + 1 } else { to }, "")
     }
-    if empty { return text.clone() }
+    if value is .None { return text.clone() }
     let gap = if text.is_empty() || text.ends_with("\n") { "" } else { line_break(text) }
-    "$text${gap}try:$written${line_break(text)}"
+    "$text${gap}$name:$written${line_break(text)}"
+}
+
+/// The text with `try` saying exactly that.
+priv fn with_try(text: str, settings: vstack.contracts.TrySettings) -> str fails { Unfollowed } {
+    let bare = vstack.contracts.TrySettings {}
+    if settings == bare { return with_entry(text, "try", .None)? }
+    let value = vstack.contracts.parse_json(vstack.contracts.encode(settings)) ?? std.json.object().finish()
+    if (settings.database ?? vstack.contracts.TryDatabase {}).is_none() { value = with_member(value, "database", .Str { value: vstack.contracts.NO_TRY_DATABASE.clone() }) }
+    with_entry(text, "try", .Some(value))?
+}
+
+/// The text with `ui.themes` saying exactly that, and the rest of `ui` as it was.
+priv fn with_themes(text: str, themes: Vec<vstack.contracts.AttachmentTheme>) -> str fails { Unfollowed } {
+    let ui = vstack.contracts.ProjectUi {}
+    let read: Option<ReadConfig> = (try read_config(text)).ok()
+    if read is .Some(found) && found.config.ui is .Some(own) { ui = own.clone() }
+    ui.themes = .Some(themes.clone())
+    with_entry(text, "ui", vstack.contracts.parse_json(vstack.contracts.encode(ui)))?
 }
 
 priv fn line_number(text: str, at: u64) -> i64 {
@@ -67,16 +82,37 @@ priv fn line_number(text: str, at: u64) -> i64 {
     line
 }
 
+priv fn config_text(file: str) -> str needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if !path_exists(file) { return "" }
+    try { read_file(file)? } catch { e => fail invalid_project(file, ["cannot be read: ${read_failure(e, file)}"]) }
+}
+
+priv fn not_edited(file: str, text: str, at: u64) -> vstack.contracts.VstackError {
+    vstack.contracts.VstackError { code: "project_config_not_edited", message: "vstack cannot change $file without rewriting it (line ${line_number(text, at)}); change it by hand" }
+}
+
+priv fn save_config(home: str, file: str, text: str) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try {
+        std.sys.Fs.make_dir_all(child(home, "projects"))?
+        std.sys.Fs.write_atomic(file, text)?
+    } catch { e => fail vstack.contracts.VstackError { code: "io", message: "$file cannot be written: $e" } }
+}
+
 /// Writes what the project's configuration says of its app. Nothing is written that vstack could not read back.
 pub fn save_try_settings(home: str, prefix: str, settings: vstack.contracts.TrySettings) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     let file = project_config_file(home, prefix)
-    let text = if path_exists(file) { try { read_file(file)? } catch { e => fail invalid_project(file, ["cannot be read: ${read_failure(e, file)}"]) } } else { "" }
-    let after = try { with_try(text, settings)? } catch {
-        e => fail vstack.contracts.VstackError { code: "project_config_not_edited", message: "vstack cannot change $file without rewriting it (line ${line_number(text, e.at)}); change it by hand" },
-    }
+    let text = config_text(file)?
+    let after = try { with_try(text, settings)? } catch { e => fail not_edited(file, text, e.at) }
     if parse_project_config(after, file)?.app != settings { fail vstack.contracts.VstackError { code: "project_config_not_edited", message: "vstack cannot write that in $file; change it by hand" } }
-    try {
-        std.sys.Fs.make_dir_all(child(home, "projects"))?
-        std.sys.Fs.write_atomic(file, after)?
-    } catch { e => fail vstack.contracts.VstackError { code: "io", message: "$file cannot be written: $e" } }
+    save_config(home, file, after)?
+}
+
+/// Writes which themes the project's screens have; an empty list for one that has none.
+pub fn save_themes(home: str, prefix: str, themes: Vec<vstack.contracts.AttachmentTheme>) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let file = project_config_file(home, prefix)
+    let text = config_text(file)?
+    let _ = parse_project_config(text, file)?
+    let after = try { with_themes(text, themes)? } catch { e => fail not_edited(file, text, e.at) }
+    if parse_project_config(after, file)?.themes != themes { fail vstack.contracts.VstackError { code: "project_config_not_edited", message: "vstack cannot write that in $file; change it by hand" } }
+    save_config(home, file, after)?
 }
