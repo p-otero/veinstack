@@ -61,7 +61,7 @@ const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
     const text = did(MAIN, ["coordinate"])
-    has(text, "You coordinate tide (TD)", "Policy: none", "only when the person asks for one (as it comes)", "Nothing is open.")
+    has(text, "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "only when the person asks for one (as it comes)", "Nothing is open.")
     read.coordinator = text.length
     has(did(MAIN, ["policy", "show"]), "No policy")
     assert(!existsSync(join(home, "policy.yaml")), "looking at the policy makes none")
@@ -219,6 +219,9 @@ const stories = {
       server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`)
       const { tools } = await ask("tools/list", {})
       same(tools.map((tool) => [tool.name, tool._meta]), [["run", { "anthropic/alwaysLoad": true }]], "one tool, that nobody has to look for")
+      has(met.instructions, "every question for the person goes to the inbox", "whole in the chat the first time")
+      has((await use([["question", "ask", "--title", "Red or blue?", "--option", "Red", "--option", "Blue"]])).text, "asked TD-Q1", "Put it whole in the chat now, this once", "shown in that same message")
+      has((await use([["question", "answered", "TD-Q1", "--text", "Red"]])).text, "answered in chat")
       read.tools = JSON.stringify(tools).length + met.instructions.length
       const first = (await use([["coordinate"], ["models"]])).text
       has(first, "[1] You coordinate tide (TD)", "[2] harbour")
