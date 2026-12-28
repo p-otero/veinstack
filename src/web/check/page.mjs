@@ -225,17 +225,17 @@ const CASES = {
     assert(await page.evaluate("document.activeElement.tagName === 'INPUT'"), "and after Ctrl+K with words selected")
   },
   "touch": async (open, shot) => {
-    const page = await open({ width: 390, height: 480, scale: 3, touch: true })
-    await press(page, "To do")
+    const page = await open({ width: 390, height: 320, scale: 3, touch: true, query: "" })
+    await press(page, "Done")
     await page.evaluate("window.path = []; mainArea().addEventListener('scroll', () => path.push([performance.now(), mainArea().scrollTop]))")
     await page.evaluate("window.ends = 0; window.addEventListener('touchend', () => { ends = performance.now() }, { capture: true })")
     const fling = async () => {
       await page.evaluate("path = []; mainArea().scrollTop = 0")
       await page.settle(200)
       const x = 200
-      await page.touch("touchStart", [[x, 400]])
+      await page.touch("touchStart", [[x, 230]])
       for (let i = 1; i <= 8; i++) {
-        await page.touch("touchMove", [[x, 400 - i * 20]])
+        await page.touch("touchMove", [[x, 230 - i * 15]])
         await sleep(12)
       }
       await page.touch("touchEnd", [])
@@ -247,9 +247,9 @@ const CASES = {
     for (let i = 0; i < 3 && !(glide?.[1] > glide?.[0] + 40); i++) glide = await fling()
     assert(glide && glide[0] > 100, "a finger scrolls", glide)
     assert(glide[1] > glide[0] + 40, "and it goes on after the finger leaves", glide)
-    const at = await box(page, "TDW-01")
-    assert(at.top < 480, "the text goes along", at)
-    await page.call("Input.synthesizePinchGesture", { x: 200, y: 400, scaleFactor: 2, relativeSpeed: 800 })
+    const at = await box(page, "TDW-00")
+    assert(at.top < 320, "the text goes along", at)
+    await page.call("Input.synthesizePinchGesture", { x: 200, y: 160, scaleFactor: 2, relativeSpeed: 800 })
     assert((await page.evaluate("visualViewport.scale")) > 1.5, "a pinch zooms")
     await shot(page, "pinch")
   },

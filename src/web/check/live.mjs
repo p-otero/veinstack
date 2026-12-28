@@ -50,7 +50,7 @@ const bands = (width, height) => {
 }
 
 /** The task's page: what has its name on it, by view. */
-const VIEWS = { review: /^(Review of|Criteria of|What proves it)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
+const VIEWS = { review: /^(Review of|Criteria of|What proves it|What there is to see)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
 const reaches = (page, wanted, ms = 2000) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), ms).catch(async (error) => { throw Error(`${error.message}, it is ${await page.evaluate("location.search")}`) })
 const fitsFingers = async (page) => same(await page.evaluate("[...document.querySelectorAll('button[aria-label]')].map(own => [own.ariaLabel, own.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && box.height < 44).map(([name, box]) => [name, box.height])"), [], "what is small for a finger")
 const tap = async (page, name) => {
@@ -166,7 +166,7 @@ const CASES = {
     await shows(page, "Harbour map")
     await press(page, "Harbour map")
     await until("the keyboard in the task", async () => VIEWS.review.test(await holder(page)), 1000)
-    const passed = await tabTo(page, "What proves it")
+    const passed = await tabTo(page, "What there is to see")
     assert(passed.some((name) => name.startsWith("Approve")) && passed.some((name) => name.startsWith("Reject")), "it goes by both decisions", passed)
     await shot(page, "low-window")
     const back = await tabTo(page, "Reject TDW-005", true)
@@ -430,7 +430,7 @@ const CASES = {
     await tap(page, "Blocked, ")
     await shows(page, "Sign in with a harbour card", 2000)
     await shot(page, "phone-board-blocked")
-    await tap(page, "Filters")
+    await tap(page, "Search and filters")
     await shows(page, "Where the code is", 2000)
     await fitsFingers(page)
     await shot(page, "phone-board-filters")
@@ -439,8 +439,8 @@ const CASES = {
     await until("the sheet to stay with it", () => control(page, "Profile: bounded"), 2000)
     await tap(page, "Show ")
     await until("the sheet to go", async () => !(await seen(page, "Where the code is")), 2000)
-    assert(await control(page, "Filters, 1 on"), "the button says that something filters")
-    await tap(page, "Filters")
+    assert(await control(page, "Search and filters, 1 on"), "the button says that something filters")
+    await tap(page, "Search and filters")
     await tap(page, "Clear filters")
     await tap(page, "Show 14 tasks")
     await tap(page, "Review, ")
@@ -449,7 +449,7 @@ const CASES = {
     await until("the card to go to Done", () => control(page, "Review, 1"), 3000)
     await tap(page, "Done, ")
     await shows(page, "Harbour map", 2000)
-    await page.evaluate("[...document.querySelectorAll('.area')].find(area => area.scrollHeight > area.clientHeight).scrollTop = 90")
+    await page.evaluate("[...document.querySelectorAll('.area')].filter(area => area.scrollHeight > area.clientHeight).forEach(area => { area.scrollTop = 90 })")
     await page.settle(300)
     const from = await box(page, "Harbour map")
     await tap(page, "Open TDW-005")
