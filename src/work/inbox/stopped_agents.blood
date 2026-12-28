@@ -1,0 +1,107 @@
+namespace vstack.work
+
+/// How long an agent that ended or asks for something waits before anybody is told: T3 Code wakes the coordinator by
+/// itself, and this is only for when nobody came.
+pub const UNATTENDED_MS: i64 = 5 * 60_000
+
+/// A coordinator without quota is left alone this long: each message would be one more turn that fails.
+priv const NO_QUOTA_MS: i64 = 5 * 3_600_000
+
+pub const AGENT_STOPPED_EVENT: str = "agent_stopped"
+
+priv const LONGEST_REASON: u64 = 200
+
+/// An agent that stopped, and what the coordinator reads of it.
+priv struct StoppedAgent {
+    attempt: vstack.contracts.Attempt,
+    line: str,
+    /// Tells this stop from another one of the same agent.
+    mark: str,
+}
+
+priv fn short_reason(text: str) -> str {
+    let line = vstack.domain.js_trim(vstack.domain.js_trim(text).split("\n")[0])
+    if line.len() <= LONGEST_REASON { return line }
+    let raw: [u8] = line
+    "${std.text.from_utf8_lossy(raw[0..LONGEST_REASON])}…"
+}
+
+/// What to say of an attempt, or none while it is at work or its end is recent.
+priv fn stop_line(view: vstack.contracts.AttemptLivenessView, title: str, now: i64) -> Option<str> {
+    let .Some(liveness) = view.liveness else { return .None }
+    let ended_at = vstack.domain.date_ms(view.last_activity_at.clone() ?? "") ?? 0
+    let recent = now - ended_at < UNATTENDED_MS
+    let what = match liveness {
+        .Running => return .None,
+        .FinishedOk => if recent { return .None } else { "It finished: read its result and deliver it." },
+        .WaitingInput => if recent { return .None } else { "It asks for something: answer in its thread." },
+        .FinishedFailed => {
+            if recent { return .None }
+            if view.failure is .Some(failure) {
+                "It failed (${failure.class})${if failure.message is .Some(message) { ": ${short_reason(message)}" } else { "" }}. Close it and choose who goes on."
+            } else { "It failed. Close it and choose who goes on." }
+        },
+        .Stalled => "It may be stuck: look at its thread.",
+        .Missing | .StaleDispatch => "It never got going, or its chat is gone: close it and hand the task out again.",
+    }
+    .Some("- ${view.attempt} ($title). ${view.reason}. $what")
+}
+
+/// Whether the coordinator can take a message now. One at work will see its agents when it gets to them, one that waits
+/// for the person refuses messages, and one that ran out of quota would only fail again.
+priv fn is_reachable(t3_state: str, thread: str, now: i64) -> bool needs { T3State } {
+    let read: Option<vstack.sources.T3ActivityRead> = try vstack.sources.read_thread_activity(t3_state, [thread.clone()])
+    let .Some(found) = read else { return false }
+    let facts = vstack.domain.AttemptActivity { started_at: "", reuse: false, thread_id: .Some(thread.clone()) }
+    let verdict = vstack.domain.classify_thread(found.threads.lookup(thread), facts, now, vstack.contracts.DEFAULT_STALL_MINUTES)
+    match verdict.liveness {
+        .Running | .WaitingInput | .Missing => false,
+        .FinishedFailed => {
+            let spent = if verdict.failure is .Some(failure) { failure.class == vstack.contracts.AttemptFailure.Quota.text() } else { false }
+            !spent || now - (vstack.domain.date_ms(verdict.last_activity_at.clone() ?? "") ?? 0) > NO_QUOTA_MS
+        },
+        _ => true,
+    }
+}
+
+priv fn stopped_in(project_id: str, coordinator: str, t3_state: str, now: i64) -> Vec<StoppedAgent> needs { sql.Db, vstack.sqlite.Info, T3State } fails { vstack.contracts.VstackError } {
+    let out: Vec<StoppedAgent> = []
+    let live = vstack.store.live_attempts(project_id)?.filter { attempt => !(attempt.mechanism is .Direct) }
+    if live.is_empty() { return out }
+    let titles = vstack.store.live_titles(project_id)?
+    let judged = judge_attempts(live, AttemptLivenessOptions { t3_state: t3_state.clone(), best_effort: true, now_ms: .Some(now) }, vstack.store.attempt_threads(project_id)?, titles)?
+    for entry in judged.entries {
+        if entry.view.thread_id == .Some(coordinator.clone()) { continue }
+        let .Some(line) = stop_line(entry.view, titles.lookup(entry.attempt.key) ?? "", now) else { continue }
+        let mark = "${if entry.view.liveness is .Some(liveness) { liveness.text() } else { "" }} ${entry.view.run_id.clone() ?? "-"}"
+        if vstack.store.has_event(entry.attempt.id, AGENT_STOPPED_EVENT, mark)? { continue }
+        out.push(StoppedAgent { attempt: entry.attempt.clone(), line, mark })
+    }
+    out
+}
+
+/// One message for all that stopped, kept with the first of their tasks.
+priv fn enqueue_stopped(project_id: str, coordinator: str, stopped: Vec<StoppedAgent>) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let events: Vec<str> = []
+    for own in stopped {
+        if vstack.store.has_event(own.attempt.id, AGENT_STOPPED_EVENT, own.mark)? { return }
+        events.push(vstack.store.event(own.attempt.task_id, AGENT_STOPPED_EVENT, .System, vstack.store.EventExtra { attempt_id: .Some(own.attempt.id.clone()), note: .Some(own.mark.clone()) })?)
+    }
+    let head = if stopped.len() == 1 { "An agent stopped and nobody has picked it up." } else { "${stopped.len()} agents stopped and nobody has picked them up." }
+    let lines: Vec<str> = [head]
+    for own in stopped { lines.push(own.line.clone()) }
+    let _ = vstack.store.enqueue_notice(project_id, stopped[0].attempt.task_key, vstack.store.EnqueueNoticeInput {
+        task_event_id: events[0].clone(), thread_id: .Some(coordinator.clone()), text: std.text.join(lines, "\n"),
+    })?
+}
+
+/// Tells each coordinator, once, of its agents that stopped and still count as at work.
+pub fn tell_of_stopped_agents(t3_state: str) needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let now = now_ms()
+    for project in vstack.store.list_projects()? {
+        let .Some(coordinator) = vstack.store.seat(project.id)?.thread_id else { continue }
+        let stopped = stopped_in(project.id, coordinator, t3_state, now)?
+        if stopped.is_empty() || !is_reachable(t3_state, coordinator, now) { continue }
+        vstack.store.transaction { tx => provide { sql.InTx(tx) } { enqueue_stopped(project.id, coordinator, stopped)? } }?
+    }
+}

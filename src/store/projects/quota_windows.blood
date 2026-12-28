@@ -1,0 +1,60 @@
+namespace vstack.store
+
+/// A limit of a provider as it was read last.
+@derive(Eq, Show)
+pub struct SeenWindow {
+    pub provider: str,
+    pub window: vstack.contracts.QuotaWindow,
+}
+
+@derive(sql.Row)
+priv struct SeenWindowRow {
+    priv provider: str,
+    priv id: str,
+    priv label: str,
+    priv kind: str,
+    priv used: f64,
+    priv resets_at: Option<str>,
+}
+
+pub fn list_seen_windows() -> Vec<SeenWindow> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<SeenWindowRow>(sql"SELECT provider_instance_id AS provider, window_id AS id, label, kind, used, resets_at
+        FROM quota_windows ORDER BY provider_instance_id, window_id")?
+    [SeenWindow {
+        provider: row.provider.clone(),
+        window: vstack.contracts.QuotaWindow { id: row.id.clone(), label: row.label.clone(), kind: row.kind.clone(), used: row.used, resets_at: row.resets_at.clone() },
+    } for row in found]
+}
+
+/// Keeps a reading; `was_due` is when it had to come back, for one that did before.
+pub fn keep_window(seen: SeenWindow, was_due: Option<str>) needs { Store } fails { vstack.contracts.VstackError } {
+    let now = now_text()
+    let early: Option<str> = if was_due is .Some(_) { .Some(now.clone()) } else { .None }
+    let window = seen.window.clone()
+    exec(sql"INSERT INTO quota_windows (provider_instance_id, window_id, label, kind, used, resets_at, early_at, early_due_at, updated_at)
+        VALUES (${seen.provider}, ${window.id}, ${window.label}, ${window.kind}, ${window.used}, ${window.resets_at}, $early, $was_due, $now)
+        ON CONFLICT (provider_instance_id, window_id) DO UPDATE SET label = excluded.label, kind = excluded.kind, used = excluded.used,
+            resets_at = excluded.resets_at, early_at = COALESCE(excluded.early_at, early_at),
+            early_due_at = COALESCE(excluded.early_due_at, early_due_at), updated_at = excluded.updated_at")?
+}
+
+/// An open task that a model left for want of quota.
+@derive(sql.Row, Eq, Show)
+pub struct StoppedTask {
+    pub project_id: str,
+    pub task_id: str,
+    pub task_key: str,
+    pub model: str,
+}
+
+pub fn tasks_out_of_quota(provider: str) -> Vec<StoppedTask> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<StoppedTask>(sql"SELECT DISTINCT t.project_id, t.id AS task_id, t.key AS task_key, a.model
+        FROM attempts a JOIN tasks t ON t.id = a.task_id
+        WHERE a.provider_instance_id = $provider AND a.model IS NOT NULL AND a.failure_class = 'quota' AND t.status NOT IN ('done','cancelled')
+        ORDER BY t.project_id, t.seq, a.model")?
+}
+
+/// Whether an attempt already has this event with this note.
+pub fn has_event(attempt_id: str, kind: str, note: str) -> bool needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exists(sql"SELECT 1 AS found FROM task_events WHERE attempt_id = $attempt_id AND kind = $kind AND note = $note LIMIT 1")?
+}

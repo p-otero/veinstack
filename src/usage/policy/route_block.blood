@@ -31,18 +31,30 @@ pub fn quota_probe_after(home: str, reason: vstack.contracts.RouteBlockReason, b
     .Some(probe_window(blocked_ms + recovery_minutes(home).probe * 60_000, reset_at))
 }
 
-/// Block the route an attempt ran on when it failed on quota. A readable provider reset becomes the
-/// block's end; one that is past or beyond the parsing limit reads as no reset, so the policy
+/// When the spent limits of a model are back, as T3 Code last read them.
+priv fn read_reset(t3_state: str, provider: str, model: str, now: str) -> Option<str> needs { std.sys.Fs } {
+    if t3_state.is_empty() { return .None }
+    for found in vstack.sources.t3_models(t3_state) {
+        if found.id != provider { continue }
+        let own = vstack.contracts.ModelChoice { id: model.clone(), name: model.clone() }
+        for choice in found.models { if choice.id == model { own = choice.clone() } }
+        return vstack.domain.spent_until(vstack.domain.quota_now(found.quota, now), own)
+    }
+    .None
+}
+
+/// Block the route an attempt ran on when it failed on quota. What T3 Code reads of the provider's limits
+/// becomes the block's end, else the reset its failure names; one that is past or beyond the parsing limit reads as no reset, so the policy
 /// fallback (`recovery.quota_block_minutes`, default 60) ends the block.
-pub fn auto_block_quota_route(home: str, attempt: vstack.contracts.Attempt, failure_class: Option<str>, failure_detail: Option<str>) -> Option<vstack.contracts.RouteBlock> needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+pub fn auto_block_quota_route(home: str, attempt: vstack.contracts.Attempt, failure_class: Option<str>, failure_detail: Option<str>, t3_state: str = "") -> Option<vstack.contracts.RouteBlock> needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let .Some(provider) = attempt.provider_instance_id else { return .None }
     let .Some(model) = attempt.model else { return .None }
     if !(attempt.status is .Failed) || !vstack.domain.is_quota_failure(failure_class, failure_detail) { return .None }
     let now_ms = wall_ms()
     let at = vstack.domain.iso_text(now_ms)
     let minutes = recovery_minutes(home)
-    let parsed = vstack.domain.parse_quota_reset(provider, model, failure_detail, now_ms)
-    let reset_at: Option<str> = if parsed is .Some(reset) { .Some(reset.reset_at.clone()) } else { .None }
+    let reset_at = read_reset(t3_state, provider, model, at)
+    if reset_at is .None && vstack.domain.parse_quota_reset(provider, model, failure_detail, now_ms) is .Some(reset) { reset_at = .Some(reset.reset_at.clone()) }
     let block = vstack.contracts.RouteBlock {
         provider_instance_id: provider.clone(),
         model: model.clone(),

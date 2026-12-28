@@ -78,7 +78,7 @@ priv fn zai_resets(text: str) -> Vec<i64> {
 /// An ISO instant the message spells out, which needs no timezone table.
 priv const ISO_RESET: str = r##"(?i)(?:resets?|try again)\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))"##
 priv const DURATION_RESET: str = r##"(?i)(?:try again|resets?|reset|available)\s+in\s+([^\n\r]+?)(?:\.(?=\s|$)|[;\n]|$)"##
-priv const DURATION_PART: str = r##"(?i)(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b"##
+priv const DURATION_PART: str = r##"(?i)(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)(?![A-Za-z])"##
 
 priv fn unit_ms(unit: str) -> f64 {
     let name = std.text.lower(unit)
@@ -112,6 +112,31 @@ priv fn openai_resets(text: str, now_ms: i64) -> Vec<i64> {
     [now_ms + ms]
 }
 
+/// A time in UTC that whoever wrote the failure down says it is back at, in English or in Spanish: a whole date, only the
+/// hour, or how long is left. A time with no zone is anyone's guess and reads as none.
+priv const BACK_WORD: str = r##"(?:resets?|back|again|vuelve|disponible)"##
+priv const BACK_DATE: str = r##"\s+(?:(?:at|on|el)\s+)?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::\d{2})?(?:\.\d+)?\s*(?:Z|UTC|GMT)(?![A-Za-z+-])"##
+priv const BACK_CLOCK: str = r##"\s+(?:(?:at|a las)\s+)?(\d{1,2}):(\d{2})\s*(?:Z|UTC|GMT)(?![A-Za-z+-])"##
+priv const BACK_IN: str = r##"(?i)\b(?:back in|vuelve en)\s+([^\n\r;]+)"##
+
+priv fn written_resets(text: str, now_ms: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for groups in all_matches("(?i)\\b$BACK_WORD$BACK_DATE", text) {
+        if date_ms("${groups[1].clone() ?? ""}T${groups[2].clone() ?? ""}:00.000Z") is .Some(ms) { out.push(ms) }
+    }
+    if out.len() > 0 { return out }
+    for groups in all_matches("(?i)\\b$BACK_WORD$BACK_CLOCK", text) {
+        let (hour, minute) = (number_at(groups, 1), number_at(groups, 2))
+        if hour > 23 || minute > 59 { continue }
+        let today = now_ms - now_ms % DAY_MS + (hour * 60 + minute) * 60_000
+        out.push(if today > now_ms { today } else { today + DAY_MS })
+    }
+    if out.len() > 0 { return out }
+    let .Some(phrase) = first_match(BACK_IN, text) else { return out }
+    if duration_ms(phrase[1].clone() ?? "") is .Some(ms) { out.push(now_ms + ms) }
+    out
+}
+
 /// The earliest reset ahead of now and inside the limit; anything else reads as no reset.
 priv fn next_reset(instants: Vec<i64>, now_ms: i64) -> Option<i64> {
     let next: Option<i64> = .None
@@ -135,5 +160,9 @@ pub fn parse_quota_reset(provider_instance_id: str, model: str, detail: Option<s
     if vendor == "openai" || vendor == "openai-codex" || vendor == "codex" {
         if next_reset(openai_resets(text, now_ms), now_ms) is .Some(ms) { return .Some(QuotaReset { reset_at: iso_text(ms), provider: "openai" }) }
     }
+    if vendor == "antigravity" {
+        if next_reset(openai_resets(text, now_ms), now_ms) is .Some(ms) { return .Some(QuotaReset { reset_at: iso_text(ms), provider: "antigravity" }) }
+    }
+    if next_reset(written_resets(text, now_ms), now_ms) is .Some(ms) { return .Some(QuotaReset { reset_at: iso_text(ms), provider: "written" }) }
     .None
 }

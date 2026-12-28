@@ -51,6 +51,32 @@ test "a quota failure blocks the route until the reset its provider names" {
     }
 }
 
+test "what T3 Code reads of the limits wins over the failure, and serves when it says nothing" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, vstack.store.Notice.Silent, vstack.store.Migrated(vstack.store.Options { home: "" }), vstack.store.Records.Live("m") } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-route")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let caches = beside(dir.path(), "caches")
+        std.sys.Fs.create_dir(caches)?
+        std.sys.Fs.create_dir(beside(dir.path(), "userdata"))?
+        let state = beside(beside(dir.path(), "userdata"), "statev2.sqlite")
+        let id = demo()?
+        put(beside(caches, "antigravity.json"), r#"{"instanceId":"antigravity","enabled":true,"installed":true,"models":[{"slug":"gemini-4-neon","name":"Gemini 4 Neon"}],"usageLimits":{"windows":[{"id":"gemini-5h","kind":"session","label":"Session","usedPercent":100,"resetsAt":"2026-12-06T14:15:24.000Z"},{"id":"3p-weekly","kind":"weekly","label":"Claude and GPT weekly","usedPercent":100,"resetsAt":"2026-12-12T23:06:28.000Z"}]}}"#)?
+        assert quota_end(id, "gemini-4-neon", .None, state)? == "2026-12-06T14:15:24.000Z"
+        assert quota_end(id, "gemini-4-neon", .Some("Resets in 1h"), state)? == "2026-12-06T14:15:24.000Z"
+        assert quota_end(id, "claude-opus-5-5", .None, state)? == "2026-12-12T23:06:28.000Z"
+        assert quota_end(id, "gemini-4-neon", .Some("Resets in 1h"), "")? == "2026-12-06T11:00:00.000Z"
+    }
+}
+
+/// When the block of an attempt on Antigravity that ran out of quota at noon ends.
+priv fn quota_end(id: str, model: str, detail: Option<str>, state: str) -> str needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let task = new_task(id, "a", .None)?
+    let attempt = started(id, task.key, on_route("antigravity", model))?
+    let ended = vstack.store.finish_attempt(id, attempt.key, vstack.store.FinishAttemptInput { status: "failed", failure_class: .Some("quota"), failure_detail: detail.clone() })?.attempt
+    let block = provide { At(NOON) } { auto_block_quota_route("", ended, ended.failure_class, ended.failure_detail, state)? }
+    if block is .Some(it) { it.ends_at.clone() ?? "-" } else { "none" }
+}
+
 test "without a usable reset the policy says how long the block lasts" {
     provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, vstack.store.Notice.Silent, vstack.store.Migrated(vstack.store.Options { home: "" }), vstack.store.Records.Live("m") } {
         let dir = std.r#test.TempDir.with_prefix("vstack-route")?

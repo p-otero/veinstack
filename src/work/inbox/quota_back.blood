@@ -1,0 +1,89 @@
+namespace vstack.work
+
+pub const QUOTA_BACK_EVENT: str = "quota_back"
+
+/// A limit that came back before its time.
+priv struct EarlyLimit {
+    window: vstack.contracts.QuotaWindow,
+    was_due: str,
+}
+
+/// Keeps what is new of a provider's limits and answers those that came back early.
+priv fn note_windows(provider: vstack.contracts.ModelProvider, seen: Vec<vstack.store.SeenWindow>, now: i64) -> Vec<EarlyLimit> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let out: Vec<EarlyLimit> = []
+    for window in provider.quota {
+        let before = seen.find { own => own.provider == provider.id && own.window.id == window.id }
+        let was_due: Option<str> = .None
+        if before is .Some(old) {
+            if old.window == window { continue }
+            if vstack.domain.came_early(old.window, window, now) { was_due = old.window.resets_at.clone() }
+        }
+        vstack.store.keep_window(vstack.store.SeenWindow { provider: provider.id.clone(), window: window.clone() }, was_due.clone())?
+        if was_due is .Some(due) { out.push(EarlyLimit { window: window.clone(), was_due: due.clone() }) }
+    }
+    out
+}
+
+/// Whether a model can work again thanks to one of `early`, with no other limit in its way.
+priv fn is_freed(provider: vstack.contracts.ModelProvider, model: str, early: Vec<EarlyLimit>) -> bool {
+    let own = vstack.contracts.ModelChoice { id: model.clone(), name: model.clone() }
+    for choice in provider.models { if choice.id == model { own = choice.clone() } }
+    if vstack.domain.quota_stop(provider, own) is .Some(_) { return false }
+    early.any { limit => vstack.domain.window_counts(limit.window, own) }
+}
+
+priv fn add_once(mut list: Vec<str>, text: str) { if !list.contains(text) { list.push(text.clone()) } }
+
+/// Ends the blocks that a spent quota put on the models that can work again; one put by hand stays.
+priv fn free_routes(provider: vstack.contracts.ModelProvider, early: Vec<EarlyLimit>, at: str) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    for block in vstack.store.list_active_route_blocks(at)? {
+        if block.provider_instance_id != provider.id || !(block.reason is .Quota) || !(block.source is .Auto) || !is_freed(provider, block.model, early) { continue }
+        let _ = vstack.store.remove_route_block(.Some(provider.id.clone()), .Some(block.model.clone()), at)?
+    }
+}
+
+priv fn early_text(provider: vstack.contracts.ModelProvider, early: Vec<EarlyLimit>) -> str {
+    let limits = ["${vstack.domain.js_lower(limit.window.label)} quota (it was due ${vstack.domain.short_time(limit.was_due) ?? limit.was_due})" for limit in early]
+    "${provider.name} is back before its time: ${std.text.join(limits, " and ")}."
+}
+
+/// One message to each project with open tasks that had stopped for want of this quota.
+priv fn enqueue_back(provider: vstack.contracts.ModelProvider, early: Vec<EarlyLimit>) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let waiting = vstack.store.tasks_out_of_quota(provider.id)?.filter { own => is_freed(provider, own.model, early) }
+    let told: Vec<str> = []
+    for first in waiting {
+        if told.contains(first.project_id) { continue }
+        told.push(first.project_id.clone())
+        let .Some(coordinator) = vstack.store.seat(first.project_id)?.thread_id else { continue }
+        let keys: Vec<str> = []
+        let models: Vec<str> = []
+        for own in waiting {
+            if own.project_id != first.project_id { continue }
+            add_once(mut keys, own.task_key)
+            add_once(mut models, own.model)
+        }
+        let event = vstack.store.event(first.task_id, QUOTA_BACK_EVENT, .System, vstack.store.EventExtra { note: .Some(provider.id.clone()) })?
+        let _ = vstack.store.enqueue_notice(first.project_id, first.task_key, vstack.store.EnqueueNoticeInput {
+            task_event_id: event, thread_id: .Some(coordinator.clone()),
+            text: "${early_text(provider, early)}\nYou can use ${std.text.join(models, ", ")} again; it had left ${std.text.join(keys, ", ")} for want of quota. Tell the person in one line. Leave whoever is at work on it now.",
+        })?
+    }
+}
+
+/// Compares what T3 Code reads of each provider's limits with the last time, and tells of those back before their time.
+pub fn tell_of_early_quota(t3_state: str) needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let now = now_ms()
+    let at = vstack.domain.iso_text(now)
+    let seen = vstack.store.list_seen_windows()?
+    for found in vstack.sources.t3_models(t3_state) {
+        let provider = found.clone()
+        provider.quota = vstack.domain.quota_now(found.quota, at)
+        vstack.store.transaction { tx => provide { sql.InTx(tx) } {
+            let early = note_windows(provider, seen, now)?
+            if early.len() > 0 {
+                free_routes(provider, early, at)?
+                enqueue_back(provider, early)?
+            }
+        } }?
+    }
+}
