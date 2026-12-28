@@ -133,8 +133,9 @@ for (const [file, patches] of Object.entries(PATCHES)) {
 /** The sizes the page draws at, inside its script so that the first frame has them. */
 const logos = join(root, "src/assets/logo")
 const DRAWN = [32, 40, 48, 64, 96]
-const drawn = DRAWN.map((side) => [side, readFileSync(join(logos, `logo-${side}.png`), "base64")])
-modules.set("logo.js", `export const LOGOS = ${JSON.stringify(drawn)}\n`)
+const marks = join(root, "src/assets/marks")
+const inside = (folder, name, sides) => JSON.stringify(sides.map((side) => [side, readFileSync(join(folder, `${name}-${side}.png`), "base64")]))
+modules.set("logo.js", `export const LOGOS = ${inside(logos, "logo", DRAWN)}\nexport const ANTIGRAVITY = ${inside(marks, "antigravity", [20, 30, 40, 60])}\nexport const T3 = ${inside(marks, "t3", [20, 30, 40, 60])}\n`)
 
 for (const file of readdirSync(out)) if (file.endsWith(".js")) rmSync(join(out, file))
 const own = readdirSync(join(here, "page"))
@@ -144,6 +145,7 @@ writeFileSync(join(out, "host.js"), bundled(modules, "host.js"))
 copyFileSync(join(packageFolder("ui"), "linux/shaders.wgsl.inc"), join(out, "ui.wgsl"))
 for (const file of own) if (!modules.has(file)) copyFileSync(join(here, "page", file), join(out, file))
 for (const file of ICONS) copyFileSync(join(logos, file), join(out, "icons", file))
+for (const file of readdirSync(marks)) copyFileSync(join(marks, file), join(out, "icons", file))
 for (const file of readdirSync(join(root, "src/assets/fonts"))) copyFileSync(join(root, "src/assets/fonts", file), join(out, "fonts", file))
 copyFileSync(join(root, "src/page/fixtures/board.json"), join(out, "board.json"))
 console.log(out)

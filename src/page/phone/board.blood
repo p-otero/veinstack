@@ -1,116 +1,128 @@
-/// Tasks in a narrow window: one status at a time with the count of each in view, and cards as wide as the screen.
+/// Tasks in a narrow window: one status at a time with the count of each in view, and rows as wide as the screen. The
+/// table and the backlog are rows too: a phone has no room for columns.
 namespace vstack.page
 
-priv const STATUS: f32 = 56.0
-/// What the statuses leave of their track around them.
-priv const TRACK: f32 = 2.0
-
-/// The picked column measured. `tops` is where each card starts, and where the last one ends.
+/// The rows in view measured. `tops` is where each one starts, and where the last one ends.
 priv struct Shelf {
     columns: Vec<model.Column>
     picked: u64
+    groups: Vec<model.Group>
     items: Vec<Item>
     plans: Vec<phone_card.Plan>
     names: Vec<str>
     tops: Vec<f32>
     h: f32
+    /// Its tasks are of every status.
+    mixed: bool
 }
 
+priv const GROUP: f32 = 36.0
+
 priv fn shelf_of(s: State, board: model.BoardData, shown: Vec<u64>, sp: vstack.kit.theme.Space, room: f32) -> Shelf {
-    let columns = model.columns(board, shown)
-    let picked = s.phone.column_in(columns)
+    let mixed = !(s.tasks_view is .Board)
+    let columns = if mixed { [] } else { model.columns(board, shown) }
+    let picked = if mixed { 0u64 } else { s.phone.column_in(columns) }
+    let groups: Vec<model.Group> = match s.tasks_view {
+        .Board => columns[picked].groups.clone(),
+        .Table => [model.Group { title: "", tasks: tasks_table.ordered(s, board, shown) }],
+        .Backlog => [model.Group { title: own.title.clone(), tasks: own.tasks.clone() } for own in tasks_backlog.groups(board, shown)],
+    }
     let items: Vec<Item> = []
     let plans: Vec<phone_card.Plan> = []
     let names: Vec<str> = []
     let tops: Vec<f32> = []
     let top: f32 = 0.0
-    for i in 0..columns[picked].groups.len() {
-        if columns[picked].groups[i].title != "" {
-            items.push(Item { group: i, task: .None, top, h: vstack.kit.theme.TEXT.line })
-            top += vstack.kit.theme.TEXT.line + sp.items
+    for i in 0..groups.len() {
+        if groups[i].title != "" {
+            items.push(Item { group: i, task: .None, top, h: GROUP })
+            top += GROUP
         }
-        for at in columns[picked].groups[i].tasks {
-            let plan = phone_card.plan(s, board, at, room, sp)
+        for at in groups[i].tasks {
+            let plan = phone_card.plan(s, board, at, room, sp, s.tasks_view is .Table)
             items.push(Item { group: i, task: .Some(at), top, h: plan.h })
             tops.push(top)
             names.push("${board.tasks[at].id}")
-            top += plan.h + sp.items
+            top += plan.h
             plans.push(move plan)
         }
     }
     tops.push(top)
-    Shelf { columns: move columns, picked, items: move items, plans: move plans, names: move names, tops: move tops, h: (top - sp.items).max(0.0) }
+    Shelf { columns: move columns, picked, groups: move groups, items: move items, plans: move plans, names: move names, tops: move tops, h: top, mixed }
 }
 
 /// Where the card of a task is, when the column in view has it.
 fn on_shelf(s: State, board: model.BoardData, shown: Vec<u64>, task: str) -> ui.Id {
     let columns = model.columns(board, shown)
-    for group in columns[s.phone.column_in(columns)].groups {
+    let groups: Vec<model.Group> = if s.tasks_view is .Board { columns[s.phone.column_in(columns)].groups.clone() } else { [model.Group { title: "", tasks: shown.clone() }] }
+    for group in groups {
         for at in group.tasks { if board.tasks[at].id == task { return tasks_id().child("cards").child(task).child("hit") } }
     }
     ui.Id.none()
 }
 
-priv fn statuses_height() -> f32 { STATUS + 2.0 * TRACK }
-
-/// The five statuses with their counts: the board at a glance, and the way from one column to another.
+/// The statuses that have tasks with their counts in one line: the board at a glance, and the way from one column to
+/// another. The one in view stays when its last task leaves.
 priv fn statuses(mut v: ui.View<Msg>, own: Shelf, t: vstack.kit.theme.Theme, room: f32) {
-    let track = vstack.kit.theme.over(t.page, t.muted, 0.6)
-    let h = statuses_height()
-    let style = v.style(ui.Style { bg: .Some(track), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h), pad: ui.Insets.all(TRACK) })
-    v.row("statuses", ui.Box { w: .Fixed(room), h: .Fixed(h), style }) { mut v =>
-        v.describe(0u8, "Status")
-        for i in 0..own.columns.len() { status(mut v, own.columns, i, own.picked, t, track, (room - 2.0 * TRACK) / own.columns.len().to_f32()) }
+    let tabs: Vec<vstack.kit.tabs.Tab<Msg>> = []
+    for i in 0..own.columns.len() {
+        let one = own.columns[i]
+        if one.count == 0u64 && i != own.picked { continue }
+        tabs.push(vstack.kit.tabs.Tab { key: "${one.id}", name: "${one.title}", count: "${one.count}", about: "${one.title}, ${one.count}", picked: i == own.picked, msg: .Phone(.Column("${one.id}")) })
     }
+    vstack.kit.tabs.words(mut v, "statuses", "Status", t, room, t.space.control, tabs, t.space.section)
 }
 
-/// Left and Right open the next one, as the tabs of the page do.
-priv fn status(mut v: ui.View<Msg>, list: Vec<model.Column>, at: u64, picked: u64, t: vstack.kit.theme.Theme, track: ui.Color, w: f32) {
-    let round = (t.shape.surface_at(statuses_height()) - TRACK).max(0.0)
-    let on = at == picked
-    // Painted in the track's own colour, its edge would show at some scales.
-    let skin = if on { vstack.kit.controls.Skin.primary(t, round) } else { vstack.kit.controls.Skin { fill: ui.Color { a: 0.0, ..track }, ..vstack.kit.controls.Skin.ghost(t, track, round) } }
-    let (scope, last) = (v.scope_id(), list.len() - 1u64)
-    let moves = [(ui.KeyIn.Right, if at == last { 0u64 } else { at + 1u64 }), (ui.KeyIn.Left, if at == 0u64 { last } else { at - 1u64 }), (ui.KeyIn.Home, 0u64), (ui.KeyIn.End, last)]
-    let own = list[at].clone()
-    vstack.kit.controls.keyed(mut v, own.id, "${own.title}, ${own.count}", w, STATUS, skin, .Phone(.Column("${own.id}")), ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), { mut v =>
-        for (key, to) in moves { v.on_key(key, ui.Mods {}, .All([.Phone(.Column("${list[to].id}")), .Focus(scope.child(list[to].id).child("hit"))])) }
-    }) { mut v => status_face(mut v, own, on, t, w) }
-}
+/// How the table is sorted, in place of the titles of its columns.
+priv const SORTS: [(str, str); 4] = [("updatedAt", "Recent"), ("status", "Status"), ("cost", "Cost"), ("title", "Title")]
 
-priv fn status_face(mut v: ui.View<Msg>, own: model.Column, on: bool, t: vstack.kit.theme.Theme, w: f32) {
-    let kind = t.space.title_small
-    v.col("words", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
-        v.row("count", ui.Box { w: .Hug, h: .Fixed(vstack.kit.theme.TEXT.line), align: .Center, gap: t.space.inline }) { mut v =>
-            vstack.kit.controls.dot(mut v, "dot", 8.0, if on { t.primary_ink } else { t.tint(own.tone).solid })
-            vstack.kit.controls.line(mut v, "text", "${own.count}", kind.size, vstack.kit.metrics.SEMIBOLD, if on { t.primary_ink } else { t.ink }, kind.line)
-        }
-        vstack.kit.controls.clipped(mut v, "title", own.title, vstack.kit.theme.SMALL.size, vstack.kit.metrics.MEDIUM, if on { t.primary_ink } else { t.quiet }, vstack.kit.theme.SMALL.line, w)
+/// The order of the rows. Pressing the one in use turns it around.
+priv fn sorts(mut v: ui.View<Msg>, s: State, t: vstack.kit.theme.Theme, room: f32) {
+    let sp = t.space
+    let now = tasks_table.current_sort(s)
+    let tabs: Vec<vstack.kit.tabs.Tab<Msg>> = []
+    for (id, name) in SORTS {
+        let on = now.column == id
+        let first: vstack.view.SortDirection = if id == "updatedAt" || id == "cost" { .Descending } else { .Ascending }
+        let next: vstack.view.SortDirection = if !on { first } else if now.direction is .Ascending { .Descending } else { .Ascending }
+        tabs.push(vstack.kit.tabs.Tab {
+            key: "$id", name: "$name", picked: on, msg: .Piece(.Sort("${tasks_table.NAME}", table.Sort { column: "$id", direction: next }))
+            mark: if !on { "" } else if now.direction is .Ascending { vstack.kit.icon.ARROW_UP } else { vstack.kit.icon.ARROW_DOWN }
+            about: if on { "$name, ${if now.direction is .Ascending { "ascending" } else { "descending" }}" } else { "" }
+        })
     }
+    vstack.kit.tabs.words(mut v, "sorts", "Order", t, room, sp.control, tabs, sp.section)
 }
 
-/// The title, the views, the search and the way to the filters.
+/// The three ways to see the tasks, as marks: a phone has no room for their names beside the title.
+priv const VIEW_MARKS: [(TasksView, str, str); 3] = [(.Board, "Board", vstack.kit.icon.KANBAN), (.Table, "Table", vstack.kit.icon.ROWS), (.Backlog, "Backlog", vstack.kit.icon.LAYERS)]
+
+priv fn view_marks(mut v: ui.View<Msg>, s: State, t: vstack.kit.theme.Theme) {
+    let tabs: Vec<vstack.kit.tabs.Tab<Msg>> = [vstack.kit.tabs.Tab { key: "$name", name: "$name", mark: "$mark", picked: s.tasks_view == view, msg: .Tasks(view) } for (view, name, mark) in VIEW_MARKS]
+    vstack.kit.tabs.marks(mut v, "view", "View", t, t.space.control, tabs)
+}
+
+/// The title, the views and the way to the filters, where the search is. What is searched for stays in sight.
 priv fn narrow_bar(mut v: ui.View<Msg>, s: State, board: model.BoardData, t: vstack.kit.theme.Theme, room: f32) {
     let sp = t.space
     v.row("heading", ui.Box { w: .Fill, h: .Fixed(sp.control), align: .Center }) { mut v =>
         vstack.kit.controls.heading(mut v, "title", screen_label(.Tasks), t)
         v.spacer("rest", .Fill, .Fixed(1.0))
-        controls.segmented(mut v, "view", t, t.page, sp.control + 4.0, (sp.control_pad - 2.0).min(12.0), 1.0, .None, views_of(s))
-    }
-    if !s.live { when_taken(mut v, s, board, t, sp) }
-    v.row("find", ui.Box { w: .Fill, h: .Fixed(sp.control), gap: sp.items }) { mut v =>
-        query(mut v, s, t, sp, room - sp.control - sp.items, sp.entry().size)
+        view_marks(mut v, s, t)
+        v.rect("apart", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(t.edge) }) })
+        v.decorative()
         filters_button(mut v, s, t)
     }
+    if !s.live { when_taken(mut v, s, board, t, sp) }
+    if s.filters.query != "" { query(mut v, s, t, sp, room, sp.entry().size) }
 }
 
 priv fn filters_button(mut v: ui.View<Msg>, s: State, t: vstack.kit.theme.Theme) {
     let side = t.space.control
     let count = phone_filters.count(s)
-    let name = if count > 0u64 { "Filters, $count on" } else { "Filters" }
+    let name = if count > 0u64 { "Search and filters, $count on" } else { "Search and filters" }
     v.stack("filter", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         let opener = v.scope_id().child("open").child("hit")
-        vstack.kit.controls.icon_button(mut v, "open", name, vstack.kit.icon.FILTER, side, t.ink, vstack.kit.controls.Skin.outline(t, t.page, t.shape.control_at(side)), .Phone(.Show(.Filters, opener)), 0u8, 20.0)
+        vstack.kit.controls.icon_button(mut v, "open", name, vstack.kit.icon.FILTER, side, t.ink, vstack.kit.controls.Skin.ghost(t, t.page, t.shape.control_at(side)), .Phone(.Show(.Filters, opener)), 0u8, 20.0)
         if count > 0u64 { corner_dot(mut v, side, t.primary) }
     }
 }
@@ -136,63 +148,49 @@ priv fn narrow_page(mut v: ui.View<Msg>, s: State, board: model.BoardData, t: vs
     }
 }
 
-/// What is under the statuses, measured.
-priv enum Below {
-    Cards
-    Table(tasks_table.Ready)
-    Backlog(tasks_backlog.Ready)
-    /// Nothing at all, or nothing in this column.
-    Nothing(bool)
-}
+/// What the page leaves over its title and between its bars.
+priv const TIGHT: f32 = 8.0
+
+/// Whether there is a line of buttons between the title and the rows.
+priv fn has_choices(s: State) -> bool { !(s.tasks_view is .Backlog) }
 
 priv fn narrow_sized(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, t: vstack.kit.theme.Theme, at: ui.Rect) {
     let sp = t.space
     let inset = sp.section
-    let room = own.room
-    let lists = vstack.kit.theme.Space { control: sp.control, control_small: sp.pressed(sp.control_small), ..sp.in_board(room) }
-    let start = inset + 2.0 * (sp.control + inset) + (if s.live { 0.0 } else { LABEL + inset }) + (if own.shelf is .Some(_) { statuses_height() + inset } else { 0.0 })
-    let table_tall = at.h - start - inset
+    let start = TIGHT + (sp.control + TIGHT) * ((if own.shelf is .Some(_) && has_choices(s) { 2.0 } else { 1.0 }) + (if s.filters.query == "" { 0.0 } else { 1.0 })) + (if s.live { 0.0 } else { LABEL + TIGHT })
     let h: f32 = if own.shown.is_empty() {
         nothing_height(sp, s.filters.active())
     } else if own.shelf is .Some(shelf) {
         if shelf.names.is_empty() { empty_column(sp) } else { shelf.h }
-    } else if own.backlog is .Some(ready) {
-        ready.h
-    } else if own.table is .Some(ready) {
-        ready.table.height_in(lists, room, table_tall)
     } else {
         nothing_height(sp, s.filters.active())
     }
-    let ends = vstack.kit.place.Ends { before: last_of_bar(), first: tasks_id().child("toolbar").child("heading").child("view").child("line").index(0u64).child("Board").child("hit") }
-    let whole = vstack.kit.place.on_page(v, s, "main", TASKS, at, start + h + inset)
+    let ends = vstack.kit.place.Ends { before: last_of_bar(s), first: tasks_id().child("toolbar").child("heading").child("view").child("Board").child("hit") }
+    let whole = vstack.kit.place.on_page(v, s, "main", TASKS, at, start + h + inset, t.foot)
     let y = at.y + start - (match whole.page { .Some(page) => page.from, .None => 0.0 })
-    let inside = if own.table is .Some(ready) { ready.table.place_in(s, whole, lists, room, at.x + inset, y, table_tall) } else { whole }
-    vstack.kit.place.page_with(mut v, "main", inside, [], ends) { mut v => narrow_tasks(mut v, s, board, own, table_tall, t, lists, at.w, y, whole, inside) }
+    vstack.kit.place.page_with(mut v, "main", whole, [], ends) { mut v => narrow_tasks(mut v, s, board, own, t, at.w, y, whole) }
 }
 
-priv fn narrow_tasks(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, table_tall: f32, t: vstack.kit.theme.Theme, lists: vstack.kit.theme.Space, w: f32, y: f32, whole: vstack.kit.place.Place, inside: vstack.kit.place.Place) {
-    let inset = t.space.section
-    v.col("tasks", ui.Box { w: .Fixed(w), h: .Hug, gap: inset, style: v.style(ui.Style { pad: ui.Insets.all(inset) }) }) { mut v =>
-        v.col("toolbar", ui.Box { w: .Fill, h: .Hug, gap: inset }) { mut v =>
+priv fn narrow_tasks(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, t: vstack.kit.theme.Theme, w: f32, y: f32, whole: vstack.kit.place.Place) {
+    let sp = t.space
+    let pad = ui.Insets { left: sp.section, right: sp.section, top: TIGHT, bottom: sp.section }
+    v.col("tasks", ui.Box { w: .Fixed(w), h: .Hug, gap: TIGHT, style: v.style(ui.Style { pad }) }) { mut v =>
+        v.col("toolbar", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
             let first = t.scrolling(whole.looking(vstack.kit.place.FAR, vstack.kit.place.AHEAD))
             narrow_bar(mut v, s, board, first, own.room)
-            if own.shelf is .Some(shelf) { statuses(mut v, shelf, first, own.room) }
+            if own.shelf is .Some(shelf) { match s.tasks_view { .Board => statuses(mut v, shelf, first, own.room), .Table => sorts(mut v, s, first, own.room), .Backlog => {} } }
         }
-        let moving = t.scrolling(inside)
+        let moving = t.scrolling(whole)
         if own.shown.is_empty() {
-            nothing(mut v, moving, t.space, s.filters.active(), own.room)
+            nothing(mut v, moving, sp, s.filters.active(), own.room)
         } else if own.shelf is .Some(shelf) {
             if shelf.names.is_empty() {
-                boxed(mut v, "empty", own.room, empty_column(t.space), t.page, t) { mut v => vstack.kit.controls.line(mut v, "text", "Nothing here.", vstack.kit.theme.TEXT.size, vstack.kit.metrics.REGULAR, t.quiet, vstack.kit.theme.TEXT.line) }
+                v.row("empty", ui.Box { w: .Fixed(own.room), h: .Fixed(empty_column(sp)), align: .Center }) { mut v => vstack.kit.controls.line(mut v, "text", "Nothing here.", vstack.kit.theme.TEXT.size, vstack.kit.metrics.REGULAR, t.quiet, vstack.kit.theme.TEXT.line) }
             } else {
                 shelf_cards(mut v, s, board, shelf, moving, own.room, y)
             }
-        } else if own.backlog is .Some(ready) {
-            tasks_backlog.draw(mut v, s, board, ready, moving, lists, own.room, 0.0 - y - SPARE, v.height() - y + SPARE)
-        } else if own.table is .Some(ready) {
-            tasks_table.draw_in(mut v, s, board, ready, moving, lists, own.room, table_tall)
         } else {
-            nothing(mut v, moving, t.space, s.filters.active(), own.room)
+            nothing(mut v, moving, sp, s.filters.active(), own.room)
         }
     }
 }
@@ -202,8 +200,8 @@ priv fn narrow_tasks(mut v: ui.View<Msg>, s: State, board: model.BoardData, own:
 priv fn shelf_cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Shelf, t: vstack.kit.theme.Theme, room: f32, y: f32) {
     let sp = t.space
     let (top, bottom) = (0.0 - y - SPARE, v.height() - y + SPARE)
-    v.col("cards", ui.Box { w: .Fixed(room), h: .Fixed(own.h), gap: sp.items }) { mut v =>
-        v.describe(0u8, own.columns[own.picked].title)
+    v.col("cards", ui.Box { w: .Fixed(room), h: .Fixed(own.h), align: .Center }) { mut v =>
+        v.describe(0u8, match s.tasks_view { .Board => own.columns[own.picked].title.clone(), .Table => "Tasks", .Backlog => "Backlog" })
         let walk = rows.Walk {
             scope: v.scope_id(), names: own.names.clone(), area: .None, rows: vstack.kit.scroller.Rows { tops: own.tops.clone() }, from: vstack.kit.scroller.Offset {}
             page: rows.page(v.height(), own.plans[0].h), band: band(mut v, sp), place: t.place
@@ -217,15 +215,15 @@ priv fn shelf_cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: 
             let mine = card && owner is .Some(held) && at <= held + 1u64 && held <= at + 1u64
             let seen = mine || item.top < bottom && item.top + item.h > top
             if seen || card && s.finds(board) {
-                if item.top > end + 0.01 { vstack.kit.controls.gap_h(mut v, "skip$i", item.top - end - sp.items) }
+                if item.top > end + 0.01 { vstack.kit.controls.gap_h(mut v, "skip$i", item.top - end) }
                 if seen && vstack.kit.place.full(v) {
                     vstack.kit.prose.draw(mut v, "more", place.TOO_MANY, vstack.kit.theme.TEXT, vstack.kit.metrics.REGULAR, t.tint(.Warning).solid, room)
                     return
                 }
-                if !card { shelf_title(mut v, "group$i", own.columns[own.picked].groups[item.group], t, room) }
-                    else if seen { phone_card.draw(mut v, s, board, own.plans[at], room, walk, at, t) }
+                if !card { shelf_title(mut v, "group$i", own.groups[item.group], t, room) }
+                    else if seen { phone_card.draw(mut v, s, board, own.plans[at], room, walk, at, i > 0u64 && own.items[i - 1u64].task is .Some(_), own.mixed && s.tasks_view is .Table, t) }
                     else { phone_card.away(mut v, "away$i", board.tasks[own.plans[at].task], own.plans[at], room, t) }
-                end = item.top + item.h + sp.items
+                end = item.top + item.h
             }
             if card { at += 1u64 }
         }
@@ -233,5 +231,8 @@ priv fn shelf_cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: 
 }
 
 priv fn shelf_title(mut v: ui.View<Msg>, key: str, own: model.Group, t: vstack.kit.theme.Theme, room: f32) {
-    vstack.kit.controls.clipped(mut v, key, "${own.title} ${own.tasks.len()}", vstack.kit.theme.TEXT.size, vstack.kit.metrics.MEDIUM, t.quiet, vstack.kit.theme.TEXT.line, room)
+    let kind = vstack.kit.theme.SMALL
+    v.row(key, ui.Box { w: .Fixed(room), h: .Fixed(GROUP), align: .Center }) { mut v =>
+        vstack.kit.controls.clipped(mut v, "text", "${own.title} ${own.tasks.len()}", kind.size, vstack.kit.metrics.SEMIBOLD, t.quiet, kind.line, room)
+    }
 }

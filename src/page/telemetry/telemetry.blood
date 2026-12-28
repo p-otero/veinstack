@@ -18,6 +18,8 @@ pub struct State {
     /// What the server said last; the picture of a board carries its own.
     pub data: Option<vstack.view.BoardTelemetry> = .None
     pub error: Option<str> = .None
+    /// In a narrow window, whether the charts and the table are there too.
+    pub whole: bool = false
 }
 
 @derive(Eq, Show)
@@ -32,6 +34,8 @@ pub enum Msg {
     Group(Grouping)
     Cache(vstack.view.CacheGrouping)
     Refresh
+    /// Shows or puts away, in a narrow window, the charts and the table.
+    Whole
     Chart(str, vstack.page.chart.Act)
 }
 
@@ -54,7 +58,9 @@ priv fn known(s: vstack.page.State, board: vstack.page.model.BoardData) -> Optio
 pub fn on(mut s: vstack.page.State, move msg: Msg, mut _cmds: ui.Cmds<vstack.page.Msg>) {
     match move msg {
         .Opened => {
-            s.telemetry.group = .Strategy
+            // Most people work without a strategy, and a phone shows one grouping at a time.
+            s.telemetry.group = if s.slim() { .Model } else { .Strategy }
+            s.telemetry.whole = false
             s.telemetry.cache = .Contexts
             s.telemetry.charts = []
             s.telemetry.failure = .None
@@ -65,6 +71,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut _cmds: ui.Cmds<vstack.pag
         .Group(group) => s.telemetry.group = group,
         .Cache(by) => s.telemetry.cache = by,
         .Refresh => refresh(mut s),
+        .Whole => s.telemetry.whole = !s.telemetry.whole,
         .Chart(name, act) => vstack.page.chart.act_on(mut s.telemetry.charts, name, act),
         .Answered(key, status, body) => {
             if key == READ {
@@ -137,19 +144,20 @@ priv fn start(sp: vstack.kit.theme.Space) -> f32 { sp.surface_pad + sp.control +
 
 /// Draws the screen in the box `at` of the window.
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, board: vstack.page.model.BoardData, t: vstack.kit.theme.Theme, at: ui.Rect) {
+    if v.width() < vstack.page.WIDE { draw_narrow(mut v, s, board, t, at); return }
     let sp = t.space
     let room = at.w - 2.0 * sp.surface_pad
     let view = seen(s, board)
     let first = body_id(v.scope_id()).child("sync").child("bar").child("refresh").child("hit")
-    let ends = vstack.kit.place.Ends { before: vstack.page.last_of_bar(), first: if s.telemetry.live { first } else { ui.Id.none() } }
+    let ends = vstack.kit.place.Ends { before: vstack.page.last_of_bar(s), first: if s.telemetry.live { first } else { ui.Id.none() } }
     let .Some(own) = view else {
-        let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, start(sp) + sync_height(s, sp, room) + sp.surface_pad + nothing_height(s, sp, room) + sp.surface_pad)
+        let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, start(sp) + sync_height(s, sp, room) + sp.surface_pad + nothing_height(s, sp, room) + sp.surface_pad, t.foot)
         vstack.kit.place.page(mut v, "main", whole, ends) { mut v => page(mut v, s, t.scrolling(whole), at.w) { mut v, t => nothing(mut v, s, t, room) } }
         return
     }
     let above = above_table(s, own, t, room, v.width() >= PAIRED)
-    let table = vstack.page.telemetry_table.ready(s, own, sp, at.x + sp.surface_pad, at.h - 2.0 * sp.surface_pad)
-    let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, above + table.table.height(sp, room) + sp.surface_pad)
+    let table = vstack.page.telemetry_table.ready(s, own, sp, at.x + sp.surface_pad, at.h - t.foot - 2.0 * sp.surface_pad)
+    let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, above + table.table.height(sp, room) + sp.surface_pad, t.foot)
     let y = at.y + above - (match whole.page { .Some(axis) => axis.from, .None => 0.0 })
     let inside = table.table.place(s, whole, sp, room, y)
     vstack.kit.place.page(mut v, "main", inside, ends) { mut v =>
@@ -424,7 +432,6 @@ priv fn open_card(mut v: ui.View<vstack.page.Msg>, key: str, title: str, about: 
     let inner = inside(w, t)
     let style = v.style(ui.Style {
         bg: .Some(t.stat), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h), pad: ui.Insets.all(sp.surface_pad + 1.0)
-        ..t.raised()
     })
     let own = v.open_col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style })
     vstack.kit.controls.line(mut v, "title", title, TEXT.size, REGULAR, t.ink, TEXT.line)
@@ -456,7 +463,7 @@ priv fn group_switch(mut v: ui.View<vstack.page.Msg>, group: Grouping, t: vstack
 /// The two cards of the tasks measured, side by side when the window is wide.
 priv struct TaskCards { paired: bool, w: f32, about: str, versus: str, first: f32, second: f32 }
 
-priv fn TaskCards.of(s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32, paired: bool) -> TaskCards {
+fn TaskCards.of(s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32, paired: bool) -> TaskCards {
     let sp = t.space
     let w = if paired { (room - sp.surface_pad) / 2.0 } else { room }
     let entity = entity_of(s.telemetry.group)
@@ -469,7 +476,7 @@ priv fn TaskCards.of(s: vstack.page.State, view: vstack.contracts.TelemetryView,
     TaskCards { paired, w, about, versus, first, second }
 }
 
-priv fn TaskCards.height(c: TaskCards, sp: vstack.kit.theme.Space) -> f32 { if c.paired { c.first.max(c.second) } else { c.first + sp.surface_pad + c.second } }
+fn TaskCards.height(c: TaskCards, sp: vstack.kit.theme.Space) -> f32 { if c.paired { c.first.max(c.second) } else { c.first + sp.surface_pad + c.second } }
 
 priv fn task_charts(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32) {
     let sp = t.space
@@ -515,7 +522,7 @@ priv fn saved_row(mut v: ui.View<vstack.page.Msg>, saved: str, note: Option<str>
 /// The card of the cache measured: its halves are `w` wide and what was saved takes `extra`.
 priv struct CacheCard { w: f32, extra: f32, h: f32 }
 
-priv fn CacheCard.of(s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32, paired: bool) -> CacheCard {
+fn CacheCard.of(s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32, paired: bool) -> CacheCard {
     let sp = t.space
     let inner = inside(room, t)
     let w = if paired { (inner - sp.group) / 2.0 } else { inner }

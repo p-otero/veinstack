@@ -69,6 +69,8 @@ priv struct Plan {
     spots: Vec<vstack.page.inbox_parts.Spot>
     grid: f32
     bar: Option<Bar>
+    /// With nothing to answer, the tasks that wait for a verdict.
+    reviews: Vec<vstack.page.phone_card.Plan>
     room: f32
     h: f32
 }
@@ -113,11 +115,12 @@ priv fn plan(s: vstack.page.State, board: vstack.page.model.BoardData, room: f32
         spots.push(vstack.page.inbox_parts.Spot { x: (i % across).to_f32() * (w + sp.group), y })
         row = row.max(sections[i].h)
     }
-    let grid = if sections.is_empty() { nothing_height(room, sp) } else { y + row }
-    let start = sp.surface_pad + top.h + sp.group
+    let reviews: Vec<vstack.page.phone_card.Plan> = if s.slim() && sections.is_empty() { reviews(s, board, room, sp) } else { [] }
+    let grid = if sections.is_empty() { nothing_height(room, sp) + reviews_height(reviews, sp) } else { y + row }
+    let start = vstack.page.page_pad(s, sp).top + top.h + sp.group
     let own: Option<Bar> = if sections.is_empty() { .None } else { bar(s, groups, room, start + grid + sp.group, sp) }
     let under = match own { .Some(one) => sp.group + one.h, .None => 0.0 }
-    Plan { top, sections: move sections, spots: move spots, grid, bar: own, room, h: start + grid + under + sp.surface_pad }
+    Plan { top, sections: move sections, spots: move spots, grid, bar: own, reviews: move reviews, room, h: start + grid + under + sp.surface_pad }
 }
 
 /// Where the sections hang from, in the screen whose node is `screen`.
@@ -135,11 +138,11 @@ pub fn send_id(screen: ui.Id) -> ui.Id { screen.child("ready").child("line").chi
 /// What the page's first control is after its last one.
 priv fn around(wide: bool) -> ui.Id {
     let shell = ui.key("vstack").child("shell")
-    if wide { shell.child("sidebar").child("inside").child("brand").child("hit") } else { shell.child("column").child("bottom").child("items").child("Tasks").child("hit") }
+    if wide { shell.child("sidebar").child("inside").child("brand").child("hit") } else { vstack.kit.dock.tab_id(vstack.page.dock_id(), "Tasks") }
 }
 
 /// Where the sections start in the page.
-priv fn start(p: Plan, sp: vstack.kit.theme.Space) -> f32 { sp.surface_pad + p.top.h + sp.group }
+priv fn start(s: vstack.page.State, p: Plan, sp: vstack.kit.theme.Space) -> f32 { vstack.page.page_pad(s, sp).top + p.top.h + sp.group }
 
 /// What the bar covers, or will when there is an answer: at least its two lines.
 priv fn under(bar: Option<Bar>, sp: vstack.kit.theme.Space) -> f32 {
@@ -149,8 +152,8 @@ priv fn under(bar: Option<Bar>, sp: vstack.kit.theme.Space) -> f32 {
 
 /// What Tab does after the text area of card `at` of section `i`: it goes to the next card that has
 /// something to press, bringing it into view, then to the bar, and then out of the page.
-priv fn after(p: Plan, i: u64, at: u64, screen: ui.Id, g: vstack.page.inbox_parts.Sight, wide: bool, sp: vstack.kit.theme.Space) -> vstack.page.Msg {
-    let start = start(p, sp)
+priv fn after(s: vstack.page.State, p: Plan, i: u64, at: u64, screen: ui.Id, g: vstack.page.inbox_parts.Sight, wide: bool, sp: vstack.kit.theme.Space) -> vstack.page.Msg {
+    let start = start(s, p, sp)
     for next in i..p.sections.len() {
         let own = p.sections[next]
         let section = place_id(grid_id(screen), own.key)
@@ -172,19 +175,22 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, board: vstack
     let wide = v.width() >= vstack.page.WIDE
     let kind = sp.entry()
     let p = plan(s, board, at.w - 2.0 * sp.surface_pad, wide, sp, kind)
-    let g = vstack.page.inbox_parts.Sight.of(v, s, vstack.page.inbox.PAGE, "Inbox", at, p.h.max(at.h), under(p.bar, sp))
+    let g = vstack.page.inbox_parts.Sight.of(v, s, vstack.page.inbox.PAGE, "Inbox", at, (p.h + t.foot).max(at.h), under(p.bar, sp) + t.foot)
     let screen = v.scope_id()
-    let ends = vstack.kit.place.Ends { before: vstack.page.last_of_bar(), first: vstack.page.inbox_top.view_id(page_id(screen, vstack.page.inbox.PAGE), false) }
-    vstack.kit.place.page(mut v, vstack.page.inbox.PAGE, g.place, ends) { mut v => page(mut v, s, p, g, screen, wide, t, kind) }
-    if p.bar is .Some(own) { ready(mut v, s, own, g, at.h, t) }
+    let ends = vstack.kit.place.Ends { before: vstack.page.last_of_bar(s), first: vstack.page.inbox_top.view_id(page_id(screen, vstack.page.inbox.PAGE), false, s.slim()) }
+    vstack.kit.place.page(mut v, vstack.page.inbox.PAGE, g.place, ends) { mut v => page(mut v, s, board, p, g, screen, wide, t, kind) }
+    if p.bar is .Some(own) { ready(mut v, s, own, g, at.h - t.foot, t) }
 }
 
-priv fn page(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, g: vstack.page.inbox_parts.Sight, screen: ui.Id, wide: bool, t: vstack.kit.theme.Theme, kind: vstack.kit.theme.Type) {
+priv fn page(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, board: vstack.page.model.BoardData, p: Plan, g: vstack.page.inbox_parts.Sight, screen: ui.Id, wide: bool, t: vstack.kit.theme.Theme, kind: vstack.kit.theme.Type) {
     let sp = t.space
-    let there = vstack.page.inbox_history.view_id(screen, true)
-    v.col("page", ui.Box { w: .Fill, h: .Fixed(g.area.inner_h), gap: sp.group, style: v.style(ui.Style { pad: ui.Insets.all(sp.surface_pad) }) }) { mut v =>
+    let there = vstack.page.inbox_history.view_id(screen, true, s.slim())
+    v.col("page", ui.Box { w: .Fill, h: .Fixed(g.area.inner_h), gap: sp.group, style: v.style(ui.Style { pad: vstack.page.page_pad(s, sp) }) }) { mut v =>
         vstack.page.inbox_top.draw(mut v, s, p.top, g, there, t)
-        if p.sections.is_empty() { nothing(mut v, p.room, t) } else {
+        if p.sections.is_empty() {
+            nothing(mut v, p.room, t)
+            if !p.reviews.is_empty() { review_rows(mut v, s, board, p, t.scrolling(g.place)) }
+        } else {
             v.stack("grid", ui.Box { w: .Fixed(p.room), h: .Fixed(p.grid) }) { mut v => grid(mut v, s, p, g, screen, wide, t, kind) }
         }
     }
@@ -206,7 +212,7 @@ priv fn one(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, i: u
             match own.cards[at] {
                 .Sent(card) => vstack.page.inbox_past.draw_sent(mut v, card, g, t),
                 .Closed(card) => vstack.page.inbox_past.draw_closed(mut v, card, t),
-                .Waiting(card) => vstack.page.inbox_card.draw(mut v, s, card, g, start(p, sp) + p.spots[i].y + own.tops[at], after(p, i, at, screen, g, wide, t.space), t, kind),
+                .Waiting(card) => vstack.page.inbox_card.draw(mut v, s, card, g, start(s, p, sp) + p.spots[i].y + own.tops[at], after(s, p, i, at, screen, g, wide, t.space), t, kind),
             }
         }
     }
@@ -231,18 +237,42 @@ priv fn open(mut v: ui.View<vstack.page.Msg>, own: Section, href: str, w: f32, g
     let press = vstack.page.inbox_parts.Press { key: "open", name: "Open ${own.title} in T3", w, h: sp.control_small, skin, msg: .Link("$href") }
     vstack.page.inbox_parts.press(mut v, g, press) { mut v =>
         vstack.kit.controls.gap_w(mut v, "lead", sp.control_pad + 1.0)
-        logo(mut v, t)
+        vstack.page.drawing.t3(mut v, "logo", LOGO)
         vstack.kit.controls.gap_w(mut v, "gap", sp.inline)
         vstack.kit.controls.line(mut v, "text", OPEN, TEXT.size, MEDIUM, t.ink, TEXT.line)
     }
 }
 
-/// T3's mark is not in the icon font: its square, with its letters in the page's own type.
-priv fn logo(mut v: ui.View<vstack.page.Msg>, t: vstack.kit.theme.Theme) {
-    let (square, letters) = if t.dark { (ui.Color.from_rgb(0xF5F5F5u32, 1.0), ui.Color.from_rgb(0x0F0F0Fu32, 1.0)) } else { (ui.Color.from_rgb(0u32, 1.0), ui.Color.from_rgb(0xFFFFFFu32, 1.0)) }
-    let style = v.style(ui.Style { bg: .Some(square), radius: LOGO * 10.0 / 128.0 })
-    v.row("logo", ui.Box { w: .Fixed(LOGO), h: .Fixed(LOGO), align: .Center, justify: .Center, style }) { mut v =>
-        vstack.kit.controls.line(mut v, "letters", "T3", LOGO * 0.6, SEMIBOLD, letters, LOGO)
+priv const REVIEWS: f32 = 36.0
+
+/// The tasks in review, as the board has them.
+priv fn reviews(s: vstack.page.State, board: vstack.page.model.BoardData, room: f32, sp: vstack.kit.theme.Space) -> Vec<vstack.page.phone_card.Plan> {
+    let project = vstack.page.model.name_of(board, s.project)
+    [vstack.page.phone_card.plan(s, board, i, room, sp, true) for i in 0..board.tasks.len() if board.tasks[i].status is .Review && vstack.page.model.in_project(board.tasks[i], project)]
+}
+
+priv fn reviews_height(list: Vec<vstack.page.phone_card.Plan>, sp: vstack.kit.theme.Space) -> f32 {
+    if list.is_empty() { return 0.0 }
+    let h = sp.group + REVIEWS
+    for own in list { h += own.h }
+    h
+}
+
+priv fn review_rows(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, board: vstack.page.model.BoardData, p: Plan, t: vstack.kit.theme.Theme) {
+    let small = vstack.kit.theme.SMALL
+    let tops: Vec<f32> = []
+    let top: f32 = 0.0
+    for own in p.reviews { tops.push(top); top += own.h }
+    tops.push(top)
+    v.col("reviews", ui.Box { w: .Fixed(p.room), h: .Hug }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(REVIEWS), align: .Center }) { mut v => vstack.kit.controls.line(mut v, "text", "Ready to review ${p.reviews.len()}", small.size, SEMIBOLD, t.quiet, small.line) }
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            let walk = vstack.page.rows.Walk {
+                scope: v.scope_id(), names: [board.tasks[own.task].id.clone() for own in p.reviews], area: .None, rows: vstack.kit.scroller.Rows { tops: tops.clone() }
+                from: vstack.kit.scroller.Offset {}, page: 1u64, band: vstack.page.band(mut v, t.space), place: t.place
+            }
+            for i in 0..p.reviews.len() { vstack.page.phone_card.draw(mut v, s, board, p.reviews[i], p.room, walk, i, i > 0u64, true, t) }
+        }
     }
 }
 

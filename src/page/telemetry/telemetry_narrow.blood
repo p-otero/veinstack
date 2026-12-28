@@ -1,0 +1,286 @@
+/// Telemetry in a narrow window: what a glance needs first, and the charts and the table for whoever asks for them.
+namespace vstack.page.telemetry
+
+priv const CELL: f32 = 78.0
+priv const BIG: vstack.kit.theme.Type = vstack.kit.theme.Type { size: 20.0, line: 24.0 }
+/// How tall the tallest day is, and how wide a day at most.
+priv const PLOT: f32 = 96.0
+priv const DAY_MOST: f32 = 44.0
+/// How many days fit without their words running into each other.
+priv const LAST_DAYS: u64 = 7u64
+priv const BAR: f32 = 4.0
+priv const LEAD: f32 = 20.0
+priv const DOT: f32 = 8.0
+priv const EVERYTHING: str = "Every chart and the table"
+priv const FEWER: str = "Only the summary"
+
+/// The button that shows the charts and the table.
+pub fn whole_id() -> ui.Id { narrow_id().child("parts").child("whole").child("hit") }
+
+priv fn narrow_id() -> ui.Id { ui.key("vstack").child("shell").child("column").child("content").child("main").child("down").child("page") }
+
+/// Where the choice of what the rows are grouped by is.
+pub fn narrow_group_id(name: str) -> ui.Id { narrow_id().child("parts").child("groups").child("tabs").child("tabs").child(name).child("hit") }
+
+/// The figures of the summary: what each one is called, what it says and what is under it.
+priv fn summary(view: vstack.contracts.TelemetryView) -> Vec<(str, str, str)> {
+    let all = view.totals.metrics
+    let first = all.firstPass
+    let agents = spent_in(all)
+    let coordination = view.totals.coordination.cost.value
+    let sum: Option<f64> = if agents is .None && coordination is .None { .None } else { .Some((agents ?? 0.0) + (coordination ?? 0.0)) }
+    let (saved, _) = vstack.view.cache_savings(view)
+    [
+        ("Right first time", vstack.view.first_pass_text(first), "${first.accepted} of ${first.total} tasks")
+        ("Spent", if sum is .Some(cost) { "~${vstack.view.format_cost(cost)}" } else { vstack.view.UNKNOWN_TEXT }, if coordination is .Some(own) { "${vstack.view.format_cost(own)} coordinating" } else { "by the agents" })
+        ("Tasks", vstack.view.format_count(all.tasks), if all.repairs == 1 { "1 repair" } else { "${all.repairs} repairs" })
+        ("Read from cache", if all.cacheShare is .Some(share) { vstack.view.format_percent(share) } else { vstack.view.UNKNOWN_TEXT }, saved)
+    ]
+}
+
+priv fn row_h(sp: vstack.kit.theme.Space) -> f32 { 2.0 * sp.group + TEXT.line + SMALL.line + sp.inline + BAR }
+
+priv fn last_days(s: vstack.page.State, view: vstack.contracts.TelemetryView) -> Vec<vstack.view.DailyRow> {
+    let all = vstack.view.daily_chart(view, 300.0, s.zone).rows
+    let from = if all.len() > LAST_DAYS { all.len() - LAST_DAYS } else { 0u64 }
+    [all[i].clone() for i in from..all.len()]
+}
+
+/// A title of a part of the page, with what is under it.
+priv fn title_h(sp: vstack.kit.theme.Space) -> f32 { sp.title_small.line + sp.group }
+
+priv fn narrow_days_h(sp: vstack.kit.theme.Space) -> f32 { title_h(sp) + SMALL.line + sp.inline + PLOT + sp.inline + SMALL.line }
+
+/// The heights of the page: up to the charts, and with them and what is before the table.
+priv struct NarrowPlan { summary: f32, above: f32 }
+
+priv fn NarrowPlan.of(s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32) -> NarrowPlan {
+    let sp = t.space
+    let apart = 2.0 * sp.group
+    let summary = narrow_top(s, sp, room) + 2.0 * CELL + 1.0 + apart
+        + (if last_days(s, view).is_empty() { 0.0 } else { narrow_days_h(sp) + apart })
+        + sp.control + view.rows.len().to_f32() * row_h(sp) + apart + sp.control
+    if !s.telemetry.whole { return NarrowPlan { summary, above: summary } }
+    let cards = TaskCards.of(s, view, t, room, false)
+    let tasks = TaskCards.height(cards, sp)
+    NarrowPlan { summary, above: summary + apart + tasks + apart + CacheCard.of(s, view, t, room, false).h + apart }
+}
+
+/// Up to the figures: the title and, when the sync failed, why.
+priv fn narrow_top(s: vstack.page.State, sp: vstack.kit.theme.Space, room: f32) -> f32 {
+    let own = vstack.view.sync_text(sync_of(s), s.telemetry.pending, s.telemetry.failure, s.now_ms)
+    vstack.page.page_pad(s, sp).top + sp.pressed(sp.control) + sp.group + (if own.error is .Some(why) { failed_height(why, sp, room) + sp.group } else { 0.0 })
+}
+
+priv fn draw_narrow(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, board: vstack.page.model.BoardData, t: vstack.kit.theme.Theme, at: ui.Rect) {
+    let sp = t.space
+    let room = at.w - 2.0 * sp.section
+    let refresh = narrow_id().child("title").child("refresh").child("hit")
+    let ends = vstack.kit.place.Ends { before: vstack.page.last_of_bar(s), first: if s.telemetry.live { refresh } else { ui.Id.none() } }
+    let .Some(view) = seen(s, board) else {
+        let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, narrow_top(s, sp, room) + nothing_height(s, sp, room) + sp.section, t.foot)
+        vstack.kit.place.page(mut v, "main", whole, ends) { mut v => narrow_page(mut v, s, t.scrolling(whole), at.w, room) { mut v, t => nothing(mut v, s, t, room) } }
+        return
+    }
+    let plan = NarrowPlan.of(s, view, t, room)
+    if !s.telemetry.whole {
+        let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, plan.above + sp.section, t.foot)
+        vstack.kit.place.page(mut v, "main", whole, ends) { mut v => narrow_page(mut v, s, t.scrolling(whole), at.w, room) { mut v, t => glance(mut v, s, view, t, room) } }
+        return
+    }
+    let table = vstack.page.telemetry_table.ready(s, view, sp, at.x + sp.section, at.h - t.foot - 2.0 * sp.section)
+    let whole = vstack.kit.place.on_page(v, s, "main", PAGE, at, plan.above + table.table.height(sp, room) + sp.section, t.foot)
+    let y = at.y + plan.above - (match whole.page { .Some(axis) => axis.from, .None => 0.0 })
+    let inside = table.table.place(s, whole, sp, room, y)
+    vstack.kit.place.page(mut v, "main", inside, ends) { mut v =>
+        narrow_page(mut v, s, t.scrolling(whole), at.w, room) { mut v, t =>
+            glance(mut v, s, view, t, room)
+            task_charts(mut v, s, view, t, room)
+            cache_card(mut v, s, view, t, room)
+            vstack.page.telemetry_table.draw(mut v, s, table, t.scrolling(inside), room)
+        }
+    }
+}
+
+priv fn narrow_page(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32, room: f32, body: |mut ui.View<vstack.page.Msg>, vstack.kit.theme.Theme| -> ()) {
+    let sp = t.space
+    let own = vstack.view.sync_text(sync_of(s), s.telemetry.pending, s.telemetry.failure, s.now_ms)
+    let h = sp.pressed(sp.control)
+    v.col("page", ui.Box { w: .Fixed(w), h: .Hug, style: v.style(ui.Style { pad: vstack.page.page_pad(s, sp) }) }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed(room), h: .Fixed(h), align: .Center }) { mut v =>
+            vstack.kit.controls.heading(mut v, "text", vstack.page.screen_label(.Telemetry), t)
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            let when = if own.text.starts_with(LAST) { own.text[LAST.len..own.text.len].clone() } else { own.text.clone() }
+            vstack.kit.controls.line(mut v, "when", when, SMALL.size, REGULAR, t.quiet, SMALL.line)
+            if s.telemetry.live {
+                if own.busy {
+                    v.row("busy", ui.Box { w: .Fixed(h), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => vstack.page.marks.spinner(mut v, "spinner", ICON, t.quiet, t.page, t) }
+                } else {
+                    vstack.kit.controls.icon_button(mut v, "refresh", "Refresh telemetry", vstack.kit.icon.REFRESH, h, t.quiet, vstack.kit.controls.Skin.ghost(t, t.page, t.shape.control_at(h)), .Telemetry(.Refresh))
+                }
+            }
+        }
+        vstack.kit.controls.gap_h(mut v, "under", sp.group)
+        if own.error is .Some(why) {
+            failed(mut v, why, t, room)
+            vstack.kit.controls.gap_h(mut v, "after", sp.group)
+        }
+        v.col("parts", ui.Box { w: .Fixed(room), h: .Hug, gap: 2.0 * sp.group }) { mut v => body(mut v, t) }
+    }
+}
+
+/// Who did the tasks, the one that spent the most first, and what it cost to coordinate them at the end.
+priv fn cost_rows(view: vstack.contracts.TelemetryView) -> Vec<vstack.contracts.TelemetryRow> {
+    let out = view.rows.filter(|own: vstack.contracts.TelemetryRow| -> bool { !(own.entity.kind is .Coordination) })
+    out.sort_by(|a, b| if spent_of(a) > spent_of(b) { .Less } else if spent_of(a) < spent_of(b) { .Greater } else { .Equal })
+    for own in view.rows { if own.entity.kind is .Coordination { out.push(own.clone()) } }
+    out
+}
+
+/// Everything it spent; one that an older VeinStack answered only says what the accepted tasks cost.
+priv fn spent_in(own: vstack.contracts.TelemetryMetrics) -> Option<f64> { if own.spent is .Some(all) { all.value } else { own.costToAcceptance.cost.value } }
+
+priv fn spent_of(own: vstack.contracts.TelemetryRow) -> f64 { spent_in(own.metrics) ?? 0.0 }
+
+priv fn glance(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, view: vstack.contracts.TelemetryView, t: vstack.kit.theme.Theme, room: f32) {
+    let sp = t.space
+    cells(mut v, summary(view), t, room)
+    let days = last_days(s, view)
+    if !days.is_empty() { narrow_days(mut v, days, t, room) }
+    v.col("groups", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+        let list: Vec<vstack.kit.tabs.Tab<vstack.page.Msg>> = []
+        for (own, name) in [(Grouping.Model, "Models"), (Grouping.Strategy, "Strategies"), (Grouping.Coordinator, "Coordinators")] {
+            list.push(vstack.kit.tabs.Tab { key: "$name", name: "$name", picked: own == s.telemetry.group, msg: .Telemetry(.Group(own)) })
+        }
+        vstack.kit.tabs.words(mut v, "tabs", "What the costs are grouped by", t, room, sp.control, list, sp.section)
+        let rows = cost_rows(view)
+        let most: f64 = 0.0
+        for own in rows { most = most.max(spent_of(own)) }
+        for i in 0..rows.len() { cost_row(mut v, i, rows[i], most, t, room, i + 1u64 == rows.len()) }
+    }
+    let label = if s.telemetry.whole { FEWER } else { EVERYTHING }
+    vstack.kit.controls.pressable(mut v, "whole", label, room, sp.control, vstack.kit.controls.Skin.outline(t, t.page, t.shape.control_at(sp.control)), .Telemetry(.Whole), if s.telemetry.whole { ui.EXPANDED } else { 0u8 }) { mut v =>
+        v.row("face", ui.Box { w: .Fixed(room), h: .Fill, align: .Center, justify: .Center }) { mut v => vstack.kit.controls.line(mut v, "text", label, TEXT.size, MEDIUM, t.ink, TEXT.line) }
+    }
+}
+
+/// Two by two, with a line between them and no box around.
+priv fn cells(mut v: ui.View<vstack.page.Msg>, all: Vec<(str, str, str)>, t: vstack.kit.theme.Theme, room: f32) {
+    let sp = t.space
+    let h = 2.0 * CELL + 1.0
+    let radius = t.shape.surface_at(h)
+    v.stack("cells", ui.Box { w: .Fixed(room), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.stat), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius }) }) { mut v =>
+        v.col("grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for line in 0u64..2u64 {
+                if line == 1u64 { v.rect("across", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.edge_on(t.stat)) }) }) }
+                v.row_at("line", line, ui.Box { w: .Fill, h: .Fixed(CELL) }) { mut v =>
+                    for side in 0u64..2u64 {
+                        if side == 1u64 { v.rect("down", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.edge_on(t.stat)) }) }) }
+                        let (label, value, hint) = all[line * 2u64 + side].clone()
+                        let w = (room - 1.0) / 2.0
+                        let inner = w - 2.0 * sp.surface_pad
+                        v.col(label, ui.Box { w: .Fixed(w), h: .Fixed(CELL), justify: .Center, style: v.style(ui.Style { pad: ui.Insets { left: sp.surface_pad, right: sp.surface_pad, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                            vstack.kit.controls.clipped(mut v, "label", label, SMALL.size, REGULAR, t.quiet, SMALL.line, inner)
+                            vstack.kit.controls.clipped(mut v, "value", value, BIG.size, SEMIBOLD, t.ink, BIG.line, inner)
+                            vstack.kit.controls.clipped(mut v, "hint", hint, SMALL.size, REGULAR, t.quiet, SMALL.line, inner)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn head_line(mut v: ui.View<vstack.page.Msg>, name: str, t: vstack.kit.theme.Theme) {
+    let kind = t.space.title_small
+    vstack.kit.controls.line(mut v, "name", name, kind.size, SEMIBOLD, t.ink, kind.line)
+    v.spacer("rest", .Fill, .Fixed(1.0))
+}
+
+/// What the last days cost, each with its number over it.
+priv fn narrow_days(mut v: ui.View<vstack.page.Msg>, days: Vec<vstack.view.DailyRow>, t: vstack.kit.theme.Theme, room: f32) {
+    let sp = t.space
+    let inks = [t.chart(0u64), t.chart(1u64)]
+    let most: f64 = 0.0
+    for day in days { most = most.max(day.workers + day.coordination) }
+    v.col("days", ui.Box { w: .Fixed(room), h: .Fixed(narrow_days_h(sp)) }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed(room), h: .Fixed(sp.title_small.line), align: .Center }) { mut v =>
+            head_line(mut v, "Cost per day", t)
+            for i in 0u64..2u64 {
+                if i == 1u64 { vstack.kit.controls.gap_w(mut v, "apart", sp.group) }
+                v.row_at("series", i, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: sp.inline }) { mut v =>
+                    vstack.kit.controls.dot(mut v, "dot", DOT, inks[i])
+                    vstack.kit.controls.line(mut v, "text", if i == 0u64 { "Agents" } else { "Coordinator" }, SMALL.size, REGULAR, t.quiet, SMALL.line)
+                }
+            }
+        }
+        vstack.kit.controls.gap_h(mut v, "under", sp.group)
+        v.row("plot", ui.Box { w: .Fixed(room), h: .Fill }) { mut v =>
+            let w = room / days.len().to_f32()
+            for i in 0..days.len() { day_bar(mut v, i, days[i], most, w, inks[0], inks[1], t) }
+        }
+    }
+}
+
+priv fn day_bar(mut v: ui.View<vstack.page.Msg>, i: u64, day: vstack.view.DailyRow, most: f64, w: f32, agents: ui.Color, coordinator: ui.Color, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let each = if most <= 0.0 { 0.0 } else { PLOT / most.to_f32() }
+    let (low, high) = (day.workers.to_f32() * each, day.coordination.to_f32() * each)
+    let wide = (w - sp.group).min(DAY_MOST)
+    let sum = day.workers + day.coordination
+    v.col_at("day", i, ui.Box { w: .Fixed(w), h: .Fill, align: .Center }) { mut v =>
+        v.describe(0u8, "${day.label}: agents ${vstack.view.format_cost(day.workers)}, coordinator ${vstack.view.format_cost(day.coordination)}")
+        v.spacer("free", .Fixed(1.0), .Fill)
+        vstack.kit.controls.line(mut v, "sum", "$$${vstack.domain.to_fixed(sum, if sum < 10.0 { 1 } else { 0 })}", SMALL.size, MEDIUM, t.ink, SMALL.line)
+        vstack.kit.controls.gap_h(mut v, "over", sp.inline)
+        v.col("bar", ui.Box { w: .Fixed(wide), h: .Fixed((low + high).max(2.0)), style: v.style(ui.Style { bg: .Some(t.muted), radius: 4.0, clip_children: true }) }) { mut v =>
+            v.rect("coordinator", ui.Box { w: .Fill, h: .Fixed(high), style: v.style(ui.Style { bg: .Some(coordinator) }) })
+            v.rect("agents", ui.Box { w: .Fill, h: .Fixed(low), style: v.style(ui.Style { bg: .Some(agents) }) })
+        }
+        vstack.kit.controls.gap_h(mut v, "below", sp.inline)
+        vstack.kit.controls.line(mut v, "label", day.label, SMALL.size, REGULAR, t.quiet, SMALL.line)
+    }
+}
+
+/// Who it is, what it spent, how it went, and that beside the one that spent the most.
+priv fn cost_row(mut v: ui.View<vstack.page.Msg>, i: u64, own: vstack.contracts.TelemetryRow, most: f64, t: vstack.kit.theme.Theme, room: f32, is_last: bool) {
+    let sp = t.space
+    let h = row_h(sp)
+    let words = room - LEAD - sp.group
+    let cost = if own.metrics.spent is .Some(all) { vstack.view.cost_text(all).text } else { vstack.view.cost_text(own.metrics.costToAcceptance.cost).text }
+    let cost_w = vstack.kit.metrics.width(cost, TEXT.size, SEMIBOLD).ceil() + sp.items
+    let ink = vstack.page.telemetry_marks.entity_ink(t, own.entity.color)
+    let name = if own.entity.kind is .Coordination { "Coordination" } else if own.entity.label == "(unknown)" { "Model not recorded" } else { "${own.entity.label}" }
+    v.col_at("cost", i, ui.Box { w: .Fixed(room), h: .Fixed(h) }) { mut v =>
+        vstack.kit.controls.gap_h(mut v, "top", sp.group)
+        v.row("line", ui.Box { w: .Fixed(room), h: .Fixed(TEXT.line + SMALL.line + sp.inline + BAR) }) { mut v =>
+            v.row("lead", ui.Box { w: .Fixed(LEAD), h: .Fixed(TEXT.line), align: .Center, justify: .Center }) { mut v =>
+                if vstack.page.telemetry_marks.vendor_of(own.entity.id) is .Some(vendor) { vstack.page.telemetry_marks.logo(mut v, "logo", vendor, LEAD, t) }
+                else { vstack.kit.controls.dot(mut v, "dot", DOT, ink) }
+            }
+            vstack.kit.controls.gap_w(mut v, "gap", sp.group)
+            v.col("words", ui.Box { w: .Fixed(words), h: .Fill }) { mut v =>
+                v.row("first", ui.Box { w: .Fixed(words), h: .Fixed(TEXT.line), align: .Center }) { mut v =>
+                    vstack.kit.controls.clipped(mut v, "label", name, TEXT.size, MEDIUM, t.ink, TEXT.line, words - cost_w)
+                    v.spacer("rest", .Fill, .Fixed(1.0))
+                    vstack.kit.controls.line(mut v, "cost", cost, TEXT.size, SEMIBOLD, t.ink, TEXT.line)
+                }
+                vstack.kit.controls.clipped(mut v, "about", went(own), SMALL.size, REGULAR, t.quiet, SMALL.line, words)
+                vstack.kit.controls.gap_h(mut v, "near", sp.inline)
+                if spent_of(own) > 0.0 { vstack.page.telemetry_marks.track(mut v, words, BAR, [(spent_of(own) / most * 100.0, ink)], t) }
+            }
+        }
+        v.spacer("free", .Fixed(1.0), .Fill)
+        if !is_last { v.rect("edge", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.edge) }) }) }
+    }
+}
+
+/// How the tasks of a row went, in counts: a rate of three tasks says more than it knows.
+priv fn went(own: vstack.contracts.TelemetryRow) -> str {
+    if own.entity.kind is .Coordination { return "The coordinator's own turns" }
+    let all = own.metrics
+    let parts: Vec<str> = [if all.tasks == 1 { "1 task" } else { "${all.tasks} tasks" }]
+    if all.firstPass.total > 0 { parts.push("${all.firstPass.accepted} of ${all.firstPass.total} right first time") }
+    if all.repairs > 0 { parts.push(if all.repairs == 1 { "1 repair" } else { "${all.repairs} repairs" }) }
+    std.text.join(parts, " · ")
+}

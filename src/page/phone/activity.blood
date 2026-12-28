@@ -1,0 +1,301 @@
+/// What goes on in every project at once: what waits for the person and which agents are at work, and, under a button of
+/// its own, the chats that coordinate them.
+namespace vstack.page.phone_activity
+
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const MARK: f32 = 20.0
+priv const WIDE: f32 = 420.0
+/// How far what a press covers goes past the words of a row, at each side.
+priv const PAST: f32 = 8.0
+/// Up to how many agents that go well are named; more are only counted, so that what needs a person stays in view.
+priv const CALM: u64 = 3u64
+/// Up to how many rows a group has; past them one says how many more there are and where.
+priv const MANY: u64 = 5u64
+priv const FEW: u64 = 4u64
+priv const TITLE: str = "Right now"
+priv const CHATS: str = "Coordinators"
+priv const QUIET: str = "Nobody is working and nothing waits for you."
+
+/// What a row leads to.
+priv enum What {
+    /// The questions of a project: how many.
+    Questions(i64)
+    Review
+    /// An agent at work: which attempt.
+    Work(u64)
+    /// Those at work, when they are too many to name: how many.
+    Others(u64)
+    /// What waits and is not named: how many.
+    More(u64)
+    /// Agents that may have died and are not named: how many.
+    MoreStuck(u64)
+    /// The chat that coordinates a project: which one on the board.
+    Chat(u64)
+}
+
+priv struct Row {
+    /// The task, by its place on the board.
+    task: Option<u64>
+    project: str
+    prefix: str
+    what: What
+}
+
+priv struct Now {
+    /// What only the person can move.
+    waits: Vec<Row>
+    /// Agents that may have died.
+    stuck: Vec<Row>
+    works: Vec<Row>
+}
+
+priv fn Now.agents(own: Now) -> u64 { own.stuck.len() + own.works.len() + own.waits.filter(|row: Row| -> bool { row.what is .Work(_) }).len() }
+
+priv fn Now.is_empty(own: Now) -> bool { own.waits.is_empty() && own.stuck.is_empty() && own.works.is_empty() }
+
+/// Whether an attempt goes on: a task can still say that it is being worked on after its agent has ended.
+priv fn at_work(task: vstack.contracts.TaskView) -> Option<u64> {
+    if !(task.status is .Working) { return .None }
+    let .Some(at) = vstack.page.model.active_attempt(task) else { return .None }
+    let own = task.attempts[at]
+    if own.endedAt is .Some(_) || own.liveness is .Some(.Finished) { return .None }
+    .Some(at)
+}
+
+priv fn now_of(s: vstack.page.State) -> Now {
+    let out = Now { waits: [], stuck: [], works: [] }
+    let .Some(board) = s.board else { return out }
+    for own in board.projects {
+        let asked = vstack.view.waiting_count(board.inbox, .Some("${own.prefix}"))
+        if asked > 0 { out.waits.push(Row { task: .None, project: "${own.name}", prefix: "${own.prefix}", what: .Questions(asked) }) }
+    }
+    for i in 0..board.tasks.len() {
+        let task = board.tasks[i]
+        let project = task.project.clone() ?? ""
+        if vstack.page.model.awaits_approval(task) { out.waits.push(Row { task: .Some(i), project, prefix: "", what: .Review }) }
+        else if at_work(task) is .Some(at) {
+            let own = Row { task: .Some(i), project, prefix: "", what: .Work(at) }
+            match task.attempts[at].liveness {
+                .Some(.WaitingInput) => out.waits.push(move own),
+                .Some(.SuspectDead) => out.stuck.push(move own),
+                _ => out.works.push(move own),
+            }
+        }
+    }
+    out
+}
+
+/// What the button that leads here says of all this.
+pub struct Glance {
+    /// How many agents are at work.
+    pub count: u64 = 0u64
+    /// Who the first few are, those with a mark of their own before a second one with the same.
+    pub agents: Vec<vstack.contracts.AgentRef> = []
+    /// Something waits in a project that is not in view.
+    pub elsewhere: bool = false
+}
+
+pub fn glance(s: vstack.page.State, most: u64) -> Glance {
+    let now = now_of(s)
+    let here = s.project_name()
+    let out = Glance { count: now.agents(), agents: [], elsewhere: here is .Some(name) && now.waits.any(|own: Row| -> bool { own.project != name }) }
+    let .Some(board) = s.board else { return out }
+    let again: Vec<vstack.contracts.AgentRef> = []
+    let all = now.stuck.clone()
+    for own in now.waits { all.push(own.clone()) }
+    for own in now.works { all.push(own.clone()) }
+    for own in all {
+        let .Some(at) = own.task else { continue }
+        let .Work(attempt) = own.what else { continue }
+        let agent = vstack.page.model.agent_of(board.tasks[at].attempts[attempt])
+        let known = false
+        for one in out.agents { if vstack.page.agent.alike(one, agent) { known = true } }
+        if known { again.push(agent.clone()) } else { out.agents.push(agent.clone()) }
+    }
+    for own in again { out.agents.push(own.clone()) }
+    out.agents.truncate(most)
+    out
+}
+
+/// The chats that coordinate, the one of the project in view first.
+priv fn chats_of(s: vstack.page.State) -> Vec<Row> {
+    let .Some(board) = s.board else { return [] }
+    let here = s.project_name() ?? ""
+    let out: Vec<Row> = []
+    for mine in [true, false] {
+        for i in 0..board.projects.len() {
+            let own = board.projects[i]
+            if (own.name == here) != mine { continue }
+            if own.coordinator is .Some(chat) && chat.href is .Some(_) { out.push(Row { task: .None, project: "${own.name}", prefix: "", what: .Chat(i) }) }
+        }
+    }
+    out
+}
+
+/// What the button of the coordinators says and does.
+pub struct Chats {
+    pub count: u64 = 0u64
+    /// How many ask the person something in T3 Code.
+    pub asks: u64 = 0u64
+    /// Where the only one is: with a single chat a press goes to it.
+    pub only: Option<str> = .None
+    pub project: str = ""
+}
+
+pub fn chats(s: vstack.page.State) -> Chats {
+    let rows = chats_of(s)
+    let out = Chats { count: rows.len() }
+    let .Some(board) = s.board else { return out }
+    for own in rows {
+        let .Chat(at) = own.what else { continue }
+        let chat = chat_of(board, at)
+        if chat.liveness is .Some(.WaitingInput) { out.asks += 1u64 }
+        if out.count == 1u64 {
+            out.only = chat.href.clone()
+            out.project = "${own.project}"
+        }
+    }
+    out
+}
+
+priv fn chat_of(board: vstack.page.model.BoardData, at: u64) -> vstack.contracts.BoardChat { board.projects[at].coordinator.clone() ?? vstack.contracts.BoardChat { title: "Coordinator" } }
+
+priv fn row_height(sp: vstack.kit.theme.Space) -> f32 { TEXT.line + SMALL.line + 2.0 * sp.items + sp.inline }
+
+priv fn group_height(own: Group, sp: vstack.kit.theme.Space) -> f32 { (if own.title == "" { 0.0 } else { SMALL.line + sp.inline }) + own.rows.len().to_f32() * row_height(sp) }
+
+priv struct Group {
+    key: str
+    title: str
+    rows: Vec<Row>
+}
+
+/// The first ones, and a last row with how many are left when there are more than `most`.
+priv fn few(all: Vec<Row>, most: u64, in_inbox: bool) -> Vec<Row> {
+    let out = all.clone()
+    if out.len() <= most { return out }
+    out.truncate(most - 1u64)
+    let left = all.len() - out.len()
+    out.push(Row { task: .None, project: "", prefix: "", what: if in_inbox { .More(left) } else { .MoreStuck(left) } })
+    out
+}
+
+/// What the menu shows, in its order.
+priv fn groups_of(now: Now) -> Vec<Group> {
+    let works = now.works.clone()
+    if works.len() > CALM { works = [Row { task: .None, project: "", prefix: "", what: .Others(now.works.len()) }] }
+    let all: Vec<Group> = [
+        Group { key: "waits", title: "Waits for you", rows: few(now.waits, MANY, true) }
+        Group { key: "stuck", title: "May be stuck", rows: few(now.stuck, FEW, false) }
+        Group { key: "works", title: "Working", rows: works }
+    ]
+    all.filter(|own: Group| -> bool { !own.rows.is_empty() })
+}
+
+/// The control the keyboard starts with.
+pub fn first(s: vstack.page.State) -> ui.Id { first_of(groups_of(now_of(s))) }
+
+pub fn first_chat(s: vstack.page.State) -> ui.Id { first_of(coordinators(s)) }
+
+priv fn coordinators(s: vstack.page.State) -> Vec<Group> {
+    let rows = chats_of(s)
+    if rows.is_empty() { [] } else { [Group { key: "chats", title: "", rows }] }
+}
+
+priv fn first_of(groups: Vec<Group>) -> ui.Id {
+    if groups.is_empty() { return vstack.page.dialog.close_id() }
+    vstack.page.dialog.body_id().child(groups[0].key).child("line").index(0u64).child("row").child("hit")
+}
+
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    menu(mut v, s, TITLE, QUIET, groups_of(now_of(s)), vstack.page.activity_edge(s, v.width(), t), t)
+}
+
+pub fn draw_chats(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    menu(mut v, s, CHATS, "No chat coordinates a project now.", coordinators(s), vstack.page.chats_edge(s, v.width(), t), t)
+}
+
+priv fn menu(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, title: str, quiet: str, groups: Vec<Group>, hangs: Option<f32>, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let room = vstack.page.dialog.room(v.width(), WIDE, sp)
+    let empty = groups.is_empty()
+    let body: f32 = 0.0
+    for own in groups { body += group_height(own, sp) + (if body > 0.0 { sp.group } else { 0.0 }) }
+    let frame = vstack.page.dialog.Frame { title: "$title", about: if empty { "$quiet" } else { "" }, body, buttons: [], wide: WIDE, hangs }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
+        for own in groups { group(mut v, s, own, room, t) }
+    }
+}
+
+priv fn group(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Group, w: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    v.col(own.key, ui.Box { w: .Fixed(w), h: .Fixed(group_height(own, sp)) }) { mut v =>
+        if own.title != "" {
+            vstack.kit.controls.line(mut v, "title", own.title, SMALL.size, MEDIUM, t.quiet, SMALL.line)
+            vstack.kit.controls.gap_h(mut v, "gap", sp.inline)
+        }
+        for i in 0..own.rows.len() { v.col_at("line", i, ui.Box { w: .Fixed(w), h: .Fixed(row_height(sp)), align: .Center }) { mut v => row(mut v, s, own.rows[i], w, t) } }
+    }
+}
+
+priv fn row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Row, w: f32, t: vstack.kit.theme.Theme) {
+    let .Some(board) = s.board else { return }
+    let sp = t.space
+    let h = row_height(sp)
+    let room = w - MARK - sp.group
+    let (title, about, ink) = words(s, board, own, t)
+    let msg: vstack.page.Msg = match own.what {
+        .Others(_) | .MoreStuck(_) => .All([.Go(.Tasks), .Phone(.Column("working"))]),
+        .More(_) => .All([.Project(.None), .Go(.Inbox)]),
+        .Questions(_) => .All([.Project(.Some("${own.prefix}")), .Go(.Inbox)]),
+        .Chat(at) => .All([.Close, .Link(chat_of(board, at).href ?? "")]),
+        _ => if own.task is .Some(at) { .Task("${board.tasks[at].id}") } else { .Go(.Tasks) },
+    }
+    vstack.kit.controls.pressable(mut v, "row", "$title, $about", w + 2.0 * PAST, h, vstack.kit.controls.Skin { fill: ui.Color.clear(), hover: t.hover(t.dialog), radius: 10.0, place: t.place }, move msg, 0u8) { mut v =>
+        vstack.kit.controls.gap_w(mut v, "lead", PAST)
+        match own.what {
+            .Questions(_) | .More(_) => vstack.kit.controls.glyph(mut v, "mark", vstack.kit.icon.INBOX, MARK, t.tint(.Warning).solid),
+            .Review => vstack.kit.controls.glyph(mut v, "mark", vstack.page.marks.status_mark(.Review), MARK, vstack.page.marks.status_ink(t, .Review)),
+            .Others(_) | .MoreStuck(_) => vstack.kit.controls.glyph(mut v, "mark", vstack.page.marks.status_mark(.Working), MARK, vstack.page.marks.status_ink(t, .Working)),
+            .Chat(_) => vstack.page.drawing.t3(mut v, "mark", MARK),
+            .Work(attempt) => if own.task is .Some(at) { vstack.page.agent.avatar(mut v, t, t.dialog, .Some(board.tasks[at].attempts[attempt].clone())) },
+        }
+        vstack.kit.controls.gap_w(mut v, "gap", sp.group)
+        v.col("words", ui.Box { w: .Fixed(room), h: .Hug, gap: 1.0 }) { mut v =>
+            vstack.kit.controls.clipped(mut v, "title", title, TEXT.size, MEDIUM, t.ink, TEXT.line, room)
+            vstack.kit.controls.clipped(mut v, "about", about, SMALL.size, REGULAR, ink, SMALL.line, room)
+        }
+    }
+}
+
+/// Its title, what it says of it and the ink of that.
+priv fn words(s: vstack.page.State, board: vstack.page.model.BoardData, own: Row, t: vstack.kit.theme.Theme) -> (str, str, ui.Color) {
+    let place = if board.projects.len() > 1u64 && own.project != "" && own.project != (s.project_name() ?? "") { " · ${own.project}" } else { "" }
+    if own.what is .Questions(count) { return (if count == 1 { "1 question" } else { "$count questions" }, "${own.project}", t.quiet) }
+    if own.what is .More(count) { return ("$count more", "See them in the inbox", t.quiet) }
+    if own.what is .MoreStuck(count) { return ("$count more", "See them in Tasks", t.quiet) }
+    if own.what is .Others(count) { return ("$count agents at work", "See them in Tasks", t.quiet) }
+    if own.what is .Chat(at) {
+        let chat = chat_of(board, at)
+        let (now, ink) = match chat.liveness {
+            .Some(.WaitingInput) => ("Asks you something in T3", t.tint(.Warning).solid),
+            .Some(_) => ("At work", t.quiet),
+            .None => (if chat.last_at is .Some(last) { "Free, last turn ${vstack.page.model.ago(last, s.now_ms)}" } else { "Free" }, t.quiet),
+        }
+        return ("${own.project}", "$now · ${chat.title}", ink)
+    }
+    let .Some(at) = own.task else { return ("", "", t.quiet) }
+    let task = board.tasks[at]
+    let .Work(attempt) = own.what else { return ("${task.title}", "Ready to approve$place", t.quiet) }
+    let run = task.attempts[attempt]
+    let model = vstack.page.agent.short_model(vstack.page.model.agent_of(run))
+    let ago = vstack.page.model.ago(run.lastActivityAt ?? run.startedAt, s.now_ms)
+    match run.liveness {
+        .Some(.SuspectDead) => ("${task.title}", "Possibly stuck, last step $ago · $model$place", t.tint(.Destructive).solid),
+        .Some(.WaitingInput) => ("${task.title}", "Waits for input · $model$place", t.tint(.Warning).solid),
+        _ => ("${task.title}", "$ago · $model$place", t.quiet),
+    }
+}

@@ -12,6 +12,8 @@ priv const LINE: f32 = 30.0
 pub fn line_height(sp: vstack.kit.theme.Space) -> f32 { sp.pressed(LINE) }
 pub const LANE: f32 = 14.0
 priv const NODE: f32 = 14.0
+/// What the nodes keep from the edge of their row, which is round.
+priv const LEAD: f32 = 10.0
 priv const DOT: f32 = 6.0
 priv const PENDING: f32 = 12.0
 priv const AROUND: f32 = 2.0
@@ -143,7 +145,7 @@ priv fn State.rows(h: State, w: f32, sp: vstack.kit.theme.Space) -> vstack.kit.s
 
 priv fn details_room(h: State, row: u64, w: f32, sp: vstack.kit.theme.Space) -> f32 {
     let (_, below) = vstack.view.text_indent(h.lanes[row - h.lead()])
-    w - below.to_f32() * LANE - sp.inline - sp.item_pad_x
+    w - LEAD - below.to_f32() * LANE - sp.inline - sp.item_pad_x
 }
 
 priv fn details_height(own: vstack.view.HistoryCommit, room: f32, sp: vstack.kit.theme.Space) -> f32 {
@@ -164,16 +166,24 @@ pub struct Look {
     pub beside: bool
     pub detail_stats: Option<vstack.view.CommitStats> = .None
     pub detail_stats_pending: bool = false
+    /// Its rows go from side to side of the page, and what its card says over them is in the title of the page.
+    pub flat: bool = false
 }
 
 priv fn inner(w: f32, sp: vstack.kit.theme.Space) -> f32 { w - 2.0 - 2.0 * sp.item_pad_x }
 
-priv fn around(h: State, sp: vstack.kit.theme.Space) -> f32 {
+priv fn around(h: State, sp: vstack.kit.theme.Space, flat: bool) -> f32 {
+    if flat { return 0.0 }
     2.0 + 2.0 * sp.item_pad_y + sp.control + sp.items + (if h.more { sp.items + sp.control_small } else { 0.0 })
 }
 
 /// How high the card is when it holds every row.
-pub fn State.height(h: State, w: f32, sp: vstack.kit.theme.Space) -> f32 { around(h, sp) + h.rows(inner(w, sp), sp).height() }
+pub fn State.height(h: State, w: f32, sp: vstack.kit.theme.Space) -> f32 { around(h, sp, false) + h.rows(inner(w, sp), sp).height() }
+
+pub fn State.flat_height(h: State, w: f32, sp: vstack.kit.theme.Space, foot: f32) -> f32 { h.rows(w, sp).height() + tail(h, sp, foot) }
+
+/// What follows the rows when they go from side to side: the button for more, and what floats over the page.
+priv fn tail(h: State, sp: vstack.kit.theme.Space, foot: f32) -> f32 { (if h.more { sp.items + sp.control_small } else { 0.0 }) + foot }
 
 priv fn history_stop(h: State, rows: vstack.kit.scroller.Rows, idx: u64) -> vstack.page.rows.Stop {
     vstack.page.rows.Stop { index: idx, name: h.name(idx), top: rows.tops[idx], bottom: rows.tops[idx + 1u64] }
@@ -208,21 +218,32 @@ pub fn draw(
     head: |mut ui.View<vstack.page.Msg>, f32| -> (),
 ) {
     let sp = t.space
-    let room = inner(w, sp)
-    v.col("history", ui.Box { w: .Fixed(w), h: .Fixed(tall), gap: sp.items, style: v.style(card(t, tall)) }) { mut v =>
-        v.row("head", ui.Box { w: .Fixed(room), h: .Fixed(sp.control), align: .Center }) { mut v =>
-            head(mut v, room)
-        }
-        let list = tall - around(h, sp)
+    let room = if look.flat { w } else { inner(w, sp) }
+    let style = if look.flat { ui.Style {} } else { card(t, tall) }
+    v.col("history", ui.Box { w: .Fixed(w), h: .Fixed(tall), gap: if look.flat { 0.0 } else { sp.items }, style: v.style(style) }) { mut v =>
+        if !look.flat { v.row("head", ui.Box { w: .Fixed(room), h: .Fixed(sp.control), align: .Center }) { mut v => head(mut v, room) } }
+        let list = tall - around(h, sp, look.flat)
         let rows = h.rows(room, sp)
-        let area = vstack.kit.scroller.Area { name: "${look.name}", label: "${look.label}", w: room, h: list, inner_w: room, inner_h: rows.height(), reach: h.more && !h.coming }
+        let over = if look.flat { tail(h, sp, t.foot) } else { 0.0 }
+        let whole = rows.clone()
+        if over > 0.0 { whole.tops.push(rows.height() + over) }
+        let area = vstack.kit.scroller.Area { name: "${look.name}", label: "${look.label}", w: room, h: list, inner_w: room, inner_h: whole.height(), reach: h.more && !h.coming }
         let scope = v.scope_id().child(look.name).child("across").child("rows")
         let from = area.at(s)
         let page = vstack.page.rows.page(list, line_height(sp))
         let band = vstack.page.band(mut v, sp)
         let own = Walked { scope, area: area.clone(), rows: rows.clone(), from, page, band, w: room }
-        vstack.kit.scroller.list(mut v, s, area, t, rows) { mut v, i => row(mut v, s, h, look, own, i, t) }
-        if h.more { older(mut v, h, t, room) }
+        let on = if look.flat { vstack.kit.theme.Theme { card: t.page, ..t } } else { t }
+        vstack.kit.scroller.list(mut v, s, area, on, whole) { mut v, i =>
+            if i < rows.count() { row(mut v, s, h, look, own, i, on); return }
+            v.col("tail", ui.Box { w: .Fixed(room), h: .Fixed(over) }) { mut v =>
+                if h.more {
+                    vstack.kit.controls.gap_h(mut v, "apart", sp.items)
+                    older(mut v, h, on, room)
+                }
+            }
+        }
+        if h.more && !look.flat { older(mut v, h, on, room) }
     }
 }
 
@@ -231,7 +252,6 @@ pub fn card(t: vstack.kit.theme.Theme, tall: f32) -> ui.Style {
     ui.Style {
         bg: .Some(t.card), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(tall)
         pad: ui.Insets { left: sp.item_pad_x + 1.0, right: sp.item_pad_x + 1.0, top: sp.item_pad_y + 1.0, bottom: sp.item_pad_y + 1.0 }
-        ..t.raised()
     }
 }
 
@@ -259,7 +279,7 @@ priv fn row(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, h: State, loo
     let picked = look.selected is .Some(id) && id == h.name(i)
     match h.commit(i) {
         .None => {
-            if h.changes is .Some(own) { changes_row(mut v, own, h, all, i, picked, t) }
+            if h.changes is .Some(own) { changes_row(mut v, own, h, look.flat, all, i, picked, t) }
         }
         .Some(at) => commit_row(mut v, s, h, look, all, i, at, tall, picked, t),
     }
@@ -276,7 +296,7 @@ priv fn ink_of(h: State, picked: bool, open: bool, nested: bool, t: vstack.kit.t
     if picked || open { t.ink } else if h.details is .Some(_) || nested { t.quiet } else { t.ink }
 }
 
-priv fn changes_row(mut v: ui.View<vstack.page.Msg>, own: vstack.view.WorkingTreeRow, h: State, all: Walked, i: u64, picked: bool, t: vstack.kit.theme.Theme) {
+priv fn changes_row(mut v: ui.View<vstack.page.Msg>, own: vstack.view.WorkingTreeRow, h: State, flat: bool, all: Walked, i: u64, picked: bool, t: vstack.kit.theme.Theme) {
     let sp = t.space
     v.stack(CHANGES, ui.Box { w: .Fixed(all.w), h: .Fixed(line_height(sp)) }) { mut v =>
         v.button_box("hit", own.name, .Fill, .Fill, v.style(skin(picked, false, t).style()), .Git(.Pick("$CHANGES", true)))
@@ -285,13 +305,15 @@ priv fn changes_row(mut v: ui.View<vstack.page.Msg>, own: vstack.view.WorkingTre
         v.on_input { move event => vstack.page.rows.step_answer(step, event) }
         v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: sp.inline }) { mut v =>
             v.decorative()
-            let (staged, unstaged) = (vstack.page.git_marks.low_width(own.staged, sp), vstack.page.git_marks.low_width(own.unstaged, sp))
+            let none = flat && own.staged.starts_with("0 ")
+            let (staged, unstaged) = (if none { 0.0 } else { vstack.page.git_marks.low_width(own.staged, sp) }, vstack.page.git_marks.low_width(own.unstaged, sp))
+            vstack.kit.controls.gap_w(mut v, "lead", LEAD - sp.inline)
             vstack.kit.controls.glyph(mut v, "node", vstack.kit.icon.CIRCLE_DASHED, NODE, t.quiet)
-            let room = all.w - LANE - staged - unstaged - 4.0 * sp.inline - sp.item_pad_x
+            let room = all.w - LEAD - LANE - staged - unstaged - 4.0 * sp.inline - sp.item_pad_x
             let kind = sp.dense()
             vstack.kit.controls.clipped(mut v, "text", own.label, kind.size, if picked { MEDIUM } else { REGULAR }, ink_of(h, picked, false, false, t), kind.line, room)
             v.spacer("rest", .Fill, .Fixed(1.0))
-            vstack.page.git_marks.low(mut v, "staged", own.staged, staged, t.tint(.Success), true, t)
+            if !none { vstack.page.git_marks.low(mut v, "staged", own.staged, staged, t.tint(.Success), true, t) }
             vstack.page.git_marks.low(mut v, "unstaged", own.unstaged, unstaged, t.tint(.Warning), true, t)
             vstack.kit.controls.gap_w(mut v, "trail", sp.item_pad_x - sp.inline)
         }
@@ -327,7 +349,7 @@ priv fn commit_row(
 }
 
 /// Left of the text, the text, and what comes after it.
-priv fn text_x(own: vstack.view.CommitRow, sp: vstack.kit.theme.Space) -> f32 { own.indent.to_f32() * LANE + sp.inline }
+priv fn text_x(own: vstack.view.CommitRow, sp: vstack.kit.theme.Space) -> f32 { LEAD + own.indent.to_f32() * LANE + sp.inline }
 
 priv fn tail_width(own: vstack.view.CommitRow, sp: vstack.kit.theme.Space) -> f32 {
     let out = vstack.kit.metrics.width(own.when, sp.caption.size, REGULAR) + sp.item_pad_x
@@ -393,12 +415,12 @@ priv fn heard(
 
 priv fn lane_ink(tag: i64, t: vstack.kit.theme.Theme) -> ui.Color { if tag >= 1 && tag <= 5 { t.chart((tag - 1).to_u64()) } else { t.link } }
 
-priv fn center(lane: u64) -> f32 { (lane.to_f32() + 0.5) * LANE }
+priv fn center(lane: u64) -> f32 { LEAD + (lane.to_f32() + 0.5) * LANE }
 
 /// The lines of the row and its node. Straight lines and circles are painted on the row; only the
 /// curves of a merge take a canvas.
 priv fn graph(mut v: ui.View<vstack.page.Msg>, own: vstack.view.CommitRow, lanes: vstack.view.LaneRow, tall: f32, t: vstack.kit.theme.Theme) {
-    let w = vstack.view.graph_columns(lanes).to_f32() * LANE
+    let w = LEAD + vstack.view.graph_columns(lanes).to_f32() * LANE
     let high = line_height(t.space)
     v.stack("graph", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
         for run in vstack.view.lane_runs(lanes) {
@@ -409,7 +431,7 @@ priv fn graph(mut v: ui.View<vstack.page.Msg>, own: vstack.view.CommitRow, lanes
         if !curves.is_empty() {
             v.canvas("curves", ui.Size { w, h: high }) { mut c, _ =>
                 for one in curves {
-                    let (from, to) = (vstack.page.drawing.at(one.from_x.to_f32(), one.from_y.to_f32()), vstack.page.drawing.at(one.to_x.to_f32(), one.to_y.to_f32()))
+                    let (from, to) = (vstack.page.drawing.at(LEAD + one.from_x.to_f32(), one.from_y.to_f32()), vstack.page.drawing.at(LEAD + one.to_x.to_f32(), one.to_y.to_f32()))
                     vstack.page.drawing.curve(mut c, from, one.first_y.to_f32(), one.second_y.to_f32(), to, vstack.page.drawing.Pen { ink: lane_ink(one.tag, t), width: STROKE })
                 }
             }

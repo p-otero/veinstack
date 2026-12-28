@@ -1,17 +1,17 @@
-import { LOGOS } from './logo.js'
+import { ANTIGRAVITY, LOGOS, T3 } from './logo.js'
 
-/** `vstack.page.drawing.LOGO`. */
-const LOGO = 0x20000000
+/** What the page knows by number: `LOGO`, `ANTIGRAVITY` and `T3` of `vstack.page.drawing`. */
+const KNOWN = new Map([[0x20000000, LOGOS], [0x20000001, ANTIGRAVITY], [0x20000002, T3]])
 
-/** The logo at each size it has. A browser that cannot read one shows the page without it. */
-const readLogos = () => Promise.all(LOGOS.map(async ([side, file]) => {
+/** One of them at each size it has. A browser that cannot read it shows the page without it. */
+const readSizes = async files => (await Promise.all(files.map(async ([side, file]) => {
   const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(file), own => own.charCodeAt(0))], { type: 'image/png' })).catch(() => null)
   return { side, bitmap }
-}))
+}))).filter(({ bitmap }) => bitmap)
 
 /** The decoded files of the pictures the page draws, each kept while the task it was drawn in is in view. */
 export const pictureShelf = async () => {
-  const logos = (await readLogos()).filter(({ bitmap }) => bitmap)
+  const known = new Map(await Promise.all([...KNOWN].map(async ([id, files]) => [id, await readSizes(files)])))
   const kept = new Map()
   let drawn = new Set(), task = ''
   return {
@@ -27,7 +27,8 @@ export const pictureShelf = async () => {
     },
     /** The picture of a frame that is being painted, `wide` pixels wide on the screen. */
     get(id, wide) {
-      if (id === LOGO) return (logos.find(({ side }) => side >= wide) ?? logos.at(-1))?.bitmap
+      const sizes = known.get(id)
+      if (sizes) return (sizes.find(({ side }) => side >= wide) ?? sizes.at(-1))?.bitmap
       drawn.add(id)
       return kept.get(id)?.bitmap
     },

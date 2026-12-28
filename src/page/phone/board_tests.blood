@@ -9,13 +9,13 @@ fn Desk.phone(height: f32) -> Desk {
     move d
 }
 
-priv fn status_id(column: str) -> ui.Id { view().child("toolbar").child("statuses").child(column).child("hit") }
+priv fn status_id(column: str) -> ui.Id { view().child("toolbar").child("statuses").child("tabs").child(column).child("hit") }
 
 priv fn phone_card(id: str) -> ui.Id { view().child("cards").child(id).child("hit") }
 
 priv fn phone_action(id: str, what: str) -> ui.Id { view().child("cards").child(id).child("face").child("actions").child(what).child("hit") }
 
-priv fn filters_id() -> ui.Id { view().child("toolbar").child("find").child("filter").child("open").child("hit") }
+priv fn filters_id() -> ui.Id { view().child("toolbar").child("heading").child("filter").child("open").child("hit") }
 
 /// The buttons in view that a finger could miss, by name.
 fn Desk.small(d: Desk) -> str {
@@ -41,7 +41,10 @@ test "a phone shows one status at a time, with the count of each" {
     assert d.w.rect_of(phone_card("TDW-005")) is .None && d.w.rect_of(phone_card("TDW-006")) is .Some(_)
     d.key(.Right, ui.Mods {})
     assert d.w.focused() == status_id("review") && d.s.phone.column == "review"
-    d.click(status_id("blocked"))
+    // One with nothing has no tab until it is the one in view.
+    assert d.w.rect_of(status_id("blocked")) is .None
+    d.send(.Phone(.Column("blocked")))
+    assert d.w.rect_of(status_id("blocked")) is .Some(_)
     assert d.words().contains("Nothing here.")
 }
 
@@ -52,6 +55,11 @@ test "a finger can press everything of the board and of its sheets" {
     d.send(.Query("berth"))
     assert d.small() == ""
     d.send(.ClearFilters)
+    d.send(.Tasks(.Table))
+    assert d.small() == ""
+    d.send(.Tasks(.Backlog))
+    assert d.small() == ""
+    d.send(.Tasks(.Board))
     d.click(filters_id())
     assert d.s.overlay is .Phone && d.small() == ""
     d.key(.Enter, ui.Mods {})
@@ -105,7 +113,7 @@ test "the filters of a phone are in a sheet that stays while they are picked" {
     d.send(.Stage("${vstack.page.model.NO_STAGE}"))
     assert d.click(vstack.page.dialog.button_id("Show 1 task"))
     assert d.s.overlay is .None && d.w.focused() == filters_id()
-    assert d.name(filters_id()) == "Filters, 2 on"
+    assert d.name(filters_id()) == "Search and filters, 2 on"
     assert d.name(status_id("todo")) == "To do, 1"
     d.click(filters_id())
     d.click(vstack.page.dialog.button_id("Clear filters"))
@@ -117,12 +125,14 @@ test "a phone draws a screenful of a long column, and the keys and the wheel rea
     for count in [200u64, 2000u64] {
         let d = Desk.phone(844.0)
         d.send(.Load(many(count)))
-        d.click(status_id("done"))
+        d.send(.Phone(.Column("done")))
         if most == 0u64 { most = d.w.node_count() }
-        assert d.w.node_count() == most && most < 700u64
+        // The scrollbar and the digits of the counts are all that tells them apart.
+        assert (d.w.node_count().to_i64() - most.to_i64()).abs() < 8 && most < 700u64
         d.send(.Focus(phone_card("TDW-1000")))
         d.key(.End, ui.Mods {})
-        assert d.w.focused() == phone_card("TDW-${1000u64 + count - 1u64}") && d.in_sight(d.w.focused())
+        assert d.w.focused() == phone_card("TDW-${1000u64 + count - 1u64}")
+        assert d.in_sight(d.w.focused())
         d.key(.Home, ui.Mods {})
         for at in [2u64, 4u64, 6u64, 8u64, 9u64, 10u64] {
             d.key(.Down, ui.Mods {})
@@ -151,7 +161,6 @@ test "a phone's board measured once is drawn as one measured in every frame" {
     for msg in steps {
         kept.send(msg.clone())
         fresh.send(msg.clone())
-        fresh.s.width = 0.0
         fresh.s.sized = .None
         fresh.w.invalidate()
         let _ = fresh.w.step_with(fresh.s, mut fresh.sh, ui.OutlineText {}, vstack.page.draw)
@@ -164,8 +173,135 @@ test "a phone goes from the board to the table and the backlog under the same he
     let d = Desk.phone(844.0)
     d.send(.Tasks(.Table))
     assert d.w.rect_of(status_id("todo")) is .None && d.w.rect_of(filters_id()) is .Some(_)
-    let .Some(r) = d.w.rect_of(table_row("TDW-010")) else { assert false; return }
-    assert r.y > 150.0 && d.small() == ""
+    let .Some(r) = d.w.rect_of(phone_card("TDW-010")) else { assert false; return }
+    assert r.y > 150.0
     d.send(.Tasks(.Backlog))
-    assert d.words().contains("Nothing in the backlog.")
+    assert d.words().contains("Nothing here.")
+}
+
+priv fn waits_row(at: u64) -> ui.Id { vstack.page.dialog.body_id().child("waits").child("line").index(at).child("row").child("hit") }
+
+test "the button of what goes on now counts who works, and leads to them and to what waits in every project" {
+    let d = Desk.phone(844.0)
+    let button = vstack.page.activity_id()
+    assert d.name(button) == "Right now, nobody is working"
+    let run = "\"attempts\":[{\"id\":\"A1\",\"kind\":\"implementation\",\"status\":\"active\",\"configured\":{\"provider\":\"codex\",\"model\":\"gull-5\"},\"startedAt\":\"2026-12-22T09:00:00Z\",\"liveness\":\"suspect_dead\"}]"
+    d.send(.Load(board_of([task("TDW-005", "Harbour map", "review", ",\"awaitingApproval\":true"), task("TDW-006", "Hold a berth", "working", "").replace("\"attempts\":[]", run)])))
+    assert d.name(button) == "Right now, 1 agent working"
+    d.click(button)
+        assert d.w.focused() == waits_row(0u64) && d.small() == ""
+    assert d.words().contains("2 questions") && d.words().contains("Possibly stuck")
+    d.key(.Escape, ui.Mods {})
+    assert d.w.focused() == button
+    d.click(button)
+    assert d.click(waits_row(1u64))
+    assert d.s.overlay is .None && d.s.detail.task == "TDW-005"
+}
+
+/// A board where each of these providers has a task in hand.
+priv fn crew(providers: Vec<str>) -> str {
+    let tasks: Vec<str> = []
+    for i in 0..providers.len() {
+        let run = "\"attempts\":[{\"id\":\"A$i\",\"kind\":\"implementation\",\"status\":\"active\",\"configured\":{\"provider\":\"${providers[i]}\",\"model\":\"gull-5\"},\"startedAt\":\"2026-12-22T09:00:00Z\",\"liveness\":\"running\"}]"
+        tasks.push(task("TDW-1$i", "Berth $i", "working", "").replace("\"attempts\":[]", run))
+    }
+    board_of(tasks)
+}
+
+test "the button of what goes on now shows who works, each kind of agent first, and fewer beside a long name" {
+    let d = Desk.phone(844.0)
+    d.send(.Load(crew(["codex", "codex", "antigravity", "claudeAgent", "codex"])))
+    let seen = vstack.page.phone_activity.glance(d.s, 3u64)
+    assert seen.count == 5u64 && [one.provider.clone() for one in seen.agents] == ["codex", "antigravity", "claudeAgent"]
+    assert d.name(vstack.page.activity_id()) == "Right now, 5 agents working"
+    let .Some(short) = d.w.rect_of(vstack.page.activity_id()) else { assert false; return }
+    assert short.x + short.w <= 390.0
+    d.send(.Load(crew(["codex", "codex", "antigravity", "claudeAgent", "codex"]).replace("Tidewater", "Tidewater harbour and marina")))
+    let .Some(long) = d.w.rect_of(vstack.page.activity_id()) else { assert false; return }
+    assert long.w < short.w && long.w >= 43.0
+}
+
+priv fn group_row(group: str, at: u64) -> ui.Id { vstack.page.dialog.body_id().child(group).child("line").index(at).child("row").child("hit") }
+
+/// The board with these chats, by project.
+priv fn chaired(text: str, lumen: str, tidewater: str) -> str {
+    text.replace("\"name\":\"Lumen Notes\"", "\"name\":\"Lumen Notes\"$lumen").replace("\"name\":\"Tidewater\"", "\"name\":\"Tidewater\"$tidewater")
+}
+
+priv fn chat(title: str, liveness: str) -> str { ",\"coordinator\":{\"title\":\"$title\",\"href\":\"t3code://threads/env/$title\"$liveness}" }
+
+test "many agents at work are only counted, and lead to their column" {
+    let d = Desk.phone(844.0)
+    let many: Vec<str> = ["codex" for _ in 0..18]
+    d.send(.Load(crew(many)))
+    d.click(vstack.page.activity_id())
+    assert d.small() == ""
+    assert d.words().contains("18 agents at work") && d.words().contains("2 questions")
+    assert d.w.rect_of(group_row("works", 1u64)) is .None
+    assert d.click(group_row("works", 0u64))
+    assert d.s.overlay is .None
+}
+
+test "the coordinators have a button of their own, that lists them when there are several" {
+    for wide in [390.0f32, 1440.0] {
+        let d = if wide < 640.0 { Desk.phone(844.0) } else { Desk.open(wide, 900.0) }
+        d.send(.Load(chaired(crew(["codex"]), chat("lumen", ",\"liveness\":\"waiting_input\""), chat("tide", ",\"last_at\":\"2026-12-22T09:00:00Z\""))))
+        assert d.name(vstack.page.chats_id()) == "Coordinators, 2 chats, waits for your answer"
+        assert d.click(vstack.page.chats_id())
+        assert d.words().contains("Asks you something in T3") && d.words().contains("Free, last turn")
+        let _ = d.s.take_effects()
+        assert d.click(group_row("chats", 1u64))
+        assert d.s.overlay is .None && d.s.take_effects().len() == 1u64
+    }
+}
+
+test "the only coordinator opens with one press, and without any there is no button" {
+    let d = Desk.phone(844.0)
+    d.send(.Load(crew(["codex"])))
+    assert d.w.rect_of(vstack.page.chats_id()) is .None
+    d.send(.Load(chaired(crew(["codex"]), "", chat("tide", ""))))
+    assert d.name(vstack.page.chats_id()) == "Open the coordinator of Tidewater in T3 Code"
+    let _ = d.s.take_effects()
+    assert d.click(vstack.page.chats_id())
+    assert d.s.overlay is .None && d.s.take_effects() == [vstack.page.Effect.OpenLink("t3code://threads/env/tide")]
+}
+
+test "of many things that wait a few are named, and the inbox has the rest" {
+    let d = Desk.phone(844.0)
+    let tasks: Vec<str> = [task("TDW-2$i", "Mooring $i", "review", ",\"awaitingApproval\":true") for i in 0..9]
+    d.send(.Load(board_of(tasks)))
+    d.click(vstack.page.activity_id())
+    assert d.small() == ""
+    assert d.words().contains(" more") && d.w.rect_of(group_row("waits", 5u64)) is .None
+    assert d.click(group_row("waits", 4u64))
+    assert d.s.overlay is .None && d.s.screen is .Inbox
+}
+
+test "in a wide window what goes on now hangs under its button" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Load(crew(["antigravity", "codex"])))
+    let button = vstack.page.activity_id()
+    assert d.click(button)
+    let .Some(from) = d.w.rect_of(button) else { assert false; return }
+    let .Some(menu) = d.w.rect_of(ui.key("vstack").child("overlay").child("place").child("line").child("dialog")) else { assert false; return }
+    assert menu.y >= from.y + from.h && menu.y < 60.0
+    assert (menu.x + menu.w - from.x - from.w).abs() < 1.5
+    d.key(.Escape, ui.Mods {})
+    assert d.w.focused() == button
+}
+
+test "nothing to press is over the strip of the phone's own gesture" {
+    let d = Desk.phone(844.0)
+    d.s.glass.strip = 34.0
+    d.w.invalidate()
+    d.send(.Clock(1))
+    let .Some(tab) = d.w.rect_of(vstack.kit.dock.tab_id(vstack.page.dock_id(), "Tasks")) else { assert false; return }
+    assert tab.y + tab.h <= 844.0 - 21.0
+    d.click(filters_id())
+    let .Some(last) = d.w.rect_of(vstack.page.dialog.button_id("Clear filters")) else { assert false; return }
+    assert last.y + last.h <= 844.0 - 34.0
+    d.key(.Escape, ui.Mods {})
+    d.click(phone_card("TDW-005"))
+    let .Some(approve) = d.w.rect_of(vstack.page.detail_bar.approve_id(d.s, 390.0)) else { assert false; return }
+    assert approve.y + approve.h <= 844.0 - 34.0
 }

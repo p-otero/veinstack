@@ -8,7 +8,8 @@ VeinStack itself is MIT licensed (see [LICENSE](LICENSE)). The program redistrib
   (https://github.com/vercel/geist-font).
 - `vstack-icons.ttf`, drawn from Lucide's icons, ISC, Copyright (c) 2026 Lucide Icons and Contributors, and from the
   marks of providers in [T3 Code](https://github.com/pingdotgg/t3code) and [LobeHub
-  Icons](https://github.com/lobehub/lobe-icons), both MIT. The marks belong to their owners.
+  Icons](https://github.com/lobehub/lobe-icons), both MIT. Antigravity's, in `src/assets/marks`, is T3 Code's picture at the
+  sizes the app draws it. The marks belong to their owners.
 - `src/diff/as_git.blood`, how a text is compared the way git does it, is written in Blood after
   [imara-diff](https://github.com/pascalkuthe/imara-diff), Apache-2.0, and changed where git differs from it.
 
