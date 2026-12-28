@@ -6,9 +6,47 @@ priv fn padded(n: u64) -> str {
     out
 }
 
-/// A program with files after its end, as `src/pack/pack.py` leaves it.
-priv fn program_with(id: str, files: [(str, str)]) -> Vec<u8> {
-    let out: Vec<u8> = std.slice.to_vec(std.bytes.of_str("MZ the program"))
+/// The least of a program that Windows would find a resource in, with something after its end, like a signature.
+priv fn program_around(kind: u32, resource: Vec<u8>) -> Vec<u8> {
+    let (head, tree) = (std.bytes.Bytes.with_capacity(512), std.bytes.Bytes.with_capacity(128))
+    for _ in 0..128 { head.push_u32_le(0u32) }
+    head.put_u32_le(60, 64u32)
+    head.put_u32_le(64, 0x4550u32)
+    head.put_u16_le(70, 2u16)
+    head.put_u16_le(84, 240u16)
+    // Two sections of 40 bytes: `.text`, which is not looked at, and `.rsrc`.
+    let line = 64u64 + 24 + 240
+    head.put_u32_le(line, 0x7865742Eu32)
+    head.put_u32_le(line + 40, 0x7273722Eu32)
+    head.put_u32_le(line + 52, 0x9000u32)
+    head.put_u32_le(line + 56, (128 + resource.len()).to_u32())
+    head.put_u32_le(line + 60, 512u32)
+    for _ in 0..32 { tree.push_u32_le(0u32) }
+    // Kinds: 3 and `kind`; then its only name, its only language and where it is.
+    tree.put_u16_le(14, 2u16)
+    tree.put_u32_le(16, 3u32)
+    tree.put_u32_le(24, kind)
+    tree.put_u32_le(28, 0x80000020u32)
+    tree.put_u16_le(46, 1u16)
+    tree.put_u32_le(48, 1u32)
+    tree.put_u32_le(52, 0x80000038u32)
+    tree.put_u16_le(70, 1u16)
+    tree.put_u32_le(72, 0x409u32)
+    tree.put_u32_le(76, 0x50u32)
+    tree.put_u32_le(80, 0x9080u32)
+    tree.put_u32_le(84, resource.len().to_u32())
+    let out: Vec<u8> = std.slice.to_vec(head.view_of())
+    for byte in tree.view_of() { out.push(byte) }
+    for byte in resource { out.push(byte) }
+    for byte in std.bytes.of_str("a signature") { out.push(byte) }
+    out
+}
+
+/// A program with files, as `src/pack/pack.py` leaves it.
+priv fn program_with(id: str, files: [(str, str)]) -> Vec<u8> { program_around(10u32, pack_with(id, files)) }
+
+priv fn pack_with(id: str, files: [(str, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
     let table = "$id"
     let total: u64 = 0
     for (name, text) in files {
@@ -23,7 +61,7 @@ priv fn program_with(id: str, files: [(str, str)]) -> Vec<u8> {
 
 priv fn text_of(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes.view_of()) }
 
-test "the files after the end of the program are read and unpacked" {
+test "the files in a resource of the program are read and unpacked" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/bin")?
         let program = "/bin/vstack.exe"
@@ -72,5 +110,16 @@ test "a program without files has none" {
             assert open(program) is .None
         }
         assert open("/bin/none.exe") is .None
+        let short: Vec<u8> = [1u8, 2u8]
+        for content in [program_around(3u32, pack_with("one", [])), program_around(10u32, short)] {
+            std.sys.Fs.write(program, content)?
+            assert open(program) is .None
+        }
+        // Cut in the middle, as a download that did not end.
+        let whole = program_with("one", [("page/a.js", "a text")])
+        for len in [70u64, 300u64, 520u64, 600u64, 660u64] {
+            std.sys.Fs.write(program, std.slice.to_vec(whole[0..len]))?
+            assert open(program) is .None
+        }
     }
 }

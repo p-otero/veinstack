@@ -58,8 +58,8 @@ Without `VSTACK_HOME` the data is in `~/.veinstack`.
 ## One program
 
 `pack.py` gives the program its icon and its version, and puts the page, the fonts, the skill, the model traits and
-the notices after the end of the `.exe`, packed with gzip; `vstack.packed` reads them. Windows takes fonts only from
-files, so the window leaves them in
+the notices in a resource of the `.exe`, packed with gzip; `vstack.packed` reads them. They are not after its end
+because a signature goes there. Windows takes fonts only from files, so the window leaves them in
 `%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.
 
 ## Release

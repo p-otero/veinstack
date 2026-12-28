@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BLOOD = os.environ.get("BLOOD", "blood")
 NAME = "VeinStack"
-ICON, ICON_GROUP, VERSION, MANIFEST = 3, 14, 16, 24
+ICON, RAW_DATA, ICON_GROUP, VERSION, MANIFEST = 3, 10, 14, 16, 24
 LANGUAGE = 0x409
 # What Windows asks for at 100, 125, 150, 200, 250 and 300 %, in the title bar, the taskbar, Alt+Tab and the folders.
 ICON_SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 64, 80, 96, 256)
@@ -129,9 +129,8 @@ def version_info():
     ])
 
 
-def set_resources(program):
-    """Before the files are put after the program's end, which Windows would drop."""
-    resources = {(MANIFEST, 1): manifest_of(program), (VERSION, 1): version_info(), **icons()}
+def set_resources(program, files):
+    resources = {(MANIFEST, 1): manifest_of(program), (VERSION, 1): version_info(), (RAW_DATA, 1): files, **icons()}
     kernel = C.WinDLL("kernel32", use_last_error=True)
     kernel.BeginUpdateResourceW.restype = W.HANDLE
     kernel.BeginUpdateResourceW.argtypes = [W.LPCWSTR, W.BOOL]
@@ -171,8 +170,8 @@ def main():
             shutil.copy(given.program, program)
         if b"vcruntime140" in program.read_bytes().lower():
             sys.exit("the program needs VCRUNTIME140.dll, which a PC may not have")
-        set_resources(program)
-        out.write_bytes(program.read_bytes() + packed(carried(page)))
+        set_resources(program, packed(carried(page)))
+        shutil.copyfile(program, out)
     print(f"{out} ({out.stat().st_size:,} bytes)")
 
 
