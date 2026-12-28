@@ -12,6 +12,8 @@ pub struct ReportAttemptInput {
     pub body: str,
     /// Where the report runs; a writing attempt's work is read from this checkout.
     pub cwd: str,
+    /// `$VSTACK_HOME`, where the pictures it shows are kept; none are without it.
+    pub home: str = "",
     /// T3 Code's `statev2.sqlite`; read-only, and its absence never fails the report.
     pub t3_state: str,
     /// The project's configured default branch, if any.
@@ -60,17 +62,20 @@ priv fn proposed_checks(project_id: str, attempt: vstack.contracts.Attempt, prop
 }
 
 /// Stores a worker's report with what its checkout knows about the work; a refusal stores nothing.
-pub fn report_attempt(project_id: str, attempt_key: str, input: ReportAttemptInput) -> ReportedAttempt needs { vstack.store.Store, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
+pub fn report_attempt(project_id: str, attempt_key: str, input: ReportAttemptInput) -> ReportedAttempt needs { vstack.store.Store, std.sys.Clock, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
     let project = vstack.store.get_project(project_id)?
     let before = vstack.store.get_attempt(project_id, attempt_key)?
-    let record = work_record(WorkRecordInput {
-        project,
+    let at_ms = now_ms()
+    let own = work_record(WorkRecordInput {
+        project: project.clone(),
         attempt: before.clone(),
         attempts: vstack.store.list_attempts(project_id, before.task_key)?,
         events: vstack.store.list_events(project_id, before.task_key)?,
         cwd: input.cwd.clone(),
         default_branch: input.default_branch.clone(),
     })
+    let unplaced = before.kind.is_writing() && before.worktree is .None && own.worktree is .None && own.add_commits.is_empty()
+    let record = if unplaced && input.kind == "result" { work_elsewhere(project, before, input.body, at_ms) ?? own } else { own }
     let binding = delegated_thread_binding(project_id, before, input.t3_state)?
     let report = vstack.store.transaction { tx =>
         provide { sql.InTx(tx) } {
@@ -89,5 +94,7 @@ pub fn report_attempt(project_id: str, attempt_key: str, input: ReportAttemptInp
             stored
         }
     }?
-    ReportedAttempt { report, notes: record.notes }
+    let notes = record.notes.clone()
+    if input.home != "" && report.kind is .Result { for note in attach_shown(project_id, before, input.body, input.cwd, input.home, at_ms)? { notes.push(note.clone()) } }
+    ReportedAttempt { report, notes }
 }

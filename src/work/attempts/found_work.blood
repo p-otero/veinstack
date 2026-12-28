@@ -1,0 +1,169 @@
+/// What a report says without saying it to the program: the repository its work is in, when it is not the project's,
+/// and the pictures it speaks of.
+namespace vstack.work
+
+/// How long before its start and after its report something may be of an attempt.
+priv const MARGIN_MS: i64 = 60_000
+/// Checkouts looked at for one report, and files attached from it.
+priv const MOST_PLACES: u64 = 8
+priv const MOST_FILES: u64 = 12
+
+priv fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+priv fn ends_path(c: u8) -> bool {
+    let marks: [u8] = " \t\r\n\"'`,;()<>|"
+    for mark in marks { if mark == c { return true } }
+    false
+}
+
+/// The text from `at` to where a path ends, with `/` and without the full stop of its sentence.
+priv fn path_at(text: str, at: u64) -> str {
+    let raw: [u8] = text
+    let end = at
+    while end < raw.len && !ends_path(raw[end]) { end += 1 }
+    while end > at && (raw[end - 1] == '.' || raw[end - 1] == ':') { end -= 1 }
+    let own = text[at..end].clone()
+    "${own.replace("\\", "/")}"
+}
+
+priv fn is_drive(raw: [u8], at: u64) -> bool {
+    at + 2 < raw.len && ((raw[at] >= 'A' && raw[at] <= 'Z') || (raw[at] >= 'a' && raw[at] <= 'z')) && raw[at + 1] == ':' && (raw[at + 2] == '/' || raw[at + 2] == '\\') && (at == 0 || !is_word_byte(raw[at - 1]))
+}
+
+/// What `T = C:/work/shots` calls `T`, by its letter.
+priv fn short_names(text: str) -> Map<str, str> {
+    let raw: [u8] = text
+    let out: Map<str, str> = Map.new()
+    for at in 4..raw.len {
+        if !is_drive(raw, at) || raw[at - 1] != ' ' || raw[at - 2] != '=' || raw[at - 3] != ' ' { continue }
+        let letter = raw[at - 4]
+        if letter < 'A' || letter > 'Z' || (at > 4 && is_word_byte(raw[at - 5])) { continue }
+        out.insert(text[at - 4..at - 3].clone(), path_at(text, at))
+    }
+    out
+}
+
+/// `T/walls/blue.png` with what `T` stands for.
+priv fn written_whole(path: str, names: Map<str, str>) -> str {
+    let raw: [u8] = path
+    if raw.len < 2 || raw[1] != '/' { return path.clone() }
+    if names.lookup(path[0..1].clone()) is .Some(folder) { "$folder${path[1..]}" } else { path.clone() }
+}
+
+/// The absolute paths of a text, each once and in order.
+fn paths_in(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let names = short_names(text)
+    let out: Vec<str> = []
+    for at in 0..raw.len {
+        let short = at + 2 < raw.len && raw[at] >= 'A' && raw[at] <= 'Z' && raw[at + 1] == '/' && (at == 0 || !(is_word_byte(raw[at - 1]) || raw[at - 1] == '/' || raw[at - 1] == ':'))
+        if !short && !is_drive(raw, at) { continue }
+        let path = written_whole(path_at(text, at), names)
+        let own: [u8] = path
+        if is_drive(own, 0) && !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// The checkout that a path is in: the nearest folder with a `.git`.
+priv fn checkout_over(path: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = path.clone()
+    loop {
+        if vstack.sources.path_exists("$folder/.git") { return .Some(folder) }
+        let cut = folder.rfind("/") ?? 0
+        if cut < 3 { return .None }
+        folder = folder[..cut].clone()
+    }
+}
+
+/// When a commit was made, in milliseconds.
+priv fn made_at(checkout: str, commit: str) -> Option<i64> needs { vstack.sources.Git } {
+    let text = vstack.sources.Git.text_or_none(checkout, ["show", "-s", "--format=%ct", "$commit^{commit}"]) ?? return .None
+    let seconds: Option<i64> = try std.text.parse_i64(vstack.domain.js_trim(text))
+    if seconds is .Some(own) { .Some(own * 1000) } else { .None }
+}
+
+/// Whether what a report says that it did may have been done at `at`.
+priv fn is_during(attempt: vstack.contracts.Attempt, at: i64, now_ms: i64) -> bool {
+    let from = vstack.domain.date_ms(attempt.started_at) ?? now_ms
+    at >= from - MARGIN_MS && at <= now_ms + MARGIN_MS
+}
+
+/// The work of an attempt in a repository that is not the project's: the only checkout that its assignment or its
+/// report names whose last commit was made meanwhile. Two of them say nothing.
+pub fn work_elsewhere(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, body: str, now_ms: i64) -> Option<WorkRecord> needs { vstack.sources.Git, std.sys.Fs } {
+    let seen: Vec<str> = []
+    let found: Option<(str, vstack.sources.GitStatus, str)> = .None
+    for path in paths_in("${attempt.instructions ?? ""}\n$body") {
+        let .Some(checkout) = checkout_over(path) else { continue }
+        if seen.contains(checkout) || seen.len() >= MOST_PLACES { continue }
+        seen.push(checkout.clone())
+        if is_checkout_of(project, checkout) { continue }
+        let .Some(status) = status_of(checkout) else { continue }
+        let .Some(head) = status.head.clone() else { continue }
+        let .Some(at) = made_at(checkout, head) else { continue }
+        if !is_during(attempt, at, now_ms) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some((checkout, status, head))
+    }
+    let .Some((checkout, status, head)) = found else { return .None }
+    let notes: Vec<str> = []
+    if status.uncommitted != 0 { notes.push(uncommitted_note(checkout, status.uncommitted)) }
+    .Some(WorkRecord { worktree: .Some(vstack.sources.normalize_path(checkout)), branch: status.branch.clone(), add_commits: commits_since_trunk(checkout, head), notes })
+}
+
+/// The commits of a branch since the default one, oldest first; only the last when nobody can tell.
+priv fn commits_since_trunk(checkout: str, head: str) -> Vec<str> needs { vstack.sources.Git } {
+    let trunk = vstack.sources.default_branch(checkout, .None)
+    let .Some(base) = trunk else { return [head.clone()] }
+    let listed = vstack.sources.Git.text_or_none(checkout, ["rev-list", "--first-parent", "--reverse", "--max-count=100", "${base.sha}..$head"]) ?? ""
+    let out: Vec<str> = [sha.clone() for sha in std.text.split(listed, "\n") if sha.len() > 0]
+    if out.is_empty() { [head.clone()] } else { out }
+}
+
+priv fn is_visible(file: str) -> bool { vstack.domain.is_screenshot_file(file) || vstack.domain.is_recording_file(file) }
+
+/// A picture or video to attach, with what there is to see in it.
+@derive(Eq, Show)
+pub struct Seen {
+    pub file: str,
+    pub name: str,
+}
+
+/// What a report shows. One that shows nothing may still name its pictures, which count when they were made meanwhile.
+pub fn shown_files(attempt: vstack.contracts.Attempt, body: str, cwd: str, now_ms: i64) -> (Vec<Seen>, Vec<str>) needs { std.sys.Fs } {
+    let shows: Vec<vstack.domain.ToldShow> = if vstack.domain.last_report(body) is .Some(told) { told.shows.clone() } else { [] }
+    let names = short_names("${attempt.instructions ?? ""}\n$body")
+    let out: Vec<Seen> = []
+    let missing: Vec<str> = []
+    for show in shows {
+        if out.len() >= MOST_FILES { break }
+        let file = vstack.sources.resolve_from(cwd, written_whole(show.file.replace("\\", "/"), names))
+        if vstack.sources.path_exists(file) { out.push(Seen { file, name: vstack.domain.show_name(show) }) } else { missing.push("the report shows ${show.file}, which is not there") }
+    }
+    if !shows.is_empty() { return (out, missing) }
+    for file in paths_in(body) {
+        if out.len() >= MOST_FILES { break }
+        if !is_visible(file) { continue }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+        if stat is .Some(own) && is_during(attempt, own.modified.ns / 1_000_000, now_ms) { out.push(Seen { file: file.clone(), name: vstack.domain.show_name(vstack.domain.ToldShow { file: file.clone(), what: "" }) }) }
+    }
+    (out, missing)
+}
+
+/// Attaches what the report of an attempt shows and it does not have yet. What cannot be attached is said and stops nothing.
+pub fn attach_shown(project_id: str, attempt: vstack.contracts.Attempt, body: str, cwd: str, home: str, now_ms: i64) -> Vec<str> needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let (seen, notes) = shown_files(attempt, body, cwd, now_ms)
+    let had = vstack.store.list_attachments(project_id, attempt.key)?
+    for own in seen {
+        if had.any({ other => other.name == own.name }) { continue }
+        let kind = if vstack.domain.is_recording_file(own.file) { "recording" } else { "file" }
+        try {
+            let _ = attach_artifact(project_id, attempt.key, AttachArtifactInput { home: home.clone(), file: own.file.clone(), kind: .Some(kind), name: .Some(own.name.clone()) })?
+        } catch {
+            vstack.contracts.VstackError { message, .. } => notes.push("${own.file} was not attached: $message"),
+            _ => notes.push("${own.file} could not be attached"),
+        }
+    }
+    notes
+}

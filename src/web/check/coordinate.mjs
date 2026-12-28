@@ -445,17 +445,20 @@ const stories = {
     did(MAIN, ["task", "add", "--title", "Paint the quay", "--goal", "It is blue", "--acceptance", "blue", "--acceptance", "dry", "--to", "harbour:gull-5", "--to-why", "x"])
     const text = (await asked).text
     await new Promise((done) => { late.server.on("exit", done); late.server.stdin.end() })
-    has(text, "TD-025-A1: you do this yourself.", "RESULT: SUCCEEDED | BLOCKED | FAILED\n  1: cmd: ", "your last message is the report")
+    has(text, "TD-025-A1: you do this yourself.", "RESULT: READY | CHOICE | DROP | BLOCKED - ", "\n  SHOW: ", "\n  GAPS: ", "your last message is the report")
     lacks(text, "attempt report", "MIGRATIONS")
     read.worker = text.length
     has(did(MAIN, ["attempt", "show", "TD-025-A1"]), "TD-025-A1  active", `thread: ${quay}`)
     const head = commit("blue")
     has(did(MAIN, ["task", "show", "TD-025"]), "TD-025-A1")
     same(attempt("TD-025-A1").reports, [], "while it works nothing is taken")
-    ended("quay", "RESULT: SUCCEEDED\n1: cmd: cat tide.txt\n2: it is dry\n\nPainted.")
+    const seen = join(dir, "quay.png")
+    writeFileSync(seen, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"))
+    ended("quay", `RESULT: READY - The quay is blue, keep it\nSHOW: ${seen} :: The quay from the sea\nGAPS: none\n1: it is blue | cat tide.txt\n2: it is dry`)
     const closed = did(MAIN, ["task", "deliver", "TD-025", "--pass", "all", "--accept"])
     has(closed, "TD-025  done")
     same([attempt("TD-025-A1").commits, attempt("TD-025-A1").reports.length], [[head], 1], "its commit and its report, once")
+    has(did(MAIN, ["attempt", "show", "TD-025-A1", "--attachments"]), "The quay from the sea")
 
     did(MAIN, ["task", "add", "--title", "Paint it", "--goal", "g", "--acceptance", "a", "--to", "harbour:gull-5", "--to-why", "x"])
     const other = join(dir, "aside")
