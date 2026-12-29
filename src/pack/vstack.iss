@@ -1,4 +1,4 @@
-﻿; Installs VeinStack for one person, without an administrator. installer.py gives it the version, the program and the
+﻿; Installs VeinStack for one person, without an administrator. `vstack.pack` gives it the version, the program and the
 ; icon. The tasks are in ~/.veinstack, and neither this nor the uninstaller touches them.
 
 [Setup]

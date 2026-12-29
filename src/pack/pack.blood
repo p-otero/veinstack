@@ -1,0 +1,378 @@
+namespace vstack.pack
+
+/// Only the window uses them, or some commands: a program that waits for all of them starts slower.
+priv const LATE_DLLS: [str; 16] = [
+    "d3d12", "dxgi", "DWrite", "dcomp", "dwmapi", "COMCTL32", "IMM32", "ole32",
+    "OLEAUT32", "USER32", "SHELL32", "winsqlite3", "icu", "WS2_32", "ADVAPI32", "ADVAPI32",
+]
+
+priv fn link_flags() -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..15u64 { parts.push("/DELAYLOAD:${LATE_DLLS[i]}.dll") }
+    parts.push("/OPT:REF")
+    parts.push("/OPT:ICF")
+    std.text.join(parts, " ")
+}
+
+priv fn join_path(a: str, b: str) -> str { std.path.join_in(std.path.host_flavor(), a, b) }
+
+priv fn write_err(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))).is_ok() }
+
+priv fn write_out(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_ok() }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+}
+
+priv fn parent_of(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
+
+priv fn repo_root() -> str needs { std.sys.Fs } fails { PackError } {
+    let cwd = std.sys.Fs.resolve(".") ?? { fail pack_err("cannot read current directory") }
+    let cur = cwd
+    loop {
+        if exists(join_path(cur, "workspace.blood")) && exists(join_path(cur, "src/cli/version.blood")) {
+            return cur
+        }
+        let .Some(parent) = parent_of(cur) else { break }
+        if parent == cur { break }
+        cur = parent
+    }
+    fail pack_err("run vstack.pack from inside the VeinStack repository")
+}
+
+priv fn resolve_path(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if std.path.is_fully_qualified_win(path) || path.starts_with("/") {
+        return std.path.normalize_in(flavor, path)
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    std.path.normalize_in(flavor, join_path(cwd, path))
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { PackError } {
+    if parent_of(to) is .Some(parent) {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail pack_err("mkdir $parent: $e") }
+    }
+    let bytes = try { std.sys.Fs.read(from)? } catch { e => fail pack_err("read $from: $e") }
+    try { std.sys.Fs.write(to, bytes)? } catch { e => fail pack_err("write $to: $e") }
+}
+
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { PackError } {
+    try { std.sys.Fs.make_dir_all(to)? } catch { e => fail pack_err("mkdir $to: $e") }
+    let entries = try { std.sys.Fs.list(from)? } catch { e => fail pack_err("list $from: $e") }
+    for entry in entries {
+        if entry.name == "__pycache__" { continue }
+        let src = join_path(from, entry.name)
+        let dst = join_path(to, entry.name)
+        if is_dir(src) { copy_tree(src, dst)? } else { copy_file(src, dst)? }
+    }
+}
+
+priv fn remove_tree(path: str) needs { std.sys.Fs } {
+    if !exists(path) { return }
+    if is_dir(path) {
+        if (try std.sys.Fs.list(path)).ok() is .Some(entries) {
+            for entry in entries { remove_tree(join_path(path, entry.name)) }
+        }
+    }
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn temp_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { PackError } {
+    let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."
+    let rand = (try std.sys.Random.bytes(6)).ok() ?? [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let hex = ""
+    std.enc.push_hex(mut hex, rand.view_of(), 6)
+    let dir = join_path(base, "$prefix$hex")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail pack_err("mkdir $dir: $e") }
+    dir
+}
+
+priv fn env_with(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let override_names: Vec<str> = [std.text.ascii_lower_str(k) for (k, _) in extra]
+    for (k, v) in base {
+        let lk = std.text.ascii_lower_str(k)
+        if !override_names.contains(lk) { out.push("$k=$v") }
+    }
+    for (k, v) in extra { out.push("$k=$v") }
+    out
+}
+
+priv fn find_on_path(exe_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? ""
+    for dir in path_env.split(";") {
+        if dir.is_empty() { continue }
+        let cand = join_path(dir, exe_name)
+        if exists(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn resolve_blood() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD") is .Some(v) && !v.is_empty() { return v }
+    if find_on_path("blood.exe") is .Some(p) { return p }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        let cand = join_path(la, "Programs\\Blood\\bin\\blood.exe")
+        if exists(cand) { return cand }
+    }
+    "blood"
+}
+
+priv fn resolve_node() -> str needs { std.sys.Env, std.sys.Fs } {
+    if find_on_path("node.exe") is .Some(p) { return p }
+    if std.sys.Env.var("ProgramFiles") is .Some(pf) {
+        let cand = join_path(pf, "nodejs\\node.exe")
+        if exists(cand) { return cand }
+    }
+    "node"
+}
+
+priv fn resolve_iscc() -> str needs { std.sys.Env, std.sys.Fs } fails { PackError } {
+    if find_on_path("ISCC.exe") is .Some(p) { return p }
+    let bases: Vec<(str, str)> = [
+        ("ProgramFiles(x86)", "Inno Setup 6\\ISCC.exe"),
+        ("ProgramFiles", "Inno Setup 6\\ISCC.exe"),
+        ("LOCALAPPDATA", "Programs\\Inno Setup 6\\ISCC.exe"),
+    ]
+    for (var_name, rel) in bases {
+        if std.sys.Env.var(var_name) is .Some(base) && !base.is_empty() {
+            let cand = join_path(base, rel)
+            if exists(cand) { return cand }
+        }
+    }
+    fail pack_err("Inno Setup 6 is missing: winget install JRSoftware.InnoSetup")
+}
+
+priv fn run_cmd(program: str, args: Vec<str>, cwd: str, base_env: Vec<(str, str)>, extra_env: Vec<(str, str)>) -> str needs { std.sys.Process } fails { PackError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_with(base_env, extra_env))
+    let output = try { std.sys.Process.run_status(cmd)? } catch { e => fail pack_err("$program failed to start: $e") }
+    if !(output.status is .Code { code: 0 }) {
+        fail pack_err("$program failed:\n${output.stdout}${output.stderr}")
+    }
+    output.stdout.clone()
+}
+
+/// Blood cannot build from a long path on Windows, nor twice at once in one folder.
+priv fn copy_sources(root: str, folder: str) needs { std.sys.Fs } fails { PackError } {
+    copy_tree(join_path(root, "src"), join_path(folder, "src"))?
+    copy_file(join_path(root, "workspace.blood"), join_path(folder, "workspace.blood"))?
+    copy_file(join_path(root, "package.lock"), join_path(folder, "package.lock"))?
+}
+
+priv fn collect_files(base: str, rel: str, prefix: str, skip_board_json: bool, mut out: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { PackError } {
+    let dir = if rel.is_empty() { base } else { join_path(base, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail pack_err("list $dir: $e") }
+    for entry in entries {
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let full = join_path(dir, entry.name)
+        if is_dir(full) {
+            collect_files(base, child_rel, prefix, skip_board_json, mut out)?
+        } else {
+            if skip_board_json && entry.name == "board.json" { continue }
+            let bytes = try { std.sys.Fs.read(full)? } catch { e => fail pack_err("read $full: $e") }
+            out.push(("$prefix$child_rel", bytes))
+        }
+    }
+}
+
+priv fn carried_files(root: str, page_dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { PackError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    collect_files(page_dir, "", "page/", true, mut out)?
+    let skills_root = join_path(root, "skills")
+    let skill_entries = try { std.sys.Fs.list(skills_root)? } catch { e => fail pack_err("list $skills_root: $e") }
+    for entry in skill_entries {
+        if !entry.name.starts_with("vstack") { continue }
+        let full = join_path(skills_root, entry.name)
+        if is_dir(full) { collect_files(full, "", "files/skills/${entry.name}/", false, mut out)? }
+    }
+    collect_files(join_path(root, "src/assets/notices"), "", "files/notices/", false, mut out)?
+    for name in ["model-traits.yaml", "policy.example.yaml"] {
+        let full = join_path(root, "src/assets/$name")
+        let bytes = try { std.sys.Fs.read(full)? } catch { e => fail pack_err("read $full: $e") }
+        out.push(("files/$name", bytes))
+    }
+    for name in ["LICENSE", "THIRD-PARTY-NOTICES.md"] {
+        let full = join_path(root, name)
+        let bytes = try { std.sys.Fs.read(full)? } catch { e => fail pack_err("read $full: $e") }
+        out.push(("files/$name", bytes))
+    }
+    out
+}
+
+priv fn load_icon_pictures(root: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { PackError } {
+    let out: Vec<Vec<u8>> = []
+    for side in ICON_SIZES {
+        let path = join_path(root, "src/assets/logo/logo-$side.png")
+        let bytes = try { std.sys.Fs.read(path)? } catch { e => fail pack_err("read $path: $e") }
+        out.push(bytes)
+    }
+    out
+}
+
+priv struct BuildPlan {
+    root: str,
+    work: str,
+    prog_path: str,
+    page_path: str,
+    need_prog: bool,
+    need_page: bool,
+    quick: bool,
+    blood: str,
+    node: str,
+}
+
+priv fn build_parts(plan: BuildPlan, base_env: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PackError } {
+    let prog_err: Option<str> = .None
+    let page_err: Option<str> = .None
+    scope {
+        let t_prog = fork {
+            if !plan.need_prog {
+                Option<str>.None
+            } else {
+                let dir_a = join_path(plan.work, "a")
+                let res: Result<(), PackError> = try {
+                    copy_sources(plan.root, dir_a)?
+                    let build_args: Vec<str> = ["build", "vstack.main", "--release"]
+                    if !plan.quick {
+                        build_args.push("--opt")
+                        build_args.push("s")
+                        build_args.push("--lto")
+                        build_args.push("full")
+                    }
+                    build_args.push("-o")
+                    build_args.push(plan.prog_path.clone())
+                    let _ = run_cmd(plan.blood, build_args, dir_a, base_env, [("_LINK_", link_flags())])?
+                }
+                match res { .Ok(_) => Option<str>.None, .Err(e) => Option<str>.Some(e.message) }
+            }
+        }
+        let t_page = fork {
+            if !plan.need_page {
+                Option<str>.None
+            } else {
+                let dir_b = join_path(plan.work, "b")
+                let res: Result<(), PackError> = try {
+                    copy_sources(plan.root, dir_b)?
+                    let _ = run_cmd(plan.node, ["src/web/build.mjs", plan.page_path.clone()], dir_b, base_env, [("BLOOD", plan.blood.clone())])?
+                }
+                match res { .Ok(_) => Option<str>.None, .Err(e) => Option<str>.Some(e.message) }
+            }
+        }
+        if std.tasks.Task.join(move t_prog) is .Ok(e) { prog_err = e }
+        if std.tasks.Task.join(move t_page) is .Ok(e) { page_err = e }
+    }
+    if prog_err is .Some(msg) { fail pack_err(msg) }
+    if page_err is .Some(msg) { fail pack_err(msg) }
+}
+
+priv fn run_pack(root: str, args: Vec<str>) needs { WinRes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { PackError } {
+    let out_arg: Option<str> = .None
+    let page_arg: Option<str> = .None
+    let prog_arg: Option<str> = .None
+    let quick = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--quick" {
+            quick = true
+        } else if arg == "--page" {
+            i += 1u64
+            if i >= args.len() { fail pack_err("--page needs a folder") }
+            page_arg = .Some(resolve_path(args[i]))
+        } else if arg == "--program" {
+            i += 1u64
+            if i >= args.len() { fail pack_err("--program needs a file") }
+            prog_arg = .Some(resolve_path(args[i]))
+        } else if arg.starts_with("--") {
+            fail pack_err("unknown option: $arg")
+        } else if out_arg is .None {
+            out_arg = .Some(resolve_path(arg))
+        } else {
+            fail pack_err("unexpected argument: $arg")
+        }
+        i += 1u64
+    }
+    let .Some(out_path) = out_arg else {
+        fail pack_err("usage: blood run vstack.pack.main -- OUT.exe [--page FOLDER] [--program BUILT.exe] [--quick]\n       blood run vstack.pack.main -- installer EXE [FOLDER]")
+    }
+    let blood = resolve_blood()
+    let node = resolve_node()
+    let work = temp_dir("vstack-pack-")?
+    defer { remove_tree(work) }
+    let need_prog = prog_arg is .None
+    let need_page = page_arg is .None
+    let prog_path = join_path(work, "vstack.exe")
+    let page_path = page_arg ?? join_path(work, "page")
+    let base_env = std.sys.Env.vars()
+    build_parts(BuildPlan { root: root.clone(), work: work.clone(), prog_path: prog_path.clone(), page_path: page_path.clone(), need_prog, need_page, quick, blood, node }, base_env)?
+    if prog_arg is .Some(given) { copy_file(given, prog_path)? }
+    let prog_bytes = try { std.sys.Fs.read(prog_path)? } catch { e => fail pack_err("read $prog_path: $e") }
+    if contains_ascii_ci(prog_bytes.view_of(), "vcruntime140") {
+        fail pack_err("the program needs VCRUNTIME140.dll, which a PC may not have")
+    }
+    let version_bytes = try { std.sys.Fs.read(join_path(root, "src/cli/version.blood"))? } catch { e => fail pack_err("read version.blood: $e") }
+    let version_source = std.text.from_utf8_lossy(version_bytes.view_of())
+    let pictures = load_icon_pictures(root)?
+    let carried = carried_files(root, page_path)?
+    let blob = pack_files_blob(mut carried)?
+    set_resources(prog_path, blob, version_source, pictures)?
+    copy_file(prog_path, out_path)?
+    let size = match try std.sys.Fs.stat(out_path) { .Ok(s) => s.len, .Err(_) => 0u64 }
+    write_out("$out_path ($size bytes)\n")
+}
+
+priv fn run_installer(root: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { PackError } {
+    if args.len() < 1u64 || args.len() > 2u64 {
+        fail pack_err("usage: blood run vstack.pack.main -- installer EXE [FOLDER]")
+    }
+    let program = resolve_path(args[0])
+    if !exists(program) { fail pack_err("program does not exist: $program") }
+    let folder = if args.len() == 2u64 {
+        resolve_path(args[1])
+    } else {
+        parent_of(program) ?? "."
+    }
+    let base_env = std.sys.Env.vars()
+    let out = run_cmd(program, ["--version"], root, base_env, [])?
+    let line = std.text.trim(out)
+    if !line.starts_with("vstack ") { fail pack_err("unexpected --version output: '$line'") }
+    let version = std.text.trim("${line[7..]}")
+    if version.is_empty() || version.contains(" ") { fail pack_err("unexpected version in '$line'") }
+    let iscc = resolve_iscc()?
+    let work = temp_dir("vstack-inst-")?
+    defer { remove_tree(work) }
+    let ico_path = join_path(work, "vstack.ico")
+    let ico = ico_bytes(load_icon_pictures(root)?)
+    try { std.sys.Fs.write(ico_path, ico)? } catch { e => fail pack_err("write $ico_path: $e") }
+    let iss = join_path(root, "src/pack/vstack.iss")
+    let _ = run_cmd(iscc, ["/Q", "/DVersion=$version", "/DProgram=$program", "/DFolder=$folder", "/DIcon=$ico_path", iss], root, base_env, [])?
+    write_out("${join_path(folder, "VeinStack-$version-setup.exe")}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let argv: Vec<str> = []
+    while std.sys.Env.arg(argv.len()) is .Some(word) { argv.push(word) }
+    provide { std.tasks.PoolTasks, WinRes } {
+        let res: Result<(), PackError> = try {
+            let root = repo_root()?
+            if argv.len() >= 1u64 && argv[0] == "installer" {
+                run_installer(root, argv[1..].to_vec())?
+            } else {
+                run_pack(root, argv)?
+            }
+        }
+        match res {
+            .Ok(_) => 0u8,
+            .Err(e) => {
+                write_err("${e.message}\n")
+                1u8
+            }
+        }
+    }
+}

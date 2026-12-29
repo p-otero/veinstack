@@ -71,8 +71,8 @@ const stories = {
   },
   async "the installer goes over a program that is being used, and what it puts it takes away"() {
     if (!installs) return "only with --install"
-    const make = fileURLToPath(new URL("../../pack/installer.py", import.meta.url)), folder = join(dir, "Installed here"), exe = join(folder, "vstack.exe")
-    const setups = [older, newer].map((program) => execFileSync("python", [make, program, dir], { encoding: "utf8" }).trim().split(/\r?\n/).at(-1))
+    const root = fileURLToPath(new URL("../../..", import.meta.url)), blood = process.env.BLOOD ?? "blood", folder = join(dir, "Installed here"), exe = join(folder, "vstack.exe")
+    const setups = [older, newer].map((program) => execFileSync(blood, ["run", "vstack.pack.main", "--", "installer", program, dir], { cwd: root, encoding: "utf8" }).trim().split(/\r?\n/).at(-1))
     const windows = (script, more = {}) => execFileSync("powershell", ["-NoProfile", "-Command", script], { encoding: "utf8", env: { ...process.env, ...more } }).trim()
     const readPath = () => windows("(Get-Item HKCU:\\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')")
     const shown = () => windows("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8C2B0E57-6F0C-4E0B-9B43-5D7E3A1C9F26}_is1' -ErrorAction SilentlyContinue).DisplayVersion")

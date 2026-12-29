@@ -11,8 +11,8 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `blood test --dev` | The tests of the commands, the server and the interface |
 | `blood test --dev --all-reaching vstack.desktop` | Those of the window |
 | `blood lint` | Advice; nothing refused may remain |
-| `python src/pack/pack.py OUT.exe` | The program with its page, fonts and skill. `--quick` skips the slow optimizations |
-| `python src/pack/installer.py EXE [FOLDER]` | The installer of that program. It needs Inno Setup 6 |
+| `blood run vstack.pack.main -- OUT.exe` | The program with its page, fonts and skill. `--quick` skips the slow optimizations |
+| `blood run vstack.pack.main -- installer EXE [FOLDER]` | The installer of that program. It needs Inno Setup 6 |
 | `node src/web/check/update.mjs EXE NEWER` | How a program changes while it is used: the board, an agent's MCP and the installer |
 | `node src/web/build.mjs FOLDER` | Only the page |
 | `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
@@ -57,7 +57,7 @@ Without `VSTACK_HOME` the data is in `~/.veinstack`.
 
 ## One program
 
-`pack.py` gives the program its icon and its version, and puts the page, the fonts, the skill, the model traits and
+`vstack.pack` gives the program its icon and its version, and puts the page, the fonts, the skill, the model traits and
 the notices in a resource of the `.exe`, packed with gzip; `vstack.packed` reads them. They are not after its end
 because a signature goes there. Windows takes fonts only from files, so the window leaves them in
 `%LOCALAPPDATA%\VeinStack\fonts`. The libraries of the window load late: without that every command starts 6 ms slower.

@@ -1,0 +1,53 @@
+namespace vstack.pack
+
+test "manifest_of inserts detached console policy once" {
+    let raw = b"MZ...<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\"><application><windowsSettings><dpiAware>true</dpiAware></windowsSettings></application></assembly>tail"
+    let got = std.text.from_utf8_lossy(manifest_of(raw)?.view_of())
+    assert got.starts_with("<assembly ") && got.ends_with("</assembly>")
+    assert got.contains("<consoleAllocationPolicy xmlns=\"http://schemas.microsoft.com/SMI/2024/WindowsSettings\">detached</consoleAllocationPolicy></windowsSettings>")
+}
+
+test "parse_version and version_info_bytes build a valid VS_VERSION_INFO block" {
+    let (full, maj, min, pat) = parse_version("namespace vstack\n\npriv const VERSION: str = \"0.2.3-alpha\"\n")?
+    assert full == "0.2.3-alpha" && maj == 0u32 && min == 2u32 && pat == 3u32
+    let block = version_info_bytes("priv const VERSION: str = \"1.2.3-alpha\"")?
+    assert block.len() > 100u64
+    assert std.bytes.load_u16_le(block.view_of(), 0u64).to_u64() == block.len()
+    // VS_FIXEDFILEINFO signature 0xFEEF04BD appears inside the block.
+    assert find_bytes(block.view_of(), [0xBDu8, 0x04u8, 0xEFu8, 0xFEu8], 0u64) is .Some(_)
+}
+
+test "icon_group_bytes and ico_bytes match header and entry sizes" {
+    let pics: Vec<Vec<u8>> = []
+    for i in 0u64..12u64 { pics.push([1u8, 2u8, 3u8, (i + 1u64).to_u8()]) }
+    let grp = icon_group_bytes(pics)
+    assert grp.len() == 6u64 + 12u64 * 14u64
+    assert std.bytes.load_u16_le(grp.view_of(), 4u64) == 12u16
+    let ico = ico_bytes(pics)
+    assert ico.len() == 6u64 + 12u64 * 16u64 + 12u64 * 4u64
+    assert std.bytes.load_u32_le(ico.view_of(), 18u64) == (6u64 + 12u64 * 16u64).to_u32()
+}
+
+test "contains_ascii_ci detects vcruntime140 regardless of case" {
+    assert contains_ascii_ci(b"abcVCRUNTIME140.dllxyz", "vcruntime140")
+    assert !contains_ascii_ci(b"kernel32.dll", "vcruntime140")
+}
+
+test "pack_files_blob produces a deterministic VS-FILES resource" {
+    let entries: Vec<(str, Vec<u8>)> = [
+        ("page/b.js", std.slice.to_vec(b"console.log(2)")),
+        ("page/a.js", std.slice.to_vec(b"console.log(1)")),
+    ]
+    let blob = pack_files_blob(mut entries)?
+    let tail = std.text.from_utf8_lossy(blob[blob.len() - 24u64..])
+    assert tail.starts_with("VS-FILES")
+    let table_len = std.text.parse_u64("${tail[8..16]}")?
+    let bodies_len = std.text.parse_u64("${tail[16..24]}")?
+    assert bodies_len + table_len + 24u64 == blob.len()
+    let table = std.text.from_utf8_lossy(blob[bodies_len..bodies_len + table_len])
+    let lines: Vec<str> = [l.clone() for l in table.split("\n")]
+    assert lines.len() == 3u64
+    assert lines[0].len() == 12u64
+    assert lines[1].starts_with("page/a.js ")
+    assert lines[2].starts_with("page/b.js ")
+}
