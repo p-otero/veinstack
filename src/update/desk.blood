@@ -7,6 +7,9 @@ priv const EVERY_MS: i64 = 60 * 60_000
 priv const JUST_MS: i64 = 5 * 60_000
 /// How often it sees whether it is time, or whether another program found something.
 priv const LOOK_NS: u64 = 10 * 60_000_000_000
+/// How long a person's check waits for the desk to answer.
+priv const CHECK_MS: i64 = 15_000
+priv const CHECK_STEP_MS: i64 = 5
 
 /// What the program that asks does once another version is in its place.
 @derive(Eq, Copy, Show)
@@ -75,6 +78,7 @@ priv struct Doing {
     come: Option<u64> = .None,
     trouble: Option<str> = .None,
     closing: bool = false,
+    looking: bool = false,
 }
 
 /// Where a page leaves its orders and `UpdateDesk.run` says how they go.
@@ -149,7 +153,11 @@ pub fn UpdateDesk.run(desk: UpdateDesk) needs { Applications, Releases, std.sys.
         if due { let _ = try look_now(desk.home, desk.version) }
         match desk.orders.recv_timeout(LOOK_NS) {
             .Ok(.Install) => desk.bring(),
-            .Ok(.Look) => { let found: Result<Option<Offer>, Trouble> = try look_now(desk.home, desk.version); desk.say(.None, if found is .Err(e) { .Some(e.message.clone()) } else { .None }) }
+            .Ok(.Look) => {
+                let found: Result<Option<Offer>, Trouble> = try look_now(desk.home, desk.version)
+                desk.say(.None, if found is .Err(e) { .Some(e.message.clone()) } else { .None })
+                std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| { own.looking = false })
+            }
             .Err(.Timeout) => (),
             .Err(.Closed) => return,
         }
@@ -159,6 +167,8 @@ pub fn UpdateDesk.run(desk: UpdateDesk) needs { Applications, Releases, std.sys.
 /// What a page knows of new versions, and what it can ask for.
 pub shareable service Updates {
     fn report() -> vstack.contracts.UpdateReport
+    /// Looks now, even if it has just looked, and answers with what it found.
+    fn check() -> vstack.contracts.UpdateReport
     /// Brings the version it told of. It answers at once; `report` says how it goes.
     fn install() -> vstack.contracts.UpdateReport
 }
@@ -166,6 +176,7 @@ pub shareable service Updates {
 /// For a server that nobody updates, as those of the tests.
 pub layer Updates.Never(version: str): Updates {
     fn report() -> vstack.contracts.UpdateReport { vstack.contracts.UpdateReport { version: version.clone() } }
+    fn check() -> vstack.contracts.UpdateReport { vstack.contracts.UpdateReport { version: version.clone() } }
     fn install() -> vstack.contracts.UpdateReport { vstack.contracts.UpdateReport { version: version.clone() } }
 }
 
@@ -186,8 +197,30 @@ fn UpdateDesk.report(desk: UpdateDesk) -> vstack.contracts.UpdateReport needs { 
     out
 }
 
-pub layer Updates.AtDesk(desk: UpdateDesk): Updates needs { std.sys.Fs } {
+priv fn UpdateDesk.check(desk: UpdateDesk) -> vstack.contracts.UpdateReport needs { std.sys.Clock, std.sys.Fs } {
+    let starts = std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| -> bool {
+        if own.looking || own.closing || own.come is .Some(_) { return false }
+        own.looking = true
+        true
+    })
+    if starts {
+        match desk.orders.try_send(Order.Look) {
+            .Ok(_) => (),
+            .Err(_) => std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| { own.looking = false }),
+        }
+    }
+    let until = std.sys.Clock.wall().ns / 1_000_000 + CHECK_MS
+    loop {
+        let waiting = std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| -> bool { own.looking && !own.closing })
+        if !waiting || std.sys.Clock.wall().ns / 1_000_000 >= until { break }
+        std.sys.Clock.sleep(std.time.millis(CHECK_STEP_MS))
+    }
+    desk.report()
+}
+
+pub layer Updates.AtDesk(desk: UpdateDesk): Updates needs { std.sys.Clock, std.sys.Fs } {
     fn report() -> vstack.contracts.UpdateReport { desk.report() }
+    fn check() -> vstack.contracts.UpdateReport { desk.check() }
     fn install() -> vstack.contracts.UpdateReport {
         let starts = std.sync.Shared.with_mutex(desk.doing, |mut own: Doing| -> bool {
             if own.come is .Some(_) || own.closing { return false }

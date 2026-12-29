@@ -18,6 +18,7 @@ pub struct State {
     asking: bool = false
     /// The person pressed, and its answer is still to come.
     pressed: bool = false
+    checking: bool = false
     looks: u64 = 0u64
 }
 
@@ -27,6 +28,7 @@ pub enum Msg {
     /// The look planned as that number, unless another came before.
     Due(u64)
     Install
+    Check
     StartAgain
     /// The server's answer to an `Ask.Call` whose key began with `update:`.
     Answered(str, i64, str)
@@ -63,6 +65,13 @@ pub fn stage(s: vstack.page.State) -> Stage {
 
 priv fn moves(own: Stage) -> bool { match own { .Coming(_) | .Starting => true, _ => false } }
 
+/// Whether the palette may ask for a check: there is no update to bring or start, and nobody is checking already.
+pub fn can_check(s: vstack.page.State) -> bool {
+    if !s.live || s.update.checking { return false }
+    if stage(s) is .Nothing { return true }
+    false
+}
+
 /// The page that says what is new.
 priv fn news(s: vstack.page.State) -> Option<str> {
     if stage(s) is .Nothing { return .None }
@@ -98,16 +107,40 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             s.asks.push(.Call { key: "update:install", method: "POST", path: "$API/install", body: "" })
             s.asks.push(.Say("Downloading the update"))
         }
+        .Check => {
+            if !can_check(s) { return }
+            s.update.checking = true
+            s.asks.push(.Call { key: "update:check", method: "POST", path: "$API/check", body: "" })
+            s.asks.push(.Say("Checking for updates"))
+        }
         .StartAgain => s.asks.push(.StartAgain),
         .Answered(key, status, body) => {
-            if key == "install" { s.update.pressed = false } else { s.update.asking = false }
+            if key == "install" { s.update.pressed = false }
+            if key == "look" { s.update.asking = false }
+            if key == "check" { s.update.checking = false }
             let was = stage(s)
             let read: Option<vstack.contracts.UpdateReport> = try std.json.decode<vstack.contracts.UpdateReport>(body)
             if status == 200 && read is .Some(report) {
                 if s.update.came_with == "" { s.update.came_with = report.version.clone() }
                 s.update.report = .Some(report.clone())
+                if key == "check" {
+                    if report.trouble is .Some(why) {
+                        s.asks.push(.Say("Could not check for updates: $why"))
+                    } else {
+                        match stage(s) {
+                            .Nothing => s.asks.push(.Say("VeinStack is up to date")),
+                            .Offered(version, _) => s.asks.push(.Say("Update to $version is available")),
+                            .Coming(percent) => s.asks.push(.Say("Downloading $percent %")),
+                            .Ready => s.asks.push(.Say("The update is ready")),
+                            .Starting => s.asks.push(.Say("Restarting the board")),
+                            .ByHand => s.asks.push(.Say("Restart vstack serve")),
+                        }
+                    }
+                }
             } else if key == "install" && s.update.report is .Some(before) {
                 s.update.report = .Some(vstack.contracts.UpdateReport { trouble: .Some("the board did not answer"), ..before.clone() })
+            } else if key == "check" {
+                s.asks.push(.Say("The board did not answer"))
             }
             let now = stage(s)
             if now is .Ready && !(was is .Ready) && !(was is .Nothing) { s.asks.push(.Say("The update is ready")) }
