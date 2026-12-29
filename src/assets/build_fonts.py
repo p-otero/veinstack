@@ -1,12 +1,13 @@
 """Builds the board's fonts, icon glyphs and text metrics.
 
-usage: python build_fonts.py <node_modules/.bun folder>
+usage: python build_fonts.py <geist-font folder> <node_modules/.bun folder>
 needs: fonttools, brotli, skia-pathops
 """
 import json, re, sys
 from pathlib import Path
 
 import pathops
+from fontTools import subset
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
@@ -14,13 +15,29 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.svgLib.path import parse_path
 from fontTools.ttLib import TTFont
-from fontTools.varLib import instancer
 
-BUN = Path(sys.argv[1])
+SOURCE = Path(sys.argv[1])
+BUN = Path(sys.argv[2])
 HERE = Path(__file__).parent
 FONTS = HERE / "fonts"
 LOOK = HERE.parent / "kit" / "look"
 WEIGHTS = [400, 500, 600, 650]
+GEIST_SOURCES = {
+    400: "Geist/ttf/Geist-Regular.ttf",
+    500: "Geist/ttf/Geist-Medium.ttf",
+    600: "Geist/ttf/Geist-SemiBold.ttf",
+    650: "Geist/ttf/Geist-Bold.ttf",
+}
+MONO_SOURCE = "GeistMono/ttf/GeistMono-Regular.ttf"
+LATIN_RANGES = [
+    (0x20, 0x7E), (0xA0, 0xAC), (0xAE, 0xFF), (0x102, 0x102), (0x131, 0x131),
+    (0x152, 0x153), (0x2BC, 0x2BC), (0x2C6, 0x2C6), (0x2DA, 0x2DA), (0x2DC, 0x2DC),
+    (0x300, 0x301), (0x303, 0x304), (0x308, 0x309), (0x323, 0x323),
+    (0x2013, 0x2014), (0x2018, 0x201A), (0x201C, 0x201E), (0x2022, 0x2022),
+    (0x2026, 0x2026), (0x2032, 0x2033), (0x2039, 0x203A), (0x2044, 0x2044),
+    (0x20AC, 0x20AC), (0x2122, 0x2122), (0x2191, 0x2191), (0x2193, 0x2193),
+    (0x2212, 0x2212),
+]
 UPM = 960
 
 LUCIDE = {
@@ -233,13 +250,29 @@ def pair_adjustments(font):
     return pairs
 
 
+def hinted_subset(source: Path) -> TTFont:
+    font = TTFont(source, recalcTimestamp=False)
+    options = subset.Options()
+    options.layout_features = ["*"]
+    options.hinting = True
+    options.notdef_outline = True
+    options.recommended_glyphs = True
+    options.glyph_names = True
+    options.legacy_kern = True
+    options.name_IDs = ["*"]
+    options.name_legacy = True
+    options.name_languages = ["*"]
+    options.drop_tables = []
+    subsetter = subset.Subsetter(options=options)
+    subsetter.populate(unicodes=[c for first, last in LATIN_RANGES for c in range(first, last + 1)])
+    subsetter.subset(font)
+    return font
+
+
 def build_text():
-    base = next(BUN.glob("@fontsource-variable+geist@*")) / "node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2"
-    mono = next(BUN.glob("@fontsource-variable+geist-mono@*")) / "node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2"
     fonts = []
     for weight in WEIGHTS:
-        font = instancer.instantiateVariableFont(TTFont(base, recalcTimestamp=False), {"wght": weight})
-        font.flavor = None
+        font = hinted_subset(SOURCE / GEIST_SOURCES[weight])
         name = f"Geist {weight}"
         for record in font["name"].names:
             if record.nameID in (1, 4, 16):
@@ -247,8 +280,7 @@ def build_text():
         font["OS/2"].usWeightClass = weight
         font.save(FONTS / f"geist-{weight}.ttf")
         fonts.append(font)
-    code = instancer.instantiateVariableFont(TTFont(mono, recalcTimestamp=False), {"wght": 400})
-    code.flavor = None
+    code = hinted_subset(SOURCE / MONO_SOURCE)
     for table in code["cmap"].tables:
         table.cmap[9] = table.cmap[32]
     code.save(FONTS / "geist-mono-400.ttf")
