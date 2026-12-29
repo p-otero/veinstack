@@ -277,3 +277,133 @@ test "a report brings what it shows and the work it did in another repository" {
         }
     }
 }
+
+priv fn with_web_review(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(at(home, "projects"))?
+    let _ = std.sys.write_text(at(home, "projects/T.yaml"), "ui:\n  review:\n    paths: [\"web/**\"]\n    maxChangedLines: 10\n")?
+}
+
+test "delivery marks a non-ui task ui when the attempt has pictures or UI changes" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-promote")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let Checkout { root, work, base } = new_checkout(dir.path())?
+                let project = new_project(root)?
+                let task = new_task(project, ["one"])?
+                with_web_review(dir.path().clone())?
+                let attempt = started(project, task, .Some(base))?
+                std.sys.Fs.make_dir_all(at(work, "web/src"))?
+                let head = commit(work, "web/src/App.tsx")?
+                let _ = vstack.store.add_attachment(project, attempt.key, vstack.store.AddAttachmentInput { kind: "file", name: "wall", path: "C:/wall.png", bytes: 1, sha256: "a".repeat(64) })?
+                let t3 = at(dir.path(), "none.sqlite")
+                let _ = report_attempt(project, attempt.key, ReportAttemptInput { kind: "result", body: "done", cwd: work.clone(), t3_state: t3.clone(), proposals: [EvidenceProposal { item: 1, evidence: "seen" }] })?
+                assert vstack.store.get_attempt(project, attempt.key)?.commits == [head]
+                let delivered = deliver_task(project, task, DeliverTaskInput { pass: .All, t3_state: t3, home: dir.path().clone() })?
+                assert delivered.task.ui && delivered.task.status is .Review
+                assert delivered.ui_promoted == .Some("visual attachments and UI file changes")
+                let events = vstack.store.list_events(project, task)?
+                assert events.any({ event => event.kind == "update" && event.note == .Some("ui") })
+            }
+        }
+    }
+}
+
+test "delivery refuses a ui task without its screenshots and stops before review" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-ui-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let Checkout { root, work, base } = new_checkout(dir.path())?
+                let project = new_project(root)?
+                let task = vstack.store.add_task(project, vstack.store.AddTaskInput { title: "Screen", goal: "g", acceptance: ["one"], ui: true })?.key.clone()
+                let attempt = started(project, task, .Some(base))?
+                let t3 = at(dir.path(), "none.sqlite")
+                let _ = report_attempt(project, attempt.key, ReportAttemptInput { kind: "result", body: "done", cwd: work.clone(), t3_state: t3.clone(), proposals: [EvidenceProposal { item: 1, evidence: "seen" }] })?
+                let refused = said(try deliver_task(project, task, DeliverTaskInput { pass: .All, t3_state: t3, home: dir.path().clone() }))
+                assert refused.starts_with("ui_not_approved: $task is a UI task; cannot enter review without ")
+                assert refused.contains("a light screenshot on ${attempt.key}") && refused.contains("a dark screenshot on ${attempt.key}")
+                assert refused.contains("vstack attempt attach ${attempt.key} --file <png> --kind screenshot --theme light")
+                assert vstack.store.get_task(project, task)?.status is .Working
+                assert vstack.store.get_attempt(project, attempt.key)?.status.is_live()
+            }
+        }
+    }
+}
+
+test "delivery honours explicit --no-ui and does not promote" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-no-ui")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let Checkout { root, work, base } = new_checkout(dir.path())?
+                let project = new_project(root)?
+                let task = new_task(project, ["one"])?
+                with_web_review(dir.path().clone())?
+                let attempt = started(project, task, .Some(base))?
+                std.sys.Fs.make_dir_all(at(work, "web/src"))?
+                let _ = commit(work, "web/src/App.tsx")?
+                let _ = vstack.store.add_attachment(project, attempt.key, vstack.store.AddAttachmentInput { kind: "file", name: "wall", path: "C:/wall.png", bytes: 1, sha256: "a".repeat(64) })?
+                let t3 = at(dir.path(), "none.sqlite")
+                let _ = report_attempt(project, attempt.key, ReportAttemptInput { kind: "result", body: "done", cwd: work.clone(), t3_state: t3.clone(), proposals: [EvidenceProposal { item: 1, evidence: "seen" }] })?
+                let delivered = deliver_task(project, task, DeliverTaskInput { pass: .All, t3_state: t3, home: dir.path().clone(), ui: .Some(false) })?
+                assert !delivered.task.ui && delivered.task.status is .Review && delivered.ui_promoted is .None
+            }
+        }
+    }
+}
+
+test "a follow-up delivery inherits the screenshots of earlier attempts" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-inherit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let Checkout { root, work, base } = new_checkout(dir.path())?
+                let project = new_project(root)?
+                let task = vstack.store.add_task(project, vstack.store.AddTaskInput { title: "Screen", goal: "g", acceptance: ["one"], ui: true })?.key.clone()
+                let first = started(project, task, .Some(base.clone()))?
+                let _ = vstack.store.finish_attempt(project, first.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                for theme in ["light", "dark"] {
+                    let name = theme.clone()
+                    let digest = (if name == "light" { "b" } else { "c" }).repeat(64)
+                    let _ = vstack.store.add_attachment(project, first.key, vstack.store.AddAttachmentInput { kind: "screenshot", theme: .Some(name.clone()), name: "home", path: "C:/home-$name.png", bytes: 1, sha256: digest })?
+                }
+                let second = vstack.store.start_attempt(project, task, vstack.store.StartAttemptInput { kind: "implementation", mechanism: "delegate_task", provider: .Some("codex"), model: .Some("model-x"), reason: .Some("follow-up"), repair_of: .Some(first.key.clone()), base_commit: .Some(base) })?
+                let head = commit(work, "cli.txt")?
+                let t3 = at(dir.path(), "none.sqlite")
+                let _ = report_attempt(project, second.key, ReportAttemptInput { kind: "result", body: "done", cwd: work.clone(), t3_state: t3.clone(), proposals: [EvidenceProposal { item: 1, evidence: "seen" }] })?
+                assert vstack.store.get_attempt(project, second.key)?.commits == [head]
+                let delivered = deliver_task(project, task, DeliverTaskInput { pass: .All, t3_state: t3, home: dir.path().clone() })?
+                assert delivered.task.status is .Review && delivered.task.ui && delivered.ui_promoted is .None
+                assert vstack.store.accept_task(project, task, vstack.store.AcceptOptions { approved_by_user: true, themes: .Some([.Light, .Dark]) })?.task.status is .Done
+            }
+        }
+    }
+}
+
+test "a task explicitly marked --no-ui at creation is not promoted on delivery" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-no-ui-task")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let Checkout { root, work, base } = new_checkout(dir.path())?
+                let project = new_project(root)?
+                let task = vstack.store.add_task(project, vstack.store.AddTaskInput { title: "Plain", goal: "g", acceptance: ["one"], no_ui: true })?.key.clone()
+                with_web_review(dir.path().clone())?
+                let attempt = started(project, task, .Some(base))?
+                std.sys.Fs.make_dir_all(at(work, "web/src"))?
+                let _ = commit(work, "web/src/App.tsx")?
+                let _ = vstack.store.add_attachment(project, attempt.key, vstack.store.AddAttachmentInput { kind: "file", name: "wall", path: "C:/wall.png", bytes: 1, sha256: "a".repeat(64) })?
+                let t3 = at(dir.path(), "none.sqlite")
+                let _ = report_attempt(project, attempt.key, ReportAttemptInput { kind: "result", body: "done", cwd: work.clone(), t3_state: t3.clone(), proposals: [EvidenceProposal { item: 1, evidence: "seen" }] })?
+                let delivered = deliver_task(project, task, DeliverTaskInput { pass: .All, t3_state: t3, home: dir.path().clone() })?
+                assert !delivered.task.ui && delivered.task.status is .Review && delivered.ui_promoted is .None
+            }
+        }
+    }
+}

@@ -15,6 +15,10 @@ pub struct DeliverTaskInput {
     pub pass: Pass,
     /// T3 Code's `statev2.sqlite`; read-only, and its absence never fails the delivery.
     pub t3_state: str,
+    /// `$VSTACK_HOME`, where the project config says its themes and ui review policy.
+    pub home: str = "",
+    /// Explicit `--ui` or `--no-ui`; none promotes from the attempt's screenshots and UI changes.
+    pub ui: Option<bool> = .None,
     pub actor: vstack.contracts.ActorRole = .Coordinator,
 }
 
@@ -24,6 +28,23 @@ pub struct DeliveredTask {
     pub attempt: vstack.contracts.Attempt,
     /// The items this delivery confirmed.
     pub passed: Vec<i64>,
+    /// Why this delivery marked the task as UI, when it did.
+    @std.Json(omit_empty: true) pub ui_promoted: Option<str> = .None,
+}
+
+priv fn is_visual_attachment(attachment: vstack.contracts.AttemptAttachment) -> bool {
+    attachment.kind is .Screenshot || attachment.kind is .Recording || vstack.domain.is_screenshot_file(attachment.path) || vstack.domain.is_recording_file(attachment.path)
+}
+
+priv fn promote_ui_reason(ui: bool, asked: Option<bool>, opted_out: bool, visual: bool, change: Option<vstack.domain.UiChange>) -> Option<str> {
+    if ui || asked is .Some(false) { return .None }
+    if asked is .Some(true) { return .Some("--ui") }
+    if opted_out { return .None }
+    let changed = if change is .Some(found) { found.files > 0 } else { false }
+    if visual && changed { return .Some("visual attachments and UI file changes") }
+    if visual { return .Some("visual attachments") }
+    if changed { return .Some("UI file changes") }
+    .None
 }
 
 /// The live writing attempt, else the latest succeeded one.
@@ -111,7 +132,9 @@ priv fn confirmed_evidence(task: vstack.contracts.Task, attempt: vstack.contract
 /// Hands a task's work over to review in one transaction: the attempt succeeded, its pull request, the
 /// confirmed evidence and the task's move, each through the operation its own command runs. A refusal
 /// leaves the store as it was. Unverified or stale acceptance keeps the task in working, as a finish does.
-pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> DeliveredTask needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> DeliveredTask needs { vstack.store.Store, T3State, std.sys.Fs, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+    let project = vstack.store.get_project(project_id)?
+    let config = if input.home.is_empty() { vstack.sources.default_project_config() } else { vstack.sources.load_project_config(input.home, project.prefix)? }
     let before = current_attempt(project_id, vstack.store.get_task(project_id, task_ref)?, input.attempt)?
     let binding = delegated_thread_binding(project_id, before, input.t3_state)?
     vstack.store.transaction { tx =>
@@ -119,6 +142,10 @@ pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> 
             let task = vstack.store.get_task(project_id, task_ref)?
             let attempt = current_attempt(project_id, task, input.attempt)?
             let confirmed = confirmed_evidence(task, attempt, items_to_pass(task, input.pass)?)?
+            let visual = vstack.store.list_attachments(project_id, attempt.key)?.any({ own => is_visual_attachment(own) })
+            let ui_change = ui_change_of(project.root_path, vstack.store.list_attempts(project_id, task.key)?, config.ui_review, vstack.store.list_events(project_id, task.key)?)
+            let promoted = promote_ui_reason(task.ui, input.ui, vstack.store.task_ui_opt_out(task.id)?, visual, ui_change)
+            let became_ui = task.ui || promoted is .Some(_)
             let patch = vstack.store.AttemptPatch { actor: input.actor }
             if attempt.key == before.key { bind_pending(mut patch, attempt, binding) }
             if input.pr_url is .Some(url) && attempt.pr_url != .Some(input.pr_url.clone()) { patch.pr_url = .Some(.Some(url.clone())) }
@@ -135,13 +162,23 @@ pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> 
             let finished = vstack.store.get_task(project_id, task.key)?
             let unchecked = false
             for item in finished.acceptance { unchecked = unchecked || vstack.domain.needs_check(item) }
-            if !(finished.status is .Review) && !(finished.status is .Working && unchecked) {
+            let moving_to_review = !(finished.status is .Review) && !(finished.status is .Working && unchecked)
+            if became_ui && (moving_to_review || finished.status is .Review) {
+                let missing = vstack.store.missing_ui_screenshots(project_id, task.key, config.themes.clone())?
+                if missing.len() > 0 {
+                    let subject = if task.ui { "${task.key} is a UI task" } else { "delivering ${task.key} marks it as a UI task" }
+                    fail vstack_error("ui_not_approved", "$subject; cannot enter review without ${std.text.join(missing, "; ")}")
+                }
+            }
+            if promoted is .Some(_) { let _ = vstack.store.update_task(project_id, task.key, vstack.store.TaskPatch { ui: .Some(true) }, input.actor)? }
+            if moving_to_review {
                 let _ = vstack.store.set_status(project_id, task.key, "review", vstack.store.TransitionOptions { actor: input.actor })?
             }
             DeliveredTask {
                 task: vstack.store.get_task(project_id, task.key)?,
                 attempt: vstack.store.get_attempt(project_id, attempt.key)?,
                 passed,
+                ui_promoted: promoted,
             }
         }
     }?

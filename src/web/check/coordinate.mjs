@@ -455,7 +455,7 @@ const stories = {
     const late = byMcp(quay)
     await late.ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
     const asked = late.use([["brief"]])
-    did(MAIN, ["task", "add", "--title", "Paint the quay", "--goal", "It is blue", "--acceptance", "blue", "--acceptance", "dry", "--to", "harbour:gull-5", "--to-why", "x"])
+    did(MAIN, ["task", "add", "--title", "Paint the quay", "--goal", "It is blue", "--acceptance", "blue", "--acceptance", "dry", "--no-ui", "--to", "harbour:gull-5", "--to-why", "x"])
     const text = (await asked).text
     await new Promise((done) => { late.server.on("exit", done); late.server.stdin.end() })
     has(text, "TD-025-A1: you do this yourself.", "RESULT: READY | CHOICE | DROP | BLOCKED - ", "\n  SHOW: ", "\n  GAPS: ", "your last message is the report")

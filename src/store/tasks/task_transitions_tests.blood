@@ -93,3 +93,31 @@ test "a brief edit keeps the results of the items it does not change" {
         assert edit_brief(id, key, BriefEdit { goal: .Some("x") }, .User, true)?.goal == "x"
     }
 }
+
+test "a later writing attempt inherits screenshots from earlier attempts since the last approval" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let screen = add_task(id, AddTaskInput { title: "s", goal: "g", acceptance: ["a"], ui: true })?.key.clone()
+        let first = started(id, screen, implementation())?.key.clone()
+        let _ = finished(id, first, "succeeded")?
+        for theme in ["light", "dark"] {
+            let name = theme.clone()
+            let digest = (if name == "light" { "b" } else { "c" }).repeat(64)
+            let _ = add_attachment(id, first, AddAttachmentInput { kind: "screenshot", theme: .Some(name.clone()), name: "home", path: "C:/home-$name.png", bytes: 1, sha256: digest })?
+        }
+        let second = started(id, screen, StartAttemptInput { repair_of: .Some(first.clone()), ..implementation() })?.key.clone()
+        let _ = finished(id, second, "succeeded")?
+        pass_all(id, screen)?
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $screen")?
+        let small = vstack.domain.UiChange { size: .Small, lines: 1, files: 1, reasons: [], text: "small (1 line, 1 file)" }
+        let approved = accept_task(id, screen, AcceptOptions { approved_by_user: true, themes: .Some([.Light, .Dark]), ui_change: .Some(small) })?
+        assert approved.task.status is .Done && kinds(id, screen)?.ends_with(" ui_change accept")
+        let _ = set_status(id, screen, "todo", TransitionOptions { reopen: true, reason: .Some("again") })?
+        let third = started(id, screen, implementation())?.key.clone()
+        let _ = finished(id, third, "succeeded")?
+        pass_all(id, screen)?
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $screen")?
+        let bare = refused(try accept_task(id, screen, AcceptOptions { approved_by_user: true, themes: .Some([.Light, .Dark]) }))
+        assert bare.contains("a light screenshot on $third") && bare.contains("a dark screenshot on $third")
+    }
+}

@@ -78,30 +78,66 @@ priv fn evidence_attempt(task_id: str) -> Option<AttemptRefRow> needs { sql.Db, 
         ORDER BY kind IN ('implementation','integration') DESC, seq DESC LIMIT 1")?
 }
 
+/// The themes shown by theme screenshots and the loose pictures attached since the task's last approval.
+priv fn screenshot_evidence(task_id: str) -> (Vec<str>, Vec<str>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let since = one_cell(sql"SELECT created_at AS cell FROM task_events
+        WHERE task_id = $task_id AND kind = ${vstack.domain.UI_CHANGE_EVENT} AND to_status = 'done' ORDER BY id DESC LIMIT 1")?
+    let attempts = match since {
+        .Some(at) => rows<AttemptRefRow>(sql"SELECT id, key, status FROM attempts
+            WHERE task_id = $task_id AND started_at >= $at ORDER BY seq")?,
+        .None => rows<AttemptRefRow>(sql"SELECT id, key, status FROM attempts
+            WHERE task_id = $task_id ORDER BY seq")?,
+    }
+    let shown: Vec<str> = []
+    let loose: Vec<str> = []
+    for attempt in attempts {
+        for theme in cells(sql"SELECT DISTINCT theme AS cell FROM attempt_attachments
+            WHERE attempt_id = ${attempt.id} AND kind = 'screenshot' AND theme IS NOT NULL")? {
+            if !shown.contains(theme.clone()) { shown.push(theme.clone()) }
+        }
+        for path in cells(sql"SELECT path AS cell FROM attempt_attachments WHERE attempt_id = ${attempt.id} AND theme IS NULL")? {
+            if !loose.contains(path.clone()) { loose.push(path.clone()) }
+        }
+    }
+    (shown, loose)
+}
+
 /// How a screenshot reaches an attempt.
 priv fn attach_hint(attempt: str, theme: str) -> str { "vstack attempt attach $attempt --file <png> --kind screenshot$theme --name <screen>" }
+
+/// What screenshots `themes` still lacks, counting every attempt since the last approval so a later
+/// attempt that touched no UI files inherits the earlier one's pictures.
+priv fn missing_screenshots(task_id: str, anchor: Option<AttemptRefRow>, themes: Vec<vstack.contracts.AttachmentTheme>) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let missing: Vec<str> = []
+    let .Some(attempt) = anchor else {
+        missing.push(if themes.len() < 2 { "an attempt with a picture of what changed" } else { "an attempt with a screenshot per project theme (${std.text.join([theme.text() for theme in themes], ", ")})" })
+        return missing
+    }
+    let (shown, loose) = screenshot_evidence(task_id)?
+    let is_shown = loose.any({ path => vstack.domain.is_screenshot_file(path) || vstack.domain.is_recording_file(path) }) || (themes.len() < 2 && shown.len() > 0)
+    if themes.len() < 2 && !is_shown { missing.push("a picture of what changed on ${attempt.key} (${attach_hint(attempt.key, "")})") }
+    if themes.len() > 1 && !is_shown {
+        for theme in themes {
+            let name = theme.text()
+            if !shown.contains(name) { missing.push("a $name screenshot on ${attempt.key} (${attach_hint(attempt.key, " --theme $name")})") }
+        }
+    }
+    missing
+}
+
+/// The screenshots a `ui` task still lacks for `themes`, with the attach command that fills each gap.
+pub fn missing_ui_screenshots(project_id: str, ref_text: str, themes: Vec<vstack.contracts.AttachmentTheme>) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let row = find_task_row(project_id, ref_text)?
+    missing_screenshots(row.id, evidence_attempt(row.id)?, themes)?
+}
 
 /// A `ui` task closes with a screenshot per theme, with one alone where there are no two themes to tell apart, or with
 /// what its report shows, and, unless its change is small, with a person's approval.
 priv fn require_ui_evidence(row: TaskRow, opts: TransitionOptions) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let themes = opts.themes.clone() ?? [.Light, .Dark]
-    let missing: Vec<str> = []
-    if evidence_attempt(row.id)? is .Some(attempt) {
-        let shown = cells(sql"SELECT DISTINCT theme AS cell FROM attempt_attachments
-            WHERE attempt_id = ${attempt.id} AND kind = 'screenshot' AND theme IS NOT NULL")?
-        let loose = cells(sql"SELECT path AS cell FROM attempt_attachments WHERE attempt_id = ${attempt.id} AND theme IS NULL")?
-        let is_shown = loose.any({ path => vstack.domain.is_screenshot_file(path) || vstack.domain.is_recording_file(path) }) || (themes.len() < 2 && shown.len() > 0)
-        if themes.len() < 2 && !is_shown { missing.push("a picture of what changed on ${attempt.key} (${attach_hint(attempt.key, "")})") }
-        if themes.len() > 1 && !is_shown {
-            for theme in themes {
-                let name = theme.text()
-                if !shown.contains(name) { missing.push("a $name screenshot on ${attempt.key} (${attach_hint(attempt.key, " --theme $name")})") }
-            }
-        }
-    } else {
-        missing.push(if themes.len() < 2 { "an attempt with a picture of what changed" } else { "an attempt with a screenshot per project theme (${std.text.join([theme.text() for theme in themes], ", ")})" })
-    }
-    if missing.len() > 0 { missing.push("if nothing that can be seen changed, take the mark off with 'vstack task set ${row.key} --no-ui --reason \"…\"'${if themes.len() > 1 { ", and if this project has no such themes say so once with 'vstack project set --themes none'" } else { "" }}") }
+    let screenshot_missing = missing_screenshots(row.id, evidence_attempt(row.id)?, themes)?
+    let missing: Vec<str> = screenshot_missing.clone()
+    if screenshot_missing.len() > 0 { missing.push("if nothing that can be seen changed, take the mark off with 'vstack task set ${row.key} --no-ui --reason \"…\"'${if themes.len() > 1 { ", and if this project has no such themes say so once with 'vstack project set --themes none'" } else { "" }}") }
     let large = if opts.ui_change is .Some(change) { change.size is .Large } else { true }
     if large && !opts.approved_by_user {
         let sized = if opts.ui_change is .Some(change) { change.text.clone() } else { "not sized; VeinStack sizes it for a task already marked ui in a project with ui.review" }
