@@ -1,0 +1,204 @@
+/// Shared types, parsing, static checks, and `.mockups/.gitignore` management for `blood-mockup`.
+namespace vstack.mockup
+
+@derive(std.Json, Eq, Show)
+pub struct Gap {
+    pub component: str
+    pub missing: str
+    pub reason: str
+}
+
+@derive(Eq, Copy, Show)
+pub struct Size {
+    pub width: i64
+    pub height: i64
+}
+
+pub fn Size.label(s: Size) -> str { "${s.width}x${s.height}" }
+
+pub fn default_sizes() -> Vec<Size> {
+    [Size { width: 1440, height: 900 }, Size { width: 390, height: 844 }]
+}
+
+pub fn default_schemes() -> Vec<str> { ["dark", "light"] }
+
+pub fn parse_size(text: str) -> Option<Size> {
+    let parts: Vec<str> = [p.clone() for p in text.trim().split("x")]
+    if parts.len() != 2u64 { return .None }
+    let w = (try std.num.parse_i64(parts[0])).ok() ?? return .None
+    let h = (try std.num.parse_i64(parts[1])).ok() ?? return .None
+    if w < 100 || h < 100 || w > 4096 || h > 4096 { return .None }
+    .Some(Size { width: w, height: h })
+}
+
+pub fn parse_sizes(text: str) -> Result<Vec<Size>, str> {
+    let out: Vec<Size> = []
+    for part in text.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        let .Some(sz) = parse_size(trimmed) else { return .Err("invalid viewport size '$trimmed' (expected WxH, e.g. 1440x900)") }
+        out.push(sz)
+    }
+    if out.is_empty() { return .Err("at least one viewport size is required") }
+    .Ok(out)
+}
+
+pub fn parse_schemes(text: str) -> Result<Vec<str>, str> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    if lower == "all" || lower == "both" { return .Ok(["dark", "light"]) }
+    let out: Vec<str> = []
+    for part in lower.split(",") {
+        let s = part.trim()
+        if s.is_empty() { continue }
+        if s != "dark" && s != "light" { return .Err("invalid scheme '$s' (expected dark, light, or all)") }
+        if !out.contains(s) { out.push(s.clone()) }
+    }
+    if out.is_empty() { return .Err("at least one scheme is required") }
+    .Ok(out)
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with(".") { return false }
+    let bytes: [u8] = std.bytes.of_str(name)
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub struct MockupError {
+    pub message: str
+}
+
+pub fn err(message: str) -> MockupError { MockupError { message: message.clone() } }
+
+pub fn join_path(a: str, b: str) -> str { std.path.join_in(std.path.host_flavor(), a, b) }
+
+pub fn parent_of(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+}
+
+pub fn resolve_path(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if std.path.is_fully_qualified_win(path) || path.starts_with("/") {
+        return std.path.normalize_in(flavor, path)
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    std.path.normalize_in(flavor, join_path(cwd, path))
+}
+
+/// Finds the VeinStack repository root starting from `start` (or current directory).
+pub fn find_repo_root(start: str) -> str needs { std.sys.Fs } fails { MockupError } {
+    let cur = resolve_path(start)
+    loop {
+        if exists(join_path(cur, "workspace.blood")) && exists(join_path(cur, "src/kit/package.blood")) && exists(join_path(cur, "src/page/package.blood")) {
+            return cur
+        }
+        let .Some(parent) = parent_of(cur) else { break }
+        if parent == cur { break }
+        cur = parent
+    }
+    fail err("cannot find VeinStack workspace root (workspace.blood + src/kit + src/page) from $start")
+}
+
+/// Writes `.mockups/.gitignore` with `*` so throwaway mockups stay untracked without touching the project's `.gitignore`.
+pub fn ensure_mockups_gitignore(mockups_dir: str) needs { std.sys.Fs } fails { MockupError } {
+    try { std.sys.Fs.make_dir_all(mockups_dir)? } catch { e => fail err("mkdir $mockups_dir: $e") }
+    let gi = join_path(mockups_dir, ".gitignore")
+    let want = "*\n"
+    let current = (try std.sys.Fs.read_text(gi)).ok() ?? ""
+    if current != want {
+        try { std.sys.write_text(gi, want)? } catch { e => fail err("write $gi: $e") }
+    }
+}
+
+/// Reads and validates `.mockups/<name>/gaps.json` if present.
+pub fn read_gaps(mockup_dir: str) -> Vec<Gap> needs { std.sys.Fs } fails { MockupError } {
+    let path = join_path(mockup_dir, "gaps.json")
+    if !exists(path) { return [] }
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail err("read $path: $e") }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let gaps = match try std.json.decode<Vec<Gap>>(text) {
+        .Ok(g) => g,
+        .Err(e) => fail err("$path: invalid JSON ($e)"),
+    }
+    for i in 0u64..gaps.len() {
+        let g = gaps[i]
+        if g.component.trim().is_empty() || g.missing.trim().is_empty() || g.reason.trim().is_empty() {
+            fail err("$path: gap #$i must have non-empty component, missing, and reason")
+        }
+    }
+    gaps
+}
+
+@derive(Eq, Show)
+pub struct Problem {
+    pub file: str
+    pub line: u64
+    pub rule: str
+    pub message: str
+}
+
+/// Static rules checked on mockup `.blood` sources before invoking `blood check`.
+pub fn lint_mockup_sources(mockup_dir: str) -> Vec<Problem> needs { std.sys.Fs } fails { MockupError } {
+    let problems: Vec<Problem> = []
+    let screen_path = join_path(mockup_dir, "screen.blood")
+    if !exists(screen_path) {
+        problems.push(Problem { file: "screen.blood", line: 1u64, rule: "missing-screen", message: "mockup must have screen.blood" })
+        return problems
+    }
+    let files: Vec<(str, str)> = []
+    collect_blood_files(mockup_dir, "", mut files)?
+    let has_ns = false
+    for (rel, full) in files {
+        let bytes = try { std.sys.Fs.read(full)? } catch { e => fail err("read $full: $e") }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let line_no = 0u64
+        for raw_line in text.split("\n") {
+            line_no += 1u64
+            let line = raw_line.trim()
+            if rel == "screen.blood" && line == "namespace mockup" { has_ns = true }
+            if line.starts_with("//") { continue }
+            if line.contains("std.sys.Net") || line.contains("http.ClientFetch") || line.contains("http.fetch") {
+                problems.push(Problem { file: rel.clone(), line: line_no, rule: "no-network", message: "mockups are offline and fixture-driven; remove network access" })
+            }
+            if line.contains("<!DOCTYPE") || line.contains("<html") {
+                problems.push(Problem { file: rel.clone(), line: line_no, rule: "no-synthetic-html", message: "compose real vstack.kit / vstack.page components instead of synthetic HTML" })
+            }
+        }
+    }
+    if !has_ns {
+        problems.push(Problem { file: "screen.blood", line: 1u64, rule: "namespace", message: "screen.blood must declare `namespace mockup`" })
+    }
+    problems
+}
+
+pub fn collect_blood_files(base: str, rel: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails { MockupError } {
+    let dir = if rel.is_empty() { base } else { join_path(base, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail err("list $dir: $e") }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let full = join_path(dir, entry.name)
+        if is_dir(full) {
+            collect_blood_files(base, child_rel, mut out)?
+        } else if entry.name.ends_with(".blood") {
+            out.push((child_rel, full))
+        }
+    }
+}
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } {
+    if !exists(path) { return }
+    if is_dir(path) {
+        if (try std.sys.Fs.list(path)).ok() is .Some(entries) {
+            for entry in entries { remove_tree(join_path(path, entry.name)) }
+        }
+    }
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+}

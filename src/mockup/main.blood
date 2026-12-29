@@ -1,0 +1,288 @@
+/// CLI and library entry points for `blood-mockup`: `validate`, `build`, `open`, `gallery`, `clean`.
+namespace vstack.mockup
+
+@derive(std.Json, Eq, Show)
+pub struct BuildReport {
+    pub name: str
+    pub mockup_dir: str
+    pub screenshots: Vec<Shot>
+    pub gaps: Vec<Gap>
+    pub gallery: Option<str> = .None
+}
+
+pub struct RunOptions {
+    pub project_dir: str = "."
+    pub mockups_dir: Option<str> = .None
+    pub state: str = "all"
+    pub scheme: str = "all"
+    pub size: str = "1440x900,390x844"
+    pub gallery: bool = false
+    pub json: bool = false
+}
+
+priv fn resolve_mockups_dir(opts: RunOptions) -> (str, str) needs { std.sys.Fs } fails { MockupError } {
+    let repo = find_repo_root(opts.project_dir)?
+    let mockups = match opts.mockups_dir {
+        .Some(given) => resolve_path(given),
+        .None => join_path(repo, ".mockups"),
+    }
+    (repo, mockups)
+}
+
+priv fn parse_rendered_lines(screen: str, stdout: str) -> Vec<Shot> {
+    let shots: Vec<Shot> = []
+    for raw in stdout.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("RENDERED\t") { continue }
+        let parts: Vec<str> = [p.clone() for p in line.split("\t")]
+        if parts.len() < 5u64 { continue }
+        let state = parts[1].clone()
+        let theme = parts[2].clone()
+        let viewport = parts[3].clone()
+        let png = parts[4].clone()
+        shots.push(Shot {
+            screen: screen.clone(),
+            state: state.clone(),
+            theme: theme.clone(),
+            viewport: viewport.clone(),
+            png,
+            rel_png: "$screen/out-$state-$theme-$viewport.png",
+        })
+    }
+    shots
+}
+
+priv fn write_manifest(mockup_dir: str, report: BuildReport) needs { std.sys.Fs } fails { MockupError } {
+    let path = join_path(mockup_dir, "manifest.json")
+    let text = "${std.json.encode(report)}\n"
+    try { std.sys.write_text(path, text)? } catch { e => fail err("write $path: $e") }
+}
+
+/// Validates (static rules + `blood check` against real `vstack.kit` and `vstack.page`) and renders PNGs.
+pub fn build_mockup(name: str, opts: RunOptions) -> BuildReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MockupError } {
+    if !valid_name(name) { fail err("invalid mockup name '$name' (use letters, digits, - or _)") }
+    let (repo, mockups_dir) = resolve_mockups_dir(opts)?
+    ensure_mockups_gitignore(mockups_dir)?
+    let mockup_dir = join_path(mockups_dir, name)
+    if !is_dir(mockup_dir) { fail err("mockup '$name' does not exist at $mockup_dir") }
+    let problems = lint_mockup_sources(mockup_dir)?
+    if !problems.is_empty() {
+        let lines: Vec<str> = ["${p.file}:${p.line}:1 ${p.rule} ${p.message}" for p in problems]
+        fail err(std.text.join(lines, "\n"))
+    }
+    let gaps = read_gaps(mockup_dir)?
+    let schemes = match parse_schemes(opts.scheme) { .Ok(v) => v, .Err(m) => fail err(m) }
+    let sizes = match parse_sizes(opts.size) { .Ok(v) => v, .Err(m) => fail err(m) }
+    let work = prepare_workspace(repo, mockup_dir)?
+    let fonts_dir = join_path(repo, "src/assets/fonts")
+    let size_labels: Vec<str> = [sz.label() for sz in sizes]
+    let run_args: Vec<str> = [
+        "run", "--dev", "mockup.runner.main", "--", "render",
+        "--out-dir", mockup_dir.clone(),
+        "--fonts", fonts_dir,
+        "--state", opts.state.clone(),
+        "--schemes", std.text.join(schemes, ","),
+        "--sizes", std.text.join(size_labels, ","),
+    ]
+    let ran = run_blood(work, run_args)?
+    if !ran.ok {
+        fail err("mockup validation/render failed for '$name':\n${ran.stdout}${ran.stderr}")
+    }
+    let shots = parse_rendered_lines(name, ran.stdout)
+    if shots.is_empty() {
+        fail err("mockup '$name' rendered 0 screenshots")
+    }
+    let gallery_path: Option<str> = if opts.gallery {
+        .Some(build_gallery(mockups_dir)?.gallery)
+    } else {
+        .None
+    }
+    let report = BuildReport {
+        name: name.clone(),
+        mockup_dir: mockup_dir.clone(),
+        screenshots: shots,
+        gaps,
+        gallery: gallery_path,
+    }
+    write_manifest(mockup_dir, report.clone())?
+    report
+}
+
+/// Opens a mockup interactively in a real native Blood desktop window.
+pub fn open_mockup(name: str, opts: RunOptions) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MockupError } {
+    if !valid_name(name) { fail err("invalid mockup name '$name' (use letters, digits, - or _)") }
+    let (repo, mockups_dir) = resolve_mockups_dir(opts)?
+    ensure_mockups_gitignore(mockups_dir)?
+    let mockup_dir = join_path(mockups_dir, name)
+    if !is_dir(mockup_dir) { fail err("mockup '$name' does not exist at $mockup_dir") }
+    let problems = lint_mockup_sources(mockup_dir)?
+    if !problems.is_empty() {
+        let lines: Vec<str> = ["${p.file}:${p.line}:1 ${p.rule} ${p.message}" for p in problems]
+        fail err(std.text.join(lines, "\n"))
+    }
+    let _ = read_gaps(mockup_dir)?
+    let work = prepare_workspace(repo, mockup_dir)?
+    let fonts_dir = join_path(repo, "src/assets/fonts")
+    let scheme = if opts.scheme == "light" { "light" } else { "dark" }
+    let first_size = match parse_sizes(opts.size) {
+        .Ok(v) => v[0].label(),
+        .Err(m) => fail err(m),
+    }
+    let run_args: Vec<str> = [
+        "run", "--dev", "mockup.runner.main", "--", "open",
+        "--fonts", fonts_dir,
+        "--scheme", scheme,
+        "--size", first_size,
+    ]
+    if opts.state != "all" && !opts.state.is_empty() {
+        run_args.push("--state")
+        run_args.push(opts.state.clone())
+    }
+    let ran = run_blood(work, run_args)?
+    if !ran.ok {
+        fail err("mockup open failed for '$name':\n${ran.stdout}${ran.stderr}")
+    }
+}
+
+/// Removes one mockup (`.mockups/<name>`) or the whole `.mockups/` directory.
+pub fn clean_mockups(name: Option<str>, opts: RunOptions) -> str needs { std.sys.Fs } fails { MockupError } {
+    let (_, mockups_dir) = resolve_mockups_dir(opts)?
+    match name {
+        .Some(target_name) => {
+            if !valid_name(target_name) { fail err("invalid mockup name '$target_name'") }
+            let target = join_path(mockups_dir, target_name)
+            if !exists(target) { return "nothing to clean at $target" }
+            remove_tree(target)
+            "cleaned $target"
+        },
+        .None => {
+            if !exists(mockups_dir) { return "nothing to clean at $mockups_dir" }
+            remove_tree(mockups_dir)
+            "cleaned $mockups_dir"
+        },
+    }
+}
+
+pub fn format_build_report(r: BuildReport) -> str {
+    let lines: Vec<str> = []
+    for s in r.screenshots {
+        lines.push("${s.screen}  ${s.state}  ${s.theme}  ${s.viewport}  ${s.png}")
+    }
+    lines.push("ok ${r.name}  ${r.screenshots.len()} screenshots (${r.mockup_dir})")
+    if !r.gaps.is_empty() {
+        let names: Vec<str> = ["${g.component} (${g.missing})" for g in r.gaps]
+        lines.push("gaps ${r.gaps.len()}: ${std.text.join(names, ", ")}")
+    }
+    if r.gallery is .Some(g) { lines.push("gallery $g") }
+    std.text.join(lines, "\n")
+}
+
+pub fn format_gallery_report(r: GalleryReport) -> str {
+    let lines: Vec<str> = []
+    for s in r.screenshots {
+        lines.push("${s.screen}  ${s.state}  ${s.theme}  ${s.viewport}  ${s.png}")
+    }
+    lines.push("gallery ${r.gallery}  ${r.screenshots.len()} screenshots: ${r.screens} screens, ${r.states} states, ${r.themes} themes")
+    std.text.join(lines, "\n")
+}
+
+priv fn write_out(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_ok() }
+priv fn write_err(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))).is_ok() }
+
+priv fn usage() -> str {
+    std.text.join([
+        "usage: blood-mockup <validate|build|open|gallery|clean> [name] [options]",
+        "  validate <name> [--state <s|all>] [--scheme dark|light|all] [--size 1440x900,390x844] [--gallery] [--project <dir>] [--dir <mockups>] [--json]",
+        "  build <name>    [--state <s|all>] [--scheme dark|light|all] [--size 1440x900,390x844] [--gallery] [--project <dir>] [--dir <mockups>] [--json]",
+        "  open <name>     [--state <s>] [--scheme dark|light] [--size 1440x900] [--project <dir>] [--dir <mockups>]",
+        "  gallery         [--project <dir>] [--dir <mockups>] [--json]",
+        "  clean [<name>]  [--project <dir>] [--dir <mockups>]",
+    ], "\n")
+}
+
+pub fn run_cli(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
+        write_out(usage())
+        return 0u8
+    }
+    let cmd = argv[0].clone()
+    let opts = RunOptions {}
+    let pos: Vec<str> = []
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--gallery" {
+            opts.gallery = true
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--state" {
+            i += 1u64
+            if i >= argv.len() { write_err("--state requires a value\n"); return 2u8 }
+            opts.state = argv[i].clone()
+        } else if a == "--scheme" {
+            i += 1u64
+            if i >= argv.len() { write_err("--scheme requires a value\n"); return 2u8 }
+            opts.scheme = argv[i].clone()
+        } else if a == "--size" {
+            i += 1u64
+            if i >= argv.len() { write_err("--size requires a value\n"); return 2u8 }
+            opts.size = argv[i].clone()
+        } else if a == "--project" {
+            i += 1u64
+            if i >= argv.len() { write_err("--project requires a value\n"); return 2u8 }
+            opts.project_dir = argv[i].clone()
+        } else if a == "--dir" {
+            i += 1u64
+            if i >= argv.len() { write_err("--dir requires a value\n"); return 2u8 }
+            opts.mockups_dir = .Some(argv[i].clone())
+        } else if a.starts_with("--") {
+            write_err("unknown option '$a'\n")
+            return 2u8
+        } else {
+            pos.push(a)
+        }
+        i += 1u64
+    }
+    let res: Result<str, MockupError> = try {
+        match cmd {
+            "validate" | "build" => {
+                if pos.len() != 1u64 { fail err("usage: blood-mockup $cmd <name> [options]") }
+                let report = build_mockup(pos[0], opts)?
+                if opts.json { std.json.encode(report) } else { format_build_report(report) }
+            },
+            "open" => {
+                if pos.len() != 1u64 { fail err("usage: blood-mockup open <name> [options]") }
+                open_mockup(pos[0], opts)?
+                ""
+            },
+            "gallery" => {
+                if !pos.is_empty() { fail err("usage: blood-mockup gallery [--dir <path>] [--json]") }
+                let (_, mockups_dir) = resolve_mockups_dir(opts)?
+                let report = build_gallery(mockups_dir)?
+                if opts.json { std.json.encode(report) } else { format_gallery_report(report) }
+            },
+            "clean" => {
+                if pos.len() > 1u64 { fail err("usage: blood-mockup clean [<name>]") }
+                let target: Option<str> = if pos.len() == 1u64 { .Some(pos[0].clone()) } else { .None }
+                clean_mockups(target, opts)?
+            },
+            _ => fail err("unknown mockup command '$cmd' (validate|build|open|gallery|clean)"),
+        }
+    }
+    match res {
+        .Ok(text) => {
+            if !text.is_empty() { write_out("$text\n") }
+            0u8
+        },
+        .Err(e) => {
+            write_err("${e.message}\n")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = []
+    while std.sys.Env.arg(argv.len()) is .Some(word) { argv.push(word) }
+    run_cli(argv)
+}

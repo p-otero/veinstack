@@ -1,0 +1,78 @@
+namespace vstack.mockup
+
+test "size, scheme, name, and shot filename parsing" {
+    assert parse_size("1440x900") == .Some(Size { width: 1440, height: 900 })
+    assert parse_size("390x844") == .Some(Size { width: 390, height: 844 })
+    assert parse_size("bad") is .None
+    assert parse_size("50x50") is .None
+    assert parse_sizes("1440x900,390x844") is .Ok(v) && v.len() == 2u64
+    assert parse_sizes("nope") is .Err(_)
+    assert parse_schemes("all") == .Ok(["dark", "light"])
+    assert parse_schemes("light") == .Ok(["light"])
+    assert parse_schemes("neon") is .Err(_)
+    assert valid_name("media-viewer_1") && !valid_name("../escape") && !valid_name(".hidden") && !valid_name("")
+    assert parse_shot_filename("out-long-list-dark-1440x900.png") == .Some(("long-list", "dark", "1440x900"))
+    assert parse_shot_filename("out-empty-light-390x844.png") == .Some(("empty", "light", "390x844"))
+    assert parse_shot_filename("other.png") is .None
+}
+
+test "gitignore, gaps validation, static lint rules, and clean" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vmk-unit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mockups = join_path(dir.path(), ".mockups")
+        ensure_mockups_gitignore(mockups)?
+        assert std.sys.Fs.read_text(join_path(mockups, ".gitignore"))? == "*\n"
+
+        let screen_dir = join_path(mockups, "bad")
+        std.sys.Fs.make_dir_all(screen_dir)?
+        let missing = lint_mockup_sources(screen_dir)?
+        assert missing.len() == 1u64 && missing[0].rule == "missing-screen"
+
+        std.sys.write_text(join_path(screen_dir, "screen.blood"), "namespace other\nlet x = std.sys.Net\nlet h = \"<html>\"\n")?
+        let probs = lint_mockup_sources(screen_dir)?
+        let rules: Vec<str> = [p.rule.clone() for p in probs]
+        assert rules.contains("namespace") && rules.contains("no-network") && rules.contains("no-synthetic-html")
+
+        std.sys.write_text(join_path(screen_dir, "gaps.json"), "[{\"component\":\"vstack.page.dialog\",\"missing\":\"maximize\",\"reason\":\"fixed width\"}]")?
+        let gaps = read_gaps(screen_dir)?
+        assert gaps.len() == 1u64 && gaps[0].component == "vstack.page.dialog"
+
+        std.sys.write_text(join_path(screen_dir, "gaps.json"), "[{\"component\":\"\",\"missing\":\"x\",\"reason\":\"y\"}]")?
+        assert (try read_gaps(screen_dir)).is_err()
+
+        let cleaned = clean_mockups(.Some("bad"), RunOptions { project_dir: ".", mockups_dir: .Some(mockups.clone()) })?
+        assert cleaned.starts_with("cleaned ") && !exists(screen_dir)
+    }
+}
+
+test "gallery groups screenshots by screen, state, theme, and viewport with gaps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vmk-gal-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mockups = join_path(dir.path(), ".mockups")
+        let screen_dir = join_path(mockups, "review-desk")
+        std.sys.Fs.make_dir_all(screen_dir)?
+        let fake_png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        for file in [
+            "out-default-dark-1440x900.png",
+            "out-default-light-1440x900.png",
+            "out-empty-dark-390x844.png",
+        ] {
+            std.sys.Fs.write(join_path(screen_dir, file), fake_png.clone())?
+        }
+        std.sys.write_text(join_path(screen_dir, "gaps.json"), "[{\"component\":\"vstack.page.dialog\",\"missing\":\"maximize toggle\",\"reason\":\"fixed presets only\"}]")?
+
+        let report = build_gallery(mockups)?
+        assert report.screens == 1u64 && report.states == 2u64 && report.themes == 2u64 && report.screenshots.len() == 3u64
+        assert std.sys.Fs.read_text(join_path(mockups, ".gitignore"))? == "*\n"
+        let html = std.sys.Fs.read_text(report.gallery)?
+        assert html.contains("review-desk") && html.contains("out-default-dark-1440x900.png") && html.contains("out-empty-dark-390x844.png")
+        assert html.contains("maximize toggle")
+        let summary = format_gallery_report(report)
+        assert summary.contains("3 screenshots: 1 screens, 2 states, 2 themes")
+
+        let cleaned_all = clean_mockups(.None, RunOptions { project_dir: ".", mockups_dir: .Some(mockups.clone()) })?
+        assert cleaned_all.starts_with("cleaned ") && !exists(mockups)
+    }
+}

@@ -1,0 +1,394 @@
+/// Syncs a cached short-path Blood workspace for compiling and running `.mockups/<name>/` against real `vstack.kit` and `vstack.page`.
+namespace vstack.mockup
+
+priv const UI_PACKAGES: [str; 6] = [
+    "src/contracts",
+    "src/domain",
+    "src/diff",
+    "src/kit",
+    "src/view",
+    "src/page",
+]
+
+priv fn sha256_prefix(text: str) -> str {
+    let hex = ""
+    std.enc.push_hex(mut hex, std.crypto.sha256(std.bytes.of_str(text)), 6)
+    hex
+}
+
+/// Deterministic short-path build cache directory in `%TEMP%` so Blood's incremental cache is reused across runs.
+pub fn cache_dir(repo_root: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."
+    join_path(base, "vmk-${sha256_prefix(repo_root)}")
+}
+
+priv fn write_if_changed(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { MockupError } {
+    if exists(path) {
+        if (try std.sys.Fs.read(path)).ok() is .Some(existing) {
+            if existing == bytes { return }
+        }
+    }
+    if parent_of(path) is .Some(parent) {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail err("mkdir $parent: $e") }
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail err("write $path: $e") }
+}
+
+priv fn write_text_if_changed(path: str, text: str) needs { std.sys.Fs } fails { MockupError } {
+    write_if_changed(path, std.slice.to_vec(std.bytes.of_str(text)))?
+}
+
+/// Copies `from` to `to`, writing only files whose bytes differ and deleting stale files in `to`.
+priv fn sync_dir(from: str, to: str) needs { std.sys.Fs } fails { MockupError } {
+    try { std.sys.Fs.make_dir_all(to)? } catch { e => fail err("mkdir $to: $e") }
+    let src_entries = try { std.sys.Fs.list(from)? } catch { e => fail err("list $from: $e") }
+    let keep: Vec<str> = []
+    for entry in src_entries {
+        if entry.name == "__pycache__" || entry.name == ".blood" { continue }
+        keep.push(entry.name.clone())
+        let src = join_path(from, entry.name)
+        let dst = join_path(to, entry.name)
+        if is_dir(src) {
+            sync_dir(src, dst)?
+        } else {
+            let bytes = try { std.sys.Fs.read(src)? } catch { e => fail err("read $src: $e") }
+            write_if_changed(dst, bytes)?
+        }
+    }
+    if (try std.sys.Fs.list(to)).ok() is .Some(dst_entries) {
+        for entry in dst_entries {
+            if !keep.contains(entry.name) { remove_tree(join_path(to, entry.name)) }
+        }
+    }
+}
+
+priv fn workspace_source() -> str {
+    "Workspace {\n    members: [\"src/contracts\", \"src/domain\", \"src/diff\", \"src/kit\", \"src/view\", \"src/page\", \"runner\"]\n}\n"
+}
+
+priv fn runner_package_source() -> str {
+    std.text.join([
+        "Package {",
+        "    name: \"mockup.runner\"",
+        "    src: \".\"",
+        "    entry: \"mockup.runner.main\"",
+        "    caps: [.Clock, .Env, .Fs, .Process, .Stdio]",
+        "    deps: [",
+        "        Dep { name: \"vstack.contracts\", source: .Path { path: \"../src/contracts\" }, caps: [] }",
+        "        Dep { name: \"vstack.domain\", source: .Path { path: \"../src/domain\" }, caps: [] }",
+        "        Dep { name: \"vstack.diff\", source: .Path { path: \"../src/diff\" }, caps: [] }",
+        "        Dep { name: \"vstack.kit\", source: .Path { path: \"../src/kit\" }, allow_ffi: true }",
+        "        Dep { name: \"vstack.view\", source: .Path { path: \"../src/view\" } }",
+        "        Dep { name: \"vstack.page\", source: .Path { path: \"../src/page\" }, allow_ffi: true }",
+        "        Dep { name: \"image\", source: .Blood }",
+        "        Dep { name: \"ui\", source: .Blood, allow_ffi: true, allow_callbacks: [\"blood_ui_live_relayout_cb\"] }",
+        "        Dep { name: \"ui.app\", source: .Blood, allow_ffi: true }",
+        "        Dep { name: \"ui.tokens\", source: .Blood }",
+        "    ]",
+        "}",
+        "",
+    ], "\n")
+}
+
+/// Generated Blood entry point compiled alongside the mockup's `.blood` files.
+/// Supports `render` (headless PNGs via `ui.app.Runner.open_headless`) and `open` (live native window with interactive switcher).
+priv fn runner_main_source() -> str {
+    let lines: Vec<str> = [
+        "namespace mockup.runner",
+        "",
+        "@derive(Copy, Eq, Show)",
+        "struct Win {}",
+        "",
+        "priv const FONTS: [(u8, str); 6] = [",
+        "    (16u8, \"geist-400.ttf\"), (17u8, \"geist-500.ttf\"), (18u8, \"geist-600.ttf\"),",
+        "    (19u8, \"geist-650.ttf\"), (20u8, \"geist-mono-400.ttf\"), (21u8, \"vstack-icons.ttf\"),",
+        "]",
+        "",
+        "priv fn option(name: str) -> Option<str> needs { std.sys.Env } {",
+        "    let at: u64 = 0u64",
+        "    while std.sys.Env.arg(at) is .Some(own) {",
+        "        if own == name { return std.sys.Env.arg(at + 1u64) }",
+        "        at += 1u64",
+        "    }",
+        "    .None",
+        "}",
+        "",
+        "priv fn write_out(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_ok() }",
+        "priv fn write_err(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))).is_ok() }",
+        "",
+        "priv fn scheme_of(name: str) -> vstack.page.Scheme { if name == \"light\" { .Light } else { .Dark } }",
+        "",
+        "priv fn parse_size(text: str) -> (f32, f32) {",
+        "    let parts: Vec<str> = [p.clone() for p in text.split(\"x\")]",
+        "    if parts.len() != 2u64 { return (1440.0, 900.0) }",
+        "    let w = ((try std.num.parse_i64(parts[0])).ok() ?? 1440).to_f32()",
+        "    let h = ((try std.num.parse_i64(parts[1])).ok() ?? 900).to_f32()",
+        "    (w, h)",
+        "}",
+        "",
+        "priv fn make_state(state_name: str, scheme: str, w: f32) -> vstack.page.State {",
+        "    let s = vstack.page.State.open(.None)",
+        "    s.scheme = scheme_of(scheme)",
+        "    s.linear = true",
+        "    s.touch = w < 768.0",
+        "    s.fit(w)",
+        "    mockup.setup(state_name, mut s)",
+        "    s",
+        "}",
+        "",
+        "priv fn window_spec(title: str, w: f32, h: f32, dark: bool, mut sh: ui.app.Shell<Win, vstack.page.Msg>) {",
+        "    sh.window_with(Win {}, title, ui.app.WindowSpec {",
+        "        kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .Some(ui.app.Size.new(360.0, 480.0)), visible: true }",
+        "        theme: if dark { .Dark } else { .Light }",
+        "    })",
+        "}",
+        "",
+        "priv fn render_one(state_name: str, scheme: str, size_label: str, out_file: str, fonts: str) -> bool needs { ui.WindowHost, std.sys.Fs } {",
+        "    let (w, h) = parse_size(size_label)",
+        "    let state = make_state(state_name, scheme, w)",
+        "    let r = ui.app.Runner.open_headless<Win, vstack.page.Msg>(ui.BackingScale.Scale1x)",
+        "    defer r.close()",
+        "    r.set_idle_wait_ms(0u64)",
+        "    for (face, file) in FONTS { r.font(face, \"$$fonts/$$file\") }",
+        "    let focus = ui.Id.none()",
+        "    let turns: u64 = 0u64",
+        "    while turns < 4u64 {",
+        "        let going = r.next(mut state,",
+        "            |s, mut sh| window_spec(\"Mockup: $$state_name\", w, h, s.dark(), mut sh),",
+        "            |_id, s, mut v| {",
+        "                mockup.draw(state_name, s, mut v)",
+        "                vstack.page.ring(mut v, focus)",
+        "            },",
+        "            vstack.page.on)",
+        "        if !going { break }",
+        "        turns += 1u64",
+        "    }",
+        "    let saved = false",
+        "    let _ = r.with_window(Win {}) { mut own => saved = own.screenshot(out_file) }",
+        "    saved",
+        "}",
+        "",
+        "priv fn run_render() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {",
+        "    let out_dir = option(\"--out-dir\") ?? \".\"",
+        "    let fonts = option(\"--fonts\") ?? \"src/assets/fonts\"",
+        "    let state_filter = option(\"--state\") ?? \"all\"",
+        "    let schemes_arg = option(\"--schemes\") ?? \"dark,light\"",
+        "    let sizes_arg = option(\"--sizes\") ?? \"1440x900,390x844\"",
+        "    let all_states = mockup.states()",
+        "    if all_states.is_empty() { all_states.push(\"default\") }",
+        "    let wanted_states: Vec<str> = []",
+        "    if state_filter == \"all\" {",
+        "        for st in all_states { wanted_states.push(st.clone()) }",
+        "    } else {",
+        "        if !all_states.contains(state_filter) {",
+        "            write_err(\"unknown state '$$state_filter' (available: $${std.text.join(all_states, \", \")})\\n\")",
+        "            return 2u8",
+        "        }",
+        "        wanted_states.push(state_filter)",
+        "    }",
+        "    let schemes: Vec<str> = [p.trim().clone() for p in schemes_arg.split(\",\") if !p.trim().is_empty()]",
+        "    let sizes: Vec<str> = [p.trim().clone() for p in sizes_arg.split(\",\") if !p.trim().is_empty()]",
+        "    let ok = true",
+        "    for st in wanted_states {",
+        "        for sc in schemes {",
+        "            for sz in sizes {",
+        "                let sep = if out_dir.ends_with(\"\\\\\") || out_dir.ends_with(\"/\") { \"\" } else { \"/\" }",
+        "                let file = \"$$out_dir$${sep}out-$$st-$$sc-$$sz.png\"",
+        "                if render_one(st, sc, sz, file, fonts) {",
+        "                    write_out(\"RENDERED\\t$$st\\t$$sc\\t$$sz\\t$$file\\n\")",
+        "                } else {",
+        "                    write_err(\"failed to render $$file\\n\")",
+        "                    ok = false",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "    if ok { 0u8 } else { 1u8 }",
+        "}",
+        "",
+        "priv const ACT_NEXT_STATE: str = \"__mockup_next_state\"",
+        "priv const ACT_TOGGLE_SCHEME: str = \"__mockup_toggle_scheme\"",
+        "priv const ACT_TOGGLE_SIZE: str = \"__mockup_toggle_size\"",
+        "priv const ACT_TOGGLE_BAR: str = \"__mockup_toggle_bar\"",
+        "",
+        "priv fn toolbar_button(mut v: ui.View<vstack.page.Msg>, key: str, label: str, href: str, t: vstack.kit.theme.Theme) {",
+        "    let h = t.space.control_small",
+        "    let w = vstack.kit.metrics.width(label, vstack.kit.theme.SMALL.size, vstack.kit.metrics.MEDIUM) + 20.0",
+        "    let skin = vstack.kit.controls.Skin.ghost(t, t.popover, t.shape.control_at(h))",
+        "    vstack.kit.controls.pressable(mut v, key, label, w, h, skin, .Link(href.clone()), 0u8) { mut v =>",
+        "        v.row(\"in\", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>",
+        "            vstack.kit.controls.line(mut v, \"lbl\", label, vstack.kit.theme.SMALL.size, vstack.kit.metrics.MEDIUM, t.ink, vstack.kit.theme.SMALL.line)",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "priv fn draw_bar(mut v: ui.View<vstack.page.Msg>, state_name: str, dark: bool, phone: bool, shown: bool, t: vstack.kit.theme.Theme) {",
+        "    let pad = 12.0",
+        "    let h = t.space.control_small + 10.0",
+        "    v.stack(\"mockup-bar-layer\", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>",
+        "        let y = (v.height() - h - pad).max(pad)",
+        "        let x = pad",
+        "        vstack.page.at(mut v, x, y) { mut v =>",
+        "            let bg = t.popover",
+        "            let edge = t.floating_edge()",
+        "            let r = t.shape.floating_at(h)",
+        "            let sh = t.floating()",
+        "            let st = ui.Style { bg: .Some(bg), border: .Some(edge), border_w: 1.0, radius: r, shadow_blur: sh.shadow_blur, shadow_dy: sh.shadow_dy, shadow_alpha: sh.shadow_alpha }",
+        "            v.row(\"mockup-bar\", ui.Box { h: .Fixed(h), align: .Center, gap: 4.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 4.0 }, style: v.style(st) }) { mut v =>",
+        "                if shown {",
+        "                    toolbar_button(mut v, \"st\", \"State: $$state_name\", ACT_NEXT_STATE, t)",
+        "                    toolbar_button(mut v, \"sc\", if dark { \"Theme: dark\" } else { \"Theme: light\" }, ACT_TOGGLE_SCHEME, t)",
+        "                    toolbar_button(mut v, \"sz\", if phone { \"390x844\" } else { \"1440x900\" }, ACT_TOGGLE_SIZE, t)",
+        "                    toolbar_button(mut v, \"hd\", \"Hide\", ACT_TOGGLE_BAR, t)",
+        "                } else {",
+        "                    toolbar_button(mut v, \"sh\", \"Mockup\", ACT_TOGGLE_BAR, t)",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "priv fn run_open() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {",
+        "    let fonts = option(\"--fonts\") ?? \"src/assets/fonts\"",
+        "    let all_states = mockup.states()",
+        "    if all_states.is_empty() { all_states.push(\"default\") }",
+        "    let state_idx: u64 = 0u64",
+        "    if option(\"--state\") is .Some(want) {",
+        "        for i in 0u64..all_states.len() { if all_states[i] == want { state_idx = i } }",
+        "    }",
+        "    let scheme = option(\"--scheme\") ?? \"dark\"",
+        "    let size_arg = option(\"--size\") ?? \"1440x900\"",
+        "    let (init_w, init_h) = parse_size(size_arg)",
+        "    let phone = init_w < 768.0",
+        "    let bar_shown = true",
+        "    let state = make_state(all_states[state_idx], scheme, if phone { 390.0 } else { init_w })",
+        "    let focus = ui.Id.none()",
+        "    let r = ui.app.Runner.open<Win, vstack.page.Msg>()",
+        "    defer r.close()",
+        "    for (face, file) in FONTS { r.font(face, \"$$fonts/$$file\") }",
+        "    r.set_idle_wait_ms(16u64)",
+        "    while r.next(mut state,",
+        "        |s, mut sh| window_spec(\"Blood Mockup — $${all_states[state_idx]}\", init_w, init_h, s.dark(), mut sh),",
+        "        |_id, s, mut v| {",
+        "            let t = s.theme()",
+        "            if phone && v.width() > 420.0 {",
+        "                v.row(\"phone-host\", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(t.muted) }) }) { mut v =>",
+        "                    v.stack(\"phone-frame\", ui.Box { w: .Fixed(390.0), h: .Fixed(844.0f32.min(v.height() - 24.0)), style: v.style(ui.Style { bg: .Some(t.page), border: .Some(t.edge), border_w: 1.0, radius: 16.0 }) }) { mut v =>",
+        "                        mockup.draw(all_states[state_idx], s, mut v)",
+        "                    }",
+        "                }",
+        "            } else {",
+        "                mockup.draw(all_states[state_idx], s, mut v)",
+        "            }",
+        "            vstack.page.ring(mut v, focus)",
+        "            draw_bar(mut v, all_states[state_idx], s.dark(), phone, bar_shown, t)",
+        "        },",
+        "        vstack.page.on) {",
+        "        let changed = false",
+        "        for eff in state.take_effects() {",
+        "            let .OpenLink(href) = eff else { continue }",
+        "            if href == ACT_NEXT_STATE {",
+        "                state_idx = (state_idx + 1u64) % all_states.len()",
+        "                changed = true",
+        "            } else if href == ACT_TOGGLE_SCHEME {",
+        "                scheme = if scheme == \"dark\" { \"light\" } else { \"dark\" }",
+        "                changed = true",
+        "            } else if href == ACT_TOGGLE_SIZE {",
+        "                phone = !phone",
+        "                changed = true",
+        "            } else if href == ACT_TOGGLE_BAR {",
+        "                bar_shown = !bar_shown",
+        "                r.invalidate(Win {})",
+        "            }",
+        "        }",
+        "        if changed {",
+        "            let cur_w = if phone { 390.0 } else { match r.window(Win {}) { .Some(info) => info.w, .None => init_w } }",
+        "            state = make_state(all_states[state_idx], scheme, cur_w)",
+        "            r.invalidate(Win {})",
+        "        } else if r.window(Win {}) is .Some(info) {",
+        "            state.fit(if phone { 390.0 } else { info.w })",
+        "        }",
+        "    }",
+        "    0u8",
+        "}",
+        "",
+        "pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {",
+        "    let mode = std.sys.Env.arg(0u64) ?? \"render\"",
+        "    provide { ui.WindowHost } {",
+        "        if mode == \"open\" { run_open() } else { run_render() }",
+        "    }",
+        "}",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Prepares the cached Blood workspace with the real project UI packages + the mockup's `.blood` files.
+pub fn prepare_workspace(repo_root: str, mockup_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MockupError } {
+    let work = cache_dir(repo_root)
+    try { std.sys.Fs.make_dir_all(work)? } catch { e => fail err("mkdir $work: $e") }
+    write_text_if_changed(join_path(work, "workspace.blood"), workspace_source())?
+    for pkg in UI_PACKAGES {
+        sync_dir(join_path(repo_root, pkg), join_path(work, pkg))?
+    }
+    let runner_dir = join_path(work, "runner")
+    try { std.sys.Fs.make_dir_all(runner_dir)? } catch { e => fail err("mkdir $runner_dir: $e") }
+    let mockup_files: Vec<(str, str)> = []
+    collect_blood_files(mockup_dir, "", mut mockup_files)?
+    let keep: Vec<str> = ["package.blood", "runner_main.blood"]
+    for (rel, full) in mockup_files {
+        let flat = rel.replace("/", "__").replace("\\", "__")
+        keep.push(flat.clone())
+        let bytes = try { std.sys.Fs.read(full)? } catch { e => fail err("read $full: $e") }
+        write_if_changed(join_path(runner_dir, flat), bytes)?
+    }
+    write_text_if_changed(join_path(runner_dir, "package.blood"), runner_package_source())?
+    write_text_if_changed(join_path(runner_dir, "runner_main.blood"), runner_main_source())?
+    if (try std.sys.Fs.list(runner_dir)).ok() is .Some(entries) {
+        for entry in entries {
+            if !keep.contains(entry.name) { remove_tree(join_path(runner_dir, entry.name)) }
+        }
+    }
+    let lock_path = join_path(work, "package.lock")
+    if !exists(lock_path) {
+        let locked = run_blood(work, ["pkg", "lock"])?
+        if !locked.ok { fail err("blood pkg lock failed:\n${locked.stdout}${locked.stderr}") }
+    }
+    work
+}
+
+priv fn find_on_path(exe_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? ""
+    for dir in path_env.split(";") {
+        if dir.is_empty() { continue }
+        let cand = join_path(dir, exe_name)
+        if exists(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+pub fn resolve_blood() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD") is .Some(v) && !v.is_empty() { return v }
+    if find_on_path("blood.exe") is .Some(p) { return p }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        let cand = join_path(la, "Programs\\Blood\\bin\\blood.exe")
+        if exists(cand) { return cand }
+    }
+    "blood"
+}
+
+pub struct CmdOutput {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn run_blood(work: str, args: Vec<str>) -> CmdOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MockupError } {
+    let blood = resolve_blood()
+    let cmd = std.sys.command(blood)
+    cmd.args = args.clone()
+    cmd.cwd = work.clone()
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail err("blood failed to start: $e") }
+    let ok = out.status is .Code { code: 0 }
+    CmdOutput { ok, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
