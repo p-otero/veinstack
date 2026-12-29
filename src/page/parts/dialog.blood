@@ -26,6 +26,10 @@ pub struct Frame {
     /// Where it hangs from in a wide window, under the control that opened it: how far its right side is from the window's.
     /// Without one it is in the middle, and the page behind goes dim.
     pub hangs: Option<f32> = .None
+    /// Whether the dialog offers Maximize/Restore on wide windows.
+    pub maximizable: bool = true
+    /// Whether the dialog is currently maximized.
+    pub maximized: bool = false
     /// In reading order: the one that closes first, the one that does it last.
     pub buttons: Vec<Button>
 }
@@ -37,9 +41,15 @@ pub const WIDEST: f32 = 1152.0
 /// Below this width a dialog is a sheet and its buttons stack.
 pub const SHEET: f32 = 640.0
 
+/// Gap between the Maximize/Restore and Close icon buttons in the dialog header.
+priv const CORNER_GAP: f32 = 8.0
+
+/// How wide a maximized dialog is in this window.
+pub fn maximized_width(window: f32, sp: vstack.kit.theme.Space) -> f32 { (window - 2.0 * sp.floating_offset).max(0.0) }
+
 /// How wide the body of a dialog of `wide` is in this window.
-pub fn room(window: f32, wide: f32, sp: vstack.kit.theme.Space) -> f32 {
-    let w = if window < SHEET { window } else { wide.min(window - 2.0 * sp.floating_offset) }
+pub fn room(window: f32, wide: f32, sp: vstack.kit.theme.Space, maximized: bool = false) -> f32 {
+    let w = if window < SHEET { window } else if maximized { maximized_width(window, sp) } else { wide.min(window - 2.0 * sp.floating_offset) }
     w - 2.0 * sp.surface_pad - 2.0
 }
 
@@ -47,6 +57,8 @@ pub fn room(window: f32, wide: f32, sp: vstack.kit.theme.Space) -> f32 {
 pub fn body_id() -> ui.Id { inside().child("body").child("down").child("content") }
 
 pub fn button_id(text: str) -> ui.Id { inside().child("foot").child(text).child("hit") }
+
+pub fn maximize_id() -> ui.Id { ui.key("vstack").child("overlay").child("place").child("line").child("dialog").child("corner").child("line").child("maximize").child("hit") }
 
 pub fn close_id() -> ui.Id { ui.key("vstack").child("overlay").child("place").child("line").child("dialog").child("corner").child("line").child("close").child("hit") }
 
@@ -64,12 +76,16 @@ priv struct Measure {
     body: f32
     tall: f32
     sheet: bool
+    maximizable: bool
+    maximized: bool
 }
 
-priv fn measure(f: Frame, t: vstack.kit.theme.Theme, w: f32, h: f32) -> Measure {
+priv fn measure(f: Frame, t: vstack.kit.theme.Theme, w: f32, h: f32, maximized_state: bool) -> Measure {
     let sp = t.space
     let sheet = w < SHEET
-    let room = room(w, f.wide, sp)
+    let maximizable = f.maximizable && f.hangs is .None && !sheet
+    let maximized = maximizable && (f.maximized || maximized_state)
+    let room = room(w, f.wide, sp, maximized)
     let about = vstack.kit.prose.height(f.about, vstack.kit.theme.TEXT, vstack.kit.metrics.REGULAR, room)
     let wrong = vstack.kit.prose.height(f.wrong, vstack.kit.theme.TEXT, vstack.kit.metrics.REGULAR, room)
     let lines = if f.buttons.is_empty() { 0u64 } else if sheet { f.buttons.len() } else { 1u64 }
@@ -77,8 +93,10 @@ priv fn measure(f: Frame, t: vstack.kit.theme.Theme, w: f32, h: f32) -> Measure 
     let around = 2.0 * sp.surface_pad + 2.0 + head(sp) + (if sheet { t.strip } else { 0.0 }) + (if f.body > 0.0 { sp.group } else { 0.0 })
         + (if about > 0.0 { about + sp.group } else { 0.0 }) + (if wrong > 0.0 { wrong + sp.group } else { 0.0 }) + (if foot > 0.0 { foot + sp.group } else { 0.0 })
     let most = h - t.dialog_top() - (if sheet { 0.0 } else { sp.floating_offset })
-    let body = f.body.min((most - around).max(0.0))
-    Measure { room, about, wrong, foot, body, tall: around + body, sheet }
+    let available = (most - around).max(0.0)
+    let body = if maximized && f.body > 0.0 { available } else { f.body.min(available) }
+    let tall = if maximized { most.max(around) } else { around + body }
+    Measure { room, about, wrong, foot, body, tall, sheet, maximizable, maximized }
 }
 
 /// The name under which `pieces` keeps how far a dialog's body has moved.
@@ -87,13 +105,13 @@ pub const NAME: str = "dialog"
 /// Draws `f` in the middle of the window. `body` gets a column [[room]] wide. When it is long, a
 /// control of its body out of view stays out of the keyboard's reach: [[draw_in]] brings it into view.
 pub fn draw(mut v: ui.View<vstack.page.Msg>, f: Frame, t: vstack.kit.theme.Theme, body: |mut ui.View<vstack.page.Msg>| -> ()) {
-    placed(mut v, .None, f, t) { mut v, _t => body(mut v) }
+    placed(mut v, .None, f, t, false, false) { mut v, _t => body(mut v) }
 }
 
 /// As [[draw]], and what `body` draws with the theme it gets comes into view when it takes the
 /// keyboard. `pieces.State.first` says which control the body starts with.
 pub fn draw_in(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, f: Frame, t: vstack.kit.theme.Theme, body: |mut ui.View<vstack.page.Msg>, vstack.kit.theme.Theme| -> ()) {
-    placed(mut v, .Some(Held { from: s.pieces.offset(NAME).y, first: s.pieces.first }), f, t, body)
+    placed(mut v, .Some(Held { from: s.pieces.offset(NAME).y, first: s.pieces.first }), f, t, s.dialog_maximized, s.pieces.typing()) { mut v, t => body(mut v, t) }
 }
 
 /// How far the body has moved, for a dialog whose page keeps it.
@@ -103,11 +121,11 @@ priv struct Held {
     first: ui.Id
 }
 
-priv fn placed(mut v: ui.View<vstack.page.Msg>, own: Option<Held>, f: Frame, t: vstack.kit.theme.Theme, body: |mut ui.View<vstack.page.Msg>, vstack.kit.theme.Theme| -> ()) {
+priv fn placed(mut v: ui.View<vstack.page.Msg>, own: Option<Held>, f: Frame, t: vstack.kit.theme.Theme, maximized_state: bool, typing: bool, body: |mut ui.View<vstack.page.Msg>, vstack.kit.theme.Theme| -> ()) {
     let sp = t.space
     let w = v.width()
     let h = v.height()
-    let m = measure(f, t, w, h)
+    let m = measure(f, t, w, h, maximized_state)
     let wide = m.room + 2.0 * sp.surface_pad + 2.0
     let round = t.shape.floating_at(m.tall)
     let radii = if m.sheet { ui.CornerRadii.new(round, round, 0.0, 0.0) } else { ui.CornerRadii.new(round, round, round, round) }
@@ -115,30 +133,33 @@ priv fn placed(mut v: ui.View<vstack.page.Msg>, own: Option<Held>, f: Frame, t: 
         overlay: true, blocks_input: true, bg: .Some(t.dialog), border_w: 1.0, border: .Some(t.floating_edge()), radii: .Some(radii)
         ..t.floating()
     })
-    let hangs: Option<f32> = if m.sheet { .None } else { f.hangs }
-    let y = if m.sheet { h - m.tall + 1.0 } else if hangs is .Some(_) { sp.items + sp.control + sp.inline } else { ((h - m.tall) / 2.0).round().max(t.dialog_top()) }
-    let x = if hangs is .Some(right) { (w - right - wide).max(sp.floating_offset) } else { ((w - wide) / 2.0).round() }
+    let hangs: Option<f32> = if m.sheet || m.maximized { .None } else { f.hangs }
+    let y = if m.sheet { h - m.tall + 1.0 } else if m.maximized { t.dialog_top() } else if hangs is .Some(_) { sp.items + sp.control + sp.inline } else { ((h - m.tall) / 2.0).round().max(t.dialog_top()) }
+    let x = if m.maximized { sp.floating_offset } else if hangs is .Some(right) { (w - right - wide).max(sp.floating_offset) } else { ((w - wide) / 2.0).round() }
     let top = y + sp.surface_pad + 1.0 + head(sp) + sp.group + (if m.about > 0.0 { m.about + sp.group } else { 0.0 })
     let spot = ui.Rect { x: x + sp.surface_pad + 1.0, y: top, w: m.room + RING, h: m.body }
-    vstack.page.at(mut v, x, y) { mut v => panel(mut v, own, f, m, t, wide, style, spot, body) }
+    vstack.page.at(mut v, x, y) { mut v => panel(mut v, own, f, m, t, wide, style, spot, typing, body) }
 }
 
 priv fn panel(
-    mut v: ui.View<vstack.page.Msg>, own: Option<Held>, f: Frame, m: Measure, t: vstack.kit.theme.Theme, wide: f32, style: ui.StyleId, spot: ui.Rect
+    mut v: ui.View<vstack.page.Msg>, own: Option<Held>, f: Frame, m: Measure, t: vstack.kit.theme.Theme, wide: f32, style: ui.StyleId, spot: ui.Rect, typing: bool
     body: |mut ui.View<vstack.page.Msg>, vstack.kit.theme.Theme| -> (),
 ) {
     let sp = t.space
     v.stack("dialog", ui.Box { w: .Fixed(wide), h: .Fixed(m.tall), style }) { mut v =>
         v.describe_dialog()
+        if m.maximizable && !typing { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
         let pad = v.style(ui.Style { pad: ui.Insets.all(sp.surface_pad + 1.0) })
+        let title_reserved = if m.maximizable { 2.0 * sp.control_small + CORNER_GAP + sp.items } else { sp.control }
         v.col("inside", ui.Box { w: .Fill, h: .Fill, gap: sp.group, style: pad }) { mut v =>
-            vstack.kit.controls.clipped(mut v, "title", f.title, sp.title.size, vstack.kit.metrics.SEMIBOLD, t.ink, head(sp), m.room - sp.control)
+            vstack.kit.controls.clipped(mut v, "title", f.title, sp.title.size, vstack.kit.metrics.SEMIBOLD, t.ink, head(sp), (m.room - title_reserved).max(0.0))
             if m.about > 0.0 { vstack.kit.prose.draw(mut v, "about", f.about, vstack.kit.theme.TEXT, vstack.kit.metrics.REGULAR, t.quiet, m.room) }
             if f.body > 0.0 { held(mut v, own, f, m, t, spot, body) }
+            if m.maximized && f.body <= 0.0 { v.spacer("fill", .Fixed(1.0), .Fill) }
             if m.wrong > 0.0 { vstack.kit.prose.draw(mut v, "wrong", f.wrong, vstack.kit.theme.TEXT, vstack.kit.metrics.REGULAR, t.tint(.Destructive).solid, m.room) }
             foot(mut v, f, m, t)
         }
-        close(mut v, t, wide)
+        corner(mut v, m, t, wide)
     }
 }
 
@@ -208,17 +229,25 @@ priv fn button(mut v: ui.View<vstack.page.Msg>, own: Button, t: vstack.kit.theme
     }
 }
 
-/// The cross, centred on the title's line.
-priv fn close(mut v: ui.View<vstack.page.Msg>, t: vstack.kit.theme.Theme, wide: f32) {
+/// The corner actions (Maximize/Restore beside Close), centred on the title's line with generous
+/// corner clearance (`pad >= radius * 0.6`).
+priv fn corner(mut v: ui.View<vstack.page.Msg>, m: Measure, t: vstack.kit.theme.Theme, wide: f32) {
     let sp = t.space
     let side = sp.pressed(sp.control_small)
     let more = (side - sp.control_small) / 2.0
     let y = if sp.touch > 0.0 { 1.0 + sp.surface_pad + (head(sp) - side) / 2.0 } else { 1.0 + sp.surface_pad - sp.inline - more }
+    let controls_w = if m.maximizable { 2.0 * side + CORNER_GAP } else { side }
+    let skin = vstack.kit.controls.Skin.ghost(t, t.dialog, t.shape.control_at(side))
     v.col("corner", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         vstack.kit.controls.gap_h(mut v, "y", y)
         v.row("line", ui.Box { w: .Fill, h: .Fixed(side) }) { mut v =>
-            vstack.kit.controls.gap_w(mut v, "x", wide - 1.0 - (sp.surface_pad - sp.inline) - side + more)
-            vstack.kit.controls.icon_button(mut v, "close", "Close", vstack.kit.icon.X, side, t.quiet, vstack.kit.controls.Skin.ghost(t, t.dialog, t.shape.control_at(side)), .Close)
+            vstack.kit.controls.gap_w(mut v, "x", wide - 1.0 - (sp.surface_pad - sp.inline) - controls_w + more)
+            if m.maximizable {
+                let (label, mark) = if m.maximized { ("Restore dialog (M)", vstack.kit.icon.MINIMIZE) } else { ("Maximize dialog (M)", vstack.kit.icon.MAXIMIZE) }
+                vstack.kit.controls.icon_button(mut v, "maximize", label, mark, side, t.quiet, skin, .MaximizeDialog)
+                vstack.kit.controls.gap_w(mut v, "gap", CORNER_GAP)
+            }
+            vstack.kit.controls.icon_button(mut v, "close", "Close", vstack.kit.icon.X, side, t.quiet, skin, .Close)
         }
     }
 }
