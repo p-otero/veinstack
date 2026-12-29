@@ -3,7 +3,7 @@
 namespace vstack.board
 
 /// The page draws in a canvas from WebAssembly, and its controls are placed with inline styles.
-priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 priv fn page_file_type(name: str) -> Option<str> {
     let types: [(str, str); 8] = [
@@ -59,6 +59,45 @@ pub fn PageFiles.read(files: PageFiles, name: str) -> Option<Vec<u8>> needs { st
     }
 }
 
+/// Short content hash for cache-busted asset URLs, or none when the file is absent.
+priv fn PageFiles.stamp(files: PageFiles, name: str) -> Option<str> needs { std.sys.Fs } {
+    let hash: str = match files {
+        .Program(pack) => {
+            let .Some(file) = pack.find("$PACKED$name") else { return .None }
+            file.hash.clone()
+        }
+        .Folder(_) => {
+            let .Some(found) = files.read(name) else { return .None }
+            bytes_hex(found.view_of())
+        }
+    }
+    .Some(if hash.len() >= 12 { "${hash[0..12]}" } else { hash })
+}
+
+/// Adds `?v=<hash>` to static assets in a live HTML page so browsers and the service worker cache them immutably.
+pub fn stamp_page(html: str, files: PageFiles) -> str needs { std.sys.Fs } {
+    let out = html.clone()
+    let static_assets: Vec<str> = [
+        "early.js", "host.js", "surface.wasm",
+        "fonts/geist-400.ttf", "fonts/geist-500.ttf", "fonts/geist-600.ttf", "fonts/geist-650.ttf",
+        "fonts/geist-mono-400.ttf", "fonts/vstack-icons.ttf",
+    ]
+    for name in static_assets {
+        let .Some(v) = files.stamp(name) else { continue }
+        let stamped = "$name?v=$v"
+        out = out.replace("\"$name\"", "\"$stamped\"").replace("url($name)", "url($stamped)")
+    }
+    let mapped: Vec<str> = []
+    for name in ["surface.wasm", "ui.wgsl"] {
+        if files.stamp(name) is .Some(v) { mapped.push("\"$name\":\"$name?v=$v\"") }
+    }
+    if !mapped.is_empty() && out.contains("</head>") {
+        let tag = "<script type=\"application/json\" id=\"page-assets\">{${std.text.join(mapped, ",")}}</script>\n</head>"
+        out = out.replace("</head>", tag)
+    }
+    out
+}
+
 /// The names of the page's files.
 pub fn PageFiles.names(files: PageFiles) -> Vec<str> needs { std.sys.Fs } {
     match files {
@@ -70,17 +109,28 @@ pub fn PageFiles.names(files: PageFiles) -> Vec<str> needs { std.sys.Fs } {
     }
 }
 
-/// A file of the page, or none when the path is another's. A program has them packed with gzip already.
-priv fn page_file_reply(ask: Ask, site: Site, path: str) -> Option<Reply> needs { std.sys.Fs } {
+/// A file of the page, or none when the path is another's. Prefers precompressed Brotli, then gzip.
+priv fn page_file_reply(ask: Ask, site: Site, path: str, version: Option<str> = .None) -> Option<Reply> needs { std.sys.Fs } {
     let name = "${path[1..]}"
     let .Some(kind) = page_file_type(name) else { return .None }
     if !is_page_file(name) { return .None }
     let inside: Option<vstack.packed.File> = if site.files is .Program(pack) { pack.find("$PACKED$name") } else { .None }
     let read: Option<Vec<u8>> = if inside is .Some(_) { .None } else { site.files.read(name) }
     let hash = if inside is .Some(file) { file.hash.clone() } else if read is .Some(found) { bytes_hex(found.view_of()) } else { return .None }
+    let short = if hash.len() >= 12 { "${hash[0..12]}" } else { hash.clone() }
+    let immutable = name != "sw.js" && name != "manifest.json" && version == .Some(short)
+    let cache = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
+    if accepts_brotli(ask) {
+        if site.files.read("$name.br") is .Some(br) {
+            let etag = "\"$hash-br\""
+            if matches_etag(ask, etag) { return .Some(not_modified(etag)) }
+            let headers: Vec<Header> = [header("Content-Type", kind), header("Cache-Control", cache), header("ETag", etag), header("Vary", "Accept-Encoding"), header("Content-Encoding", "br")]
+            return .Some(Reply { status: 200, headers, body: br })
+        }
+    }
     let etag = "\"$hash\""
     if matches_etag(ask, etag) { return .Some(not_modified(etag)) }
-    let headers: Vec<Header> = [header("Content-Type", kind), header("Cache-Control", "no-cache"), header("ETag", etag), header("Vary", "Accept-Encoding")]
+    let headers: Vec<Header> = [header("Content-Type", kind), header("Cache-Control", cache), header("ETag", etag), header("Vary", "Accept-Encoding")]
     let gzip = accepts_gzip(ask)
     if gzip { headers.push(header("Content-Encoding", "gzip")) }
     let body: Option<Vec<u8>> = .None

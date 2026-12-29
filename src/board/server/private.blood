@@ -37,6 +37,7 @@ priv struct PrivateOnJson {
 priv struct OpenedAccess {
     url: str,
     port: i64,
+    https: bool,
     /// Without a board nothing is published yet.
     running: bool,
 }
@@ -48,14 +49,16 @@ priv fn open_access(caller: Caller) -> OpenedAccess needs { std.sys.Net, std.sys
     let cli = TailscaleCli { env: caller.env.clone() }
     let port = recorded_port(home)
     let previous = read_private(home)
-    let host = tailnet_identity(cli)?.host
+    let identity = tailnet_identity(cli)?
+    let host = identity.host.clone()
+    let https = identity.https
     let _ = check_port(cli, host, port)?
     prepare_state(home)?
-    write_private(home, PrivateRecord { host: host.clone(), port })?
+    write_private(home, PrivateRecord { host: host.clone(), port, https: https_flag(https) })?
     if previous is .Some(before) && before.port != port { clean_up(home, cli, before.port) }
     let running = board_answers(home, port)
     if running {
-        try { publish_board(home, cli, host, port)? } catch {
+        try { publish_board(home, cli, host, port, https)? } catch {
             Unavailable { message, timed_out, cause } => {
                 put_back(home, previous)?
                 fail Unavailable { message, timed_out, cause }
@@ -70,7 +73,7 @@ priv fn open_access(caller: Caller) -> OpenedAccess needs { std.sys.Net, std.sys
         clear_own_retry(home, port)
         clean_up(home, cli, port)
     }
-    OpenedAccess { url: private_url(host, port), port, running }
+    OpenedAccess { url: private_url(host, port, https), port, https, running }
 }
 
 priv fn put_back(home: str, previous: Option<PrivateRecord>) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
@@ -78,14 +81,19 @@ priv fn put_back(home: str, previous: Option<PrivateRecord>) needs { std.sys.Fs 
 }
 
 priv fn turn_on(caller: Caller) -> Printed needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { vstack.contracts.VstackError } {
-    let OpenedAccess { url, port, running } = try { open_access(caller)? } catch {
+    let OpenedAccess { url, port, https, running } = try { open_access(caller)? } catch {
         Unavailable { message, .. } => fail as_vstack_error(message),
         vstack.contracts.VstackError { code, message, .. } => fail vstack.contracts.VstackError { code, message },
+    }
+    let transport = if https {
+        "  anyone else on the tailnet gets 403. It is private HTTPS inside the tailnet, never the internet."
+    } else {
+        "  anyone else on the tailnet gets 403. It is plain HTTP inside the tailnet, never the internet."
     }
     let lines: Vec<str> = [
         "vstack serve: private access on at $url",
         "  Open it on a phone or computer signed in to Tailscale with the account that owns this machine;",
-        "  anyone else on the tailnet gets 403. It is plain HTTP inside the tailnet, never the internet.",
+        transport,
     ]
     if start_with_windows(caller, true) { lines.push("  The board starts with Windows while this is on.") }
     if !running { lines.push("  $BOARD_DOWN") }
@@ -118,7 +126,7 @@ priv fn close_access(caller: Caller) -> ClosedAccess needs { std.sys.Clock, std.
     clear_own_retry(home, port)
     let withdrawn: Result<ServeEntry, vstack.contracts.VstackError> = try withdraw_now(home, TailscaleCli { env: caller.env.clone() }, port)
     let why: Option<str> = match withdrawn {
-        .Err(e) => .Some("the board refuses its tailnet address already, but vstack could not remove the Tailscale entry (${e.message}); remove it later with 'tailscale serve --http=$port off'"),
+        .Err(e) => .Some("the board refuses its tailnet address already, but vstack could not remove the Tailscale entry (${e.message}); remove it later with 'tailscale serve ${serve_flag(port, found.is_https())} off'"),
         .Ok(.Foreign) | .Ok(.Funnel) => .Some("the Tailscale entry on port $port is not the board's, so vstack left it"),
         .Ok(_) => .None,
     }
@@ -181,7 +189,7 @@ priv fn private_status(caller: Caller) -> Printed needs { std.sys.Net, std.sys.P
     let running = board_answers(home, record.port)
     let retrying: Option<str> = .None
     if running && read_private_retry(home) is .Some(retry) && retry.port == record.port { retrying = .Some(retry.reason.clone()) }
-    let url = private_url(record.host, record.port)
+    let url = private_url(record.host, record.port, record.is_https())
     let entry = match look.entry { .Some(found) => entry_words(found, running, retrying), .None => "unknown" }
     let lines: Vec<str> = [
         "vstack serve: private access on at $url",

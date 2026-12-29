@@ -43,10 +43,17 @@ const CASES = {
     const page = await fetch(url)
     same([page.status, page.headers.get("content-type"), page.headers.get("cache-control")], [200, "text/html; charset=utf-8", "no-store"], "the page")
     assert(/script-src 'self' 'wasm-unsafe-eval'/.test(page.headers.get("content-security-policy")), "its policy")
-    assert((await page.text()).includes('"kind":"live"'), "its source")
+    const html = await page.text()
+    assert(html.includes('"kind":"live"'), "its source")
     const wasm = await fetch(`${url}surface.wasm`), etag = wasm.headers.get("etag")
     same([wasm.status, wasm.headers.get("content-type"), wasm.headers.get("content-encoding")], [200, "application/wasm", "gzip"], "the program")
     same((await fetch(`${url}surface.wasm`, { headers: { "If-None-Match": etag } })).status, 304, "the program again")
+    const br = await fetch(`${url}surface.wasm`, { headers: { "Accept-Encoding": "gzip, br" } })
+    same([br.status, br.headers.get("content-encoding")], [200, "br"], "the program with brotli")
+    const stamped = /href="(surface\.wasm\?v=[0-9a-f]+)"/.exec(html)?.[1]
+    assert(!!stamped, "the page stamps surface.wasm")
+    same((await fetch(url + stamped)).headers.get("cache-control"), "public, max-age=31536000, immutable", "stamped assets are immutable")
+    same((await fetch(`${url}sw.js`)).headers.get("cache-control"), "no-cache", "the service worker is never immutable")
     for (const path of ["..%2fveinstack.db", "index.html", "fonts/", "nope.js"]) assert((await fetch(url + path)).status >= 400, path)
   },
   "approves in the task and tells its coordinator again": async (open, { home, logs }, shot) => {

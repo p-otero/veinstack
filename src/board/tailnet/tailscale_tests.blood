@@ -16,6 +16,10 @@ priv fn identity_text(stdout: str, stderr: str) -> str {
 test "the owner is told apart by an id a double cannot hold" {
     assert identity_text(status_json("Running", "null"), "") == "$BOX owner@example.test"
     assert identity_text(status_json("Running", "[]").replace("\"UserID\":", "\"UserID\" : "), "") == "$BOX owner@example.test"
+    let plain = try identity_of(status_json("Running", "null"), "")
+    assert plain is .Ok(id) && !id.https
+    let with_cert = try identity_of(status_json("Running", "null").replace("\"CurrentTailnet\":", "\"CertDomains\":[\"$BOX\"],\"CurrentTailnet\":"), "")
+    assert with_cert is .Ok(id) && id.https
 }
 
 test "each state of Tailscale is explained" {
@@ -42,7 +46,9 @@ test "vstack's entry is known by what it does, and everything else is left alone
     assert entry_text("null") == "\"free\""
     assert entry_text("{}") == "\"free\""
     assert entry_text("{\"TCP\":{\"5151\":{\"HTTP\":true}},$web}") == "\"ours\""
+    assert entry_text("{\"TCP\":{\"5151\":{\"HTTPS\":true}},$web}") == "\"ours\""
     assert entry_text("{\"TCP\":{\"5151\":{\"HTTP\":true}},\"Web\":{\"old.example-tailnet.ts.net:5151\":$PROXY}}") == "\"renamed\""
+    assert entry_text("{\"TCP\":{\"5151\":{\"HTTPS\":true}},\"Web\":{\"old.example-tailnet.ts.net:5151\":$PROXY}}") == "\"renamed\""
     assert entry_text("{\"TCP\":{\"15151\":{\"HTTP\":true}},$web}") == "\"free\""
     assert entry_text(r##"{"TCP":{"5151":{"HTTP":true}}}"##) == "\"foreign\""
     assert entry_text("{\"TCP\":{\"5151\":{\"HTTP\":true,\"HTTPS\":true}},$web}") == "\"foreign\""
@@ -64,7 +70,7 @@ priv layer ScriptedTailscale(entry: str, refusal: str): std.sys.Process {
         if args == "serve status --json" { return scripted(0, entry, "") }
         if refusal == "late" { fail std.sys.io(.TimedOut, cmd.program) }
         if !refusal.is_empty() { return scripted(1, "", refusal) }
-        if args == "serve --bg --http=5151 http://127.0.0.1:5151" || args == "serve --http=5151 off" { return scripted(0, "", "") }
+        if args == "serve --bg --http=5151 http://127.0.0.1:5151" || args == "serve --http=5151 off" || args == "serve --bg --https=5151 http://127.0.0.1:5151" || args == "serve --https=5151 off" { return scripted(0, "", "") }
         scripted(2, "", "unexpected: $args")
     }
     fn self_path() -> str fails { std.sys.IoError } { "vstack" }
@@ -100,6 +106,18 @@ test "publishing never takes another entry and says what tailscale said" {
         assert failure_of(r##"{"TCP":{"5151":{"HTTP":true}}}"##, "", env).starts_with("Tailscale already serves another target on port 5151")
         assert failure_of("{\"AllowFunnel\":{\"$BOX:5151\":true}}", "", env).starts_with("port 5151 is published to the internet with Tailscale Funnel")
         assert failure_of("?", "", env) == "tailscale serve status failed: no readable answer"
+        provide { ScriptedTailscale("{\"TCP\":{\"5151\":{\"HTTP\":true}},\"Web\":{\"$BOX:5151\":$PROXY}}", "") } {
+            let upgraded: Result<(), Unavailable> = try ensure_published(TailscaleCli { env: env.clone() }, BOX, 5151, true)
+            assert upgraded is .Ok(_)
+        }
+        provide { ScriptedTailscale("{\"TCP\":{\"5151\":{\"HTTPS\":true}},\"Web\":{\"$BOX:5151\":$PROXY}}", "never called") } {
+            let kept: Result<(), Unavailable> = try ensure_published(TailscaleCli { env: env.clone() }, BOX, 5151, true)
+            assert kept is .Ok(_)
+        }
+        provide { ScriptedTailscale("{\"TCP\":{\"5151\":{\"HTTPS\":true}},\"Web\":{\"$BOX:5151\":$PROXY}}", "") } {
+            let removed: Result<ServeEntry, Unavailable> = try withdraw(TailscaleCli { env: env.clone() }, BOX, 5151)
+            assert removed == .Ok(.Ours)
+        }
     }
 }
 

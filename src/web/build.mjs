@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process"
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../..")
@@ -10,8 +11,9 @@ const out = resolve(process.argv[2] ?? join(root, "target/web"))
 const packageFolder = (name) =>
   resolve(root, JSON.parse(execFileSync(process.env.BLOOD ?? "blood", ["--json", "pkg", "info", name], { cwd: root, encoding: "utf8" })).cache_path)
 
-/** The one script that runs by itself, before the page's modules. */
-const EARLY = "early.js"
+/** Scripts that run on their own, outside the bundled `host.js`. */
+const STANDALONE = new Set(["early.js", "sw.js"])
+const BROTLI_EXT = new Set([".js", ".wasm", ".wgsl", ".ttf", ".json", ".css", ".txt"])
 
 const replaceOnce = (name, source, from, to) => {
   if (source.split(from).length !== 2) throw Error(`${name}: expected this text exactly once: ${from}`)
@@ -131,9 +133,9 @@ const PATCHES = {
       "canvas.height = Math.round(height * scale)\n      canvas.style.width = `${width}px`\n      canvas.style.height = `${height}px`"],
   ],
   "render.js": [
-    ["a saved page carries its files inside, packed",
+    ["a saved page carries its files inside, packed, and a live page stamps versioned asset URLs",
       "const r = await fetch(path)",
-      "const inner = document.getElementById(path)?.textContent\n  if (inner) return new Response((await fetch(`data:;base64,${inner}`)).body.pipeThrough(new DecompressionStream('gzip')))\n  const r = await fetch(path)"],
+      "const key = typeof path === 'string' ? path : path?.pathname?.split('/').pop()\n  const inner = document.getElementById(key)?.textContent\n  if (inner) return new Response((await fetch(`data:;base64,${inner}`)).body.pipeThrough(new DecompressionStream('gzip')))\n  const assets = document.getElementById('page-assets')?.textContent\n  const mapped = assets ? JSON.parse(assets)[key] : null\n  const r = await fetch(mapped ?? path)"],
     ["the app's fonts", "const FACES = {", FACES],
     ["the baseline sits where the browser and the native window put it, and a line is never squeezed",
       "ink.fillText(text, tx, cy)", BASELINE],
@@ -201,9 +203,9 @@ const marks = join(root, "src/assets/marks")
 const inside = (folder, name, sides) => JSON.stringify(sides.map((side) => [side, readFileSync(join(folder, `${name}-${side}.png`), "base64")]))
 modules.set("logo.js", `export const LOGOS = ${inside(logos, "logo", DRAWN)}\nexport const ANTIGRAVITY = ${inside(marks, "antigravity", [20, 30, 40, 60])}\nexport const T3 = ${inside(marks, "t3", [20, 30, 40, 60])}\n`)
 
-for (const file of readdirSync(out)) if (file.endsWith(".js")) rmSync(join(out, file))
+for (const file of readdirSync(out)) if (file.endsWith(".js") || file.endsWith(".br")) rmSync(join(out, file))
 const own = readdirSync(join(here, "page"))
-for (const file of own) if (file.endsWith(".js") && file !== EARLY) modules.set(file, readFileSync(join(here, "page", file), "utf8"))
+for (const file of own) if (file.endsWith(".js") && !STANDALONE.has(file)) modules.set(file, readFileSync(join(here, "page", file), "utf8"))
 writeFileSync(join(out, "host.js"), bundled(modules, "host.js"))
 
 copyFileSync(join(packageFolder("ui"), "linux/shaders.wgsl.inc"), join(out, "ui.wgsl"))
@@ -212,4 +214,17 @@ for (const file of ICONS) copyFileSync(join(logos, file), join(out, "icons", fil
 for (const file of readdirSync(marks)) copyFileSync(join(marks, file), join(out, "icons", file))
 for (const file of readdirSync(join(root, "src/assets/fonts"))) copyFileSync(join(root, "src/assets/fonts", file), join(out, "fonts", file))
 copyFileSync(join(root, "src/page/fixtures/board.json"), join(out, "board.json"))
+
+const brotliTree = (folder) => {
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    const full = join(folder, entry.name)
+    if (entry.isDirectory()) { brotliTree(full); continue }
+    const ext = extname(entry.name)
+    if (!BROTLI_EXT.has(ext) || entry.name === "board.json") continue
+    const mode = ext === ".ttf" ? zlibConstants.BROTLI_MODE_FONT : ext === ".wasm" ? zlibConstants.BROTLI_MODE_GENERIC : zlibConstants.BROTLI_MODE_TEXT
+    const raw = readFileSync(full)
+    writeFileSync(`${full}.br`, brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: mode, [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length } }))
+  }
+}
+brotliTree(out)
 console.log(out)

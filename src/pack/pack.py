@@ -79,7 +79,7 @@ def packed(files):
         if " " in name:
             sys.exit(f"a name cannot have spaces: {name}")
         content = files[name].read_bytes()
-        body = gzip.compress(content, 9, mtime=0)
+        body = gzip.compress(content, 0 if name.endswith(".br") else 9, mtime=0)
         bodies.append(body)
         lines.append(f"{name} {len(body)} {len(content)} {hashlib.sha256(content).hexdigest()}")
     bodies = b"".join(bodies)

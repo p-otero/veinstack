@@ -324,3 +324,38 @@ test "the page's own files are served, and nothing else of the disk" {
         for name in ["index.html", "x.exe", "js"] { assert page_file_type(name) is .None }
     }
 }
+
+test "versioned page files are immutable and prefer precompressed brotli" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-br-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_file(child_path(dir.path(), "host.js"), "start()")?
+        write_file(child_path(dir.path(), "host.js.br"), "br-bytes")?
+        write_file(child_path(dir.path(), "sw.js"), "self.skipWaiting()")?
+        write_file(child_path(dir.path(), "surface.wasm"), "wasm")?
+        write_file(child_path(dir.path(), "ui.wgsl"), "wgsl")?
+        let here = Site { files: .Folder(dir.path().clone()), ..site("/h") }
+        let hash = sha256_hex("start()")
+        let short = "${hash[0..12]}"
+        let br = page_file_reply(with(get("/host.js"), "accept-encoding", "gzip, br"), here, "/host.js", .Some(short.clone())) ?? Reply { status: 0 }
+        assert br.status == 200
+        assert br.header("content-encoding") == .Some("br")
+        assert br.header("cache-control") == .Some("public, max-age=31536000, immutable")
+        assert br.header("etag") == .Some("\"$hash-br\"")
+        assert std.text.from_utf8_lossy(br.body.view_of()) == "br-bytes"
+        let same_br = page_file_reply(with(with(get("/host.js"), "accept-encoding", "br"), "if-none-match", "\"$hash-br\""), here, "/host.js", .Some(short.clone())) ?? Reply { status: 0 }
+        assert same_br.status == 304
+        let unversioned = page_file_reply(get("/host.js"), here, "/host.js") ?? Reply { status: 0 }
+        assert unversioned.header("cache-control") == .Some("no-cache")
+        let wrong_v = page_file_reply(get("/host.js"), here, "/host.js", .Some("000000000000")) ?? Reply { status: 0 }
+        assert wrong_v.header("cache-control") == .Some("no-cache")
+        let sw_short = "${sha256_hex("self.skipWaiting()")[0..12]}"
+        let sw = page_file_reply(get("/sw.js"), here, "/sw.js", .Some(sw_short)) ?? Reply { status: 0 }
+        assert sw.header("cache-control") == .Some("no-cache")
+        let html = "<head><link rel=\"preload\" href=\"surface.wasm\"><script src=\"host.js\"></script></head>"
+        let stamped = stamp_page(html, here.files)
+        assert stamped.contains("src=\"host.js?v=$short\"")
+        assert stamped.contains("href=\"surface.wasm?v=")
+        assert stamped.contains("id=\"page-assets\"") && stamped.contains("\"ui.wgsl\":\"ui.wgsl?v=")
+    }
+}

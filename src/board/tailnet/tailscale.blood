@@ -159,7 +159,20 @@ priv fn status_shape() -> vstack.contracts.Shape {
         ]))),
         vstack.contracts.optional("User", or_null(.Record([.Fields([vstack.contracts.optional("LoginName", .Text)])]))),
         vstack.contracts.optional("CurrentTailnet", or_null(.Fields([vstack.contracts.optional("MagicDNSEnabled", .Flag)]))),
+        vstack.contracts.optional("CertDomains", or_null(.List([.Text]))),
     ])
+}
+
+priv fn has_cert_domain(status: std.json.Value, host: str) -> bool {
+    let .Some(domains) = status.get_view("CertDomains") else { return false }
+    if !domains.is_array() { return false }
+    for i in 0..domains.len() {
+        let .Some(item) = domains.at_view(i) else { continue }
+        let domain = vstack.domain.js_lower(item.as_str() ?? "")
+        if domain.ends_with(".") { domain = "${domain[0..domain.len() - 1]}" }
+        if domain == host { return true }
+    }
+    false
 }
 
 priv fn field_text(value: std.json.Value, name: str) -> Option<str> {
@@ -167,11 +180,12 @@ priv fn field_text(value: std.json.Value, name: str) -> Option<str> {
     found.as_str()
 }
 
-/// This machine on the tailnet: its MagicDNS name and the login of the person who owns it.
+/// This machine on the tailnet: its MagicDNS name, the login of the person who owns it, and whether HTTPS certs are enabled.
 @derive(Eq, Show)
 pub struct TailnetIdentity {
     pub host: str,
     pub owner: str,
+    pub https: bool = false,
 }
 
 priv fn backend_advice(state: str) -> str {
@@ -218,7 +232,8 @@ priv fn identity_of(stdout: str, stderr: str) -> TailnetIdentity fails { Unavail
         .None => "",
     }
     if owner.is_empty() { fail unavailable(.NoOwner, "Tailscale did not say which login owns this machine") }
-    TailnetIdentity { host, owner }
+    let https = has_cert_domain(status, host)
+    TailnetIdentity { host, owner, https }
 }
 
 /// `tailscale status --json`, which only reads.
@@ -306,45 +321,60 @@ priv fn is_board_proxy(server: std.json.Value, port: i64) -> bool {
 
 priv fn flag_of(value: std.json.Value, name: str) -> bool { (value.get(name) ?? std.json.object().finish()).as_bool() == .Some(true) }
 
-/// The board's entry is told apart by what it does, plain HTTP on the port proxied to the board's
-/// loopback address, not by the host name, which changes when the machine is renamed. A web entry
-/// without its TCP listener is inert: Tailscale no longer listens on that port.
-priv fn entry_of(layer: std.json.Value, host: str, port: i64) -> ServeEntry {
-    let .Some(tcp) = tcp_on(layer, port) else { return .Free }
-    if !flag_of(tcp, "HTTP") || flag_of(tcp, "HTTPS") || tcp.get_view("TCPForward") is .Some(_) { return .Foreign }
+priv struct EntryFound {
+    entry: ServeEntry,
+    https: bool = false,
+}
+
+/// The board's entry is told apart by what it does, plain HTTP or HTTPS on the port proxied to the
+/// board's loopback address, not by the host name, which changes when the machine is renamed. A web
+/// entry without its TCP listener is inert: Tailscale no longer listens on that port.
+priv fn entry_of_found(layer: std.json.Value, host: str, port: i64) -> EntryFound {
+    let .Some(tcp) = tcp_on(layer, port) else { return EntryFound { entry: .Free } }
+    let is_http = flag_of(tcp, "HTTP")
+    let is_https = flag_of(tcp, "HTTPS")
+    if is_http == is_https || tcp.get_view("TCPForward") is .Some(_) { return EntryFound { entry: .Foreign } }
     let named = false
     let count: u64 = 0
     for entry in entries_of(layer, "Web") {
         if !on_port(entry.key, port) { continue }
-        if !is_board_proxy(entry.value, port) { return .Foreign }
+        if !is_board_proxy(entry.value, port) { return EntryFound { entry: .Foreign } }
         count += 1
         if entry.key == "$host:$port" { named = true }
     }
-    if count == 0 { .Foreign } else if named { .Ours } else { .Renamed }
+    if count == 0 { EntryFound { entry: .Foreign } } else if named { EntryFound { entry: .Ours, https: is_https } } else { EntryFound { entry: .Renamed, https: is_https } }
+}
+
+priv fn read_entry_found(stdout: str, host: str, port: i64) -> Option<EntryFound> {
+    let .Some(config) = checked_json(stdout, serve_shape()) else { return .None }
+    if allows_funnel(config, port) { return .Some(EntryFound { entry: .Funnel }) }
+    let foreground = entries_of(config, "Foreground")
+    for layer in foreground {
+        if allows_funnel(layer.value, port) { return .Some(EntryFound { entry: .Funnel }) }
+    }
+    for layer in foreground {
+        if uses_port(layer.value, port) { return .Some(EntryFound { entry: .Foreign }) }
+    }
+    .Some(entry_of_found(config, host, port))
 }
 
 priv fn read_entry(stdout: str, host: str, port: i64) -> Option<ServeEntry> {
-    let .Some(config) = checked_json(stdout, serve_shape()) else { return .None }
-    if allows_funnel(config, port) { return .Some(.Funnel) }
-    let foreground = entries_of(config, "Foreground")
-    for layer in foreground {
-        if allows_funnel(layer.value, port) { return .Some(.Funnel) }
+    match read_entry_found(stdout, host, port) { .Some(found) => .Some(found.entry), .None => .None }
+}
+
+priv fn serve_entry_found(cli: TailscaleCli, host: str, port: i64) -> EntryFound needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    let ran = run_tailscale(cli, ["serve", "status", "--json"], "VSTACK_TAILSCALE_STATUS_MS", STATUS_MS)?
+    if ran.exit_code is .None { fail Unavailable { message: "tailscale serve status failed: tailscale did not answer", timed_out: true, cause: .NoAnswer } }
+    if ran.exit_code == .Some(0) {
+        if read_entry_found(ran.stdout, host, port) is .Some(found) { return found }
     }
-    for layer in foreground {
-        if uses_port(layer.value, port) { return .Some(.Foreign) }
-    }
-    .Some(entry_of(config, host, port))
+    let detail = first_line(ran.stderr)
+    fail unavailable(.Failed, "tailscale serve status failed: ${if detail.is_empty() { "no readable answer" } else { detail }}")
 }
 
 /// `tailscale serve status --json`, which only reads.
 pub fn serve_entry(cli: TailscaleCli, host: str, port: i64) -> ServeEntry needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    let ran = run_tailscale(cli, ["serve", "status", "--json"], "VSTACK_TAILSCALE_STATUS_MS", STATUS_MS)?
-    if ran.exit_code is .None { fail Unavailable { message: "tailscale serve status failed: tailscale did not answer", timed_out: true, cause: .NoAnswer } }
-    if ran.exit_code == .Some(0) {
-        if read_entry(ran.stdout, host, port) is .Some(entry) { return entry }
-    }
-    let detail = first_line(ran.stderr)
-    fail unavailable(.Failed, "tailscale serve status failed: ${if detail.is_empty() { "no readable answer" } else { detail }}")
+    serve_entry_found(cli, host, port)?.entry
 }
 
 priv fn change(cli: TailscaleCli, args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
@@ -358,39 +388,48 @@ priv fn change(cli: TailscaleCli, args: Vec<str>) needs { std.sys.Clock, std.sys
     fail Unavailable { message: "tailscale serve failed: ${if detail.is_empty() { "no reason given" } else { detail }}", timed_out: late, cause: if late { .NoAnswer } else { .Failed } }
 }
 
-/// Tailnet-only plain HTTP on the board's port, proxied to its loopback address. Never Funnel.
-priv fn publish(cli: TailscaleCli, port: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    change(cli, ["serve", "--bg", "--http=$port", proxy_target(port)])?
+priv fn serve_flag(port: i64, https: bool) -> str { if https { "--https=$port" } else { "--http=$port" } }
+
+/// Tailnet-only HTTP or HTTPS on the board's port, proxied to its loopback address. Never Funnel.
+priv fn publish(cli: TailscaleCli, port: i64, https: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    change(cli, ["serve", "--bg", serve_flag(port, https), proxy_target(port)])?
 }
 
 /// Removes this machine's name on the port, and with it the port's listener.
-priv fn unpublish(cli: TailscaleCli, port: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    change(cli, ["serve", "--http=$port", "off"])?
+priv fn unpublish(cli: TailscaleCli, port: i64, https: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    change(cli, ["serve", serve_flag(port, https), "off"])?
+}
+
+priv fn check_port_found(cli: TailscaleCli, host: str, port: i64) -> EntryFound needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    let found = serve_entry_found(cli, host, port)?
+    if found.entry is .Funnel {
+        fail unavailable(.Funnel, "port $port is published to the internet with Tailscale Funnel; vstack never serves the board there. Turn Funnel off for that port ('tailscale serve status' shows it) or move the board with 'vstack serve stop' and 'vstack serve --background --port <n>'")
+    }
+    if found.entry is .Foreign {
+        fail unavailable(.PortServed, "Tailscale already serves another target on port $port ('tailscale serve status' shows it) and vstack leaves it alone; remove it, or move the board with 'vstack serve stop' and 'vstack serve --background --port <n>'")
+    }
+    found
 }
 
 /// Refuses a port vstack must not take: published with Funnel, or by someone else.
 pub fn check_port(cli: TailscaleCli, host: str, port: i64) -> ServeEntry needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    let entry = serve_entry(cli, host, port)?
-    if entry is .Funnel {
-        fail unavailable(.Funnel, "port $port is published to the internet with Tailscale Funnel; vstack never serves the board there. Turn Funnel off for that port ('tailscale serve status' shows it) or move the board with 'vstack serve stop' and 'vstack serve --background --port <n>'")
-    }
-    if entry is .Foreign {
-        fail unavailable(.PortServed, "Tailscale already serves another target on port $port ('tailscale serve status' shows it) and vstack leaves it alone; remove it, or move the board with 'vstack serve stop' and 'vstack serve --background --port <n>'")
-    }
-    entry
+    check_port_found(cli, host, port)?.entry
 }
 
-/// Publishes the board under this machine's name unless it already is; never takes another entry.
-pub fn ensure_published(cli: TailscaleCli, host: str, port: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    if !(check_port(cli, host, port)? is .Ours) { publish(cli, port)? }
+/// Publishes the board under this machine's name unless it already is with the same scheme; never takes another entry.
+pub fn ensure_published(cli: TailscaleCli, host: str, port: i64, https: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    let found = check_port_found(cli, host, port)?
+    if found.entry is .Ours && found.https == https { return }
+    if found.entry is .Ours && found.https != https { unpublish(cli, port, found.https)? }
+    publish(cli, port, https)?
 }
 
 /// Removes the board's entry, and only the board's. An entry left under an old name can only be
 /// removed through the current one, so it is published under that name first: removing it drops the
 /// port's listener, which leaves the old name inert.
 pub fn withdraw(cli: TailscaleCli, host: str, port: i64) -> ServeEntry needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    let entry = serve_entry(cli, host, port)?
-    if entry is .Renamed { publish(cli, port)? }
-    if entry is .Ours || entry is .Renamed { unpublish(cli, port)? }
-    entry
+    let found = serve_entry_found(cli, host, port)?
+    if found.entry is .Renamed { publish(cli, port, found.https)? }
+    if found.entry is .Ours || found.entry is .Renamed { unpublish(cli, port, found.https)? }
+    found.entry
 }

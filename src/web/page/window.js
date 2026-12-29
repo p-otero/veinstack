@@ -314,6 +314,21 @@ export async function openWindow(bytes, width, height, reduced) {
   blood.see_page(handle, !document.hidden)
   if (!server.live) blood.still_page(handle)
   settle()
+  if (server.live && 'serviceWorker' in navigator && isSecureContext && document.getElementById('page-assets')) {
+    const register = () => {
+      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+        const urls = [...new Set([
+          ...Object.values(JSON.parse(document.getElementById('page-assets')?.textContent || '{}')),
+          ...[...document.querySelectorAll('link[href*="?v="], script[src*="?v="]')].map(el => el.getAttribute('href') || el.getAttribute('src')),
+        ])]
+        const warm = sw => sw?.postMessage({ type: 'warm', urls })
+        if (reg.active) warm(reg.active)
+        else (reg.installing || reg.waiting)?.addEventListener('statechange', e => { if (e.target.state === 'activated') warm(e.target) })
+      }).catch(() => {})
+    }
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(register)
+    else setTimeout(register, 0)
+  }
 
   return {
     get dead() { return ui.dead },

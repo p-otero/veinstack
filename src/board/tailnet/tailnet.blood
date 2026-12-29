@@ -28,15 +28,17 @@ priv fn retry_delays(env: Vec<EnvEntry>) -> Vec<i64> {
     if out.is_empty() { [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] } else { out }
 }
 
-pub fn private_url(host: str, port: i64) -> str { "http://$host:$port/" }
+pub fn private_origin(host: str, port: i64, https: bool = false) -> str { "${if https { "https" } else { "http" }}://$host:$port" }
 
-pub fn removal_failed(port: i64, reason: str) -> str {
-    "could not remove the Tailscale entry on port $port: $reason; remove it with 'tailscale serve --http=$port off'"
+pub fn private_url(host: str, port: i64, https: bool = false) -> str { "${private_origin(host, port, https)}/" }
+
+pub fn removal_failed(port: i64, reason: str, https: bool = false) -> str {
+    "could not remove the Tailscale entry on port $port: $reason; remove it with 'tailscale serve ${serve_flag(port, https)} off'"
 }
 
 /// Adds vstack's entry and remembers the port, so a later stop removes it even with private access off.
-pub fn publish_board(home: str, cli: TailscaleCli, host: str, port: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable, vstack.contracts.VstackError } {
-    ensure_published(cli, host, port)?
+pub fn publish_board(home: str, cli: TailscaleCli, host: str, port: i64, https: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable, vstack.contracts.VstackError } {
+    ensure_published(cli, host, port, https)?
     write_published_port(home, port)?
 }
 
@@ -54,15 +56,15 @@ priv struct ClaimOutcome {
 }
 
 priv fn claim_entry(home: str, cli: TailscaleCli, port: i64, before: i64) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Unavailable, vstack.contracts.VstackError } {
-    let host = tailnet_identity(cli)?.host
-    publish_board(home, cli, host, port)?
+    let identity = tailnet_identity(cli)?
+    publish_board(home, cli, identity.host, port, identity.https)?
     if read_private(home) is .None {
-        let _ = withdraw_board(home, cli, host, port)?
+        let _ = withdraw_board(home, cli, identity.host, port)?
         return .None
     }
-    write_private(home, PrivateRecord { host: host.clone(), port })?
-    if before != port { let _ = withdraw_board(home, cli, host, before)? }
-    .Some("private access at ${private_url(host, port)}")
+    write_private(home, PrivateRecord { host: identity.host.clone(), port, https: https_flag(identity.https) })?
+    if before != port { let _ = withdraw_board(home, cli, identity.host, before)? }
+    .Some("private access at ${private_url(identity.host, port, identity.https)}")
 }
 
 /// Publishes the tailnet address for a board that just bound `port`. A background board takes the
@@ -204,7 +206,7 @@ pub layer PrivateAccess.Tailnet(home: str, env: Vec<EnvEntry>): PrivateAccess ne
     let known: std.sync.Shared<std.sync.Mutex<KnownOwner>> = std.sync.Shared.new_mutex(KnownOwner { owner: .None, until: 0 })
     fn origin(port: u16) -> Option<str> {
         let .Some(record) = read_private(home) else { return .None }
-        if record.port == port.to_i64() { .Some("http://${record.host}:$port") } else { .None }
+        if record.port == port.to_i64() { .Some(private_origin(record.host, record.port, record.is_https())) } else { .None }
     }
     fn owner() -> Option<str> {
         std.sync.Shared.with_mutex(known, |mut last: KnownOwner| -> Option<str> {
