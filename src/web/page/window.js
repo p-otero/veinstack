@@ -93,10 +93,24 @@ const selectByPointer = (surface, ownsDrag) => {
     }
     if (press.selecting) e.stopImmediatePropagation()
   })
+  let blockingTouch = false
+  const stopTouch = e => { if (e.cancelable && ownsDrag()) e.preventDefault() }
+  const blockTouch = on => {
+    if (on === blockingTouch) return
+    blockingTouch = on
+    if (on) surface.addEventListener('touchmove', stopTouch, { passive: false })
+    else surface.removeEventListener('touchmove', stopTouch)
+  }
   listen('pointerup', e => {
     if (press?.id !== e.pointerId) return
+    blockTouch(false)
     if (press.selecting) e.stopImmediatePropagation()
     else if (getSelection().isCollapsed) takeKeyboard(surface)
+    press = null
+  })
+  listen('pointercancel', e => {
+    if (!e.isTrusted || press?.id !== e.pointerId) return
+    blockTouch(false)
     press = null
   })
   surface.addEventListener('selectstart', e => { if (ownsDrag()) e.preventDefault() })
@@ -105,7 +119,7 @@ const selectByPointer = (surface, ownsDrag) => {
     if (touched ? !isTyping(e.target) : e.detail > 1 && e.target.closest?.('.words [aria-hidden]')) e.preventDefault()
   })
   surface.addEventListener('dragstart', e => e.preventDefault())
-  surface.addEventListener('touchmove', e => { if (e.cancelable && ownsDrag()) e.preventDefault() }, { passive: false })
+  return blockTouch
 }
 
 /** The page's colour, for what the browser and the system draw around it. */
@@ -132,18 +146,18 @@ export async function openWindow(bytes, width, height, reduced) {
     }
     surface.dispatchEvent(new KeyboardEvent('keydown', { key: RELAY, bubbles: true, cancelable: true }))
   }
-  let pointer = [-16, -16], back = 0
-  const putBack = () => surface.dispatchEvent(new PointerEvent('pointermove', { clientX: pointer[0], clientY: pointer[1], isPrimary: true, bubbles: true }))
-  /** Scrolls what the app has in a box as a wheel over it would, and then puts the pointer back where it was. */
-  const scrollBy = ([left, top, right, bottom], [across, down], deltaX, deltaY) => {
-    const { x, y } = surface.getBoundingClientRect()
-    surface.dispatchEvent(new WheelEvent('wheel', {
-      deltaX, deltaY, bubbles: true, cancelable: true, clientX: x + left + (Math.min(innerWidth, right) - left) * across, clientY: y + top + (Math.min(innerHeight, bottom) - top) * down,
-    }))
-    clearTimeout(back)
-    // A finger points at nothing: what the wheel passes over must not light up, not even for a frame.
-    if (finger.matches) putBack()
-    else back = setTimeout(putBack, 120)
+  let scrolling = false, flushHostSync = null
+  const onScrollState = active => {
+    scrolling = active
+    surface.classList.toggle('scrolling', active)
+    if (!active) flushHostSync?.()
+  }
+  const scrollAt = ([left, top, right, bottom], [across, down], deltaX, deltaY) => {
+    const viewW = surface.clientWidth || innerWidth
+    const viewH = surface.clientHeight || innerHeight
+    const x = left + (Math.min(viewW, right) - left) * across
+    const y = top + (Math.min(viewH, bottom) - top) * down
+    return blood.scroll_page(handle, x, y, deltaX, deltaY) !== 0
   }
   const loadPicture = async (id, source) => {
     const put = pictures.wait(id)
@@ -158,7 +172,7 @@ export async function openWindow(bytes, width, height, reduced) {
       console.warn(`Picture ${source}:`, error)
     }
   }
-  const words = textLayer(surface, blood, handle, scrollBy, (id, source) => { if (!pictures.has(id)) loadPicture(id, source) }, () => relay())
+  const words = textLayer(surface, blood, handle, scrollAt, (id, source) => { if (!pictures.has(id)) loadPicture(id, source) }, () => relay(), onScrollState)
   const panes = glass(surface, blood, handle)
   const withText = (text, call) => {
     const data = encoder.encode(text)
@@ -223,12 +237,17 @@ export async function openWindow(bytes, width, height, reduced) {
     settle()
     pictures.release()
   }
+  let blockTouch = () => {}
   const step = (...args) => {
     const frame = ui.step(...args)
     if (frame.quit) return frame
+    const kind = args[1] ?? 0
+    if (kind === EV.down) blockTouch(blood.owns_drag(handle) !== 0)
+    else if (kind === EV.up || kind === EV.cancel) blockTouch(false)
     contrasted(frame, document.documentElement.dataset.scheme === 'dark')
     frame.runs = [...shapes(frame, pictures), ...frame.runs]
     takeFrom(frame.focus)
+    frame.scrolling = scrolling
     frame.placed = placed(frame.text.byteOffset, frame.textBytes)
     return frame
   }
@@ -237,8 +256,10 @@ export async function openWindow(bytes, width, height, reduced) {
     relay()
   }
 
+  window.addEventListener('pointerdown', () => words.finishScroll(), { capture: true })
   window.addEventListener('keydown', e => {
     if (e.key === RELAY || e.isComposing || e.defaultPrevented || isPlaying()) return
+    words.finishScroll()
     if (e.shiftKey && !getSelection().isCollapsed && !isTyping(e.target)) return
     const item = relayed(e, (code, mods) => blood.takes_key(handle, code, mods))
     if (!item) return
@@ -261,10 +282,8 @@ export async function openWindow(bytes, width, height, reduced) {
   })
   onContrast(() => relay())
   onPaper(() => relay())
-  surface.addEventListener('pointermove', e => { if (e.isTrusted) pointer = e.pointerType === 'touch' ? [-16, -16] : [e.clientX, e.clientY] }, { capture: true })
-  surface.addEventListener('pointerleave', () => { pointer = [-16, -16] })
   touches(surface, words.controls)
-  selectByPointer(surface, () => blood.owns_drag(handle) !== 0)
+  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0)
   document.addEventListener('visibilitychange', () => {
     blood.see_page(handle, !document.hidden)
     settle()
@@ -299,6 +318,8 @@ export async function openWindow(bytes, width, height, reduced) {
   return {
     get dead() { return ui.dead },
     edit: ui.edit,
+    scrollAt: (x, y, dx, dy) => blood.scroll_page(handle, x, y, dx, dy) !== 0,
+    setScrollFlush: fn => { flushHostSync = fn },
     close: () => ui.close(),
     step(now, kind = 0, mods = 0, a = 0, b = 0) {
       if (kind !== EV.key || a !== RELAY.codePointAt(0)) return step(now, kind, mods, a, b)

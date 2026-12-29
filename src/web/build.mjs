@@ -38,6 +38,57 @@ const BASELINE = `ink.textBaseline = 'alphabetic'
 /** The icons that the page and its manifest name, and the sizes the window draws at. */
 const ICONS = ["16", "32", "40", "48", "56", "64", "80", "96", "192", "512", "full-180", "full-512"].map((size) => `logo-${size}.png`)
 
+const OVERLAY_CACHE = `  let overlayDirty = false
+  let baseDirty = false
+  let prevOvKey = ''
+  const ovSignature = (frame, data, count, strokeData, strokeCount, fbClipCount, field, pointerFocus, w, h, scale, showShapes, showLabels, ovInterleave, ovShapeCount, ovRuns) => {
+    if (strokeCount > 0 && frame.strokes) {
+      for (let i = 0; i < strokeCount; i++) {
+        const sc = readStrokeCaps(strokeData, i * STRIDE.stroke, fbClipCount)
+        if (sc >= 0 && (sc & QUAD_OVERLAY)) return null
+      }
+    }
+    if (ovShapeCount === 0 && (!ovRuns || ovRuns.count === 0)) return \`0|\${w}|\${h}|\${scale}|\${showShapes}|\${showLabels}\`
+    let hash = 2166136261
+    const mix = v => { hash = Math.imul(hash ^ (v | 0), 16777619) >>> 0 }
+    mix(w * 16); mix(h * 16); mix(scale * 16); mix(ovShapeCount); mix(ovRuns ? ovRuns.count : 0); mix(ovInterleave ? 1 : 0)
+    const clips = fbClipCount > 0 && frame.clips ? new Int32Array(frame.clips.buffer, frame.clips.byteOffset, fbClipCount * (STRIDE.clip >> 2)) : null
+    if (data && count > 0) {
+      const q32 = new Int32Array(frame.quads.buffer, frame.quads.byteOffset, count * (STRIDE.quad >> 2))
+      const stride32 = STRIDE.quad >> 2
+      for (let i = 0; i < count; i++) {
+        const flags = readQuadFlags(data, i * STRIDE.quad, fbClipCount, field, pointerFocus)
+        if (flags < 0 || !(flags & QUAD_OVERLAY)) continue
+        const base = i * stride32
+        for (let j = 0; j < stride32; j++) mix(q32[base + j])
+        if ((flags & QUAD_CLIP_INDEX) !== 0 && clips) {
+          const ci = flags >>> 16
+          if (ci < fbClipCount) {
+            const cb = ci * (STRIDE.clip >> 2)
+            for (let j = 0; j < (STRIDE.clip >> 2); j++) mix(clips[cb + j])
+          }
+        }
+      }
+    }
+    if (ovRuns && ovRuns.count > 0 && frame.runs) {
+      for (const r of frame.runs) {
+        if (!r.overlay) continue
+        if (r.paint) return null
+        mix(r.face); mix(r.size * 16); mix(r.align); mix(r.x * 16); mix(r.y * 16); mix(r.w * 16); mix(r.h * 16); mix(r.band ?? 0)
+        const s = \`\${r.text}|\${r.ink}\`
+        for (let k = 0; k < s.length; k++) mix(s.charCodeAt(k))
+      }
+    }
+    return \`\${hash}|\${ovShapeCount}|\${ovRuns ? ovRuns.count : 0}|\${w}|\${h}|\${scale}|\${showShapes}|\${showLabels}|\${ovInterleave}\`
+  }`
+
+const OVERLAY_SKIP = `      const ovKey = ovSignature(frame, data, count, strokeData, strokeCount, fbClipCount, field, pointerFocus, w, h, scale, showShapes, showLabels, ovInterleave, ovShapeCount, ovRuns)
+      if (ovKey !== null && ovKey === prevOvKey) {
+        return baseInterleave || ovInterleave
+      }
+      prevOvKey = ovKey ?? ''
+      if (showShapes && showLabels && ovInterleave) {`
+
 /** Every change to a file of Blood: why, the text it replaces and the new one. */
 const PATCHES = {
   "host.js": [
@@ -60,9 +111,18 @@ const PATCHES = {
     ["and a captured pointer cannot extend one",
       "if (typeof surface.setPointerCapture === 'function') {",
       "if (!e.target.closest?.('.words') && typeof surface.setPointerCapture === 'function') {"],
-    ["the page needs to know when a frame is painted and its controls are placed",
+    ["the page needs to know when a frame is painted and its controls are placed, and defers DOM control sync while scrolling",
+      "  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {",
+      "  let syncPending = false\n  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {"],
+    ["defer DOM control sync during active scroll",
       "sync(frame, type === ev.down)",
-      "sync(frame, type === ev.down)\n      frame.placed?.()"],
+      "if (frame.scrolling && !frame.modal) { syncPending = true } else { syncPending = false; sync(frame, type === ev.down) }\n      frame.placed?.()"],
+    ["flush deferred DOM control sync when scrolling settles",
+      "    sync = semantics(",
+      "    ui.setScrollFlush?.(() => { if (!syncPending || !lastFrame || tornDown || ui.dead) return; syncPending = false; sync(lastFrame, false) })\n    sync = semantics("],
+    ["wheel and page keys scroll in one frame instead of move + scroll",
+      "  function dispatchScroll(movePt, sx, sy) {\n    const now = movePt ? performance.now() : lastStepNow",
+      "  function dispatchScroll(movePt, sx, sy) {\n    if (movePt && ui.scrollAt) {\n      if (ui.scrollAt(movePt[0] / 16, movePt[1] / 16, -sx / 16, -sy / 16)) { send(); return true }\n      return captureScroll\n    }\n    const now = movePt ? performance.now() : lastStepNow"],
     ["a canvas of 1251.25 device pixels is stretched and blurs, so the page takes whole ones",
       "const nextW = posFinite(surface.clientWidth)\n    const nextH = fixedHeight || posFinite(surface.clientHeight)\n    const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0\n    const nextS = Math.min(rawDpr || 1, 3)",
       "const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0\n    const nextS = Math.min(rawDpr || 1, 3)\n    const whole = v => Math.floor(v * nextS + 1e-3) / nextS\n    const nextW = whole(posFinite(surface.clientWidth))\n    const nextH = whole(fixedHeight || posFinite(surface.clientHeight))"],
@@ -81,6 +141,10 @@ const PATCHES = {
       "    reset2dPaintState(ink)\n    const clipState", "    const clipState"],
     ["triangles and images, which reach the browser and nobody paints, are painted in the order of the texts",
       "if (clipState === 'empty') return", "if (clipState === 'empty') return\n    if (r.paint) return r.paint(ink)"],
+    ["stationary overlays like the mobile dock are not cleared and repainted while scrolling",
+      "  let overlayDirty = false\n  let baseDirty = false", OVERLAY_CACHE],
+    ["skip overlay repaint when its shapes and labels are unchanged",
+      "      if (showShapes && showLabels && ovInterleave) {", OVERLAY_SKIP],
   ],
   "window.js": [
     ["the page calls its own exports", "    get dead() { return dead },", "    exports: e,\n    handle,\n    get dead() { return dead },"],

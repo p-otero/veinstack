@@ -8,7 +8,7 @@ const WEIGHT = { 16: 400, 17: 500, 18: 600, 19: 650, 20: 400 }
 const ALIGN = ['left', 'center', 'right']
 const MONO_ADVANCE = 0.6
 /** With this many texts, those of a page that keeps changing wait until it rests or the patience ends. */
-const MANY = 600, QUIET = 60, PATIENCE = 400
+const MANY = 600, QUIET = 60, PATIENCE = 400, SCROLL_QUIET = 120
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
 const layer = id => {
@@ -102,7 +102,7 @@ const SPOTS = [[0.5, 0.5], [0.995, 0.5], [0.005, 0.5], [0.5, 0.25], [0.5, 0.75]]
  * so selecting, finding, touch scrolling and reading aloud are the browser's own. They have to be `overflow: auto`:
  * the find bar does not scroll hidden ones.
  */
-export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw) => {
+export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw, onScrollState = () => {}) => {
   const head = blood.blood_alloc(16, 16) >>> 0
   const planes = { groups: { at: 0, room: 0, bytes: GROUP_BYTES }, items: { at: 0, room: 0, bytes: ITEM_BYTES }, offsets: { at: 0, room: 0, bytes: 4 } }
   const base = layer('words'), over = layer('words-overlay')
@@ -353,6 +353,8 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
   }
 
   let waiting = 0, since = 0, latest = null, wanted = false
+  let scrollRaf = 0, scrollTimer = 0, scrolling = false, deferredText = false
+  const pendingScroll = new Set()
   const readNow = () => {
     clearTimeout(waiting)
     waiting = 0
@@ -360,6 +362,86 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
     if (wanted) return redraw()
     read(latest)
     since = performance.now()
+  }
+
+  const clampScroll = (value, limit) => Math.min(Math.max(value, 0), Math.max(0, limit))
+
+  const tryScroll = (moved, ax, ay) => {
+    const { x, y, group } = moved
+    const goes = (from, by, room) => Math.abs(by) >= 1 && Math.abs(Math.min(Math.max(from + by, 0), Math.max(room, 0)) - from) >= 1
+    const heard = goes(x, ax, group.sizeW - group.w) || goes(y, ay, group.sizeH - group.h) ? SPOTS : SPOTS.slice(0, 1)
+    const box = boxOf(moved)
+    for (const spot of heard) {
+      if (scrollAt(box, spot, ax, ay)) return true
+    }
+    return false
+  }
+
+  const flushScroll = () => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf)
+      scrollRaf = 0
+    }
+    if (!pendingScroll.size) return false
+    const batch = [...pendingScroll]
+    pendingScroll.clear()
+    let any = false
+    for (const moved of batch) {
+      if (!moved.box.isConnected) continue
+      moved.left = moved.box.scrollLeft
+      moved.top = moved.box.scrollTop
+      const dx = moved.left - moved.x, dy = moved.top - moved.y
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
+      const { group } = moved
+      if (Math.abs(dx) < 1 && blood.roll_text(handle, groups.indexOf(group), dy)) {
+        moved.y = clampScroll(moved.top, group.sizeH - group.h)
+        any = true
+        continue
+      }
+      if (Math.abs(dx) >= 1 && Math.abs(dy) >= 1) {
+        if (tryScroll(moved, dx, 0)) {
+          moved.x = clampScroll(moved.left, group.sizeW - group.w)
+          any = true
+        }
+        if (tryScroll(moved, 0, dy)) {
+          moved.y = clampScroll(moved.top, group.sizeH - group.h)
+          any = true
+        }
+      } else {
+        const ax = Math.abs(dx) < 1 ? 0 : dx, ay = Math.abs(dy) < 1 ? 0 : dy
+        if (tryScroll(moved, ax, ay)) {
+          if (ax) moved.x = clampScroll(moved.left, group.sizeW - group.w)
+          if (ay) moved.y = clampScroll(moved.top, group.sizeH - group.h)
+          any = true
+        }
+      }
+    }
+    if (any) redraw()
+    return any
+  }
+
+  const finishScroll = () => {
+    clearTimeout(scrollTimer)
+    scrollTimer = 0
+    if (scrollRaf) flushScroll()
+    if (!scrolling) return
+    scrolling = false
+    onScrollState(false)
+    if (deferredText && latest) {
+      deferredText = false
+      readNow()
+    } else {
+      for (const group of groups) if (group.parent >= 0) scrollTo(areas.get(group.id), group)
+    }
+  }
+
+  const markScrolling = () => {
+    clearTimeout(scrollTimer)
+    scrollTimer = setTimeout(finishScroll, SCROLL_QUIET)
+    if (!scrolling) {
+      scrolling = true
+      onScrollState(true)
+    }
   }
 
   /** Follows the scrolling at once, and new texts too unless there are many and the page keeps changing. */
@@ -371,12 +453,16 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
     groups.forEach((group, i) => {
       if (group.parent < 0 || group.offY === offsets[i]) return
       group.offY = offsets[i]
-      scrollTo(areas.get(group.id), group)
+      if (!scrolling) scrollTo(areas.get(group.id), group)
       changes++
     })
     if (!(news & STALE)) return
     changes++
     if (news & MOVING) return
+    if (scrolling) {
+      deferredText = true
+      return
+    }
     if (wanted || items.length < MANY || performance.now() - since > PATIENCE) readNow()
     else {
       clearTimeout(waiting)
@@ -391,20 +477,9 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
     moved.top = moved.box.scrollTop
     const dx = moved.left - moved.x, dy = moved.top - moved.y
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
-    const { x, y, group } = moved
-    if (Math.abs(dx) < 1 && blood.roll_text(handle, groups.indexOf(group), dy)) {
-      redraw()
-      if (Math.abs(moved.top - moved.y) >= 1) moved.box.scrollTop = moved.top = moved.y
-      return
-    }
-    const goes = (from, by, room) => Math.abs(by) >= 1 && Math.abs(Math.min(Math.max(from + by, 0), Math.max(room, 0)) - from) >= 1
-    const heard = goes(x, dx, group.sizeW - group.w) || goes(y, dy, group.sizeH - group.h) ? SPOTS : SPOTS.slice(0, 1)
-    for (const spot of heard) {
-      scrollBy(boxOf(moved), spot, Math.abs(dx) < 1 ? 0 : dx, Math.abs(dy) < 1 ? 0 : dy)
-      if (moved.x !== x || moved.y !== y) break
-    }
-    if (Math.abs(moved.left - moved.x) >= 1) moved.box.scrollLeft = moved.left = moved.x
-    if (Math.abs(moved.top - moved.y) >= 1) moved.box.scrollTop = moved.top = moved.y
+    pendingScroll.add(moved)
+    markScrolling()
+    if (!scrollRaf) scrollRaf = requestAnimationFrame(flushScroll)
   }, { capture: true, passive: true })
 
   document.addEventListener('selectionchange', () => base.classList.toggle('selected', !getSelection().isCollapsed))
@@ -421,7 +496,7 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
       .sort((a, b) => b.box.clientHeight * b.box.clientWidth - a.box.clientHeight * a.box.clientWidth)[0]
     if (!main) return
     const most = main.box.scrollHeight - main.box.clientHeight
-    main.box.scrollTop = Math.min(most, Math.max(0, main.y + by))
+    main.box.scrollTop = Math.min(most, Math.max(0, main.box.scrollTop + by))
   }
 
   /** Where the controls in view are: a finger may fall beside the one it means. */
@@ -446,5 +521,5 @@ export const textLayer = (surface, blood, handle, scrollBy, needPicture, redraw)
     return group
   }
 
-  return { sync, scrollMain, controls, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
+  return { sync, scrollMain, finishScroll, controls, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
 }
