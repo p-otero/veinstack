@@ -308,17 +308,13 @@ priv struct Item {
     h: f32
 }
 
-/// The tallest the cards of a column get before they scroll on their own.
-priv const MOST_CARDS: f32 = 640.0
-
 /// A column with its cards measured, so its own height is known before anything is drawn. `inner`
-/// is how tall its cards are and `room` how much of them it shows.
+/// is how tall its cards are.
 priv struct Lane {
     column: model.Column
     items: Vec<Item>
     cards: Vec<grid.Card>
     inner: f32
-    room: f32
     left: f32
     w: f32
     h: f32
@@ -340,7 +336,7 @@ priv fn lanes_of(s: State, board: model.BoardData, columns: Vec<model.Column>, s
     let left: f32 = 0.0
     for column in columns {
         if s.is_folded(column.id) {
-            out.push(Lane { column: column.clone(), items: [], cards: [], inner: 0.0, room: 0.0, left, w: FOLDED_WIDTH, h: folded_height(column, sp), folded: true })
+            out.push(Lane { column: column.clone(), items: [], cards: [], inner: 0.0, left, w: FOLDED_WIDTH, h: folded_height(column, sp), folded: true })
             left += FOLDED_WIDTH + sp.section
             continue
         }
@@ -360,17 +356,16 @@ priv fn lanes_of(s: State, board: model.BoardData, columns: Vec<model.Column>, s
             }
         }
         if column.count == 0u64 { top += empty_column(sp) + sp.items }
-        let room = top.min(MOST_CARDS)
-        out.push(Lane { column: column.clone(), items: move items, cards: move cards, inner: top, room, left, w, h: head_height(sp) + room + 1.0, folded: false })
+        out.push(Lane { column: column.clone(), items: move items, cards: move cards, inner: top, left, w, h: head_height(sp) + top + 1.0, folded: false })
         left += w + sp.section
     }
     move out
 }
 
 /// The column's box: a rounded surface, its tone washing down from a two point edge.
-priv fn lane_surface(mut v: ui.View<Msg>, lane: Lane, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space) {
+priv fn lane_surface(mut v: ui.View<Msg>, lane: Lane, h: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space) {
     let tone = t.tint(lane.column.tone).solid
-    let radius = t.shape.surface_at(lane.h)
+    let radius = t.shape.surface_at(h)
     let edge = t.edge_on(t.page)
     let shell = v.style(ui.Style { bg: .Some(t.column), border_w: 1.0, border: .Some(edge), radius })
     v.rect("shell", ui.Box { w: .Fill, h: .Fill, style: shell })
@@ -379,7 +374,7 @@ priv fn lane_surface(mut v: ui.View<Msg>, lane: Lane, t: vstack.kit.theme.Theme,
     v.stack("rim", ui.Box { w: .Fill, h: .Fixed((0.4 * radius).max(2.0)), style: clip }) { mut v =>
         v.decorative()
         let arc = v.style(ui.Style { bg: .Some(t.column), border_w: 2.0, border: .Some(tone), radius })
-        v.rect("arc", ui.Box { w: .Fill, h: .Fixed(lane.h), style: arc })
+        v.rect("arc", ui.Box { w: .Fill, h: .Fixed(h), style: arc })
         v.decorative()
     }
     v.row("wash", ui.Box { w: .Fill, h: .Fixed(sp.wash + 2.0) }) { mut v =>
@@ -515,18 +510,22 @@ priv fn group_title(mut v: ui.View<Msg>, at: u64, group: model.Group, t: vstack.
 }
 
 /// The items in sight and the cards around the one that has the keyboard, each where it would be among all of them.
-priv fn cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, sight: Sight, grid: grid.Grid, owner: Option<u64>) {
+priv fn cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, cap: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, sight: Sight, grid: grid.Grid, owner: Option<u64>) {
     let inner = lane.w - 2.0 - 2.0 * sp.items
     let beside = lane.left > sight.right || lane.left + lane.w < sight.left
     let from = if grid.lanes[at].near is .Some(area) { area.from } else { 0.0 }
     let top = sight.top.max(0.0 - SPARE) + from
-    let bottom = sight.bottom.min(lane.room + SPARE) + from
+    let bottom = sight.bottom.min(lane_room(lane, cap, sp) + SPARE) + from
     let end: f32 = 0.0
     let row: u64 = 0u64
     for i in 0..lane.items.len() {
         let item = lane.items[i]
         let mine = item.task is .Some(_) && owner is .Some(own) && row <= own + 1u64 && own <= row + 1u64
         if mine || !beside && item.top < bottom && item.top + item.h > top {
+            if vstack.kit.place.full(v) {
+                vstack.kit.prose.draw(mut v, "more", vstack.page.place.TOO_MANY, vstack.kit.theme.TEXT, vstack.kit.metrics.REGULAR, t.tint(.Warning).solid, inner)
+                return
+            }
             if item.top > end + 0.01 { vstack.kit.controls.gap_h(mut v, "skip$i", item.top - end - sp.items) }
             match item.task {
                 .Some(own) => card.draw(mut v, s, board, card.plan(s, board, own, inner, sp), inner, t, sp, grid, at, row),
@@ -542,9 +541,10 @@ priv fn cards(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane,
     }
 }
 
-priv fn draw_lane(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, touch: bool, sight: Sight, grid: grid.Grid) {
-    v.stack(lane.column.id, ui.Box { w: .Fixed(lane.w), h: .Fixed(lane.h) }) { mut v =>
-        lane_surface(mut v, lane, t, sp)
+priv fn draw_lane(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, cap: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, touch: bool, sight: Sight, grid: grid.Grid) {
+    let h = lane_height(lane, cap, sp)
+    v.stack(lane.column.id, ui.Box { w: .Fixed(lane.w), h: .Fixed(h) }) { mut v =>
+        lane_surface(mut v, lane, h, t, sp)
         let inner = lane.w - 2.0 - 2.0 * sp.items
         if at > 0u64 { turn(mut v, "back") { back => if back { leave(s, board, grid, at - 1u64, inner, sp) } else { grid.enter(at) } } }
         let owner = owner_in(s, board, grid, at)
@@ -555,7 +555,7 @@ priv fn draw_lane(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: L
             v.col("inside", ui.Box { w: .Fill, h: .Fill, gap: sp.inline }) { mut v =>
                 vstack.kit.controls.gap_h(mut v, "edge", 2.0)
                 lane_head(mut v, lane, ends, sp, touch, way_in(s, board, grid, at, owner, inner, sp))
-                area(mut v, s, board, lane, at, t, sp, sight, grid, owner)
+                area(mut v, s, board, lane, at, cap, t, sp, sight, grid, owner)
             }
         }
         if way_on(board, grid, at, owner) is .Some(on) {
@@ -580,7 +580,7 @@ priv fn way_on(board: model.BoardData, grid: grid.Grid, lane: u64, owner: Option
     if lane + 1u64 < grid.lanes.len() { .Some(grid.enter(lane + 1u64)) } else { .None }
 }
 
-priv fn list_of(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, sight: Sight, grid: grid.Grid, owner: Option<u64>) {
+priv fn list_of(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, cap: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, sight: Sight, grid: grid.Grid, owner: Option<u64>) {
     let style = v.style(ui.Style { pad: ui.Insets { left: sp.items + 1.0, right: sp.items + 1.0, top: 0.0, bottom: 0.0 } })
     v.col("list", ui.Box { w: .Fill, h: .Fixed(lane.inner), gap: sp.items, style }) { mut v =>
         if lane.column.count == 0u64 {
@@ -588,19 +588,20 @@ priv fn list_of(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lan
                 vstack.kit.controls.line(mut v, "text", "Nothing here.", 14.0, vstack.kit.metrics.REGULAR, t.quiet, 20.0)
             }
         }
-        cards(mut v, s, board, lane, at, t, sp, sight, grid, owner)
+        cards(mut v, s, board, lane, at, cap, t, sp, sight, grid, owner)
     }
 }
 
 /// The cards under a column's head, which move on their own when they do not fit.
-priv fn area(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, sight: Sight, grid: grid.Grid, owner: Option<u64>) {
+priv fn area(mut v: ui.View<Msg>, s: State, board: model.BoardData, lane: Lane, at: u64, cap: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, sight: Sight, grid: grid.Grid, owner: Option<u64>) {
     let near = grid.lanes[at].near
     let from = if near is .Some(own) { own.from } else { 0.0 }
-    v.stack("cards", ui.Box { w: .Fill, h: .Fixed(lane.room), style: v.style(ui.Style { clip_children: near is .Some(_) }) }) { mut v =>
-        vstack.kit.place.moved(mut v, near, lane.room) { mut v => list_of(mut v, s, board, lane, at, t, sp, sight, grid, owner) }
+    let room = lane_room(lane, cap, sp)
+    v.stack("cards", ui.Box { w: .Fill, h: .Fixed(room), style: v.style(ui.Style { clip_children: near is .Some(_) }) }) { mut v =>
+        vstack.kit.place.moved(mut v, near, room) { mut v => list_of(mut v, s, board, lane, at, cap, t, sp, sight, grid, owner) }
         if near is .Some(_) {
             let w = lane.w - 1.0
-            let own = vstack.kit.scroller.Area { name: lane_name(lane.column.id), label: "", w, h: lane.room, inner_w: w, inner_h: lane.inner }
+            let own = vstack.kit.scroller.Area { name: lane_name(lane.column.id), label: "", w, h: room, inner_w: w, inner_h: lane.inner }
             v.stack("bars", ui.Box { w: .Fixed(w), h: .Fill }) { mut v => vstack.kit.scroller.bars(mut v, s, own, t, vstack.kit.scroller.Offset { y: from }) }
         }
     }
@@ -611,13 +612,34 @@ priv struct Track {
     lanes: Vec<Lane>
     column: f32
     width: f32
-    h: f32
 }
 
-/// What the bar under the columns takes when they do not fit.
+/// What the bar under the columns takes when they do not fit across.
 priv const BAR_ROOM: f32 = 8.0
 
-priv fn Track.tall(own: Track) -> f32 { own.h + BAR_ROOM }
+/// The height of the board box: its tallest column, with the bar under the columns.
+priv fn Track.tall(own: Track, room: f32, fill: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let cap = own.cap(room, fill)
+    let h: f32 = 0.0
+    for lane in own.lanes { h = h.max(lane_height(lane, cap, sp)) }
+    h + own.bars(room)
+}
+
+/// How much height the bar under the columns takes when they do not fit across.
+priv fn Track.bars(own: Track, room: f32) -> f32 { if own.width > room + 0.01 { BAR_ROOM } else { 0.0 } }
+
+/// The most a column may be tall in the room `fill` the view leaves the board, without the bar under it.
+priv fn Track.cap(own: Track, room: f32, fill: f32) -> f32 { (fill - own.bars(room)).max(0.0) }
+
+/// The room under a column's head: its cards, at most what the view leaves down to its bottom padding.
+priv fn lane_room(lane: Lane, cap: f32, sp: vstack.kit.theme.Space) -> f32 {
+    if lane.folded { 0.0 } else { lane.inner.min((cap - head_height(sp) - 1.0).max(0.0)) }
+}
+
+/// A column's height: its own, until it reaches `cap`, where its cards scroll inside.
+priv fn lane_height(lane: Lane, cap: f32, sp: vstack.kit.theme.Space) -> f32 {
+    if lane.folded { lane.h } else { head_height(sp) + lane_room(lane, cap, sp) + 1.0 }
+}
 
 /// How wide a column would be with nothing cut or wrapped, inside the limits of the density.
 priv fn natural(s: State, board: model.BoardData, column: model.Column, sp: vstack.kit.theme.Space) -> f32 {
@@ -654,42 +676,45 @@ priv fn track_of(s: State, board: model.BoardData, shown: Vec<u64>, sp: vstack.k
     let columns = model.columns(board, shown)
     let column = column_width(s, board, columns, sp, room)
     let lanes = lanes_of(s, board, columns, sp, column)
-    let h: f32 = 0.0
-    for lane in lanes { h = h.max(lane.h) }
     let last = lanes.len() - 1u64
-    Track { column, width: lanes[last].left + lanes[last].w, h, lanes: move lanes }
+    Track { column, width: lanes[last].left + lanes[last].w, lanes: move lanes }
 }
 
 /// Where the cards of every column that do not fit are in the window, for a board whose corner is at `x`, `y`.
-priv fn areas(s: State, track: Track, x: f32, y: f32, sp: vstack.kit.theme.Space, room: f32) -> Vec<Option<vstack.kit.place.Axis>> {
+priv fn areas(s: State, track: Track, x: f32, y: f32, sp: vstack.kit.theme.Space, room: f32, fill: f32) -> Vec<Option<vstack.kit.place.Axis>> {
     let left = x - s.pan().min((track.width - room).max(0.0))
+    let cap = track.cap(room, fill)
     let out: Vec<Option<vstack.kit.place.Axis>> = []
     for lane in track.lanes {
-        if lane.inner <= lane.room { out.push(.None); continue }
+        let shown = lane_room(lane, cap, sp)
+        if lane.inner <= shown { out.push(.None); continue }
         let name = lane_name(lane.column.id)
-        let from = s.pieces.offset(name).y.min(lane.inner - lane.room)
-        out.push(.Some(vstack.kit.place.Axis { name: ui.key(name), down: true, x: left + lane.left, y: y + head_height(sp), w: lane.w, h: lane.room, inner: lane.inner, from }))
+        let from = s.pieces.offset(name).y.min(lane.inner - shown)
+        out.push(.Some(vstack.kit.place.Axis { name: ui.key(name), down: true, x: left + lane.left, y: y + head_height(sp), w: lane.w, h: shown, inner: lane.inner, from }))
     }
     move out
 }
 
 /// The place of what is in the board, whose corner is at `x`, `y` of the window.
-priv fn track_place(s: State, track: Track, x: f32, y: f32, room: f32, page: vstack.kit.place.Place) -> vstack.kit.place.Place {
+priv fn track_place(s: State, track: Track, x: f32, y: f32, room: f32, fill: f32, sp: vstack.kit.theme.Space, page: vstack.kit.place.Place) -> vstack.kit.place.Place {
     if track.width <= room { return page }
     let pan = s.pan().min(track.width - room)
-    vstack.kit.place.Place { across: .Some(vstack.kit.place.Axis { name: ui.key(BOARD), down: false, x, y, w: room, h: track.h, inner: track.width, from: pan }), ..page }
+    let tall = track.tall(room, fill, sp) - track.bars(room)
+    vstack.kit.place.Place { across: .Some(vstack.kit.place.Axis { name: ui.key(BOARD), down: false, x, y, w: room, h: tall, inner: track.width, from: pan }), ..page }
 }
 
-priv fn columns(mut v: ui.View<Msg>, s: State, board: model.BoardData, track: Track, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, x: f32, y: f32, room: f32) {
+priv fn columns(mut v: ui.View<Msg>, s: State, board: model.BoardData, track: Track, fill: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, x: f32, y: f32, room: f32) {
     let width = track.width
     let pan = s.pan().min((width - room).max(0.0))
     let clip = v.style(ui.Style { clip_children: true })
-    let h = track.tall()
-    v.stack("board", ui.Box { w: .Fixed(room), h: .Fixed(h), style: clip }) { mut v =>
+    let box_h = track.tall(room, fill, sp)
+    let cap = track.cap(room, fill)
+    let tall = box_h - track.bars(room)
+    v.stack("board", ui.Box { w: .Fixed(room), h: .Fixed(box_h), style: clip }) { mut v =>
         v.describe(0u8, "Board")
-        v.row("track", ui.Box { w: .Fixed(if width > room { width - pan } else { room }), h: .Fixed(track.h), justify: if width > room { .End } else { .Start } }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed(if width > room { width - pan } else { room }), h: .Fixed(tall), justify: if width > room { .End } else { .Start } }) { mut v =>
             v.row("columns", ui.Box { w: .Fixed(width), h: .Fill, gap: sp.section }) { mut v =>
-                let near = areas(s, track, x, y, sp, room)
+                let near = areas(s, track, x, y, sp, room, fill)
                 let lanes: Vec<grid.Lane> = []
                 for i in 0..track.lanes.len() {
                     let lane = track.lanes[i]
@@ -697,11 +722,14 @@ priv fn columns(mut v: ui.View<Msg>, s: State, board: model.BoardData, track: Tr
                 }
                 let grid = grid.Grid { scope: v.scope_id(), x: x - pan, y, head: head_height(sp), side: sp.items + 1.0, lanes: move lanes, place: t.place }
                 let sight = Sight { left: pan - SPARE, right: pan + room + SPARE, top: 0.0 - y - head_height(sp) - SPARE, bottom: v.height() - y - head_height(sp) + SPARE }
-                for i in 0..track.lanes.len() { draw_lane(mut v, s, board, track.lanes[i], i, t, sp, s.touch, sight, grid) }
+                for i in 0..track.lanes.len() {
+                    if vstack.kit.place.full(v) { break }
+                    draw_lane(mut v, s, board, track.lanes[i], i, cap, t, sp, s.touch, sight, grid)
+                }
             }
         }
         if width > room {
-            let own = vstack.kit.scroller.Area { name: "$BOARD", label: "", w: room, h, inner_w: width, inner_h: h }
+            let own = vstack.kit.scroller.Area { name: "$BOARD", label: "", w: room, h: box_h, inner_w: width, inner_h: box_h }
             v.stack("bars", ui.Box { w: .Fill, h: .Fill }) { mut v => vstack.kit.scroller.bars(mut v, s, own, t, vstack.kit.scroller.Offset { x: pan }) }
         }
     }
@@ -831,7 +859,7 @@ priv fn sized_page(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: S
     let filtered = s.filters.active()
     let table_tall = at.h - start - inset
     let h: f32 = if own.track is .Some(track) {
-        track.tall()
+        track.tall(room, table_tall, sp)
     } else if own.shown.is_empty() {
         nothing_height(sp, filtered)
     } else if own.backlog is .Some(ready) {
@@ -848,14 +876,14 @@ priv fn sized_page(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: S
     let whole = vstack.kit.place.on_page(v, s, "main", TASKS, at, start + h + inset)
     let y = at.y + start - (match whole.page { .Some(page) => page.from, .None => 0.0 })
     let inside = if own.track is .Some(track) {
-        track_place(s, track, at.x + inset, y, room, whole)
+        track_place(s, track, at.x + inset, y, room, table_tall, sp, whole)
     } else if own.table is .Some(ready) {
         ready.table.place_in(s, whole, sp, room, at.x + inset, y, table_tall)
     } else {
         whole
     }
     let moving: Vec<vstack.kit.place.Axis> = []
-    if own.track is .Some(track) { for near in areas(s, track, at.x + inset, y, sp, room) { if near is .Some(area) { moving.push(area) } } }
+    if own.track is .Some(track) { for near in areas(s, track, at.x + inset, y, sp, room, table_tall) { if near is .Some(area) { moving.push(area) } } }
     vstack.kit.place.page_with(mut v, "main", inside, moving, ends) { mut v => tasks(mut v, s, board, own, table_tall, t, sp, at, y, whole, inside) }
 }
 
@@ -883,7 +911,7 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Size
 
 priv fn view(mut v: ui.View<Msg>, s: State, board: model.BoardData, own: Sized, table_tall: f32, t: vstack.kit.theme.Theme, sp: vstack.kit.theme.Space, x: f32, y: f32, room: f32) {
     if own.track is .Some(track) {
-        columns(mut v, s, board, track, t, sp, x, y, room)
+        columns(mut v, s, board, track, table_tall, t, sp, x, y, room)
     } else if own.shown.is_empty() {
         nothing(mut v, t, sp, s.filters.active(), room)
     } else if own.backlog is .Some(ready) {
