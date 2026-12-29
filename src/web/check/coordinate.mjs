@@ -63,8 +63,12 @@ const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
     const text = did(MAIN, ["coordinate"])
-    has(text, "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
+    has(text, "COORD rev=", "proto=v1", "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
     read.coordinator = text.length
+    const rev = text.match(/COORD rev=(\d+)/)[1]
+    const noop = did(MAIN, ["coordinate", "--since", rev])
+    has(noop, `COORD rev=${rev}`, "unchanged — no changes")
+    read.sinceNoop = noop.length
     has(did(MAIN, ["policy", "show"]), "No policy")
     assert(!existsSync(join(home, "policy.yaml")), "looking at the policy makes none")
     same(JSON.parse(did(MAIN, ["coordinate", "--json"])).thread, MAIN, "the chat that runs it coordinates")
@@ -73,8 +77,10 @@ const stories = {
   },
   "the models are the ones that are on in T3 Code"() {
     const text = did(MAIN, ["models"])
-    has(text, "harbour  (session 40 % used", "gull-5", "crab-2", "--effort (option effort) low*|high", "eel-3  NOT NOW: the session quota is spent", "fish-39", "and 20 more: 'vstack models reef'")
-    lacks(text, "old-1", "fish-40")
+    read.models = text.length
+    has(text, "harbour  (session 40 % used", "gull-5", "crab-2", "--effort (option effort) low*|high", "eel-3  NOT NOW: the session quota is spent", "fish-9", "and 50 more: 'vstack models reef'")
+    lacks(text, "old-1", "fish-10")
+    has(did(MAIN, ["models", "--all"]), "fish-59")
     has(did(MAIN, ["models", "reef"]), "fish-59")
     lacks(did(MAIN, ["models", "gull"]), "crab-2", "reef")
     has(did(MAIN, ["models", "whale"]), "no model that is on")
@@ -138,7 +144,10 @@ const stories = {
     const said = did(MAIN, ["delegate", "TD-001", "--repair-of", "TD-001-A1"])
     has(said, "Now call t3_thread_send")
     same(call(said).threadId, "chat:gull", "the same chat")
-    has(did("chat:gull", ["brief", "TD-001-A3"]), "It was done and it is not right yet", "it has to say HIGH", "(branch high)")
+    const repairBrief = did("chat:gull", ["brief", "TD-001-A3"])
+    read.repair = repairBrief.length
+    has(repairBrief, "REVIEW_NOTES:", "it has to say HIGH", "(branch high)")
+    has(did("chat:gull", ["brief", "TD-001-A3", "--full"]), "It was done and it is not right yet", "it has to say HIGH", "(branch high)")
     commit("HIGH")
     did("chat:gull", ["attempt", "report", "TD-001-A3", "--kind", "result", "--check", "1=cmd: cat tide.txt", "--check", "2=one line"], "RESULT: SUCCEEDED\n")
     did(MAIN, ["task", "deliver", "TD-001", "--pass", "all"])
@@ -221,7 +230,7 @@ const stories = {
       server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`)
       const { tools } = await ask("tools/list", {})
       same(tools.map((tool) => [tool.name, tool._meta]), [["run", { "anthropic/alwaysLoad": true }]], "one tool, that nobody has to look for")
-      has(met.instructions, "every question for the person goes to the inbox", "whole in the chat the first time")
+      has(met.instructions, "ask the person through question ask", "rules in coordinate")
       has((await use([["question", "ask", "--title", "Red or blue?", "--option", "Red", "--option", "Blue"]])).text, "asked TD-Q1", "Put it whole in the chat now, this once", "show it in that same message", "--picture")
       has((await use([["question", "answered", "TD-Q1", "--text", "Red"]])).text, "answered in chat")
       writeFileSync(join(app, "kira.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"))
@@ -242,8 +251,11 @@ const stories = {
       assert(!existsSync(shown[1]) && existsSync(join(app, "kira.png")), "clean takes the copy once the question is closed")
       read.tools = JSON.stringify(tools).length + met.instructions.length
       const first = (await use([["coordinate"], ["models"]])).text
-      has(first, "[1] You coordinate tide (TD)", "[2] harbour")
+      has(first, "[1] COORD rev=", "You coordinate tide (TD)", "[2] harbour")
       read.start = first.length
+      const startRev = first.match(/COORD rev=(\d+)/)[1]
+      const deltaNoop = (await use([["coordinate", "--since", startRev]])).text
+      has(deltaNoop, "unchanged — no changes")
       has((await use([["coordinate", "integration"]])).text, "--kind integration")
       const odd = `It's "$HOME" \\ año\nand more "inputSchema":`
       await use([["task", "add", "--title", "By MCP", "--goal", odd, "--acceptance", "a"]])
@@ -298,18 +310,19 @@ const stories = {
     has(did(MAIN, ["note", "list", "--task", "TD-011", "--all"]), "no longer: N5 Its colour (now N6)")
     did(MAIN, ["delegate", "TD-012", "--to", "harbour:gull-5", "--why", "x", "--override"])
     const text = did("chat:builder", ["brief", "TD-012-A1"])
-    has(text, "Limit of the person: Never publish, because it is not reviewed", "Decided: One quay, because ships are small", "Discarded, do not bring it back: Two quays, because twice the work", "Decided: It is blue")
-    lacks(text, "Its colour")
+    has(text, "Limit of the person: Never publish, because it is not reviewed", "OMITTED_REFS (read only if needed):", "TD-011 Shape of the harbour", "vstack note list --task TD-011")
+    lacks(text, "Decided: One quay", "Its colour")
   },
-  "a part reads the design its whole comes after, and what is not linked is named"() {
+  "a part reads its parent sheet, keeps deps as OMITTED_REFS, and names unlinked topics"() {
     did(MAIN, ["task", "add", "--title", "Harbour", "--goal", "g", "--acceptance", "a", "--depends-on", "TD-011"])
+    did(MAIN, ["note", "add", "--task", "TD-013", "--kind", "decision", "--text", "Stone pier", "--why", "holds waves"])
     did(MAIN, ["task", "add", "--title", "Its wall", "--goal", "g", "--acceptance", "a", "--parent", "TD-013"])
     did(MAIN, ["task", "add", "--title", "Lights", "--goal", "g", "--acceptance", "a", "--kind", "design"])
     did(MAIN, ["note", "add", "--task", "TD-015", "--kind", "decision", "--text", "Only at night"])
-    has(did(MAIN, ["delegate", "TD-014", "--to", "harbour:gull-5", "--why", "x", "--override"]), "With it go the sheets of TD-011, not those of TD-015 Lights", "vstack task depend TD-014 --on <KEY>")
+    has(did(MAIN, ["delegate", "TD-014", "--to", "harbour:gull-5", "--why", "x", "--override"]), "With it go the sheets of TD-013, not those of TD-015 Lights", "vstack task depend TD-014 --on <KEY>")
     const text = did("chat:wall", ["brief", "TD-014-A1"])
-    has(text, "Decided: One quay", "Also talked over, for other tasks: TD-015 Lights")
-    lacks(text, "Only at night")
+    has(text, "Decided: Stone pier, because holds waves", "OMITTED_REFS (read only if needed):", "TD-011 Shape of the harbour", "Also talked over, for other tasks: TD-015 Lights")
+    lacks(text, "Decided: One quay", "Only at night")
     did(MAIN, ["attempt", "finish", "TD-014-A1", "--status", "cancelled"])
     for (const key of ["TD-014", "TD-013", "TD-015"]) did(MAIN, ["task", "set", key, "--status", "cancelled"])
   },
@@ -355,7 +368,7 @@ const stories = {
     for (const words of [["task", "deliver", "TD-012"], ["task", "accept", "TD-012"], ["delegate", "TD-012", "--to", "harbour:gull-5", "--why", "x"]]) refused(MAIN, words, "“Second talk” coordinates TD now")
     refused(MAIN, ["task", "accept", "TD-012"], '{"threadId":"chat:next"')
     refused(MAIN, ["note", "add", "--kind", "open", "--text", "x"], "not this chat")
-    has(did("chat:builder", ["brief", "TD-012-A1"]), "One quay")
+    has(did("chat:builder", ["brief", "TD-012-A1"]), "TD-011 Shape of the harbour")
     has(did(MAIN, ["coordinate"]), "“Second talk” already coordinates")
     t3((db) => db.exec("UPDATE orchestration_v2_projection_threads SET archived_at = 'x' WHERE thread_id = 'chat:next'"))
     has(did(MAIN, ["coordinate"]), "You coordinate tide (TD)", "You took over from “Second talk”")
@@ -483,13 +496,38 @@ const stories = {
     ended("judge", "VERDICT: changes\n1 FAIL\nBLOCKER tide.txt:1 it is not blue")
     refused(MAIN, ["task", "accept", "TD-027"], "--repair-of TD-027-A1")
     has(did(MAIN, ["attempt", "show", "TD-027-A2"]), "TD-027-A2  succeeded", "verdict: changes")
+    const deltaAfter = did(MAIN, ["coordinate", "--since", "0"])
+    has(deltaAfter, "proto=v1 unchanged")
+    lacks(deltaAfter, "You coordinate tide")
+    read.sinceDelta = deltaAfter.length
     git("worktree", "remove", "--force", other)
   },
+}
+
+const BUDGETS = {
+  tools: 1400,
+  coordinator: 6400,
+  worker: 2600,
+  reviewer: 2600,
+  repair: 2048,
+  models: 1200,
+  sinceNoop: 100,
 }
 
 let failed = 0
 for (const [name, run] of Object.entries(stories)) {
   try { await run(); console.log(`ok   ${name}`) } catch (error) { failed += 1; console.log(`FAIL ${name}\n     ${error.message}`); break }
+}
+if (!failed) {
+  for (const [key, limit] of Object.entries(BUDGETS)) {
+    const actual = read[key]
+    if (actual === undefined || actual > limit) {
+      console.log(`FAIL budget ${key}: ${actual} > ${limit} bytes`)
+      failed += 1
+    } else {
+      console.log(`ok   budget ${key}: ${actual} <= ${limit} bytes`)
+    }
+  }
 }
 rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 console.log(`to read, in bytes: ${Object.entries(read).map(([who, bytes]) => `${who} ${bytes}`).join(", ")}`)

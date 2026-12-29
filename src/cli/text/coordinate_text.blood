@@ -1,7 +1,10 @@
 namespace vstack
 
+priv const COORD_PROTO_VERSION: u64 = 1
+
 /// What `vstack coordinate` knows of a project when a chat takes it.
 priv struct Coordination {
+    rev: i64 = 0,
     project: vstack.contracts.Project,
     setting: vstack.contracts.ReviewSetting,
     summary: vstack.contracts.StatusSummary,
@@ -42,11 +45,30 @@ priv fn held_text(project: vstack.contracts.Project, chat: str, since: str, work
     std.text.join(out, "\n")
 }
 
+priv const BEFORE_CLEAN_MAX_MSGS: u64 = 40
+priv const BEFORE_CLEAN_MAX_BYTES: u64 = 6144
+priv const COORD_NOTES_INLINE_CAP: u64 = 5000
+priv const BOARD_ACTIVE_CAP: u64 = 10
+priv const BOARD_READY_CAP: u64 = 5
+priv const BOARD_PROPOSED_EMPTY_CAP: u64 = 5
+
 priv fn before_clean_text(found: BeforeClean) -> str {
     let out: Vec<str> = ["Only what is noted survives. Notes of the project: ${notes_size_text(found.size)}."]
     if found.said.len() > 0 {
         out.push("The person said since ${minute_of(found.since)} UTC:")
-        for one in found.said { out.push("  ${minute_of(one.at)}  ${shortened(one_line(one.text), SAID_START)}") }
+        let lines: Vec<str> = []
+        let used: u64 = 0
+        let i = found.said.len()
+        while i > 0 && lines.len() < BEFORE_CLEAN_MAX_MSGS {
+            let line = "  ${minute_of(found.said[i - 1].at)}  ${shortened(one_line(found.said[i - 1].text), SAID_START)}"
+            if used + line.len() + 1 > BEFORE_CLEAN_MAX_BYTES && lines.len() > 0 { break }
+            used += line.len() + 1
+            lines.push(line)
+            i -= 1
+        }
+        if i > 0 { lines.push("  (${count_of(i, "older message")} omitted; read in chat if needed)") }
+        lines.reverse()
+        append(mut out, lines)
         out.push("Each of these is done, on a note or on the sheet of its task, or no longer matters. Read whole in this chat the ones you do not remember.")
     }
     if found.topics.len() > 0 { out.push("Topics open:"); append(mut out, topic_lines(found.topics)) }
@@ -67,6 +89,8 @@ priv fn memory_rules(found: Coordination) -> Vec<str> {
     ]
 }
 
+priv fn is_inline_note(kind: vstack.contracts.NoteKind) -> bool { !(kind is .Discarded) }
+
 priv fn memory_lines(found: Coordination) -> Vec<str> {
     let out: Vec<str> = []
     if found.taken is .Some(from) {
@@ -75,11 +99,31 @@ priv fn memory_lines(found: Coordination) -> Vec<str> {
     if found.notes.len() > 0 {
         let size = vstack.store.notes_size(found.notes)
         out.push("Your notes (${notes_size_text(size)}):")
-        append(mut out, memory_note_lines(found.notes, "  "))
+        let inline_kinds: Vec<vstack.contracts.NoteKind> = [.Limit, .Decision, .Goal, .Open]
+        let used: u64 = 0
+        let pointers: Vec<str> = []
+        for kind in inline_kinds {
+            for note in found.notes {
+                if note.kind != kind { continue }
+                let line = "  ${note_line(note)}"
+                if used + line.len() + 1 <= COORD_NOTES_INLINE_CAP {
+                    used += line.len() + 1
+                    out.push(line)
+                } else {
+                    pointers.push("${note.key} ${note.kind.text()} (${note.text.len()} B)")
+                }
+            }
+        }
+        for note in found.notes {
+            if !is_inline_note(note.kind) {
+                pointers.push("${note.key} ${note.kind.text()} (${note.text.len()} B)")
+            }
+        }
+        if pointers.len() > 0 { out.push("  Other project notes (vstack note list): ${std.text.join(pointers, ", ")}") }
         put(mut out, nearly_full(size))
     }
     if found.topics.len() > 0 { out.push("Topics open, each with its sheet (vstack note list --task <KEY>):"); append(mut out, topic_lines(found.topics)) }
-    if found.said.len() > 0 { out.push("The last the person said, word for word (UTC):"); append(mut out, last_said(found.said)) }
+    if found.said.len() > 0 { out.push("UNDISTILLED SAID (word for word, UTC):"); append(mut out, last_said(found.said)) }
     if out.len() > 0 { out.push("") }
     out
 }
@@ -107,31 +151,68 @@ priv fn setting_text(setting: vstack.contracts.ReviewSetting) -> str { "${review
 
 priv fn is_alive(liveness: Option<vstack.contracts.AttemptLiveness>) -> bool { liveness is .Some(.Running) }
 
+priv fn capped_ref_lines(heading: str, refs: Vec<vstack.contracts.TaskRef>, cap: u64, more_cmd: str) -> Vec<str> {
+    let shown: Vec<vstack.contracts.TaskRef> = [refs[i].clone() for i in 0u64..std.num.min(refs.len(), cap)]
+    let out = task_ref_lines(heading, shown)
+    if refs.len() > cap { out.push("  ... and ${refs.len() - cap} more ($more_cmd)") }
+    out
+}
+
 priv fn state_lines(found: Coordination) -> Vec<str> {
     let out: Vec<str> = []
     let lost = found.blocked.len() > 0
     if found.summary.live_attempts.len() > 0 {
         out.push("Being done:")
+        let shown: u64 = 0
         for attempt in found.summary.live_attempts {
             let alive = attempt.liveness ?? .None
             lost = lost || !is_alive(alive)
-            out.push("  ${attempt.key} ${attempt.kind.text()}: ${liveness_word(alive)}")
+            if shown < BOARD_ACTIVE_CAP {
+                out.push("  ${attempt.key} ${attempt.kind.text()}: ${liveness_word(alive)}")
+                shown += 1
+            }
+        }
+        if found.summary.live_attempts.len() > BOARD_ACTIVE_CAP {
+            out.push("  ... and ${found.summary.live_attempts.len() - BOARD_ACTIVE_CAP} more (vstack status)")
         }
     }
-    if found.in_review.len() > 0 { append(mut out, task_ref_lines("Done, to accept:", found.in_review)) }
-    if found.blocked.len() > 0 { append(mut out, task_ref_lines("Blocked:", found.blocked)) }
-    if found.summary.ready.len() > 0 { append(mut out, task_ref_lines("Ready to start:", found.summary.ready)) }
-    if found.summary.proposals.len() > 0 { append(mut out, task_ref_lines("Waiting for the person's yes:", found.summary.proposals)) }
+    if found.in_review.len() > 0 { append(mut out, capped_ref_lines("Done, to accept:", found.in_review, BOARD_ACTIVE_CAP, "vstack task list --status review")) }
+    if found.blocked.len() > 0 { append(mut out, capped_ref_lines("Blocked:", found.blocked, BOARD_ACTIVE_CAP, "vstack task list --status blocked")) }
+    if found.summary.ready.len() > 0 { append(mut out, capped_ref_lines("Ready to start:", found.summary.ready, BOARD_READY_CAP, "vstack task list --status todo")) }
+    if found.summary.proposals.len() > 0 {
+        let board_empty = found.summary.live_attempts.is_empty() && found.in_review.is_empty() && found.blocked.is_empty() && found.summary.ready.is_empty()
+        if board_empty {
+            append(mut out, capped_ref_lines("Waiting for the person's yes:", found.summary.proposals, BOARD_PROPOSED_EMPTY_CAP, "vstack task list --status proposed"))
+        } else {
+            out.push("Waiting for the person's yes: ${count_of(found.summary.proposals.len(), "proposal")} (vstack task list --status proposed)")
+        }
+    }
     if found.questions > 0 { out.push("Questions waiting for the person: ${found.questions} (vstack question list)") }
     if lost { out.push("Something is blocked or not running: vstack coordinate recovery, before anything new.") }
     if out.len() == 0 { out.push("Nothing is open.") }
     out
 }
 
+/// Compact delta for `vstack coordinate --since <rev>`, omitting the protocol text.
+priv fn coordinate_delta_text(found: Coordination, note_changed: bool, board_changed: bool) -> str {
+    let out: Vec<str> = ["COORD rev=${found.rev} proto=v${COORD_PROTO_VERSION} unchanged"]
+    if found.said.len() > 0 {
+        out.push("UNDISTILLED SAID (word for word, UTC):")
+        append(mut out, last_said(found.said))
+    }
+    if note_changed {
+        let mem = memory_lines(Coordination { said: [], ..found.clone() })
+        append(mut out, mem)
+    }
+    if board_changed { append(mut out, state_lines(found)) }
+    std.text.join(out, "\n")
+}
+
 /// What a coordinator does, in the order it does it. Each command prints what comes next, so this only
 /// has to start it.
 priv fn coordinate_text(found: Coordination) -> str {
     let out: Vec<str> = [
+        "COORD rev=${found.rev} proto=v${COORD_PROTO_VERSION}",
         "You coordinate ${found.project.name} (${found.project.prefix}). You split the work, hand it out, judge what comes back and decide. You never edit its code, tests or docs.",
         "Every vstack command, here and in what they answer, goes through the run tool of the vstack MCP server, not the shell.",
         if found.has_policy { "This computer has a policy.yaml: 'vstack policy resolve <profile>' says which model does each task." } else { "Policy: none. You choose who does each task." },
@@ -144,7 +225,7 @@ priv fn coordinate_text(found: Coordination) -> str {
         "2. Who does it. A model the person named wins: use it as they named it. If not, vstack models, and weigh how hard it is, what breaks if it goes wrong, the quota that is left and how each one did before.",
         "3. Hand it out with two calls in the same turn, one beside the other:",
         "   a. the command of step 1 with --to <provider:model> [--effort <value>] --to-why \"<why this one>\". For a task that is there already: vstack delegate <KEY> --to <provider:model> [--effort <value>] --why \"…\" [--kind research|design|review] [--do \"<only when it is a part of the task>\"]. A bug is researched first.",
-        "   b. T3's delegate_task: title, that of the task, letter by letter; target {providerInstanceId, model, options: {\"<the option models names>\": \"<value>\"}}, options only with an effort; role implementation|research|design|review; isolation \"worktree\" when another one writes at the same time or you hand out several, else \"shared\"; task, letter by letter: $ASSIGNMENT",
+        "   b. T3's delegate_task: title (exact task title), target {providerInstanceId, model, options?} (options only with --effort), role implementation|research|design|review, isolation \"worktree\" if another writer runs or you spawn several else \"shared\", task: $ASSIGNMENT",
         "   If a is refused, task_cancel b. Say who does what in one line and end your turn: its end wakes you, so never poll.",
         "4. When it comes back, its last message is its report, already recorded: read what it says it checked. vstack task deliver <KEY> --pass all --accept, or only the numbers you believe, and follow its 'next:' lines. --accept also closes it if nothing is left to check or review: leave it out while something has to be merged.",
         "5. vstack task accept <KEY>, once what had to be merged is merged.",

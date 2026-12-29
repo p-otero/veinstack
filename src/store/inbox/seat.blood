@@ -11,7 +11,18 @@ pub struct Seat {
     /// When it last looked at what was said and not noted.
     pub looked_at: Option<str>,
     pub cleaned_at: Option<str>,
+    /// Messages up to this instant were already distilled in a prior clean cycle.
+    pub distilled_at: Option<str> = .None,
+    /// Newest T3 user message instant already shown by `coordinate`.
+    pub said_at: Option<str> = .None,
     pub clean: vstack.contracts.CleanWhen,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct CoordChange {
+    pub rev: i64,
+    pub kind: str,
+    pub ref_id: str,
 }
 
 @derive(sql.Row)
@@ -21,14 +32,16 @@ priv struct SeatRow {
     priv since: Option<str>,
     priv looked_at: Option<str>,
     priv cleaned_at: Option<str>,
+    priv distilled_at: Option<str>,
+    priv said_at: Option<str>,
     priv clean: Word<vstack.contracts.CleanWhen>,
 }
 
 pub fn seat(project_id: str) -> Seat needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let .Some(row) = one<SeatRow>(sql"SELECT thread_id, before_thread_id, since, looked_at, cleaned_at, clean FROM coordinators WHERE project_id = $project_id")? else {
-        return Seat { thread_id: .None, before: .None, since: .None, looked_at: .None, cleaned_at: .None, clean: .Whole }
+    let .Some(row) = one<SeatRow>(sql"SELECT thread_id, before_thread_id, since, looked_at, cleaned_at, distilled_at, said_at, clean FROM coordinators WHERE project_id = $project_id")? else {
+        return Seat { thread_id: .None, before: .None, since: .None, looked_at: .None, cleaned_at: .None, distilled_at: .None, said_at: .None, clean: .Whole }
     }
-    Seat { thread_id: row.thread_id.clone(), before: row.before_thread_id.clone(), since: row.since.clone(), looked_at: row.looked_at.clone(), cleaned_at: row.cleaned_at.clone(), clean: row.clean.value }
+    Seat { thread_id: row.thread_id.clone(), before: row.before_thread_id.clone(), since: row.since.clone(), looked_at: row.looked_at.clone(), cleaned_at: row.cleaned_at.clone(), distilled_at: row.distilled_at.clone(), said_at: row.said_at.clone(), clean: row.clean.value }
 }
 
 /// `value` coordinates the project from now on; the one that has it already changes nothing.
@@ -40,7 +53,7 @@ pub fn take_seat(project_id: str, value: str) -> Seat needs { Store } fails { vs
         if now.thread_id != .Some(thread.clone()) {
             exec(sql"INSERT INTO coordinators (project_id, thread_id, since) VALUES ($project_id, $thread, ${now_text()})
                 ON CONFLICT (project_id) DO UPDATE SET before_thread_id = coordinators.thread_id, thread_id = excluded.thread_id,
-                    since = excluded.since, looked_at = NULL, cleaned_at = NULL")?
+                    since = excluded.since, looked_at = NULL, cleaned_at = NULL, distilled_at = NULL, said_at = NULL")?
         }
         seat(project_id)?
     } }?
@@ -63,5 +76,21 @@ pub fn mark_looked(project_id: str) needs { Store } fails { vstack.contracts.Vst
 }
 
 pub fn mark_cleaned(project_id: str) needs { Store } fails { vstack.contracts.VstackError } {
-    exec(sql"UPDATE coordinators SET cleaned_at = ${now_text()}, looked_at = NULL WHERE project_id = $project_id")?
+    exec(sql"UPDATE coordinators SET distilled_at = COALESCE(said_at, distilled_at), cleaned_at = ${now_text()}, looked_at = NULL WHERE project_id = $project_id")?
+}
+
+/// Records the newest T3 user message instant already shown to this coordinator (does not bump `coord_changes`).
+pub fn mark_said_seen(project_id: str, at: str) needs { Store } fails { vstack.contracts.VstackError } {
+    if at.is_empty() { return }
+    exec(sql"UPDATE coordinators SET said_at = $at WHERE project_id = $project_id AND (said_at IS NULL OR said_at < $at)")?
+}
+
+/// Current monotonic revision of the project for `coordinate --since <rev>`.
+pub fn coord_rev(project_id: str) -> i64 needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    number(sql"SELECT COALESCE(MAX(rev), 0) FROM coord_changes WHERE project_id = $project_id")?
+}
+
+/// Changes to tasks, attempts, notes, questions or coordinator seat after `since`.
+pub fn coord_changes_since(project_id: str, since: i64) -> Vec<CoordChange> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<CoordChange>(sql"SELECT rev, kind, ref_id FROM coord_changes WHERE project_id = $project_id AND rev > $since ORDER BY rev")?
 }

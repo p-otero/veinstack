@@ -25,7 +25,15 @@ priv struct CoordinateView {
     /// The chat that has the project, when this one did not take it.
     held_by: Option<str> = .None,
     reviews: vstack.contracts.ReviewSetting,
+    @std.Json(omit_empty: true) rev: Option<i64> = .None,
+    @std.Json(omit_empty: true) proto: Option<str> = .None,
     text: str,
+}
+
+priv fn latest_said_at(thread: str) -> str needs { Work } {
+    if thread.is_empty() { return "" }
+    let all = said_in(thread, "", "")
+    if all.is_empty() { "" } else { all[all.len() - 1].at.clone() }
 }
 
 /// `vstack coordinate`: the chat that runs it takes the project and reads what a coordinator does. With a
@@ -37,6 +45,8 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         emit(cli, text, text)
         return
     }
+    let since_rev = a.int("since")?
+    if since_rev is .Some(v) && v < 0 { fail UsageError { message: "--since takes a non-negative revision number" } }
     let project = current_project(cli)?
     let thread = a.text("thread") ?? own_thread() ?? ""
     let setting = vstack.store.project_review_rule(project.id)?
@@ -52,11 +62,48 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         }
     }
     let own = if thread.is_empty() { before.clone() } else { vstack.store.take_seat(project.id, thread)? }
+    let rev = vstack.store.coord_rev(project.id)?
+    let proto = "v$COORD_PROTO_VERSION"
+    if since_rev is .Some(asked) {
+        let changes = vstack.store.coord_changes_since(project.id, asked)?
+        let new_said = if !thread.is_empty() { said_in(thread, own.said_at ?? "", "") } else { [] }
+        if !new_said.is_empty() { vstack.store.mark_said_seen(project.id, new_said[new_said.len() - 1].at)? }
+        if changes.is_empty() && new_said.is_empty() {
+            let text = "COORD rev=$rev proto=$proto unchanged — no changes"
+            emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, rev: .Some(rev), proto: .Some(proto), text: text.clone() }, text)
+            return
+        }
+        let note_changed = changes.any({ c => c.kind == "note" })
+        let board_changed = changes.any({ c => c.kind == "task" || c.kind == "attempt" || c.kind == "question" || c.kind == "seat" })
+        let waiting = if board_changed { vstack.store.count_waiting_questions()? } else { Map.new() }
+        let delta = Coordination {
+            rev,
+            setting: setting.clone(),
+            summary: if board_changed { living_summary(cli, project)? } else { vstack.contracts.StatusSummary { counts: vstack.contracts.StatusCounts { proposed: 0, todo: 0, working: 0, review: 0, blocked: 0, done: 0, cancelled: 0 }, total: 0, live_attempts: [], ready: [], proposals: [] } },
+            in_review: if board_changed { refs_in(project.id, .Review)? } else { [] },
+            blocked: if board_changed { refs_in(project.id, .Blocked)? } else { [] },
+            questions: waiting.lookup(project.id) ?? 0,
+            has_policy: false,
+            app_unknown: false,
+            project: project.clone(),
+            notes: if note_changed { vstack.store.project_notes(project.id)? } else { [] },
+            topics: if note_changed { vstack.store.open_topics(project.id)? } else { [] },
+            said: new_said,
+            cleans: own.clean,
+            taken: .None,
+        }
+        let text = coordinate_delta_text(delta, note_changed, board_changed)
+        emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, rev: .Some(rev), proto: .Some(proto), text: text.clone() }, text)
+        return
+    }
+    let seen_at = latest_said_at(thread)
+    if !seen_at.is_empty() { vstack.store.mark_said_seen(project.id, seen_at)? }
     let taken: Option<TakenOver> = if own.since != before.since && own.before is .Some(other) {
         .Some(TakenOver { chat: chat_name(other, t3_chat(other)), thread: other.clone(), working: waiting_for(project, other)? })
     } else { .None }
     let waiting = vstack.store.count_waiting_questions()?
     let text = coordinate_text(Coordination {
+        rev,
         setting: setting.clone(),
         summary: living_summary(cli, project)?,
         in_review: refs_in(project.id, .Review)?,
@@ -72,7 +119,7 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         taken,
     })
     if thread.is_empty() { write_err("note: this is no T3 chat, so no coordinator was recorded; pass --thread <id>\n") }
-    emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, text: text.clone() }, text)
+    emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, rev: .Some(rev), proto: .Some(proto), text: text.clone() }, text)
 }
 
 /// The attempts whose end wakes `thread`.
@@ -80,11 +127,14 @@ priv fn waiting_for(project: vstack.contracts.Project, thread: str) -> Vec<str> 
     [attempt.key.clone() for attempt in vstack.store.live_attempts(project.id)? if attempt.coordinator_thread_id == .Some(thread.clone())]
 }
 
-/// What the person said before the chat was cleaned, and in the one it took the project from.
+/// What the person said before the chat was cleaned (after the prior distillation watermark), and in the one it took the project from.
 priv fn said_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Work } {
     let out: Vec<vstack.sources.SaidMessage> = []
     if own.before is .Some(other) { for one in said_in(other, "", own.since ?? "") { out.push(one.clone()) } }
-    if own.thread_id is .Some(thread) && own.cleaned_at is .Some(at) { for one in said_in(thread, "", at) { out.push(one.clone()) } }
+    if own.thread_id is .Some(thread) && own.cleaned_at is .Some(at) {
+        let after = own.distilled_at ?? ""
+        for one in said_in(thread, after, at) { out.push(one.clone()) }
+    }
     out
 }
 

@@ -91,44 +91,74 @@ priv fn change_to_read(project: vstack.contracts.Project, task: vstack.contracts
     ChangeToRead { attempt: attempt.key.clone(), title: task.title.clone(), base, head, branch: attempt.branch.clone(), claims }
 }
 
-/// Why the attempt a repair takes up was not right: the last review that asked for changes, what the person
-/// said when they sent it back, and the points that fail.
-priv fn what_was_wrong(project: vstack.contracts.Project, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, source: vstack.contracts.Attempt) -> Vec<str> needs { Work } fails { vstack.contracts.VstackError } {
-    let out: Vec<str> = []
+/// Why the attempt a repair takes up was not right: the last review that asked for changes (capped), what the
+/// person said when they sent it back, and the points that fail.
+priv struct RepairContext {
+    wrong: Vec<str> = [],
+    failed_checks: Vec<str> = [],
+    review_notes: Vec<str> = [],
+}
+
+priv fn clip_review_note(body: str, review_key: str) -> str {
+    let trimmed = vstack.domain.js_trim(body)
+    if trimmed.len() <= REVIEW_NOTES_CAP { return trimmed }
+    let end = REVIEW_NOTES_CAP
+    while end > 0 && !trimmed.is_char_boundary(end) { end -= 1 }
+    "${trimmed[..end]}…\n(${trimmed.len() - end} bytes more: vstack attempt show $review_key --reports)"
+}
+
+priv fn what_was_wrong(project: vstack.contracts.Project, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, source: vstack.contracts.Attempt) -> RepairContext needs { Work } fails { vstack.contracts.VstackError } {
+    let out = RepairContext {}
     let review: Option<vstack.contracts.Attempt> = .None
     for other in attempts {
         if other.kind is .Review && other.verdict is .Some(.Changes) && vstack.domain.compare_units(other.started_at, source.started_at) != .Less { review = .Some(other.clone()) }
     }
     if review is .Some(found) {
         let reports = vstack.store.list_reports(project.id, found.key)?
-        if reports.len() > 0 { out.push("The review ${found.key} says:\n${vstack.domain.js_trim(reports[reports.len() - 1].body)}") }
+        if reports.len() > 0 {
+            let line = "The review ${found.key} says:\n${clip_review_note(reports[reports.len() - 1].body, found.key)}"
+            out.wrong.push(line.clone())
+            out.review_notes.push(line)
+        }
     }
     let sent_back: Option<str> = .None
     for event in vstack.store.list_events(project.id, task.key)? {
         if event.kind == "review_rejected" && vstack.domain.compare_units(event.created_at, source.started_at) == .Greater { sent_back = event.note.clone() }
     }
-    if sent_back is .Some(words) { out.push("The person sent it back: $words") }
+    if sent_back is .Some(words) {
+        let line = "The person sent it back: $words"
+        out.wrong.push(line.clone())
+        out.review_notes.push(line)
+    }
     for item in task.acceptance {
-        if item.result is .Fail { out.push("Point ${item.position} fails: ${item.evidence.clone() ?? item.text}") }
+        if item.result is .Fail {
+            let line = "Point ${item.position} fails: ${item.evidence.clone() ?? item.text}"
+            out.wrong.push(line.clone())
+            out.failed_checks.push(line)
+        }
     }
     out
 }
 
 /// What reaches whoever does a task of all that was talked over, and what stays out.
 priv struct TalkedOver {
-    notes: Vec<vstack.contracts.Note> = [],
-    /// The tasks whose sheets those notes are.
+    task_notes: Vec<vstack.contracts.Note> = [],
+    parent_notes: Vec<vstack.contracts.Note> = [],
+    /// Linked ancestors beyond direct parent, plus `Needs` deps, never inlined.
+    omitted_refs: Vec<OmittedRef> = [],
+    /// The tasks whose sheets are candidates for inlining (task and direct parent).
     from: Vec<str> = [],
     /// The tasks with a sheet that nothing links to this one.
     others: Vec<vstack.contracts.TaskRef> = [],
 }
 
-/// The sheets of the task, of the ones above it and of what any of them comes after, the nearest first.
+/// Task and direct parent sheets are inlined under the brief budget; distant ancestors and `Needs` deps become pointers.
 priv fn talked_over(project: vstack.contracts.Project, task: vstack.contracts.Task) -> TalkedOver needs { Work } fails { vstack.contracts.VstackError } {
     let out = TalkedOver {}
-    // With whether it is the task or one above it: only those bring what they come after.
+    let direct_parent = vstack.store.parent_key(task.id)?
     let next: Vec<(str, bool)> = [(task.key.clone(), true)]
     let seen: Set<str> = Set.new()
+    let linked: Set<str> = Set.new()
     let at = 0u64
     while at < next.len() {
         let (key, owns) = next[at].clone()
@@ -136,11 +166,26 @@ priv fn talked_over(project: vstack.contracts.Project, task: vstack.contracts.Ta
         if !seen.insert(key.clone()) { continue }
         let own = vstack.store.get_task(project.id, key)?
         let notes = vstack.store.task_notes(own.id)?
-        if notes.len() > 0 { out.from.push(key.clone()) }
-        for note in notes { out.notes.push(note.clone()) }
+        if notes.len() > 0 {
+            let _ = linked.insert(key.clone())
+            if key == task.key {
+                out.from.push(key.clone())
+                out.task_notes = notes
+            } else if direct_parent == .Some(key.clone()) {
+                out.from.push(key.clone())
+                out.parent_notes = notes
+            } else {
+                out.omitted_refs.push(OmittedRef {
+                    key: own.key.clone(),
+                    title: own.title.clone(),
+                    count: notes.len(),
+                    bytes: vstack.store.notes_size(notes),
+                })
+            }
+        }
         for edge in own.dependencies { if edge.kind is .Parent || owns { next.push((edge.key.clone(), owns && edge.kind is .Parent)) } }
     }
-    out.others = [other.clone() for other in vstack.store.noted_tasks(project.id)? if !out.from.contains(other.key)]
+    out.others = [other.clone() for other in vstack.store.noted_tasks(project.id)? if !linked.contains(other.key)]
     out
 }
 
@@ -153,33 +198,40 @@ priv fn reports_by_message(attempt: vstack.contracts.Attempt) -> bool needs { Wo
 
 /// `vstack brief [attempt]`: the assignment of whoever does it.
 priv fn brief(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
-    say_brief(cli, if a.positionals.len() > 0 { a.positionals[0].clone() } else { own_attempt_key()? })?
+    let key = if a.positionals.len() > 0 { a.positionals[0].clone() } else { own_attempt_key()? }
+    say_brief(cli, key, a.flag("repair"), a.flag("full"))?
 }
 
-priv fn say_brief(cli: Cli, key: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+priv fn say_brief(cli: Cli, key: str, force_repair: bool = false, force_full: bool = false) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let project = project_of_attempt(cli, key)?
     let attempt = take_attempt(project, vstack.store.get_attempt(project.id, key)?)?
     let task = vstack.store.get_task(project.id, attempt.task_key)?
     let attempts = vstack.store.list_attempts(project.id, task.key)?
     let whole: Option<vstack.contracts.Task> = if vstack.store.parent_key(task.id)? is .Some(parent) { .Some(vstack.store.get_task(project.id, parent)?) } else { .None }
-    let wrong: Vec<str> = []
+    let repair_ctx = RepairContext {}
     let changes: Vec<ChangeToRead> = []
     if attempt.kind is .Review {
         for (own, subject) in written_for(project, task)? { changes.push(change_to_read(project, own, subject)?) }
     } else if attempt.repair_of is .Some(source) {
         let before = vstack.store.get_attempt(project.id, source)?
-        wrong = what_was_wrong(project, task, attempts, before)?
+        repair_ctx = what_was_wrong(project, task, attempts, before)?
         changes.push(change_to_read(project, task, before)?)
     }
+    let compact_repair = !force_full && !(attempt.kind is .Review) && (force_repair || (attempt.context_mode is .Reuse && attempt.repair_of is .Some(_)))
     let database: Option<Option<Vec<str>>> = try vstack.boarddata.migrations_at(cli.home, project.prefix, vstack.sources.resolve_path("."))
     let talked = talked_over(project, task)?
     let text = brief_text(Brief {
         attempt: attempt.clone(),
         limits: [note.clone() for note in vstack.store.project_notes(project.id)? if note.kind is .Limit],
-        sheet: talked.notes,
+        sheet: talked.task_notes,
+        parent_sheet: talked.parent_notes,
+        omitted_refs: talked.omitted_refs,
         others: talked.others,
         whole,
-        wrong,
+        wrong: repair_ctx.wrong,
+        failed_checks: repair_ctx.failed_checks,
+        review_notes: repair_ctx.review_notes,
+        compact_repair,
         changes,
         themes: if task.ui { vstack.sources.load_project_config(cli.home, project.prefix)?.themes } else { [] },
         has_database: database is .Some(.Some(_)),

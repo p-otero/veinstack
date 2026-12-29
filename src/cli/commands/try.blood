@@ -250,17 +250,117 @@ priv fn try_stop(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.Vsta
     emit(cli, run, if run is .Some(last) { run_text(last) } else { "$task: never tried" })
 }
 
+priv const LOG_TAIL_DEFAULT: u64 = 6144
+priv const LOG_TAIL_MAX: u64 = 16384
+priv const EARLY_ERROR_MAX: u64 = 8
+priv const EARLY_ERROR_LINE_MAX: u64 = 160
+
+priv fn clip_utf8(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    "${text[..end]}…"
+}
+
+priv fn is_early_error(text: str) -> bool {
+    let lower = vstack.domain.js_lower(vstack.board.without_colours(text))
+    lower.contains("error") || lower.contains("panic") || lower.contains("fatal") || lower.contains("failed") || lower.contains("exception") || lower.contains("econn")
+}
+
+priv fn format_log_window(task: str, entries: Vec<vstack.board.LogEntry>, colours: bool, tail: u64, from: Option<u64>, before: Option<u64>, grep: Option<str>) -> str {
+    if entries.is_empty() { return "" }
+    let needle: Option<str> = if grep is .Some(pat) { .Some(vstack.domain.js_lower(pat)) } else { .None }
+    let filtered: Vec<vstack.board.LogEntry> = []
+    for entry in entries {
+        if from is .Some(at) && entry.offset < at { continue }
+        if before is .Some(at) && entry.end > at { continue }
+        if needle is .Some(pat) {
+            let plain = vstack.domain.js_lower(vstack.board.without_colours(line_text(entry.line, false)))
+            if !plain.contains(pat) { continue }
+        }
+        filtered.push(entry.clone())
+    }
+    if filtered.is_empty() { return "" }
+    let rendered: Vec<str> = [line_text(entry.line, colours) for entry in filtered]
+    let forward = from is .Some(_) && before is .None && needle is .None
+    let start_idx: u64 = 0
+    let end_idx: u64 = filtered.len()
+    let used: u64 = 0
+    if forward {
+        end_idx = 0
+        while end_idx < filtered.len() {
+            let step = rendered[end_idx].len() + 1
+            if used + step > tail && end_idx > 0 { break }
+            used += step
+            end_idx += 1
+        }
+    } else {
+        start_idx = filtered.len()
+        while start_idx > 0 {
+            let step = rendered[start_idx - 1].len() + 1
+            if used + step > tail && start_idx < filtered.len() { break }
+            used += step
+            start_idx -= 1
+        }
+    }
+    let out: Vec<str> = []
+    let truncated_before = start_idx > 0
+    let truncated_after = end_idx < filtered.len()
+    if truncated_before && needle is .None {
+        let early: Vec<str> = []
+        let total_early: u64 = 0
+        for i in 0u64..start_idx {
+            if !is_early_error(filtered[i].line.text) { continue }
+            total_early += 1
+            if early.len() < EARLY_ERROR_MAX {
+                let plain = clip_utf8(vstack.board.without_colours(line_text(filtered[i].line, false)), EARLY_ERROR_LINE_MAX)
+                early.push("  L${filtered[i].number} (@${filtered[i].offset}) $plain")
+            }
+        }
+        if !early.is_empty() {
+            out.push("early errors before offset ${filtered[start_idx].offset} (${early.len()} of $total_early):")
+            for item in early { out.push(item.clone()) }
+            out.push("--- tail from offset ${filtered[start_idx].offset} ---")
+        }
+    }
+    for i in start_idx..end_idx {
+        let text = if end_idx - start_idx == 1 && rendered[i].len() > tail { clip_utf8(rendered[i], tail) } else { rendered[i].clone() }
+        out.push(text)
+    }
+    if truncated_before {
+        let first = filtered[start_idx]
+        let omitted_bytes = first.offset - filtered[0].offset
+        let extra = if grep is .Some(pat) { " --grep \"$pat\"" } else { "" }
+        let grep_hint = if grep is .None { " or '--grep <pattern>'" } else { "" }
+        out.push("... $omitted_bytes bytes (${start_idx} lines) before offset ${first.offset} omitted; run 'vstack try logs $task --before ${first.offset}$extra'$grep_hint")
+    }
+    if truncated_after {
+        let last = filtered[end_idx - 1]
+        let omitted_bytes = filtered[filtered.len() - 1].end - last.end
+        let omitted_lines = filtered.len() - end_idx
+        out.push("... $omitted_bytes bytes ($omitted_lines lines) after offset ${last.end} omitted; run 'vstack try logs $task --from ${last.end}' or '--grep <pattern>'")
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
 priv fn try_logs(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
-    let from = a.int("from")? ?? 0
-    if from < 0 { fail UsageError { message: "--from takes the 'next' of the part before" } }
+    let from_opt = a.int("from")?
+    if from_opt is .Some(v) && v < 0 { fail UsageError { message: "--from takes the 'next' of the part before" } }
     let task = asked_task(cli, a)?
     let home = board_caller(cli, .None).home
-    let part = vstack.board.trial_log(home, task, from.to_u64())
-    if cli.json { return emit(cli, part, "") }
-    let colours = std.sys.Stdio.is_tty(1)
-    loop {
-        for line in part.lines { write_out("${line_text(line, colours)}\n") }
-        if !part.more || part.lines.is_empty() { return }
-        part = vstack.board.trial_log(home, task, part.next)
+    if cli.json {
+        let part = vstack.board.trial_log(home, task, (from_opt ?? 0).to_u64())
+        return emit(cli, part, "")
     }
+    let tail_arg = a.int("tail")?
+    if tail_arg is .Some(v) && v <= 0 { fail UsageError { message: "--tail takes a positive byte count" } }
+    let tail: u64 = if tail_arg is .Some(v) { std.num.min(v.to_u64(), LOG_TAIL_MAX) } else { LOG_TAIL_DEFAULT }
+    let before_arg = a.int("before")?
+    if before_arg is .Some(v) && v < 0 { fail UsageError { message: "--before takes a non-negative byte offset" } }
+    let from: Option<u64> = if from_opt is .Some(v) { .Some(v.to_u64()) } else { .None }
+    let before: Option<u64> = if before_arg is .Some(v) { .Some(v.to_u64()) } else { .None }
+    let grep = filled(a.text("grep"))
+    let entries = vstack.board.trial_log_entries(home, task)
+    let out = format_log_window(task, entries, std.sys.Stdio.is_tty(1), tail, from, before, grep)
+    if !out.is_empty() { write_out(out) }
 }

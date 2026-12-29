@@ -1,5 +1,22 @@
 namespace vstack
 
+priv const BRIEF_CONTEXT_BUDGET: u64 = 8192
+priv const BRIEF_LIMITS_CAP: u64 = 2500
+priv const BRIEF_TASK_SHEET_CAP: u64 = 4000
+priv const BRIEF_PARENT_SAID_CAP: u64 = 400
+priv const BRIEF_PARENT_SHEET_MIN_LEFT: u64 = 800
+priv const BRIEF_PARENT_SHEET_CAP: u64 = 1500
+priv const REVIEW_NOTES_CAP: u64 = 1500
+priv const REPAIR_BRIEF_CAP: u64 = 2048
+
+/// A linked sheet that was not inlined into the brief, with its size and read command.
+priv struct OmittedRef {
+    key: str,
+    title: str,
+    count: u64,
+    bytes: i64,
+}
+
 /// All a brief says: the attempt, its task and what surrounds them.
 priv struct Brief {
     attempt: vstack.contracts.Attempt,
@@ -8,14 +25,24 @@ priv struct Brief {
     whole: Option<vstack.contracts.Task> = .None,
     /// What a repair has to put right, in the words of who found it.
     wrong: Vec<str> = [],
+    /// Failing acceptance items, for compact repair briefs.
+    failed_checks: Vec<str> = [],
+    /// Review and rejection notes, for compact repair briefs.
+    review_notes: Vec<str> = [],
+    /// Emit the compact <= 2 KB repair brief for a reused thread.
+    compact_repair: bool = false,
     /// What a review reads.
     changes: Vec<ChangeToRead> = [],
     themes: Vec<vstack.contracts.AttachmentTheme> = [],
     has_database: bool = false,
     /// What the person does not want done in this project.
     limits: Vec<vstack.contracts.Note> = [],
-    /// What was talked about it before anyone started.
+    /// What was talked about this task before anyone started.
     sheet: Vec<vstack.contracts.Note> = [],
+    /// What was talked about the direct parent task.
+    parent_sheet: Vec<vstack.contracts.Note> = [],
+    /// Distant ancestors and `Needs` dependencies whose sheets stay out of inline context.
+    omitted_refs: Vec<OmittedRef> = [],
     /// What was talked about other tasks, only by name.
     others: Vec<vstack.contracts.TaskRef> = [],
     /// Its last message is its report, so it sends none.
@@ -38,26 +65,106 @@ priv fn short_sha(sha: str) -> str { if sha.len() > 12 { sha[..12].clone() } els
 
 priv fn indented(text: str) -> str { std.text.join(["  $line" for line in vstack.domain.js_trim(text).split("\n")], "\n") }
 
+priv fn clip_brief_text(text: str, cap: u64, more_hint: str) -> str {
+    if text.len() <= cap { return text.clone() }
+    let end = cap
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    "${text[..end]}… (${text.len() - end} bytes omitted$more_hint)"
+}
+
+priv struct TakenLines {
+    lines: Vec<str>,
+    used: u64,
+    omitted: u64,
+}
+
+priv fn take_within(lines: Vec<str>, cap: u64) -> TakenLines {
+    let out: Vec<str> = []
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let step = lines[i].len() + 1
+        if used + step > cap { break }
+        out.push(lines[i].clone())
+        used += step
+        i += 1
+    }
+    TakenLines { lines: out, used, omitted: lines.len() - i }
+}
+
 /// The task, in the words of who wants it: the same for who does it and who reviews it.
-priv fn what_is_wanted(brief: Brief) -> Vec<str> {
+priv fn what_is_wanted(brief: Brief) -> (Vec<str>, bool) {
     let task = brief.task.clone()
     let out: Vec<str> = ["", task.title.clone(), "Goal: ${task.goal}"]
     if filled(task.said) is .Some(words) { append(mut out, ["The person's own words:", indented(words)]) }
+
+    let budget = BRIEF_CONTEXT_BUDGET
+    // 1. Project limits (<= 2500 B; unused room cascades to task sheet).
+    let limit_lines = sheet_lines(brief.limits)
+    let taken_limits = take_within(limit_lines, std.num.min(BRIEF_LIMITS_CAP, budget))
+    budget -= taken_limits.used
+    let limits_spare = if BRIEF_LIMITS_CAP > taken_limits.used { BRIEF_LIMITS_CAP - taken_limits.used } else { 0 }
+
+    // 2. Task sheet (<= 4000 B + leftover from limits).
+    let task_lines = sheet_lines(brief.sheet)
+    let taken_task = take_within(task_lines, std.num.min(BRIEF_TASK_SHEET_CAP + limits_spare, budget))
+    budget -= taken_task.used
+
+    // 3. Parent summary & parent.said (only if distinct from task.said, <= 400 B).
     if brief.whole is .Some(whole) {
         out.push("It is part of ${whole.key}, ${whole.title}: ${whole.goal}")
-        if filled(whole.said) is .Some(words) && task.said != whole.said { append(mut out, ["Which the person asked for with:", indented(words)]) }
+        if filled(whole.said) is .Some(words) && task.said != whole.said {
+            let cap = std.num.min(BRIEF_PARENT_SAID_CAP, budget)
+            let clipped = clip_brief_text(words, cap, ": vstack task show ${whole.key}")
+            budget = if budget > clipped.len() { budget - clipped.len() } else { 0 }
+            append(mut out, ["Which the person asked for with:", indented(clipped)])
+        }
     }
+
+    // 4. Parent sheet (only if >= 800 B remain, max 1500 B).
+    let omitted = brief.omitted_refs.clone()
+    let taken_parent = TakenLines { lines: [], used: 0, omitted: 0 }
+    if brief.parent_sheet.len() > 0 {
+        let parent_lines = sheet_lines(brief.parent_sheet)
+        if budget >= BRIEF_PARENT_SHEET_MIN_LEFT {
+            taken_parent = take_within(parent_lines, std.num.min(BRIEF_PARENT_SHEET_CAP, budget))
+            budget -= taken_parent.used
+        } else {
+            taken_parent.omitted = parent_lines.len()
+        }
+        if taken_parent.omitted > 0 && brief.whole is .Some(whole) {
+            omitted.push(OmittedRef {
+                key: whole.key.clone(),
+                title: whole.title.clone(),
+                count: taken_parent.omitted,
+                bytes: vstack.store.notes_size(brief.parent_sheet),
+            })
+        }
+    }
+
     if filled(task.design_ref) is .Some(place) { out.push("Its design: $place") }
     if filled(task.authorization) is .Some(limits) { out.push("Allowed and not allowed: $limits") }
-    if brief.sheet.len() + brief.limits.len() > 0 {
+
+    let has_inline = taken_limits.lines.len() + taken_task.lines.len() + taken_parent.lines.len() > 0 || taken_limits.omitted > 0 || taken_task.omitted > 0
+    if has_inline {
         out.push("Already talked over with the person:")
-        append(mut out, sheet_lines(brief.limits))
-        append(mut out, sheet_lines(brief.sheet))
+        append(mut out, taken_limits.lines)
+        if taken_limits.omitted > 0 { out.push("  ... (${count_of(taken_limits.omitted, "more project limit")} omitted: vstack note list)") }
+        append(mut out, taken_task.lines)
+        if taken_task.omitted > 0 { out.push("  ... (${count_of(taken_task.omitted, "more note")} for ${task.key} omitted: vstack note list --task ${task.key})") }
+        append(mut out, taken_parent.lines)
+    }
+    if omitted.len() > 0 {
+        out.push("OMITTED_REFS (read only if needed):")
+        for ref_item in omitted {
+            out.push("  ${ref_item.key} ${ref_item.title} (${count_of(ref_item.count, "note")}, ${ref_item.bytes} B): vstack note list --task ${ref_item.key}")
+        }
     }
     if brief.others.len() > 0 { out.push("Also talked over, for other tasks: ${topic_names(brief.others)}. If yours touches one, read it: vstack note list --task <KEY>") }
     out.push("It is right when:")
     for item in task.acceptance { out.push("  ${item.position}. ${item.text}") }
-    out
+    let has_pointers = taken_limits.omitted > 0 || taken_task.omitted > 0 || omitted.len() > 0
+    (out, has_pointers)
 }
 
 priv const TOPICS_NAMED: u64 = 8
@@ -89,6 +196,7 @@ priv fn report_rules(brief: Brief) -> Vec<str> {
     let out: Vec<str> = [
         "RESULT, READY, CHOICE, DROP, BLOCKED, SHOW and GAPS stay in English, as they are here; the rest goes in the person's language and in plain words. DROP, when it is not worth keeping, is as good an answer as READY.",
         "One SHOW line for each thing there is to see, the most telling first, and before and after from the same view; none if there is nothing to see.$points",
+        "REST <= 120 words after the structured lines; put long research, design or review analysis in a file and cite its path in SHOW.",
     ]
     if brief.attempt.kind.is_writing() { out.push("Leave out branch, commits and lists of files: they are read from git.") }
     out
@@ -103,11 +211,11 @@ priv fn last_message(first: str, points: Vec<str>, rest: str) -> Vec<str> {
 }
 
 /// Who has no command to run is not told how.
-priv fn needs_commands(brief: Brief) -> bool { !brief.by_message || brief.others.len() > 0 }
+priv fn needs_commands(brief: Brief, has_pointers: bool) -> bool { !brief.by_message || brief.others.len() > 0 || has_pointers }
 
-priv fn doing_rules(brief: Brief) -> Vec<str> {
+priv fn doing_rules(brief: Brief, has_pointers: bool) -> Vec<str> {
     let out: Vec<str> = ["", "How:"]
-    if needs_commands(brief) { out.push(BY_MCP.clone()) }
+    if needs_commands(brief, has_pointers) { out.push(BY_MCP.clone()) }
     append(mut out, [
         "- Read the project's own instructions first; they and the person's words win over this text.",
         "- Only this. What else you find, you say and do not fix. Never weaken or skip a check.",
@@ -123,10 +231,62 @@ priv fn doing_rules(brief: Brief) -> Vec<str> {
     out
 }
 
+/// Compact <= 2 KB repair brief for a thread that already holds the task context.
+priv fn repair_text(brief: Brief) -> Vec<str> {
+    let attempt = brief.attempt.clone()
+    let head: Vec<str> = ["${attempt.key}: repair ${brief.task.key} (${brief.task.title}) in this chat."]
+    if attempt.base_commit is .Some(base) {
+        let branch = if brief.changes.len() > 0 && brief.changes[0].branch is .Some(name) { " (branch $name)" } else { "" }
+        head.push("Start from commit ${short_sha(base)}$branch.")
+    }
+    if filled(attempt.instructions) is .Some(now) { head.push("Now, only this: ${clip_brief_text(vstack.domain.js_trim(now), 240, "")}") }
+    let failed = brief.failed_checks.clone()
+    if failed.is_empty() {
+        for item in brief.task.acceptance {
+            if item.result is .Fail { failed.push("Point ${item.position} fails: ${item.evidence.clone() ?? item.text}") }
+        }
+    }
+    if !failed.is_empty() {
+        head.push("FAILED_CHECKS:")
+        for line in failed { head.push("  $line") }
+    }
+    let tail: Vec<str> = if brief.by_message {
+        [
+            "Report in your last message (REST <= 120 words; long analysis in a file cited in SHOW):",
+            "  RESULT: READY | CHOICE | DROP | BLOCKED - <one sentence>",
+            "  SHOW: <full path> :: <what to check> (or none)",
+            "  GAPS: <unchecked or none>",
+            "  1: <what you saw> | <command or file>",
+        ]
+    } else {
+        [
+            "Commit and report with: vstack attempt report ${attempt.key} --kind result (REST <= 120 words):",
+            "  RESULT: READY | CHOICE | DROP | BLOCKED - <one sentence>",
+            "  SHOW: <path> :: <what to check> (or none)  |  GAPS: <unchecked or none>",
+        ]
+    }
+    let notes_src = if !brief.review_notes.is_empty() { brief.review_notes.clone() } else { brief.wrong.clone() }
+    let head_text = std.text.join(head, "\n")
+    let tail_text = std.text.join(tail, "\n")
+    let fixed_len = head_text.len() + tail_text.len() + 24
+    let room = if REPAIR_BRIEF_CAP > fixed_len { std.num.min(REVIEW_NOTES_CAP, REPAIR_BRIEF_CAP - fixed_len) } else { 0 }
+    let out = head
+    if !notes_src.is_empty() && room > 0 {
+        let joined = std.text.join(notes_src, "\n")
+        let clipped = clip_brief_text(joined, room, "")
+        out.push("REVIEW_NOTES:")
+        out.push(indented(clipped))
+    }
+    append(mut out, tail)
+    out
+}
+
 priv fn doing_text(brief: Brief) -> Vec<str> {
+    if brief.compact_repair { return repair_text(brief) }
     let attempt = brief.attempt.clone()
     let out: Vec<str> = ["${attempt.key}: you do this yourself."]
-    append(mut out, what_is_wanted(brief))
+    let (wanted, has_pointers) = what_is_wanted(brief)
+    append(mut out, wanted)
     if filled(attempt.instructions) is .Some(now) { append(mut out, ["", "Now, only this:", indented(now)]) }
     if brief.wrong.len() > 0 {
         append(mut out, ["", "It was done and it is not right yet:"])
@@ -136,7 +296,7 @@ priv fn doing_text(brief: Brief) -> Vec<str> {
         let branch = if brief.changes.len() > 0 && brief.changes[0].branch is .Some(name) { " (branch $name)" } else { "" }
         append(mut out, ["", "Start from commit ${short_sha(base)}$branch. If your checkout does not have it, bring it there first; never undo changes that are not yours."])
     }
-    append(mut out, doing_rules(brief))
+    append(mut out, doing_rules(brief, has_pointers))
     let writes = attempt.kind.is_writing()
     if brief.by_message {
         append(mut out, ["", if writes { "When it is ready, commit your changes. Then your last message is the report, exactly in this form and nothing before it:" } else { "Change no product code. When you know it, your last message is the report, exactly in this form and nothing before it:" }])
@@ -166,7 +326,8 @@ priv fn change_lines(change: ChangeToRead) -> Vec<str> {
 priv fn review_text(brief: Brief) -> Vec<str> {
     let attempt = brief.attempt.clone()
     let out: Vec<str> = ["${attempt.key}: you review work that you did not write. Change nothing: no edits, no commits, no other agents."]
-    append(mut out, what_is_wanted(brief))
+    let (wanted, has_pointers) = what_is_wanted(brief)
+    append(mut out, wanted)
     append(mut out, ["", "Read:"])
     for change in brief.changes { append(mut out, change_lines(change)) }
     if filled(attempt.instructions) is .Some(now) { append(mut out, ["Look above all at:", indented(now)]) }
@@ -177,18 +338,19 @@ priv fn review_text(brief: Brief) -> Vec<str> {
         "- Run yourself the checks that cover the change, not the whole suite, and never take the author's word.",
         "- Each finding with its file and line or the steps to see it, and what it breaks. BLOCKER when a point above is not met or something really breaks; the rest is MINOR and does not stop it.",
     ])
-    if needs_commands(brief) { out.push(BY_MCP.clone()) }
+    if needs_commands(brief, has_pointers) { out.push(BY_MCP.clone()) }
     if brief.by_message {
         append(mut out, ["", "Then your last message is the report, exactly in this form and nothing before it:"])
         append(mut out, last_message("VERDICT: accept | changes", ["<each point: PASS, FAIL or UNVERIFIED, with what you ran>"], "<the findings, BLOCKER first>"))
         out.push("If you cannot judge it, its first line is RESULT: BLOCKED, and then what is missing.")
+        out.push("REST <= 120 words after the structured lines; put long review analysis in a file and cite its path in SHOW.")
         return out
     }
     append(mut out, [
         "",
         "Then run, from the checkout you read:",
         report_command(attempt.key, " --verdict accept|changes", "<each point: PASS, FAIL or UNVERIFIED, with what you ran>", "<the findings, BLOCKER first>"),
-        "If you cannot judge it, leave --verdict out and say what is missing. Your last message is those same lines.",
+        "If you cannot judge it, leave --verdict out and say what is missing. Your last message is those same lines. REST <= 120 words after the structured lines.",
     ])
     out
 }
