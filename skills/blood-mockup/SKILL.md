@@ -13,6 +13,8 @@ Never hand-write synthetic HTML/CSS mockups for Blood/VeinStack screens.
 
 Run from the VeinStack repository root (using either `vstack mockup` or `blood run vstack.mockup.main --`):
 
+- `vstack mockup inspect [names...] [--packages <dirs>] [--json]`
+  Scans the project's Blood UI packages (default `src/kit` and `src/page`, or a standalone package root). Without names, prints a compact index of packages, fonts, themes, viewports, namespaces, and exported symbol names. With names (e.g. `vstack mockup inspect controls dialog`, `vstack mockup inspect vstack.kit.theme`, `vstack mockup inspect Button`), prints exact compact public signatures (`pub fn`, `pub struct`, `pub enum`, `pub trait`, `pub const`). **Run `vstack mockup inspect` instead of opening component sources.**
 - `vstack mockup validate <name> [--state <s|all>] [--scheme dark|light|all] [--size 1440x900,390x844] [--gallery]`
   Runs static checks (`namespace mockup`, `no-network`, `no-synthetic-html`, `gaps.json` validation), typechecks the mockup with `blood check` against real `vstack.kit` and `vstack.page`, and renders real native PNGs.
 - `vstack mockup build <name> [--state <s|all>] [--scheme dark|light|all] [--size 1440x900,390x844] [--gallery]`
@@ -78,12 +80,13 @@ pub fn draw(state_name: str, s: vstack.page.State, mut v: ui.View<vstack.page.Ms
 
 ## The loop
 
-1. **Write** `.mockups/<name>/screen.blood` (and optional `fixtures.blood`, `parts/*.blood`, `gaps.json`).
-2. **Validate and render** with `vstack mockup validate <name> --gallery` (or `blood run vstack.mockup.main -- validate <name> --gallery`). Fix any static rule or `blood check` type errors until it prints `ok <name> ...`.
-3. **Inspect** the rendered PNGs yourself before presenting them.
-4. **Optionally preview live** with `vstack mockup open <name>` so the person can click through states, themes, and desktop/phone sizes interactively.
-5. **Run `vstack mockup gallery`** to confirm the exact screenshot list and count.
-6. **Present every rendered PNG** in your reply (below), plus any recorded gaps.
+1. **Inspect** available components first with `vstack mockup inspect` (then `vstack mockup inspect controls dialog theme` for exact signatures) — read `inspect` output instead of opening component source files.
+2. **Write** `.mockups/<name>/screen.blood` (and optional `fixtures.blood`, `parts/*.blood`, `gaps.json`).
+3. **Validate and render** with `vstack mockup validate <name> --gallery` (or `blood run vstack.mockup.main -- validate <name> --gallery`). Fix any static rule or `blood check` type errors until it prints `ok <name> ...`.
+4. **Inspect** the rendered PNGs yourself before presenting them.
+5. **Optionally preview live** with `vstack mockup open <name>` so the person can click through states, themes, and desktop/phone sizes interactively.
+6. **Run `vstack mockup gallery`** to confirm the exact screenshot list and count.
+7. **Present every rendered PNG** in your reply (below), plus any recorded gaps.
 
 ## Present every screen
 

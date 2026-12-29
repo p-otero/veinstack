@@ -1,0 +1,557 @@
+/// Package-driven public API inspector for Blood UI libraries (`vstack mockup inspect [names...] [--packages <dirs>] [--json]`).
+namespace vstack.mockup
+
+@derive(std.Json, Eq, Show)
+pub struct Symbol {
+    pub kind: str
+    pub name: str
+    pub signature: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModuleApi {
+    pub package: str
+    pub ns: str
+    pub file: str
+    pub symbols: Vec<Symbol>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PackageSummary {
+    pub name: str
+    pub dir: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InspectReport {
+    pub project: str
+    pub packages: Vec<PackageSummary>
+    pub fonts: Vec<str>
+    pub themes: Vec<str>
+    pub viewports: Vec<str>
+    pub modules: Vec<ModuleApi>
+}
+
+priv fn collapse_ws(text: str) -> str {
+    let out: Vec<str> = []
+    let bytes: [u8] = std.bytes.of_str(text)
+    let in_ws = false
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if ws {
+            if !in_ws && i > start { out.push(text[start..i].clone()) }
+            in_ws = true
+        } else {
+            if in_ws { start = i }
+            in_ws = false
+        }
+        i += 1u64
+    }
+    if !in_ws && bytes.len() > start { out.push(text[start..].clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    let in_str = false
+    let escaped = false
+    let bytes: [u8] = std.bytes.of_str(line)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '/' && i + 1u64 < bytes.len() && bytes[i + 1u64] == '/' {
+            return line[..i].trim().clone()
+        }
+        i += 1u64
+    }
+    line.trim().clone()
+}
+
+priv fn brace_delta(line: str) -> i64 {
+    let in_str = false
+    let escaped = false
+    let delta: i64 = 0
+    for b in std.bytes.of_str(line) {
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' {
+            delta += 1
+        } else if b == '}' {
+            delta -= 1
+        }
+    }
+    delta
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn first_ident(text: str) -> str {
+    let t = text.trim()
+    let bytes: [u8] = std.bytes.of_str(t)
+    let end = 0u64
+    while end < bytes.len() && is_ident_byte(bytes[end]) { end += 1u64 }
+    t[..end].clone()
+}
+
+priv fn before_char(text: str, ch: u8) -> str {
+    let bytes: [u8] = std.bytes.of_str(text)
+    for i in 0u64..bytes.len() {
+        if bytes[i] == ch { return text[..i].trim().clone() }
+    }
+    text.trim().clone()
+}
+
+priv fn inside_braces(text: str) -> str {
+    let bytes: [u8] = std.bytes.of_str(text)
+    let open: Option<u64> = .None
+    let close: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '{' && open is .None { open = .Some(i) }
+        if bytes[i] == '}' { close = .Some(i) }
+    }
+    let (.Some(s), .Some(e)) = (open, close) else { return "" }
+    if e <= s + 1u64 { return "" }
+    text[s + 1u64..e].trim().clone()
+}
+
+priv fn parse_pub_fn(lines: Vec<str>, start: u64) -> (Symbol, u64) {
+    let parts: Vec<str> = []
+    let i = start
+    while i < lines.len() {
+        let code = strip_line_comment(lines[i])
+        if code.contains("{") {
+            let head = before_char(code, '{')
+            if !head.is_empty() { parts.push(head) }
+            break
+        }
+        if !code.is_empty() { parts.push(code) }
+        i += 1u64
+    }
+    let sig = collapse_ws(std.text.join(parts, " "))
+    let rest = if sig.starts_with("pub fn ") { sig[7u64..].clone() } else { sig.clone() }
+    let name = first_ident(rest)
+    (Symbol { kind: "fn", name, signature: sig }, i)
+}
+
+priv fn parse_pub_const(line: str) -> Symbol {
+    let code = strip_line_comment(line)
+    let head = before_char(code, '=')
+    let rest = if head.starts_with("pub const ") { head[10u64..].clone() } else { head.clone() }
+    let name = first_ident(rest)
+    Symbol { kind: "const", name, signature: collapse_ws(head) }
+}
+
+priv fn parse_pub_struct(lines: Vec<str>, start: u64) -> (Symbol, u64) {
+    let first = strip_line_comment(lines[start])
+    let rest = if first.starts_with("pub struct ") { first[11u64..].clone() } else { first.clone() }
+    let name = first_ident(rest)
+    let depth = brace_delta(first)
+    let fields: Vec<str> = []
+    let i = start
+    if depth == 0 && first.contains("{") && first.contains("}") {
+        let inner = inside_braces(first)
+        for item in inner.split(",") {
+            let f = item.trim()
+            if f.starts_with("pub ") { fields.push(collapse_ws(f[4u64..].clone())) }
+        }
+    } else if first.contains("{") {
+        i += 1u64
+        while i < lines.len() && depth > 0 {
+            let code = strip_line_comment(lines[i])
+            let cur_depth = depth
+            depth += brace_delta(code)
+            if cur_depth == 1 && code.starts_with("pub ") && !code.starts_with("pub fn ") {
+                let clean = code[4u64..].trim().clone()
+                let trimmed = if clean.ends_with(",") { clean[..clean.len() - 1u64].trim().clone() } else { clean }
+                if !trimmed.is_empty() && trimmed != "}" { fields.push(collapse_ws(trimmed)) }
+            }
+            i += 1u64
+        }
+        if i > start { i -= 1u64 }
+    }
+    let sig = if fields.is_empty() {
+        "pub struct $name {}"
+    } else {
+        "pub struct $name { ${std.text.join(fields, ", ")} }"
+    }
+    (Symbol { kind: "struct", name, signature: sig }, i)
+}
+
+priv fn parse_pub_enum(lines: Vec<str>, start: u64) -> (Symbol, u64) {
+    let first = strip_line_comment(lines[start])
+    let rest = if first.starts_with("pub enum ") { first[9u64..].clone() } else { first.clone() }
+    let name = first_ident(rest)
+    let depth = brace_delta(first)
+    let variants: Vec<str> = []
+    let i = start
+    if depth == 0 && first.contains("{") && first.contains("}") {
+        let inner = inside_braces(first)
+        for item in inner.split(",") {
+            let v = item.trim()
+            if !v.is_empty() { variants.push(collapse_ws(v.clone())) }
+        }
+    } else if first.contains("{") {
+        i += 1u64
+        while i < lines.len() && depth > 0 {
+            let code = strip_line_comment(lines[i])
+            let cur_depth = depth
+            depth += brace_delta(code)
+            if cur_depth == 1 && !code.is_empty() && code != "}" && !code.starts_with("@") {
+                for item in code.split(",") {
+                    let v = item.trim()
+                    if !v.is_empty() && v != "}" { variants.push(collapse_ws(v.clone())) }
+                }
+            }
+            i += 1u64
+        }
+        if i > start { i -= 1u64 }
+    }
+    let sig = if variants.is_empty() {
+        "pub enum $name {}"
+    } else {
+        "pub enum $name { ${std.text.join(variants, ", ")} }"
+    }
+    (Symbol { kind: "enum", name, signature: sig }, i)
+}
+
+priv fn parse_pub_trait(lines: Vec<str>, start: u64) -> (Symbol, u64) {
+    let first = strip_line_comment(lines[start])
+    let rest = if first.starts_with("pub trait ") { first[10u64..].clone() } else { first.clone() }
+    let name = first_ident(rest)
+    let depth = brace_delta(first)
+    let methods: Vec<str> = []
+    let i = start
+    if first.contains("{") && depth > 0 {
+        i += 1u64
+        while i < lines.len() && depth > 0 {
+            let code = strip_line_comment(lines[i])
+            let cur_depth = depth
+            depth += brace_delta(code)
+            if cur_depth == 1 && (code.starts_with("fn ") || code.starts_with("pub fn ")) {
+                methods.push(collapse_ws(before_char(code, '{')))
+            }
+            i += 1u64
+        }
+        if i > start { i -= 1u64 }
+    }
+    let sig = if methods.is_empty() {
+        "pub trait $name {}"
+    } else {
+        "pub trait $name { ${std.text.join(methods, "; ")} }"
+    }
+    (Symbol { kind: "trait", name, signature: sig }, i)
+}
+
+/// Parses a single `.blood` source file and returns its namespace and exported public symbols.
+pub fn parse_blood_api(source: str) -> (str, Vec<Symbol>) {
+    let lines: Vec<str> = [line.clone() for line in source.split("\n")]
+    let ns = ""
+    let symbols: Vec<Symbol> = []
+    let depth: i64 = 0
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let code = strip_line_comment(lines[i])
+        if depth == 0 {
+            if code.starts_with("namespace ") {
+                ns = code[10u64..].trim().clone()
+            } else if code.starts_with("pub fn ") {
+                let (sym, end) = parse_pub_fn(lines, i)
+                if !sym.name.is_empty() { symbols.push(sym) }
+                for j in i..=end { depth += brace_delta(strip_line_comment(lines[j])) }
+                i = end + 1u64
+                continue
+            } else if code.starts_with("pub struct ") {
+                let (sym, end) = parse_pub_struct(lines, i)
+                if !sym.name.is_empty() { symbols.push(sym) }
+                i = end + 1u64
+                continue
+            } else if code.starts_with("pub enum ") {
+                let (sym, end) = parse_pub_enum(lines, i)
+                if !sym.name.is_empty() { symbols.push(sym) }
+                i = end + 1u64
+                continue
+            } else if code.starts_with("pub trait ") {
+                let (sym, end) = parse_pub_trait(lines, i)
+                if !sym.name.is_empty() { symbols.push(sym) }
+                i = end + 1u64
+                continue
+            } else if code.starts_with("pub const ") {
+                let sym = parse_pub_const(code)
+                if !sym.name.is_empty() { symbols.push(sym) }
+            }
+        }
+        depth += brace_delta(code)
+        if depth < 0 { depth = 0 }
+        i += 1u64
+    }
+    (ns, symbols)
+}
+
+priv fn read_package_name(pkg_dir: str) -> str needs { std.sys.Fs } {
+    let manifest = join_path(pkg_dir, "package.blood")
+    let .Some(bytes) = (try std.sys.Fs.read(manifest)).ok() else {
+        return std.path.file_name_in(std.path.host_flavor(), pkg_dir) ?? pkg_dir
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("name:") {
+            let rest = line[5u64..].trim()
+            if rest.starts_with("\"") && rest.len() >= 2u64 {
+                let end = rest[1u64..].find("\"") ?? (rest.len() - 1u64)
+                return rest[1u64..1u64 + end].clone()
+            }
+        }
+    }
+    std.path.file_name_in(std.path.host_flavor(), pkg_dir) ?? pkg_dir
+}
+
+priv fn collect_api_files(base: str, rel: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails { MockupError } {
+    let dir = if rel.is_empty() { base } else { join_path(base, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail err("list $dir: $e") }
+    for entry in entries {
+        if entry.name.starts_with(".") || entry.name == "dev" || entry.name == "fixtures" || entry.name == "__pycache__" { continue }
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let full = join_path(dir, entry.name)
+        if is_dir(full) {
+            collect_api_files(base, child_rel, mut out)?
+        } else if entry.name.ends_with(".blood") && entry.name != "package.blood" && !entry.name.ends_with("_tests.blood") {
+            out.push((child_rel, full))
+        }
+    }
+}
+
+priv fn sort_modules(mut mods: Vec<ModuleApi>) {
+    let n = mods.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && "${mods[j].package}\t${mods[j].ns}\t${mods[j].file}" < "${mods[j - 1u64].package}\t${mods[j - 1u64].ns}\t${mods[j - 1u64].file}" {
+            let tmp = mods[j].clone()
+            mods[j] = mods[j - 1u64].clone()
+            mods[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+}
+
+/// Resolves package directories to inspect: explicit `--packages`, else `src/kit` & `src/page`, else a standalone package root.
+pub fn resolve_inspect_packages(project_dir: str, packages_arg: Option<str>) -> (str, Vec<PackageSummary>) needs { std.sys.Fs } fails { MockupError } {
+    let root = match try find_repo_root(project_dir) {
+        .Ok(r) => r,
+        .Err(_) => resolve_path(project_dir),
+    }
+    let pkgs: Vec<PackageSummary> = []
+    if packages_arg is .Some(raw) {
+        for part in raw.split(",") {
+            let p = part.trim()
+            if p.is_empty() { continue }
+            let full = if std.path.is_fully_qualified_win(p) || p.starts_with("/") { resolve_path(p) } else { resolve_path(join_path(root, p)) }
+            if !is_dir(full) { fail err("package directory does not exist: $full") }
+            pkgs.push(PackageSummary { name: read_package_name(full), dir: full })
+        }
+        if pkgs.is_empty() { fail err("--packages requires at least one directory") }
+        return (root, pkgs)
+    }
+    for rel in ["src/kit", "src/page"] {
+        let cand = join_path(root, rel)
+        if is_dir(cand) {
+            pkgs.push(PackageSummary { name: read_package_name(cand), dir: cand })
+        }
+    }
+    if pkgs.is_empty() && exists(join_path(root, "package.blood")) {
+        pkgs.push(PackageSummary { name: read_package_name(root), dir: root.clone() })
+    }
+    if pkgs.is_empty() {
+        fail err("no Blood UI packages found under $root (pass --packages <dir,...>)")
+    }
+    (root, pkgs)
+}
+
+priv fn list_fonts(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = join_path(root, "src/assets/fonts")
+    let out: Vec<str> = []
+    if (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+        for e in entries {
+            if e.name.ends_with(".ttf") || e.name.ends_with(".otf") { out.push(e.name.clone()) }
+        }
+    }
+    let n = out.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && out[j] < out[j - 1u64] {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1u64].clone()
+            out[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+    out
+}
+
+priv fn last_segment(ns: str) -> str {
+    let parts: Vec<str> = [p.clone() for p in ns.split(".")]
+    if parts.is_empty() { ns.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn matches_namespace(ns: str, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    let full = std.text.ascii_lower_str(ns)
+    let tail = std.text.ascii_lower_str(last_segment(ns))
+    q == full || q == tail
+}
+
+priv fn matches_symbol(ns: str, sym: Symbol, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    let sname = std.text.ascii_lower_str(sym.name)
+    let qual = std.text.ascii_lower_str("${last_segment(ns)}.${sym.name}")
+    let full_qual = std.text.ascii_lower_str("$ns.${sym.name}")
+    if q == sname || q == qual || q == full_qual { return true }
+    // Also match method receivers like `Theme.of` when querying `Theme`.
+    if sym.name.contains(".") {
+        let recv = std.text.ascii_lower_str(before_char(sym.name, '.'))
+        if q == recv { return true }
+    }
+    false
+}
+
+/// Scans configured Blood UI packages and returns either the full index or filtered public signatures.
+pub fn inspect_packages(project_dir: str, packages_arg: Option<str>, queries: Vec<str>) -> InspectReport needs { std.sys.Fs } fails { MockupError } {
+    let (root, pkgs) = resolve_inspect_packages(project_dir, packages_arg)?
+    let all_mods: Vec<ModuleApi> = []
+    for pkg in pkgs {
+        let files: Vec<(str, str)> = []
+        collect_api_files(pkg.dir, "", mut files)?
+        for (rel, full) in files {
+            let bytes = try { std.sys.Fs.read(full)? } catch { e => fail err("read $full: $e") }
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            let (ns, syms) = parse_blood_api(text)
+            if ns.is_empty() || syms.is_empty() { continue }
+            all_mods.push(ModuleApi { package: pkg.name.clone(), ns, file: rel.clone(), symbols: syms })
+        }
+    }
+    sort_modules(mut all_mods)
+    let result_mods: Vec<ModuleApi> = []
+    if queries.is_empty() {
+        result_mods = all_mods
+    } else {
+        for m in all_mods {
+            let whole = false
+            for q in queries {
+                if matches_namespace(m.ns, q) { whole = true }
+            }
+            if whole {
+                result_mods.push(m.clone())
+            } else {
+                let kept: Vec<Symbol> = []
+                for sym in m.symbols {
+                    let hit = false
+                    for q in queries {
+                        if matches_symbol(m.ns, sym, q) { hit = true }
+                    }
+                    if hit { kept.push(sym.clone()) }
+                }
+                if !kept.is_empty() {
+                    result_mods.push(ModuleApi { package: m.package.clone(), ns: m.ns.clone(), file: m.file.clone(), symbols: kept })
+                }
+            }
+        }
+        if result_mods.is_empty() {
+            fail err("no matching namespaces or symbols for: ${std.text.join(queries, ", ")}")
+        }
+    }
+    InspectReport {
+        project: root.clone(),
+        packages: pkgs,
+        fonts: list_fonts(root),
+        themes: default_schemes(),
+        viewports: [sz.label() for sz in default_sizes()],
+        modules: result_mods,
+    }
+}
+
+priv fn compact_names(names: Vec<str>, max_shown: u64) -> str {
+    if names.len() <= max_shown { return std.text.join(names, ", ") }
+    let shown: Vec<str> = []
+    for i in 0u64..max_shown { shown.push(names[i].clone()) }
+    "${std.text.join(shown, ", ")} (+${names.len() - max_shown})"
+}
+
+/// Formats `vstack mockup inspect` (no filter): ultra-compact index of packages, namespaces, and exported names.
+pub fn format_inspect_index(r: InspectReport) -> str {
+    let lines: Vec<str> = []
+    let pkg_names: Vec<str> = [p.name.clone() for p in r.packages]
+    lines.push("project ${r.project}")
+    lines.push("packages ${r.packages.len()}: ${std.text.join(pkg_names, ", ")}")
+    if !r.fonts.is_empty() {
+        lines.push("fonts ${r.fonts.len()}: ${std.text.join(r.fonts, ", ")}")
+    }
+    lines.push("themes: ${std.text.join(r.themes, ", ")}  viewports: ${std.text.join(r.viewports, ", ")}")
+    for pkg in r.packages {
+        lines.push("")
+        lines.push("${pkg.name}  (${pkg.dir})")
+        let seen_ns: Vec<str> = []
+        for m in r.modules {
+            if m.package != pkg.name || seen_ns.contains(m.ns) { continue }
+            seen_ns.push(m.ns.clone())
+        }
+        for ns in seen_ns {
+            let types: Vec<str> = []
+            let fns: Vec<str> = []
+            let consts: Vec<str> = []
+            for m in r.modules {
+                if m.package != pkg.name || m.ns != ns { continue }
+                for s in m.symbols {
+                    if s.kind == "struct" || s.kind == "enum" || s.kind == "trait" {
+                        if !types.contains(s.name) { types.push(s.name.clone()) }
+                    } else if s.kind == "fn" {
+                        if !fns.contains(s.name) { fns.push(s.name.clone()) }
+                    } else if s.kind == "const" {
+                        if !consts.contains(s.name) { consts.push(s.name.clone()) }
+                    }
+                }
+            }
+            let parts: Vec<str> = []
+            if !types.is_empty() { parts.push("types: ${compact_names(types, 8u64)}") }
+            if !fns.is_empty() { parts.push("fns: ${compact_names(fns, 8u64)}") }
+            if !consts.is_empty() { parts.push("consts(${consts.len()}): ${compact_names(consts, 6u64)}") }
+            lines.push("  $ns  ${std.text.join(parts, "  ")}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Formats `vstack mockup inspect <name...>`: exact compact public signatures for matched namespaces/symbols.
+pub fn format_inspect_detail(r: InspectReport) -> str {
+    let lines: Vec<str> = []
+    for i in 0u64..r.modules.len() {
+        let m = r.modules[i]
+        if i > 0u64 { lines.push("") }
+        lines.push("${m.ns}  (${m.package}: ${m.file})")
+        for s in m.symbols {
+            lines.push("  ${s.signature}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
