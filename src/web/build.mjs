@@ -43,17 +43,25 @@ const ICONS = ["16", "32", "40", "48", "56", "64", "80", "96", "192", "512", "fu
 const OVERLAY_CACHE = `  let overlayDirty = false
   let baseDirty = false
   let prevOvKey = ''
-  const ovSignature = (frame, data, count, strokeData, strokeCount, fbClipCount, field, pointerFocus, w, h, scale, showShapes, showLabels, ovInterleave, ovShapeCount, ovRuns) => {
+  const ovSignature = (frame, data, count, strokeData, strokeCount, fbClipCount, field, pointerFocus, w, h, scale, showShapes, showLabels, ovInterleave, ovShapeCount) => {
     if (strokeCount > 0 && frame.strokes) {
       for (let i = 0; i < strokeCount; i++) {
         const sc = readStrokeCaps(strokeData, i * STRIDE.stroke, fbClipCount)
         if (sc >= 0 && (sc & QUAD_OVERLAY)) return null
       }
     }
-    if (ovShapeCount === 0 && (!ovRuns || ovRuns.count === 0)) return \`0|\${w}|\${h}|\${scale}|\${showShapes}|\${showLabels}\`
+    let overlayRuns = 0
+    if (frame.runs) {
+      for (const r of frame.runs) {
+        if (!r.overlay) continue
+        if (r.paint) return null
+        overlayRuns++
+      }
+    }
+    if (ovShapeCount === 0 && overlayRuns === 0) return \`0|\${w}|\${h}|\${scale}|\${showShapes}|\${showLabels}|\${ovInterleave}\`
     let hash = 2166136261
     const mix = v => { hash = Math.imul(hash ^ (v | 0), 16777619) >>> 0 }
-    mix(w * 16); mix(h * 16); mix(scale * 16); mix(ovShapeCount); mix(ovRuns ? ovRuns.count : 0); mix(ovInterleave ? 1 : 0)
+    mix(w * 16); mix(h * 16); mix(scale * 16); mix(ovShapeCount); mix(overlayRuns); mix(ovInterleave ? 1 : 0)
     const clips = fbClipCount > 0 && frame.clips ? new Int32Array(frame.clips.buffer, frame.clips.byteOffset, fbClipCount * (STRIDE.clip >> 2)) : null
     if (data && count > 0) {
       const q32 = new Int32Array(frame.quads.buffer, frame.quads.byteOffset, count * (STRIDE.quad >> 2))
@@ -72,19 +80,22 @@ const OVERLAY_CACHE = `  let overlayDirty = false
         }
       }
     }
-    if (ovRuns && ovRuns.count > 0 && frame.runs) {
+    if (overlayRuns > 0 && frame.runs) {
       for (const r of frame.runs) {
         if (!r.overlay) continue
-        if (r.paint) return null
-        mix(r.face); mix(r.size * 16); mix(r.align); mix(r.x * 16); mix(r.y * 16); mix(r.w * 16); mix(r.h * 16); mix(r.band ?? 0)
+        mix(r.face); mix(r.weight ?? 0); mix(r.size * 16); mix((r.scaleY ?? 1) * 16); mix(r.align); mix(r.x * 16); mix(r.y * 16); mix(r.w * 16); mix(r.h * 16); mix(r.band ?? 0)
+        const b = r.bounds
+        if (b) { for (let k = 0; k < b.length; k++) mix(b[k] * 16) }
+        const radii = r.radii
+        if (radii) { for (let k = 0; k < radii.length; k++) mix(radii[k] * 16) }
         const s = \`\${r.text}|\${r.ink}\`
         for (let k = 0; k < s.length; k++) mix(s.charCodeAt(k))
       }
     }
-    return \`\${hash}|\${ovShapeCount}|\${ovRuns ? ovRuns.count : 0}|\${w}|\${h}|\${scale}|\${showShapes}|\${showLabels}|\${ovInterleave}\`
+    return \`\${hash}|\${ovShapeCount}|\${overlayRuns}|\${w}|\${h}|\${scale}|\${showShapes}|\${showLabels}|\${ovInterleave}\`
   }`
 
-const OVERLAY_SKIP = `      const ovKey = ovSignature(frame, data, count, strokeData, strokeCount, fbClipCount, field, pointerFocus, w, h, scale, showShapes, showLabels, ovInterleave, ovShapeCount, ovRuns)
+const OVERLAY_SKIP = `      const ovKey = ovSignature(frame, data, count, strokeData, strokeCount, fbClipCount, field, pointerFocus, w, h, scale, showShapes, showLabels, ovInterleave, ovShapeCount)
       if (ovKey !== null && ovKey === prevOvKey) {
         return baseInterleave || ovInterleave
       }
@@ -147,6 +158,18 @@ const PATCHES = {
       "  let overlayDirty = false\n  let baseDirty = false", OVERLAY_CACHE],
     ["skip overlay repaint when its shapes and labels are unchanged",
       "      if (showShapes && showLabels && ovInterleave) {", OVERLAY_SKIP],
+    ["mobile WebKit and touch devices draw with Canvas 2D instead of splitting WebGPU shapes from its labels",
+      "export async function renderer(back, fail, overlay = null) {\n  if (typeof navigator !== 'undefined' && navigator.gpu) {",
+      "function skipWebGpu() {\n  if (typeof navigator === 'undefined') return true\n  if (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches) return true\n  const ua = navigator.userAgent || ''\n  if (/iPhone|iPad|iPod/i.test(ua)) return true\n  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true\n  if (/AppleWebKit/i.test(ua) && /Mobile/i.test(ua)) return true\n  if (navigator.userAgentData?.mobile === true) return true\n  return false\n}\n\nexport async function renderer(back, fail, overlay = null, sink = null) {\n  if (!sink && !skipWebGpu() && typeof navigator !== 'undefined' && navigator.gpu) {"],
+    ["a runtime WebGPU failure or lost device falls back to Canvas 2D instead of freezing the page",
+      "      device.lost?.then?.(() => {\n        if (!destroyed) fail(Error('Graphics device lost. Reload to reconnect.'))\n      })\n      let overlayDirty = false\n      const draw = (frame, w, h, scale, targets = null) => {\n        if (destroyed) return false",
+      "      const releaseGpu = () => {\n        if (destroyed) return\n        destroyed = true\n        try { overlayGpu?.unconfigure?.() } catch {}\n        try { gpu.unconfigure?.() } catch {}\n        try { passApi.destroy?.() } catch {}\n        try { device?.destroy?.() } catch {}\n        device = null\n      }\n      let fallback2d = null\n      let lastArgs = null\n      const ensure2d = (repaint = false) => {\n        if (!fallback2d) {\n          releaseGpu()\n          renderer(back, fail, overlay, made => { fallback2d = made }).catch(err => console.warn('Using Canvas 2D:', err?.message ?? err))\n        }\n        if (repaint && fallback2d && lastArgs) {\n          try { fallback2d[1](...lastArgs) } catch (err) { console.warn('Using Canvas 2D:', err?.message ?? err) }\n        }\n        return fallback2d\n      }\n      device.lost?.then?.(reason => {\n        if (destroyed || fallback2d) return\n        console.warn('Using Canvas 2D:', reason?.message ?? 'Graphics device lost')\n        ensure2d(true)\n      })\n      let overlayDirty = false\n      const drawGpu = (frame, w, h, scale, targets = null) => {\n        if (destroyed) return false"],
+    ["a failed WebGPU frame is painted by the Canvas 2D fallback",
+      "        return baseInterleave || ovInterleave || crossLayer\n      }\n      const destroy = () => {\n        if (destroyed) return\n        destroyed = true\n        try { overlayGpu?.unconfigure?.() } catch {}\n        try { gpu.unconfigure?.() } catch {}\n        try { passApi.destroy?.() } catch {}\n        try { device?.destroy?.() } catch {}\n        device = null\n      }\n      return ['WebGPU', draw, destroy]",
+      "        return baseInterleave || ovInterleave || crossLayer\n      }\n      const draw = (frame, w, h, scale, targets = null) => {\n        if (fallback2d) return fallback2d[1](frame, w, h, scale, targets)\n        lastArgs = [frame, w, h, scale, targets]\n        try {\n          return drawGpu(frame, w, h, scale, targets)\n        } catch (err) {\n          console.warn('Using Canvas 2D:', err?.message ?? err)\n          return ensure2d(false)[1](frame, w, h, scale, targets)\n        }\n      }\n      const destroy = () => {\n        releaseGpu()\n        fallback2d?.[2]?.()\n      }\n      if (fallback2d) return ['Canvas 2D', fallback2d[1], fallback2d[2]]\n      return ['WebGPU', draw, destroy]"],
+    ["the Canvas 2D fallback can be built synchronously while a WebGPU frame is failing",
+      "  return ['Canvas 2D', draw, () => {}]\n}",
+      "  const made = ['Canvas 2D', draw, () => {}]\n  if (sink) sink(made)\n  return made\n}"],
   ],
   "window.js": [
     ["the page calls its own exports", "    get dead() { return dead },", "    exports: e,\n    handle,\n    get dead() { return dead },"],

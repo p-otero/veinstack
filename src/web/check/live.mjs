@@ -623,6 +623,28 @@ const CASES = {
     await shot(page, "no-webgpu")
     same(await page.evaluate("document.getElementById('error')?.hidden !== false"), true, "no error")
   },
+  "a phone draws with Canvas 2D and its drawer leaves nothing behind": async (open, server, shot) => {
+    const page = await open(PHONE)
+    await shows(page, "Harbour map")
+    same(await page.evaluate("[matchMedia('(pointer: coarse)').matches, !!document.getElementById('back').getContext('2d')]"), [true, true], "Canvas 2D on the phone")
+    const covered = () => page.evaluate(`(() => {
+      const ref = document.getElementById('overlay-labels'), s = ref.width / ref.getBoundingClientRect().width
+      const x = Math.round(40 * s), y = Math.round(300 * s)
+      return ['overlay', 'overlay-labels'].some(id => document.getElementById(id).getContext('2d').getImageData(x, y, 1, 1).data[3] > 0)
+    })()`)
+    assert(!(await covered()), "nothing over the board")
+    await tap(page, "Open navigation")
+    await shows(page, "Phone access")
+    await shot(page, "phone-drawer-canvas2d")
+    assert(await covered(), "the drawer covers the board")
+    await tap(page, "Close navigation")
+    await until("the drawer to go", async () => !(await control(page, "Close navigation")) && !(await seen(page, "Phone access")), 2000)
+    assert(!(await covered()), "the drawer leaves nothing behind")
+    await tap(page, "Open navigation")
+    await tap(page, "Inbox, ")
+    await until("the inbox", () => page.evaluate("new URLSearchParams(location.search).get('view') === 'inbox'"), 3000)
+    assert(!(await control(page, "Close navigation")) && !(await covered()), "a view chosen in the drawer leaves nothing behind")
+  },
   "can be kept on a phone's home screen": async (open, server) => {
     const page = await open({ media: { "prefers-color-scheme": "dark" } })
     const found = await page.evaluate(`(async () => {
