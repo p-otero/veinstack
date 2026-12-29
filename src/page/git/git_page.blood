@@ -52,7 +52,7 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
 
 /// Whether the page ends in something other than the history, which leaves the room for what floats over it by itself.
 priv fn ends_low(s: vstack.page.State) -> bool {
-    if s.git.location.commit is .Some(_) { return true }
+    if s.git.location.commit is .Some(_) || s.git.location.changes is .Some(_) { return true }
     vstack.page.git.place(s) is .Some(own) && own.pane is .Changes
 }
 
@@ -62,7 +62,7 @@ priv fn beside_title(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: v
     let sp = t.space
     let .Some(place) = vstack.page.git.place(s) else { return }
     let .Some(checkout) = place.checkout else { return }
-    if s.git.location.commit is .Some(_) { return }
+    if s.git.location.commit is .Some(_) || s.git.location.changes is .Some(_) { return }
     let own = Sheet { place: place.clone(), checkout: checkout.clone(), wide: false, narrow: true, w: room, h: 0.0 }
     let title = vstack.kit.metrics.width(vstack.page.screen_label(.Git), sp.display.size, vstack.kit.metrics.DISPLAY).ceil() + 2.0 * sp.inline
     let left = room - title - sp.control - sp.inline
@@ -96,6 +96,7 @@ priv fn content(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack
     }
     let own = Sheet { place: place.clone(), checkout: checkout.clone(), wide, narrow, w, h }
     if s.git.location.commit is .Some(_) { commit(mut v, s, own, t); return }
+    if s.git.location.changes is .Some(_) { changes_page(mut v, s, own, t); return }
     if wide { beside(mut v, s, own, t) } else { stacked(mut v, s, own, t) }
 }
 
@@ -380,7 +381,7 @@ priv fn pane(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet, 
                     if vstack.view.WorktreeCounts.of(tree).files == 0 {
                         vstack.page.git_panes.note(mut v, "pane", vstack.view.no_changes_text(tree.path), t, w, if own.wide { tall } else { 2.0 * t.space.section })
                     } else {
-                        vstack.page.git_panes.changes(mut v, s, tree, vstack.page.git.PANE, t, w, tall, own.narrow)
+                        vstack.page.git_panes.changes(mut v, s, tree, vstack.page.git.PANE, t, w, tall, own.narrow, .Own, .Some(.Git(.FullChanges)))
                     }
                 }
                 return
@@ -417,7 +418,7 @@ priv fn commit(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet
     let at = reads.commit(href) ?? 0u64
     if reads.commit(href) is .None { commit_bones(mut v, t, own.w); return }
     let .Some(.Commit(detail)) = reads.reads[at].answer else { return }
-    way(mut v, own, detail.commit, t)
+    way(mut v, own, vstack.view.short_hash(detail.commit.sha), MONO, t)
     about(mut v, s, detail, t, own.w)
     let hash = vstack.view.short_hash(detail.commit.sha)
     if own.narrow {
@@ -443,11 +444,10 @@ priv fn commit_bones(mut v: ui.View<vstack.page.Msg>, t: vstack.kit.theme.Theme,
     vstack.page.git_panes.bones(mut v, "coming", "Reading the commit…", w, h, style, list, t)
 }
 
-/// The way back, and where the commit is.
-priv fn way(mut v: ui.View<vstack.page.Msg>, own: Sheet, commit: vstack.contracts.GitCommit, t: vstack.kit.theme.Theme) {
+/// The way back, and where the page is.
+priv fn way(mut v: ui.View<vstack.page.Msg>, own: Sheet, end: str, face: u8, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let kind = vstack.kit.theme.TEXT
-    let hash = vstack.view.short_hash(commit.sha)
     let pad = sp.control_pad + 1.0
     let back = vstack.kit.controls.text_button_width("History", pad) + ICON + sp.inline
     v.row("way", ui.Box { w: .Fixed(own.w), h: .Fixed(sp.control_small), gap: sp.items, align: .Center }) { mut v =>
@@ -456,8 +456,8 @@ priv fn way(mut v: ui.View<vstack.page.Msg>, own: Sheet, commit: vstack.contract
         v.row("place", ui.Box { w: .Fill, h: .Fixed(kind.line), gap: sp.inline, align: .Center }) { mut v =>
             v.describe(0u8, "Location")
             let slash = vstack.kit.metrics.width("/", kind.size, REGULAR)
-            let end = vstack.kit.metrics.width(hash, kind.size, MONO)
-            let room = own.w - back - sp.items - end - slash - 2.0 * sp.inline
+            let end_w = vstack.kit.metrics.width(end, kind.size, face)
+            let room = own.w - back - sp.items - end_w - slash - 2.0 * sp.inline
             let name = vstack.view.repo_name(own.checkout.repo.id, own.checkout.repo.path)
             vstack.kit.controls.clipped(mut v, "repo", name, kind.size, REGULAR, t.quiet, kind.line, room)
             if own.checkout.branch is .Some(branch) {
@@ -467,9 +467,31 @@ priv fn way(mut v: ui.View<vstack.page.Msg>, own: Sheet, commit: vstack.contract
             }
             vstack.kit.controls.line(mut v, "slash2", "/", kind.size, REGULAR, t.quiet, kind.line)
             v.decorative()
-            vstack.kit.controls.line(mut v, "hash", hash, kind.size, MONO, t.ink, kind.line)
+            vstack.kit.controls.clipped(mut v, "end", end, kind.size, face, t.ink, kind.line, end_w)
         }
     }
+}
+
+/// The page of the uncommitted changes: where they are, how many, and their diff full width.
+priv fn changes_page(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let reads = s.git.reads
+    let href = own.place.changes
+    way(mut v, own, "Uncommitted changes", MEDIUM, t)
+    if reads.failure(href) is .Some(why) { vstack.page.git_panes.failure(mut v, "pane", failure("the working tree", why, href), own.w, t); return }
+    let gap = if s.slim() { sp.inline } else { sp.group }
+    let tall = (own.h - sp.control_small - gap).max(STACKED)
+    if reads.changes(href) is .Some(at) {
+        if reads.reads[at].answer is .Some(.Changes(tree)) {
+            if vstack.view.WorktreeCounts.of(tree).files == 0 {
+                vstack.page.git_panes.note(mut v, "pane", vstack.view.no_changes_text(tree.path), t, own.w, tall)
+            } else {
+                vstack.page.git_panes.changes(mut v, s, tree, vstack.page.git.PANE, t, own.w, tall, own.narrow, .Own, .None)
+            }
+        }
+        return
+    }
+    vstack.page.git_panes.pane_bones(mut v, "Reading the working tree…", t, own.w, tall, own.narrow)
 }
 
 priv const LEAST_CHIP: f32 = 48.0
