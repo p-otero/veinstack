@@ -1,0 +1,298 @@
+/// What `vstack serve` does while the disk is watched: a pass over each disk the first time, and then a round of its
+/// changes every few seconds, which costs nothing while nothing changes.
+namespace vstack.disk
+
+@derive(Copy)
+pub struct Pace {
+    /// Sooner than this nobody needs to know, and a folder that is written all the time is read once a round.
+    pub round_ns: u64 = 15_000_000_000,
+    /// How often it looks whether it was turned on.
+    pub idle_ns: u64 = 5_000_000_000,
+    /// How often what is free and what grew goes to the history.
+    pub keep_ms: i64 = 300_000,
+    /// The same when a folder has just changed enough to be told.
+    pub keep_soon_ms: i64 = 60_000,
+    /// How long it waits to read again a disk that failed or whose journal was lost.
+    pub retry_ms: i64 = 600_000,
+}
+
+/// After this the tree is made again: what was shared between folders and names nobody uses add up.
+priv const PASS_MS: i64 = 7 * DAY_MS
+/// When the folders and the disk say something different by this much, the tree is made again.
+priv const DRIFT_BYTES: i64 = 2_147_483_648
+priv const DRIFT_MS: i64 = 6 * HOUR_MS
+
+priv struct Watching {
+    disk: Disk,
+    place: Place,
+    dir: str,
+    at: JournalAt,
+    left: Unsettled,
+    ledger: Ledger,
+    kept_at: i64,
+    /// Something worth saying is not in the history yet.
+    has_news: bool = false,
+    read_at: i64,
+    /// A reason to read the whole disk again.
+    again: bool = false,
+    over: bool = false,
+}
+
+priv bundle Watcher = { DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Watches until `stopping` closes. Only one process of a home does it at a time.
+pub fn watch(home: str, stopping: std.sync.Channel<bool>, pace: Pace = Pace {}) needs { Watcher } {
+    DiskSystem.step_aside(true)
+    defer DiskSystem.step_aside(false)
+    while !stopping.is_closed() {
+        if is_on(home) { watch_alone(home, stopping, pace) }
+        let _ = stopping.recv_timeout(pace.idle_ns)
+    }
+}
+
+priv fn watch_alone(home: str, stopping: std.sync.Channel<bool>, pace: Pace) needs { Watcher } {
+    match take_lock(home) {
+        .Some(lock) => {
+            watch_disks(home, stopping, pace)
+            std.sys.Fs.Lock.release(move lock)
+        }
+        .None => (),
+    }
+}
+
+/// Watches every disk until the process ends or the person turns it off.
+priv fn watch_disks(home: str, stopping: std.sync.Channel<bool>, pace: Pace) needs { Watcher } {
+    let watched: Vec<Watching> = []
+    let failed: Map<str, i64> = Map.new()
+    while is_on(home) && !stopping.is_closed() {
+        for disk in DiskSystem.disks() {
+            if watched.any({ one => one.disk.name == disk.name }) || now_ms() - (failed.lookup(disk.name) ?? 0) < pace.retry_ms { continue }
+            match begin_or_say(home, disk, stopping) {
+                .Ok(.Some(one)) => watched.push(one.clone()),
+                .Ok(.None) => (),
+                .Err(_) => { failed.insert(disk.name.clone(), now_ms()) }
+            }
+        }
+        for one in mut watched {
+            if !one.go_round(home, stopping, pace) { failed.insert(one.disk.name.clone(), now_ms()) }
+        }
+        for one in watched { if one.over { DiskSystem.close(one.place) } }
+        watched.retain({ one => !one.over })
+        let _ = stopping.recv_timeout(pace.round_ns)
+    }
+    for one in mut watched {
+        let _: Result<(), DiskError> = try one.keep(home, now_ms())
+        DiskSystem.close(one.place)
+    }
+}
+
+priv fn say_failed(home: str, disk: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
+    write_state(home, disk, DiskState { doing: "failed", at: now_ms(), since: now_ms(), why: .Some(why.clone()) })
+}
+
+priv fn begin_or_say(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> Result<Option<Watching>, str> needs { Watcher } {
+    try { .Ok(begin(home, disk, stopping)?) } catch {
+        DiskError { message } => { say_failed(home, disk.name, message); .Err(message.clone()) }
+        std.sys.IoError { kind, path } => { say_failed(home, disk.name, "${std.sys.IoError { kind, path }}"); .Err("io") }
+    }
+}
+
+/// The header of a tree that nobody left half made.
+priv fn usable(dir: str) -> Option<Header> needs { std.sys.Fs } {
+    let opened: Result<Tree, std.sys.IoError> = try Tree.open(dir, false)
+    match move opened {
+        .Ok(tree) => {
+            let head = tree.head
+            Tree.close(move tree)
+            if head.busy != 0 || head.sequence % 2 != 0 || head.count == 0 { .None } else { .Some(head) }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Goes on with the tree of last time, or makes the first one. None when it was told to stop.
+priv fn begin(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> Option<Watching> needs { Watcher } fails { DiskError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(own_dir(home, disk.name))?
+    if current_dir(home, disk.name) is .Some(dir) {
+        if usable(dir) is .Some(head) {
+            let now = now_ms()
+            write_state(home, disk.name, DiskState { doing: "watching", at: now, since: now })
+            return .Some(Watching { disk: disk.clone(), place: DiskSystem.open(disk.root)?, dir: dir.clone(), at: head.journal, left: Unsettled.none(), ledger: recalled(home, disk.name, now), kept_at: 0, read_at: head.scanned_at })
+        }
+    }
+    read_whole(home, disk, stopping)?
+}
+
+/// A history that cannot be read is begun again: the tree does not need it.
+priv fn recalled(home: str, disk: str, now: i64) -> Ledger needs { vstack.sqlite.Sys } {
+    let ledger = Ledger.new(disk, now)
+    let _: Result<(), sql.Error> = try {
+        provide { vstack.sqlite.Open(history_file(home), vstack.sqlite.Options {}) } {
+            sql.exec_script(HISTORY_TABLES)?
+            ledger.recall()?
+        }
+    }
+    ledger
+}
+
+/// A pass over the whole disk. The tree of before stays in use until the new one is ready.
+priv fn read_whole(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> Option<Watching> needs { Watcher } fails { DiskError, std.sys.IoError } {
+    let now = now_ms()
+    let before = current_dir(home, disk.name)
+    let dir = part(own_dir(home, disk.name), "$now")
+    std.sys.Fs.make_dir_all(dir)?
+    write_state(home, disk.name, DiskState { doing: "reading", at: now, since: now })
+    let made = full_pass(PassRequest { root: disk.root.clone(), dir: dir.clone() }, stopping, now) { progress =>
+        write_state(home, disk.name, DiskState { doing: "reading", at: now_ms(), since: now, files: progress.files, folders: progress.folders })
+        is_on(home)
+    }?
+    let .Some(meanwhile) = move made else {
+        remove_others(home, disk.name, before ?? "")
+        return .None
+    }
+    let Meanwhile { changes, at } = move meanwhile
+    let place = DiskSystem.open(disk.root)?
+    errdefer DiskSystem.close(place)
+    let ledger = recalled(home, disk.name, now)
+    let left = finish_pass(place, disk, dir, before, move changes, mut ledger)?
+    std.sys.Fs.write_atomic(part(own_dir(home, disk.name), "current"), std.bytes.of_str("$now").view_of())?
+    remove_others(home, disk.name, dir)
+    write_state(home, disk.name, DiskState { doing: "watching", at: now_ms(), since: now_ms() })
+    .Some(Watching { disk: disk.clone(), place, dir, at: at ?? JournalAt { list: 0, next: 0 }, left, ledger, kept_at: 0, read_at: now })
+}
+
+/// Puts in the new tree what changed while it was read, and in the ledger what is different from the tree of before:
+/// that is what happened while nobody watched.
+priv fn finish_pass(place: Place, disk: Disk, dir: str, before: Option<str>, move changes: Changes, mut ledger: Ledger) -> Unsettled needs { DiskSystem, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let tree = Tree.open(dir, true)?
+    defer Tree.close(move tree)
+    let moved = Moved.new()
+    let left = follow(place, mut tree, move changes, Unsettled.none(), mut moved)?
+    let space = DiskSystem.space(disk.root) ?? Space { total: 0, free: 0 }
+    tree.head.space = space
+    tree.head.apart = (space.total - space.free).to_i64() - tree.folder(0)?.total.to_i64()
+    tree.head.as_of = now_ms()
+    tree.publish()?
+    if before is .Some(old) { if usable(old) is .Some(_) { ledger.add(difference(old, mut tree)?) } }
+    left
+}
+
+/// What each big folder has now that it did not have, and which are no longer there.
+priv fn difference(before: str, mut tree: Tree) -> Moved needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = Tree.open(before, false)?
+    defer Tree.close(move old)
+    let moved = Moved.new()
+    let at = 0u64
+    while at < tree.head.count {
+        let run = tree.run(at)?
+        for i in 0..run.len() {
+            if run[i].id == 0 || run[i].total.to_i64() < WORTH_SAYING { continue }
+            let had: u64 = if old.find(run[i].id)? is .Some(known) { old.folder(known)?.total } else { 0 }
+            add_to(mut moved.folders, (at + i).to_u32(), run[i].total.to_i64() - had.to_i64())
+        }
+        at += run.len()
+        old.forget()
+    }
+    at = 0
+    while at < old.head.count {
+        let run = old.run(at)?
+        for i in 0..run.len() {
+            if run[i].id == 0 || run[i].total.to_i64() < WORTH_SAYING { continue }
+            if tree.find(run[i].id)? is .Some(known) {
+                let now = tree.folder(known)?.total.to_i64()
+                if now < WORTH_SAYING { add_to(mut moved.folders, known, now - run[i].total.to_i64()) }
+            } else {
+                moved.gone.push(Gone { at: NOBODY, path: old.path((at + i).to_u32())?, bytes: 0 - run[i].total.to_i64() })
+            }
+        }
+        at += run.len()
+        tree.forget()
+    }
+    moved
+}
+
+/// One round, and what it asked for. `false` when this disk cannot be watched now.
+priv fn Watching.go_round(mut w: Watching, home: str, stopping: std.sync.Channel<bool>, pace: Pace) -> bool needs { Watcher } {
+    let now = now_ms()
+    if w.ledger.has_ended(now) {
+        let _: Result<(), DiskError> = try w.keep(home, now)
+        w.ledger = Ledger.new(w.disk.name, now)
+    }
+    // A tree that could not be changed whole is made again.
+    let went: Result<(), std.sys.IoError> = try w.round(now)
+    if went is .Err(_) { w.again = true }
+    if now - w.read_at >= PASS_MS { w.again = true }
+    if now - w.kept_at >= (if w.has_news { pace.keep_soon_ms } else { pace.keep_ms }) || w.again {
+        let kept: Result<(), DiskError> = try w.keep(home, now)
+        if kept is .Err(why) { write_state(home, w.disk.name, DiskState { doing: "watching", at: now, since: now, why: .Some(why.message.clone()) }) }
+    }
+    let patience = if w.at.list == 0 { DRIFT_MS } else { pace.retry_ms }
+    if !w.again || now - w.read_at < patience { return true }
+    let read: Result<Option<Watching>, str> = read_or_say(home, w.disk, stopping)
+    match move read {
+        .Ok(.Some(newer)) => {
+            DiskSystem.close(w.place)
+            w = newer
+            true
+        }
+        .Ok(.None) => true,
+        .Err(_) => {
+            w.over = true
+            false
+        }
+    }
+}
+
+priv fn read_or_say(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> Result<Option<Watching>, str> needs { Watcher } {
+    try { .Ok(read_whole(home, disk, stopping)?) } catch {
+        DiskError { message } => { say_failed(home, disk.name, message); .Err(message.clone()) }
+        std.sys.IoError { kind, path } => { say_failed(home, disk.name, "${std.sys.IoError { kind, path }}"); .Err("io") }
+    }
+}
+
+/// Reads the changes and puts them in the tree.
+priv fn Watching.round(mut w: Watching, now: i64) needs { DiskSystem, std.sys.Fs } fails { std.sys.IoError } {
+    let changes = Changes.new()
+    let read: Result<JournalAt, JournalLost> = if w.at.list == 0 { .Err(JournalLost {}) } else { try DiskSystem.changes(w.place, w.at, mut changes) }
+    let .Ok(at) = read else {
+        w.again = true
+        return
+    }
+    let tree = Tree.open(w.dir, true)?
+    defer Tree.close(move tree)
+    let moved = Moved.new()
+    if changes.count > 0 || !w.left.is_empty() { w.left = follow(w.place, mut tree, move changes, w.left, mut moved)? }
+    if DiskSystem.space(w.disk.root) is .Some(space) {
+        tree.head.space = space
+        let apart = (space.total - space.free).to_i64() - tree.folder(0)?.total.to_i64()
+        let drift = apart - tree.head.apart
+        if (drift > DRIFT_BYTES || drift < 0 - DRIFT_BYTES) && now - w.read_at >= DRIFT_MS { w.again = true }
+    }
+    tree.head.journal = at
+    tree.head.as_of = now
+    tree.publish()?
+    w.at = at
+    if moved.is_worth_saying() { w.has_news = true }
+    w.ledger.add(moved)
+}
+
+/// Writes in the history what is free and what has grown until now.
+priv fn Watching.keep(mut w: Watching, home: str, now: i64) needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } fails { DiskError } {
+    w.kept_at = now
+    w.has_news = false
+    let spans: Vec<(str, i64, Vec<(str, i64)>)> = []
+    try {
+        let tree = Tree.open(w.dir, false)?
+        defer Tree.close(move tree)
+        for span in w.ledger.spans { spans.push((span.name.clone(), span.start, span.lines(mut tree)?)) }
+        provide { vstack.sqlite.Open(history_file(home), vstack.sqlite.Options {}) } {
+            sql.exec_script(HISTORY_TABLES)?
+            keep_all(w.disk.name, now, DiskSystem.space(w.disk.root), spans)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail DiskError { message: "${std.sys.IoError { kind, path }}" },
+        e => fail DiskError { message: "the history cannot be written: $e" },
+    }
+}

@@ -1,0 +1,248 @@
+/// What the engine knows, for whoever asks: a command, the window or the page. It only reads, also while the engine
+/// writes, and takes from the files only the folders it is asked for.
+namespace vstack.disk
+
+pub struct DiskNow {
+    pub disk: Disk,
+    pub space: Space,
+    /// The person wants it watched.
+    pub on: bool,
+    /// Somebody is doing it now.
+    pub running: bool,
+    pub state: Option<DiskState>,
+    /// None before the first pass ends.
+    pub head: Option<Header>,
+    /// What the folders add up to.
+    pub counted: u64 = 0,
+}
+
+pub struct MapItem {
+    pub path: str,
+    pub name: str,
+    pub bytes: u64,
+    /// Its own files, without those of the folders inside. None when it cannot be read.
+    pub files: Option<u32>,
+}
+
+pub struct DiskMap {
+    pub path: str,
+    pub bytes: u64,
+    pub own: u64,
+    pub files: Option<u32>,
+    pub as_of: i64,
+    /// The biggest first.
+    pub folders: Vec<MapItem>,
+    pub more_folders: u64,
+    pub more_bytes: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Lately { Hour, Day, Week }
+
+@derive(Eq, Show)
+pub struct MovedItem {
+    pub path: str,
+    /// What it grew with everything inside, or shrank if it is less than 0.
+    pub bytes: i64,
+    /// The part that no other folder of the list explains.
+    pub rest: i64,
+}
+
+pub struct DiskMoved {
+    pub disk: Disk,
+    /// From when on, none when nothing is known yet.
+    pub since: Option<i64>,
+    /// Up to when the folders are known: the free space is the one of now.
+    pub until: Option<i64> = .None,
+    pub free_then: i64 = 0,
+    pub free_now: i64 = 0,
+    pub folders: Vec<MovedItem> = [],
+}
+
+priv const TRIES: u64 = 40
+priv const TRY_AGAIN_NS: u64 = 5_000_000
+
+priv fn not_known(what: str) -> DiskError { DiskError { message: what.clone() } }
+
+/// The tree of a disk while nobody is writing it. The caller asks `is_same` when it has read what it wanted.
+priv fn open_settled(home: str, disk: str) -> Option<Tree> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..TRIES {
+        if current_dir(home, disk) is .Some(dir) {
+            // Another pass may have just taken its place.
+            let opened: Result<Tree, std.sys.IoError> = try Tree.open(dir, false)
+            match move opened {
+                .Ok(tree) => { if tree.head.sequence % 2 == 0 { return .Some(move tree) } else { Tree.close(move tree) } }
+                .Err(_) => (),
+            }
+        } else { return .None }
+        std.sys.Clock.sleep(std.time.nanos(TRY_AGAIN_NS))
+    }
+    .None
+}
+
+priv fn is_same(mut tree: Tree) -> bool needs { std.sys.Fs } {
+    let before = tree.head.sequence
+    let read: Result<(), std.sys.IoError> = try tree.refresh()
+    read is .Ok(_) && tree.head.sequence == before
+}
+
+/// Whether a process holds the lock of the one that watches.
+pub fn is_watched(home: str) -> bool needs { std.sys.Fs } {
+    // Asking for the lock makes its file, and nothing is written for somebody who never turned it on.
+    if !(std.sys.Fs.exists(disk_dir(home)) ?? false) { return false }
+    match take_lock(home) {
+        .Some(lock) => { std.sys.Fs.Lock.release(move lock); false }
+        .None => true,
+    }
+}
+
+/// Every disk, with what is free now and what is known of it.
+pub fn disks_now(home: str) -> Vec<DiskNow> needs { DiskSystem, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<DiskNow> = []
+    let on = is_on(home)
+    let running = is_watched(home)
+    for disk in DiskSystem.disks() {
+        let now = DiskNow { disk: disk.clone(), space: DiskSystem.space(disk.root) ?? Space { total: 0, free: 0 }, on, running, state: read_state(home, disk.name), head: .None }
+        for _ in 0..TRIES {
+            let .Some(tree) = open_settled(home, disk.name) else { break }
+            let top: Option<Folder> = try tree.folder(0)
+            let head = tree.head
+            let settled = is_same(mut tree)
+            Tree.close(move tree)
+            if !settled { continue }
+            now.counted = if top is .Some(own) { own.total } else { 0 }
+            now.head = .Some(head)
+            break
+        }
+        out.push(now)
+    }
+    out
+}
+
+priv fn same_name(a: str, b: str) -> bool { a == b || std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+priv fn plain(path: str) -> str {
+    let out = path.replace("/", "\\")
+    while out.len() > 1 && out.ends_with("\\") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// The names from the root of the disk to the folder, none when it is not in that disk.
+priv fn steps_to(root: str, path: str) -> Option<Vec<str>> {
+    let top = plain(root)
+    let asked = plain(path)
+    if asked.len() < top.len() || !asked.is_char_boundary(top.len()) || !same_name(asked[..top.len()], top) { return .None }
+    let rest = asked[top.len()..].clone()
+    if !rest.is_empty() && !rest.starts_with("\\") { return .None }
+    .Some([step.clone() for step in rest.split("\\") if !step.is_empty()])
+}
+
+/// The folder that those names lead to.
+priv fn walk_to(mut tree: Tree, steps: Vec<str>) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = 0u32
+    for step in steps {
+        let next: Option<u32> = .None
+        for child in tree.children(here)? {
+            if same_name(tree.name(tree.folder(child)?)?, step) { next = .Some(child); break }
+        }
+        let .Some(found) = next else { return .None }
+        here = found
+    }
+    .Some(here)
+}
+
+priv fn files_of(folder: Folder) -> Option<u32> { if folder.is_denied() { .None } else { .Some(folder.files) } }
+
+priv fn map_at(mut tree: Tree, at: u32, most: u64) -> DiskMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = tree.folder(at)?
+    let path = tree.path(at)?
+    let inside: Vec<(u64, u32)> = [(tree.folder(child)?.total, child) for child in tree.children(at)?]
+    inside.sort_by({ a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } })
+    let map = DiskMap { path, bytes: folder.total, own: folder.own, files: files_of(folder), as_of: tree.head.as_of, folders: [], more_folders: 0, more_bytes: 0 }
+    for (bytes, child) in inside {
+        if map.folders.len() >= most {
+            map.more_folders += 1
+            map.more_bytes += bytes
+            continue
+        }
+        let own = tree.folder(child)?
+        let name = tree.name(own)?
+        map.folders.push(MapItem { path: part(map.path, name), name, bytes, files: files_of(own) })
+    }
+    map
+}
+
+/// What is in a folder, the biggest first and `most` of them. Without a folder, a disk from its root.
+pub fn map_of(home: str, path: str, most: u64) -> DiskMap needs { DiskSystem, std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    for disk in DiskSystem.disks() {
+        let steps = steps_to(disk.root, if path.is_empty() { disk.root } else { path }) ?? continue
+        for _ in 0..TRIES {
+            let .Some(tree) = open_settled(home, disk.name) else { fail not_known("${disk.root} has not been read yet: 'vstack disk watch on' reads it, and 'vstack disk' says how far it is") }
+            let read: Result<Option<DiskMap>, std.sys.IoError> = try { if walk_to(mut tree, steps)? is .Some(at) { Option.Some(map_at(mut tree, at, most)?) } else { .None } }
+            let settled = is_same(mut tree)
+            Tree.close(move tree)
+            if !settled { continue }
+            match move read {
+                .Ok(.Some(map)) => return map,
+                .Ok(.None) => fail not_known("$path is not a folder that vstack knows. A link is not followed, and a folder made in the last seconds comes with the next round"),
+                .Err(e) => fail not_known("what is known of ${disk.root} cannot be read: $e"),
+            }
+        }
+        fail not_known("what is known of ${disk.root} is being written; ask again")
+    }
+    fail not_known(if path.is_empty() { "no disk of this computer can be watched" } else { "$path is not in a disk that vstack can watch" })
+}
+
+/// Which part of each folder the folders inside it do not explain.
+priv fn explain(rows: Vec<MovedRow>) -> Vec<MovedItem> {
+    let rest: Map<str, i64> = Map.new()
+    for row in rows { rest.insert(row.path.clone(), row.bytes) }
+    for row in rows {
+        let above = "${row.path}"
+        loop {
+            let cut = above.rfind("\\") ?? break
+            // The root of a disk keeps its bar.
+            let shorter = if cut == above.len() - 1 { above[..cut].clone() } else if above[..cut].ends_with(":") { above[..cut + 1].clone() } else { above[..cut].clone() }
+            if shorter == above { break }
+            above = shorter
+            if rest.lookup(above) is .Some(left) {
+                rest.insert(above.clone(), left - row.bytes)
+                break
+            }
+        }
+    }
+    let out: Vec<MovedItem> = [MovedItem { path: row.path.clone(), bytes: row.bytes, rest: rest.lookup(row.path) ?? 0 } for row in rows if is_worth_saying(row.bytes)]
+    out.sort_by({ a, b => if size_of(a.rest) != size_of(b.rest) { if size_of(a.rest) > size_of(b.rest) { .Less } else { .Greater } } else if a.path < b.path { .Less } else { .Greater } })
+    out
+}
+
+priv fn size_of(bytes: i64) -> i64 { if bytes < 0 { 0 - bytes } else { bytes } }
+
+/// What grew and what shrank in each disk. The history goes by whole hours and days, so `since` says from when.
+pub fn moved_of(home: str, lately: Lately, now: i64) -> Vec<DiskMoved> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } fails { DiskError } {
+    let (span, start) = match lately {
+        .Hour => ("hour", start_of(HOUR_MS, now) - HOUR_MS),
+        .Day => ("hour", start_of(HOUR_MS, now) - DAY_MS),
+        .Week => ("day", start_of(DAY_MS, now) - 7 * DAY_MS),
+    }
+    let out: Vec<DiskMoved> = []
+    let known = std.sys.Fs.exists(history_file(home)) ?? false
+    for disk in DiskSystem.disks() {
+        let free = if DiskSystem.space(disk.root) is .Some(space) { space.free.to_i64() } else { 0 }
+        let one = DiskMoved { disk: disk.clone(), since: .None, free_now: free }
+        if known {
+            try {
+                provide { vstack.sqlite.Open(history_file(home), vstack.sqlite.Options { read_only: true }) } {
+                    if space_from(disk.name, start)? is .Some(then) {
+                        one.since = .Some(then.at)
+                        one.free_then = then.free
+                    }
+                    one.until = last_kept(disk.name)?
+                    one.folders = explain(moved_since(disk.name, span, start)?)
+                }
+            } catch { e => fail not_known("the history of the disk cannot be read: $e") }
+        }
+        out.push(one)
+    }
+    out
+}

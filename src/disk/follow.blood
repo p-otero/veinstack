@@ -1,0 +1,281 @@
+/// Keeps the tree right with only what the journal says: the folders where something changed are read again, and the
+/// difference goes up through the folders they are in.
+namespace vstack.disk
+
+/// Folders that are no longer in the one they were in, but still exist somewhere: the round that says where
+/// is the next one.
+@derive(Copy)
+priv struct Astray {
+    at: u32,
+    parent: u32,
+}
+
+/// One round of changes over an open tree.
+priv struct Round {
+    place: Place,
+    changes: Changes,
+    /// What to add to a folder and to all it is in.
+    up: Map<u32, i64>,
+    /// Folders found in this round, which are read already.
+    fresh: Set<u32>,
+    /// By folder, those that were in it and are not.
+    missing: Map<u32, Vec<u32>>,
+    /// Those of the round before that nobody has found.
+    astray: Vec<Astray>,
+    /// Folders to read once more: one of theirs still stands above them, until the folder that has them now is read.
+    again: Vec<u64>,
+    listing: Listing,
+}
+
+/// What a round could not settle, for the next one.
+pub struct Unsettled {
+    priv astray: Vec<Astray>,
+    priv again: Vec<u64>,
+}
+
+pub fn Unsettled.none() -> Unsettled { Unsettled { astray: [], again: [] } }
+
+pub fn Unsettled.is_empty(left: Unsettled) -> bool { left.astray.is_empty() && left.again.is_empty() }
+
+/// How much each folder grew or shrank, itself and what is inside, and the path of those that went away.
+pub struct Moved {
+    pub folders: Map<u32, i64>,
+    pub gone: Vec<Gone>,
+}
+
+pub struct Gone {
+    pub at: u32,
+    pub path: str,
+    pub bytes: i64,
+}
+
+pub fn Moved.new() -> Moved { Moved { folders: Map.new(), gone: [] } }
+
+priv fn add_to(mut sums: Map<u32, i64>, at: u32, bytes: i64) { if bytes != 0 { sums.insert(at, (sums.lookup(at) ?? 0) + bytes) } }
+
+/// A sum that never goes below nothing.
+priv fn plus(total: u64, more: i64) -> u64 {
+    if more >= 0 { return total + more.to_u64() }
+    let less = (0 - more).to_u64()
+    if less > total { 0 } else { total - less }
+}
+
+/// What the files of the folder that was just read take, and how much of it is another name of a file already counted.
+/// A listing does not say which files have several names: what was shared stays so, and the journal says which came now.
+priv fn Round.weigh(r: Round, before: Folder, links: bool) -> (u64, u64) needs { DiskSystem } {
+    let all = 0u64
+    let more = 0u64
+    for file in r.listing.files {
+        all += file.bytes
+        if links && r.changes.linked.contains((file.id, before.id)) && DiskSystem.names_of(r.place, file.id) > 1 { more += file.bytes }
+    }
+    let shared = std.num.min(before.shared_bytes() + more, all)
+    (all - shared, shared)
+}
+
+/// Reads a folder that was not in the tree with everything it holds, and says where it was put.
+priv fn Round.bring(mut r: Round, mut t: Tree, id: u64, name: str, parent: u32) -> u32 needs { DiskSystem, std.sys.Fs } fails { std.sys.IoError } {
+    let top = t.add(new_folder(id, parent, t.add_name(name)))?
+    let waiting: Vec<u32> = [top]
+    while (try waiting.pop()).ok() is .Some(at) {
+        let _ = r.fresh.insert(at)
+        let folder = t.folder(at)?
+        let look = DiskSystem.list(r.place, folder.id, mut r.listing)
+        if look is .Denied { t.head.denied += 1 }
+        let (own, shared) = r.weigh(folder, true)
+        let inside: Vec<u32> = []
+        for seen in r.listing.folders {
+            // One that is known came here from somewhere else, and brings what it holds.
+            if t.find(seen.id)? is .Some(known) {
+                if r.carry(mut t, known, at, r.listing.name(seen))? { inside.push(known) }
+                continue
+            }
+            let child = t.add(new_folder(seen.id, at, t.add_name(r.listing.name(seen))))?
+            inside.push(child)
+            waiting.push(child)
+        }
+        t.set(at, Folder { own, shared: shared_units(shared), files: if look is .Denied { NOBODY } else { r.listing.files.len().to_u32() }, ..t.folder(at)? })
+        t.head.files += r.listing.files.len()
+        t.set_children(at, inside)?
+        add_to(mut r.up, at, own.to_i64())
+    }
+    top
+}
+
+priv fn new_folder(id: u64, parent: u32, name: u32) -> Folder { Folder { id, total: 0, own: 0, shared: 0, parent, files: 0, name, first: NOBODY, next: NOBODY } }
+
+/// Whether `at` is `above` or something inside it.
+priv fn is_inside(mut t: Tree, at: u32, above: u32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = at
+    let steps = 0u64
+    while here != NOBODY && steps < 4096 {
+        if here == above { return true }
+        here = t.folder(here)?.parent
+        steps += 1
+    }
+    here != NOBODY
+}
+
+/// Takes a folder and what it holds out of where it was, with the name it has now, for `to` to put it among its own.
+/// `false` leaves it there: two folders that changed places may be seen one before the other.
+priv fn Round.carry(mut r: Round, mut t: Tree, at: u32, to: u32, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_inside(mut t, to, at)? {
+        r.again.push(t.folder(to)?.id)
+        return false
+    }
+    t.set(at, Folder { name: t.add_name(name), ..t.folder(at)? })
+    let folder = t.folder(at)?
+    if folder.parent == to { return true }
+    if folder.parent != NOBODY {
+        let left: Vec<u32> = [child for child in t.children(folder.parent)? if child != at]
+        t.set_children(folder.parent, left)?
+        add_to(mut r.up, folder.parent, 0 - folder.total.to_i64())
+    }
+    t.set(at, Folder { parent: to, next: NOBODY, ..folder })
+    add_to(mut r.up, to, folder.total.to_i64())
+    true
+}
+
+/// Matches the folders of `at` with those that are in it now.
+priv fn Round.match_folders(mut r: Round, mut t: Tree, at: u32) needs { DiskSystem, std.sys.Fs } fails { std.sys.IoError } {
+    let before = t.children(at)?
+    let known: Map<u64, u32> = Map.new()
+    for child in before { known.insert(t.folder(child)?.id, child) }
+    // `bring` reads other folders into the same listing.
+    let seen: Vec<(u64, str)> = [(inside.id, r.listing.name(inside)) for inside in r.listing.folders if !known.contains(inside.id) || r.changes.renamed.contains(inside.id)]
+    let there: Set<u64> = Set.new()
+    for inside in r.listing.folders { let _ = there.insert(inside.id) }
+    let after: Vec<u32> = []
+    let lost: Vec<u32> = []
+    for child in before { if there.contains(t.folder(child)?.id) { after.push(child) } else { lost.push(child) } }
+    let came: Vec<u32> = []
+    for (id, name) in seen {
+        if known.lookup(id) is .Some(child) {
+            t.set(child, Folder { name: t.add_name(name), ..t.folder(child)? })
+        } else if t.find(id)? is .Some(child) {
+            if r.carry(mut t, child, at, name)? { came.push(child) }
+        } else {
+            came.push(r.bring(mut t, id, name, at)?)
+        }
+    }
+    // The lost ones stay in the list until it is known whether another folder has them.
+    if !lost.is_empty() { r.missing.insert(at, lost.clone()) }
+    if came.is_empty() { return }
+    // A folder that came may have brought one of them inside.
+    for child in lost { if t.folder(child)?.parent == at { after.push(child) } }
+    for child in came { after.push(child) }
+    t.set_children(at, after)?
+}
+
+/// Reads one folder again.
+priv fn Round.look_again(mut r: Round, mut t: Tree, at: u32, what: u8) needs { DiskSystem, std.sys.Fs } fails { std.sys.IoError } {
+    let before = t.folder(at)?
+    let look = DiskSystem.list(r.place, before.id, mut r.listing)
+    // One that is gone is missed in the folder it was in.
+    if look is .Gone { return }
+    if look is .Denied {
+        if !before.is_denied() { t.head.denied += 1; t.set(at, Folder { files: NOBODY, ..before }) }
+        return
+    }
+    if before.is_denied() && t.head.denied > 0 { t.head.denied -= 1 }
+    let had = if before.is_denied() { 0u64 } else { before.files.to_u64() }
+    let (own, shared) = r.weigh(before, what & LINKS_CHANGED != 0)
+    let files = r.listing.files.len()
+    t.head.files = plus(t.head.files, files.to_i64() - had.to_i64())
+    let now = Folder { own, shared: shared_units(shared), files: files.to_u32(), ..before }
+    if now != before { t.set(at, now) }
+    add_to(mut r.up, at, own.to_i64() - before.own.to_i64())
+    if what & FOLDERS_CHANGED != 0 || before.is_denied() { r.match_folders(mut t, at)? }
+}
+
+/// Forgets a folder and everything in it.
+priv fn Round.forget(mut r: Round, mut t: Tree, at: u32, path: str, mut moved: Moved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let waiting: Vec<(u32, str)> = [(at, path.clone())]
+    while (try waiting.pop()).ok() is .Some((here, where)) {
+        let folder = t.folder(here)?
+        for child in t.children(here)? { waiting.push((child, part(where, t.name(t.folder(child)?)?))) }
+        if folder.is_denied() { if t.head.denied > 0 { t.head.denied -= 1 } } else { t.head.files = plus(t.head.files, 0 - folder.files.to_i64()) }
+        let _ = r.up.remove(here)
+        moved.gone.push(Gone { at: here, path: where, bytes: 0 - folder.total.to_i64() })
+        t.drop(here)?
+    }
+}
+
+/// Settles the folders that went from where they were and that no other folder has.
+priv fn Round.settle_missing(mut r: Round, mut t: Tree, mut moved: Moved) -> Vec<Astray> needs { DiskSystem, std.sys.Fs } fails { std.sys.IoError } {
+    let waiting: Vec<Astray> = []
+    for lost in r.astray {
+        // Its place may have been given to another one since.
+        if t.folder(lost.at)?.id == 0 || t.folder(lost.at)?.parent != lost.parent { continue }
+        let others = r.missing.lookup(lost.parent) ?? []
+        if !others.contains(lost.at) { others.push(lost.at) }
+        r.missing.insert(lost.parent, others)
+    }
+    for (parent, lost) in r.missing.entries() {
+        if t.folder(parent)?.id == 0 { continue }
+        let out: Vec<u32> = []
+        for at in lost {
+            let folder = t.folder(at)?
+            if folder.id == 0 || folder.parent != parent { continue }
+            let known = r.astray.any({ own => own.at == at })
+            if !known && DiskSystem.exists(r.place, folder.id) { waiting.push(Astray { at, parent }) } else { out.push(at) }
+        }
+        if out.is_empty() { continue }
+        let leaving: Set<u32> = Set.new()
+        for at in out { let _ = leaving.insert(at) }
+        let left: Vec<u32> = [child for child in t.children(parent)? if !leaving.contains(child)]
+        let where = t.path(parent)?
+        for at in out {
+            let folder = t.folder(at)?
+            add_to(mut r.up, parent, 0 - folder.total.to_i64())
+            let path = part(where, t.name(folder)?)
+            r.forget(mut t, at, path, mut moved)?
+        }
+        t.set_children(parent, left)?
+    }
+    waiting
+}
+
+/// Takes each difference up to the folder at the top. They are added up first: one alone could leave a folder with less
+/// than nothing.
+priv fn Round.lift(r: Round, mut t: Tree, mut moved: Moved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sums: Map<u32, i64> = Map.new()
+    for (at, bytes) in r.up.entries() {
+        if bytes == 0 { continue }
+        let here = at
+        let steps = 0u64
+        while here != NOBODY {
+            sums.insert(here, (sums.lookup(here) ?? 0) + bytes)
+            here = t.folder(here)?.parent
+            steps += 1
+            if steps > 4096 { fail broken("the folders above $at") }
+        }
+    }
+    for (at, bytes) in sums.entries() {
+        if bytes == 0 { continue }
+        let folder = t.folder(at)?
+        t.set(at, Folder { total: plus(folder.total, bytes), ..folder })
+        add_to(mut moved.folders, at, bytes)
+    }
+}
+
+/// Puts the changes in the tree and adds to `moved` what each folder grew. It answers what is for the next round.
+/// The caller publishes.
+priv fn follow(place: Place, mut t: Tree, move changes: Changes, before: Unsettled, mut moved: Moved) -> Unsettled needs { DiskSystem, std.sys.Fs } fails { std.sys.IoError } {
+    for id in before.again { changes.mark(id, FOLDERS_CHANGED) }
+    let asked = changes.folders.entries()
+    let round = Round { place, changes, up: Map.new(), fresh: Set.new(), missing: Map.new(), astray: before.astray.clone(), again: [], listing: Listing.new() }
+    for (id, what) in asked {
+        let .Some(at) = t.find(id)? else { continue }
+        if round.fresh.contains(at) { continue }
+        round.look_again(mut t, at, what)?
+    }
+    for _ in 0..3 {
+        for id in std.mem.take(mut round.again) {
+            if t.find(id)? is .Some(at) { round.look_again(mut t, at, FOLDERS_CHANGED)? }
+        }
+    }
+    let astray = round.settle_missing(mut t, mut moved)?
+    round.lift(mut t, mut moved)?
+    Unsettled { astray, again: std.mem.take(mut round.again) }
+}

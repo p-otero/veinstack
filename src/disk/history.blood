@@ -1,0 +1,139 @@
+/// What was free and what grew, in SQLite: the free space every five minutes, and by hours and by days each folder that
+/// changed by more than `WORTH_SAYING`.
+namespace vstack.disk
+
+/// A folder that changed less than this is not kept.
+pub const WORTH_SAYING: i64 = 104_857_600
+pub const HOUR_MS: i64 = 3_600_000
+pub const DAY_MS: i64 = 86_400_000
+priv const HOURS_KEPT: i64 = 49
+priv const DAYS_KEPT: i64 = 90
+
+priv const HISTORY_TABLES: str = "CREATE TABLE IF NOT EXISTS space (disk TEXT NOT NULL, at INTEGER NOT NULL, free INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY (disk, at)) WITHOUT ROWID;\nCREATE TABLE IF NOT EXISTS moved (disk TEXT NOT NULL, span TEXT NOT NULL, start INTEGER NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (disk, span, start, path)) WITHOUT ROWID;"
+
+/// What each folder has changed since an hour or a day began.
+pub struct Span {
+    name: str,
+    length: i64,
+    start: i64,
+    folders: Map<u32, i64>,
+    /// By path: what the history had before this process, and the folders that went away.
+    paths: Map<str, i64>,
+}
+
+pub struct Ledger {
+    disk: str,
+    spans: Vec<Span>,
+}
+
+@derive(sql.Row)
+priv struct MovedRow {
+    priv path: str,
+    priv bytes: i64,
+}
+
+@derive(sql.Row, Eq, Show, Copy)
+pub struct SpaceAt {
+    pub at: i64,
+    pub free: i64,
+    pub total: i64,
+}
+
+priv fn start_of(length: i64, now: i64) -> i64 { now - now % length }
+
+pub fn Ledger.new(disk: str, now: i64) -> Ledger {
+    Ledger { disk: disk.clone(), spans: [Span.new("hour", HOUR_MS, now), Span.new("day", DAY_MS, now)] }
+}
+
+pub fn Span.new(name: str, length: i64, now: i64) -> Span { Span { name: name.clone(), length, start: start_of(length, now), folders: Map.new(), paths: Map.new() } }
+
+pub fn Ledger.has_ended(ledger: Ledger, now: i64) -> bool { ledger.spans.any({ span => start_of(span.length, now) != span.start }) }
+
+/// Adds one round. The place of a folder that went away may be given to another one from now on, so it is known by its path.
+pub fn Ledger.add(mut ledger: Ledger, moved: Moved) {
+    for span in mut ledger.spans {
+        for one in moved.gone {
+            let bytes = (span.folders.remove(one.at) ?? 0) + one.bytes
+            add_path(mut span.paths, one.path, bytes)
+        }
+        for (at, bytes) in moved.folders.entries() { add_to(mut span.folders, at, bytes) }
+    }
+}
+
+priv fn add_path(mut paths: Map<str, i64>, path: str, bytes: i64) {
+    let known = paths.lookup(path)
+    if known is .None && !is_worth_saying(bytes) { return }
+    paths.insert(path.clone(), (known ?? 0) + bytes)
+}
+
+priv fn is_worth_saying(bytes: i64) -> bool { bytes >= WORTH_SAYING || bytes <= 0 - WORTH_SAYING }
+
+/// Whether somebody who asks now would miss it.
+pub fn Moved.is_worth_saying(moved: Moved) -> bool { moved.gone.any({ one => is_worth_saying(one.bytes) }) || moved.folders.entries().any({ entry => is_worth_saying(entry.1) }) }
+
+/// What is to be kept of a span, by path.
+pub fn Span.lines(span: Span, mut tree: Tree) -> Vec<(str, i64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sums = span.paths.clone()
+    // A small change only counts on top of what was known before.
+    let least = if span.paths.is_empty() { WORTH_SAYING } else { WORTH_SAYING / 100 }
+    for (at, bytes) in span.folders.entries() {
+        if bytes < least && bytes > 0 - least { continue }
+        let path = tree.path(at)?
+        let before = sums.lookup(path) ?? 0
+        sums.insert(path, before + bytes)
+    }
+    [(path.clone(), bytes) for (path, bytes) in sums.entries() if is_worth_saying(bytes)]
+}
+
+/// Reads what the history says of the hour and the day that are going on, for a process that has just begun.
+pub fn Ledger.recall(mut ledger: Ledger) needs { sql.Db } fails { sql.Error } {
+    let disk = ledger.disk.clone()
+    for span in mut ledger.spans {
+        let (name, start) = (span.name.clone(), span.start)
+        for row in sql"SELECT path, bytes FROM moved WHERE disk = $disk AND span = $name AND start = $start".query_as<MovedRow>()? {
+            span.paths.insert(row.path.clone(), row.bytes)
+        }
+    }
+}
+
+priv fn keep_span(disk: str, name: str, start: i64, lines: Vec<(str, i64)>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM moved WHERE disk = $disk AND span = $name AND start = $start".exec()?
+    for (path, bytes) in lines {
+        let _ = sql"INSERT INTO moved VALUES ($disk, $name, $start, $path, $bytes)".exec()?
+    }
+}
+
+/// Everything of one moment at once, so nobody reads half of it.
+priv fn keep_all(disk: str, now: i64, space: Option<Space>, spans: Vec<(str, i64, Vec<(str, i64)>)>) needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    let kept: Result<(), sql.Error> = try { provide { sql.InTx(tx) } { keep_lines(disk, now, space, spans)? } }
+    if kept is .Err(e) {
+        let _: Result<(), sql.Error> = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+}
+
+priv fn keep_lines(disk: str, now: i64, space: Option<Space>, spans: Vec<(str, i64, Vec<(str, i64)>)>) needs { sql.Db } fails { sql.Error } {
+    if space is .Some(own) { let _ = sql"INSERT OR REPLACE INTO space VALUES ($disk, $now, ${own.free.to_i64()}, ${own.total.to_i64()})".exec()? }
+    for (name, start, lines) in spans { keep_span(disk, name, start, lines)? }
+    let _ = sql"DELETE FROM moved WHERE disk = $disk AND (span = 'hour' AND start < ${now - HOURS_KEPT * HOUR_MS} OR span = 'day' AND start < ${now - DAYS_KEPT * DAY_MS})".exec()?
+    let _ = sql"DELETE FROM space WHERE disk = $disk AND at < ${now - DAYS_KEPT * DAY_MS}".exec()?
+}
+
+/// Each folder that moved since `start`, by the hours or by the days of the history.
+priv fn moved_since(disk: str, span: str, start: i64) -> Vec<MovedRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT path, SUM(bytes) AS bytes FROM moved WHERE disk = $disk AND span = $span AND start >= $start GROUP BY path".query_as<MovedRow>()?
+}
+
+/// The free space nearest to `at`, from there on.
+priv fn space_from(disk: str, at: i64) -> Option<SpaceAt> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT at, free, total FROM space WHERE disk = $disk AND at >= $at ORDER BY at LIMIT 1".query_as<SpaceAt>()?
+    if found.len() == 0 { .None } else { .Some(found[0]) }
+}
+
+/// Up to when the history goes.
+priv fn last_kept(disk: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT at, free, total FROM space WHERE disk = $disk ORDER BY at DESC LIMIT 1".query_as<SpaceAt>()?
+    if found.len() == 0 { .None } else { .Some(found[0].at) }
+}

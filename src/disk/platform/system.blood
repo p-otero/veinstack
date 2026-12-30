@@ -1,0 +1,135 @@
+namespace vstack.disk
+
+@derive(Eq, Show)
+pub struct Disk {
+    /// A short name that is also good for a folder, such as `C`.
+    pub name: str,
+    pub root: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// A folder tree that is open to be read, and the journal of the disk it is on.
+@derive(Copy)
+pub struct Place {
+    pub root: u64,
+    pub journal: u64,
+    /// The id of the folder at the top.
+    pub top: u64,
+}
+
+/// Where somebody is in the list of changes of a disk. Another `list` means the old one is gone.
+@derive(Copy, Eq, Show)
+pub struct JournalAt {
+    pub list: u64,
+    pub next: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileSeen {
+    pub id: u64,
+    /// What it takes on the disk, not what it says it measures.
+    pub bytes: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FolderSeen {
+    pub id: u64,
+    pub name_at: u32,
+    pub name_len: u32,
+}
+
+/// What one folder holds. Reading many folders reuses one of these.
+pub struct Listing {
+    pub files: Vec<FileSeen>,
+    pub folders: Vec<FolderSeen>,
+    /// The names of the folders one after another, in UTF-8.
+    pub names: Vec<u8>,
+    /// What the system fills.
+    pub raw: Vec<u8>,
+}
+
+pub const LISTING_BYTES: u64 = 65_536
+
+pub fn Listing.new() -> Listing { Listing { files: [], folders: [], names: [], raw: Vec.filled(LISTING_BYTES, 0u8) } }
+
+pub fn Listing.clear(mut listing: Listing) {
+    listing.files.clear()
+    listing.folders.clear()
+    listing.names.clear()
+}
+
+pub fn Listing.name(listing: Listing, folder: FolderSeen) -> str {
+    let from = folder.name_at.to_u64()
+    std.text.from_utf8_lossy(listing.names.view_of()[from..from + folder.name_len.to_u64()])
+}
+
+/// The files of a folder changed.
+pub const FILES_CHANGED: u8 = 1
+/// Folders came to it, left it or got another name.
+pub const FOLDERS_CHANGED: u8 = 2
+/// A file of it got another name somewhere, or lost one.
+pub const LINKS_CHANGED: u8 = 4
+
+/// Which folders have to be looked at again. The same folder counts once however much happened in it.
+pub struct Changes {
+    /// By folder, what changed in it: `FILES_CHANGED`, `FOLDERS_CHANGED` and `LINKS_CHANGED` added up.
+    pub folders: Map<u64, u8>,
+    /// Folders with a new name.
+    pub renamed: Set<u64>,
+    /// Which file got or lost its name in which folder.
+    pub linked: Set<(u64, u64)>,
+    pub count: u64 = 0,
+}
+
+pub fn Changes.new() -> Changes { Changes { folders: Map.new(), renamed: Set.new(), linked: Set.new() } }
+
+pub fn Changes.mark(mut changes: Changes, folder: u64, what: u8) {
+    let before = changes.folders.lookup(folder) ?? 0
+    if before | what != before { changes.folders.insert(folder, before | what) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Look { Read, Denied, Gone }
+
+/// Who is in a folder. A folder can also have files open deeper inside, which only renaming it tells.
+@derive(Eq, Show)
+pub struct InUse {
+    /// The programs that run from it.
+    pub programs: Vec<str>,
+    /// Somebody has the folder itself open, as a terminal inside it does.
+    pub held: bool,
+}
+
+/// The changes from where one was are no longer kept.
+@derive(Copy, Eq, Show)
+pub struct JournalLost {}
+
+@derive(Eq, Show)
+pub struct DiskError { pub message: str }
+
+/// Everything the engine asks of the operating system, and the only part to write again for another one.
+/// An id names a file or a folder for as long as it exists, wherever it moves inside its disk.
+pub shareable service DiskSystem {
+    /// The disks of this computer whose changes can be followed.
+    fn disks() -> Vec<Disk>
+    fn space(root: str) -> Option<Space>
+    fn open(root: str) -> Place fails { DiskError }
+    fn close(place: Place)
+    /// Fills `into` with what a folder holds. A link is neither a file nor a folder, so it is never followed.
+    fn list(place: Place, id: u64, mut into: Listing) -> Look
+    fn exists(place: Place, id: u64) -> bool
+    /// How many names a file has, 0 when it is gone.
+    fn names_of(place: Place, file: u64) -> u32
+    /// The end of the list of changes now, none on a disk that keeps no list.
+    fn journal_end(place: Place) -> Option<JournalAt>
+    /// Adds what changed since then and says where it stopped.
+    fn changes(place: Place, since: JournalAt, mut into: Changes) -> JournalAt fails { JournalLost }
+    fn in_use(folder: str) -> InUse
+    /// Lets every other program go first in the task that calls it, until it says otherwise.
+    fn step_aside(aside: bool)
+}

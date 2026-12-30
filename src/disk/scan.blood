@@ -1,0 +1,275 @@
+/// The pass over the whole disk. Each folder is written to the file as soon as it is read, so the memory it takes
+/// does not grow with the disk: only what is still to be read, and a bit for each file to count it once.
+namespace vstack.disk
+
+priv const FLUSH_AT: u64 = 262_144
+priv const WAIT_NS: u64 = 1_000_000
+
+@derive(Copy)
+priv struct Waiting {
+    id: u64,
+    parent: u32,
+    name: u32,
+}
+
+/// What the tasks of a pass share.
+priv struct Pass {
+    waiting: Vec<Waiting>,
+    /// How many tasks are reading a folder now.
+    reading: u64,
+    /// A bit for each file already counted, by the part of its number that is its place in the disk.
+    counted: Vec<u64>,
+    folders: Vec<u8>,
+    folders_at: u64,
+    names: Vec<u8>,
+    names_at: u64,
+    count: u64,
+    files: u64,
+    denied: u64,
+    failed: Option<std.sys.IoError>,
+}
+
+/// Bytes that are ready to be written, and where.
+priv struct Piece {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+priv struct Turn {
+    next: Option<Waiting>,
+    done: bool,
+    folders: Option<Piece>,
+    names: Option<Piece>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub files: u64,
+    pub folders: u64,
+}
+
+/// Whether it is the first time that this file is seen.
+priv fn first_sight(mut counted: Vec<u64>, id: u64) -> bool {
+    let number = id & 0xffff_ffff_ffff
+    let word = number >> 6
+    while counted.len() <= word { counted.push(0) }
+    let bit = 1u64 << (number & 63)
+    if counted[word] & bit != 0 { return false }
+    counted[word] |= bit
+    true
+}
+
+/// Writes down what was read of a folder and leaves its own folders waiting.
+priv fn Pass.take(mut p: Pass, folder: Waiting, look: Look, listing: Listing) {
+    let at = p.count.to_u32()
+    p.count += 1
+    let own = 0u64
+    let shared = 0u64
+    for file in listing.files { if first_sight(mut p.counted, file.id) { own += file.bytes } else { shared += file.bytes } }
+    p.files += listing.files.len()
+    if look is .Denied { p.denied += 1 }
+    for inside in listing.folders {
+        let name = p.names_at + p.names.len()
+        let from = inside.name_at.to_u64()
+        push_stored_name(mut p.names, listing.names.view_of()[from..from + inside.name_len.to_u64()])
+        p.waiting.push(Waiting { id: inside.id, parent: at, name: name.to_u32() })
+    }
+    push_folder(mut p.folders, Folder {
+        id: folder.id, total: own, own, shared: shared_units(shared), parent: folder.parent, name: folder.name, first: NOBODY, next: NOBODY
+        files: if look is .Denied { NOBODY } else { listing.files.len().to_u32() }
+    })
+}
+
+priv fn Pass.turn(mut p: Pass, had: Option<Waiting>, look: Look, listing: Listing) -> Turn {
+    if had is .Some(folder) {
+        p.reading -= 1
+        // One that went away meanwhile is in the journal too, so nothing is lost by leaving it out.
+        if !(look is .Gone) || folder.parent == NOBODY { p.take(folder, look, listing) }
+    }
+    let next: Option<Waiting> = if p.failed is .Some(_) { .None } else { try p.waiting.pop() }
+    if next is .Some(_) { p.reading += 1 }
+    let done = next is .None && p.reading == 0
+    let folders: Option<Piece> = .None
+    if p.folders.len() >= FLUSH_AT || done && !p.folders.is_empty() {
+        let bytes = std.mem.take(mut p.folders)
+        let at = p.folders_at
+        p.folders_at += bytes.len()
+        folders = .Some(Piece { at, bytes })
+    }
+    let names: Option<Piece> = .None
+    if p.names.len() >= FLUSH_AT || done && !p.names.is_empty() {
+        let bytes = std.mem.take(mut p.names)
+        let at = p.names_at
+        p.names_at += bytes.len()
+        names = .Some(Piece { at, bytes })
+    }
+    Turn { next, done: done || p.failed is .Some(_), folders, names }
+}
+
+priv fn write_piece(fd: std.os.Fd, piece: Option<Piece>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if piece is .Some(own) { let _ = std.sys.Fs.write_at(fd, own.at, own.bytes.view_of())? }
+}
+
+/// Reads folders until none is left. Several tasks do it at once.
+priv fn read_folders(place: Place, pass: std.sync.Mutex<Pass>, tree: std.os.Fd, names: std.os.Fd, stop: std.sync.Atomic<bool>, calm: bool) needs { DiskSystem, std.sys.Fs, std.sys.Clock } {
+    if calm { DiskSystem.step_aside(true) }
+    defer DiskSystem.step_aside(false)
+    let listing = Listing.new()
+    let had: Option<Waiting> = .None
+    let look = Look.Read
+    loop {
+        if stop.load(.Relaxed) { return }
+        let turn = pass.with { mut p => p.turn(had, look, listing) }
+        let written: Result<(), std.sys.IoError> = try {
+            write_piece(tree, turn.folders)?
+            write_piece(names, turn.names)?
+        }
+        if written is .Err(e) { pass.with { mut p => p.failed = .Some(e.clone()) } }
+        if turn.done { return }
+        had = turn.next
+        if had is .Some(folder) { look = DiskSystem.list(place, folder.id, mut listing) } else { std.sys.Clock.sleep(std.time.nanos(WAIT_NS)) }
+    }
+}
+
+/// Joins the folders of each folder and adds up what they take, from the last to the first: every folder is
+/// written after the one it is in, so by then all it holds is known.
+priv fn join_folders(tree: std.os.Fd, count: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let totals: Vec<u64> = Vec.filled(count, 0u64)
+    let firsts: Vec<u32> = Vec.filled(count, NOBODY)
+    let buffer = std.bytes.Bytes.new()
+    let raw: Vec<u8> = []
+    let end = count
+    while end > 0 {
+        let from = if end > RUN_RECORDS { end - RUN_RECORDS } else { 0 }
+        buffer.clear()
+        if std.sys.Fs.read_at(tree, place_of(from.to_u32()), (end - from) * RECORD_BYTES, mut buffer)? < (end - from) * RECORD_BYTES { fail broken("tree") }
+        let run: Vec<Folder> = [folder_in(buffer.view_of(), i * RECORD_BYTES) for i in 0..end - from]
+        for step in 0..run.len() {
+            let i = run.len() - 1 - step
+            let at = from + i
+            totals[at] += run[i].own
+            run[i].total = totals[at]
+            run[i].first = firsts[at]
+            if run[i].parent == NOBODY { continue }
+            let parent = run[i].parent.to_u64()
+            totals[parent] += totals[at]
+            run[i].next = firsts[parent]
+            firsts[parent] = at.to_u32()
+        }
+        raw.clear()
+        for folder in run { push_folder(mut raw, folder) }
+        let _ = std.sys.Fs.write_at(tree, place_of(from.to_u32()), raw.view_of())?
+        end = from
+    }
+    if count == 0 { 0 } else { totals[0] }
+}
+
+priv fn write_ids(tree: std.os.Fd, ids: std.os.Fd, count: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slots = slots_for(count)
+    let table: Vec<u8> = Vec.filled(slots * SLOT_BYTES, 0u8)
+    let buffer = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < count {
+        let many = std.num.min(RUN_RECORDS, count - at)
+        buffer.clear()
+        if std.sys.Fs.read_at(tree, place_of(at.to_u32()), many * RECORD_BYTES, mut buffer)? < many * RECORD_BYTES { fail broken("tree") }
+        for i in 0..many { put_in_table(mut table[..], slots, std.bytes.load_u64_le(buffer.view_of(), i * RECORD_BYTES), (at + i).to_u32()) }
+        at += many
+    }
+    let _ = std.sys.Fs.write_at(ids, 0, table.view_of())?
+    slots
+}
+
+pub struct PassRequest {
+    pub root: str,
+    /// An empty folder for the three files.
+    pub dir: str,
+    /// How many folders are read at once, four at most.
+    pub at_once: u64 = 2,
+    /// Lets every other program go first.
+    pub calm: bool = true,
+}
+
+priv const LOOK_AROUND_NS: u64 = 100_000_000
+/// A disk keeps few minutes of changes, so they are read while the pass goes on.
+priv const JOURNAL_EVERY_NS: u64 = 5_000_000_000
+
+priv fn new_pass(root: str, top: u64) -> Pass {
+    let names: Vec<u8> = []
+    push_stored_name(mut names, std.bytes.of_str(root).view_of())
+    Pass {
+        waiting: [Waiting { id: top, parent: NOBODY, name: 0 }], reading: 0, counted: [], folders: [], folders_at: HEADER_BYTES
+        names, names_at: 0, count: 0, files: 0, denied: 0, failed: .None
+    }
+}
+
+priv fn create(dir: str, name: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open(part(dir, name), .ReadWriteCreateTrunc)? }
+
+/// What the changes of the disk were while the pass was made, and where they end. None when some were lost.
+priv struct Meanwhile {
+    changes: Changes,
+    at: Option<JournalAt>,
+}
+
+priv fn Meanwhile.read_on(mut m: Meanwhile, place: Place) needs { DiskSystem } {
+    if m.at is .Some(from) { m.at = try DiskSystem.changes(place, from, mut m.changes) }
+}
+
+/// Waits for the pass, reads the journal meanwhile and says how far it is. `false` when it was told to stop.
+priv fn go_with(place: Place, pass: std.sync.Mutex<Pass>, ended: std.sync.Atomic<u64>, stopping: std.sync.Channel<bool>, mut meanwhile: Meanwhile, tell: Progress -> bool from { tell }) -> bool needs { DiskSystem, std.sys.Clock } {
+    let read_at = std.sys.Clock.now()
+    let wait = 1_000_000u64
+    loop {
+        if ended.load(.Acquire) == 4 { return true }
+        if stopping.recv_timeout(wait) is .Err(.Closed) { return false }
+        wait = std.num.min(wait * 2, LOOK_AROUND_NS)
+        if std.sys.Clock.now() - read_at < JOURNAL_EVERY_NS { continue }
+        read_at = std.sys.Clock.now()
+        meanwhile.read_on(place)
+        if !tell(pass.with { mut p => Progress { files: p.files, folders: p.count } }) { return false }
+    }
+}
+
+priv fn read_as_one(which: u64, request: PassRequest, place: Place, pass: std.sync.Mutex<Pass>, tree: std.os.Fd, names: std.os.Fd, stop: std.sync.Atomic<bool>, ended: std.sync.Atomic<u64>) needs { DiskSystem, std.sys.Fs, std.sys.Clock } {
+    if which < request.at_once { read_folders(place, pass, tree, names, stop, request.calm) }
+    let _ = ended.fetch_add(1, .AcqRel)
+}
+
+/// Reads everything under `root` and leaves its three files in `dir`. None when it was told to stop.
+priv fn full_pass(request: PassRequest, stopping: std.sync.Channel<bool>, now: i64, tell: Progress -> bool from { tell }) -> Option<Meanwhile> needs { DiskSystem, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { DiskError, std.sys.IoError } {
+    let place = DiskSystem.open(request.root)?
+    defer DiskSystem.close(place)
+    let tree = create(request.dir, "tree")?
+    defer std.sys.Fs.close_quiet(move tree)
+    let names = create(request.dir, "names")?
+    defer std.sys.Fs.close_quiet(move names)
+    let ids = create(request.dir, "ids")?
+    defer std.sys.Fs.close_quiet(move ids)
+    let start = DiskSystem.journal_end(place)
+    let meanwhile = Meanwhile { changes: Changes.new(), at: start }
+    let pass = std.sync.Mutex.new(new_pass(request.root, place.top))
+    let stop = std.sync.Atomic.new(false)
+    let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let whole = false
+    scope {
+        let one = fork { read_as_one(0, request, place, pass, tree, names, stop, ended) }
+        let two = fork { read_as_one(1, request, place, pass, tree, names, stop, ended) }
+        let three = fork { read_as_one(2, request, place, pass, tree, names, stop, ended) }
+        let four = fork { read_as_one(3, request, place, pass, tree, names, stop, ended) }
+        whole = go_with(place, pass, ended, stopping, mut meanwhile, tell)
+        stop.store(true, .Relaxed)
+        let _ = std.tasks.Task.join(move one)
+        let _ = std.tasks.Task.join(move two)
+        let _ = std.tasks.Task.join(move three)
+        let _ = std.tasks.Task.join(move four)
+    }
+    let Pass { count, files, denied, names, names_at, failed, .. } = std.sync.Mutex.into_inner(move pass)
+    if failed is .Some(e) { fail e.clone() }
+    if !whole { return .None }
+    let _ = join_folders(tree, count)?
+    let slots = write_ids(tree, ids, count)?
+    meanwhile.read_on(place)
+    let head = Header { count, names: names_at + names.len(), slots, files, denied, scanned_at: now, as_of: now, journal: meanwhile.at ?? JournalAt { list: 0, next: 0 } }
+    let _ = std.sys.Fs.write_at(tree, 0, encode_header(head).view_of())?
+    .Some(meanwhile)
+}

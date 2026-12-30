@@ -1,0 +1,114 @@
+/// How the folders of a disk are kept in three files: `tree`, a header and 48 bytes for each folder; `names`,
+/// one name after another; and `ids`, which finds a folder by its number. They are read a piece at a time, so
+/// neither who writes them nor who looks at them holds the tree in memory.
+namespace vstack.disk
+
+pub const NOBODY: u32 = 4_294_967_295
+priv const MARK: u64 = 0x3130_6b73_6964_7376
+priv const HEADER_BYTES: u64 = 4096
+priv const RECORD_BYTES: u64 = 48
+priv const RUN_RECORDS: u64 = 4096
+/// What `shared` counts in: NTFS gives sizes in multiples of eight.
+priv const SHARED_UNIT: u64 = 8
+
+/// One folder. Its place in the file is how the others name it.
+@derive(Copy, Eq, Show)
+pub struct Folder {
+    /// The number the system gives it, 0 in a place that is free.
+    pub id: u64,
+    /// What it takes with everything inside.
+    pub total: u64,
+    /// What its own files take, without those already counted by another name.
+    pub own: u64,
+    /// What its own files take that another folder counts, in `SHARED_UNIT`.
+    pub shared: u32,
+    /// The folder it is in, `NOBODY` for the one at the top.
+    pub parent: u32,
+    /// Its own files, `NOBODY` when it cannot be read.
+    pub files: u32,
+    pub name: u32,
+    pub first: u32,
+    /// The next folder of the same parent, or the next free place.
+    pub next: u32,
+}
+
+pub fn Folder.is_denied(folder: Folder) -> bool { folder.files == NOBODY }
+
+pub fn Folder.shared_bytes(folder: Folder) -> u64 { folder.shared.to_u64() * SHARED_UNIT }
+
+priv fn shared_units(bytes: u64) -> u32 { if bytes / SHARED_UNIT > NOBODY.to_u64() { NOBODY } else { (bytes / SHARED_UNIT).to_u32() } }
+
+@derive(Eq, Show)
+pub struct Header {
+    /// Odd while a round is being written, so who reads meanwhile reads again.
+    pub sequence: u64 = 0,
+    /// Not 0 from the first change of a round to its last: whoever died in between left a tree to make again.
+    pub busy: u64 = 0,
+    /// Places used, those that are free again included.
+    pub count: u64 = 0,
+    pub free: u64 = 0,
+    pub first_free: u32 = NOBODY,
+    pub names: u64 = 0,
+    pub slots: u64 = 0,
+    pub journal: JournalAt = JournalAt { list: 0, next: 0 },
+    /// When the pass over the whole disk began, in milliseconds.
+    pub scanned_at: i64 = 0,
+    /// Up to when its changes were followed.
+    pub as_of: i64 = 0,
+    pub files: u64 = 0,
+    pub denied: u64 = 0,
+    /// What the disk said was used and the folders did not add up to, when the pass ended.
+    pub apart: i64 = 0,
+    pub space: Space = Space { total: 0, free: 0 },
+}
+
+pub fn Header.folders(head: Header) -> u64 { head.count - head.free }
+
+priv fn encode_header(h: Header) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HEADER_BYTES)
+    for word in [MARK, h.sequence, h.busy, h.count, h.free, h.first_free.to_u64(), h.names, h.slots, h.journal.list, h.journal.next, h.scanned_at.to_u64(), h.as_of.to_u64(), h.files, h.denied, h.space.total, h.space.free] { out.push_u64_le(word) }
+    out.push_u64_le(if h.apart < 0 { (0 - h.apart).to_u64() } else { h.apart.to_u64() })
+    out.push_u64_le(if h.apart < 0 { 1 } else { 0 })
+    out
+}
+
+priv fn decode_header(raw: [u8]) -> Option<Header> {
+    if raw.len < 144 || std.bytes.load_u64_le(raw, 0) != MARK { return .None }
+    let apart = std.bytes.load_u64_le(raw, 128).to_i64()
+    .Some(Header {
+        sequence: std.bytes.load_u64_le(raw, 8), busy: std.bytes.load_u64_le(raw, 16), count: std.bytes.load_u64_le(raw, 24)
+        free: std.bytes.load_u64_le(raw, 32), first_free: std.bytes.load_u64_le(raw, 40).to_u32(), names: std.bytes.load_u64_le(raw, 48)
+        slots: std.bytes.load_u64_le(raw, 56), journal: JournalAt { list: std.bytes.load_u64_le(raw, 64), next: std.bytes.load_u64_le(raw, 72) }
+        scanned_at: std.bytes.load_u64_le(raw, 80).to_i64(), as_of: std.bytes.load_u64_le(raw, 88).to_i64(), files: std.bytes.load_u64_le(raw, 96)
+        denied: std.bytes.load_u64_le(raw, 104), space: Space { total: std.bytes.load_u64_le(raw, 112), free: std.bytes.load_u64_le(raw, 120) }
+        apart: if std.bytes.load_u64_le(raw, 136) == 1 { 0 - apart } else { apart }
+    })
+}
+
+priv fn push_folder(mut out: Vec<u8>, f: Folder) {
+    out.push_u64_le(f.id)
+    out.push_u64_le(f.total)
+    out.push_u64_le(f.own)
+    out.push_u32_le(f.shared)
+    out.push_u32_le(f.parent)
+    out.push_u32_le(f.files)
+    out.push_u32_le(f.name)
+    out.push_u32_le(f.first)
+    out.push_u32_le(f.next)
+}
+
+priv fn folder_in(raw: [u8], at: u64) -> Folder {
+    Folder {
+        id: std.bytes.load_u64_le(raw, at), total: std.bytes.load_u64_le(raw, at + 8), own: std.bytes.load_u64_le(raw, at + 16)
+        shared: std.bytes.load_u32_le(raw, at + 24), parent: std.bytes.load_u32_le(raw, at + 28), files: std.bytes.load_u32_le(raw, at + 32)
+        name: std.bytes.load_u32_le(raw, at + 36), first: std.bytes.load_u32_le(raw, at + 40), next: std.bytes.load_u32_le(raw, at + 44)
+    }
+}
+
+priv fn place_of(at: u32) -> u64 { HEADER_BYTES + at.to_u64() * RECORD_BYTES }
+
+/// A name in `names`: how long it is, in two bytes, and its text.
+priv fn push_stored_name(mut out: Vec<u8>, name: [u8]) {
+    out.push_u16_le(name.len.to_u16())
+    for byte in name { out.push(byte) }
+}

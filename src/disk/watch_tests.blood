@@ -1,0 +1,218 @@
+namespace vstack.disk
+
+/// A computer whose only disk is one folder.
+priv layer OnlyFolder(root: str): DiskSystem needs { DiskSystem } {
+    fn disks() -> Vec<Disk> { [Disk { name: "T", root: root.clone() }] }
+    ..
+}
+
+priv const FAST: Pace = Pace { round_ns: 50_000_000, idle_ns: 20_000_000, keep_ms: 86_400_000, keep_soon_ms: 0, retry_ms: 0 }
+
+/// What `ready` says once it says something, or nothing after ten seconds.
+priv fn wait_for<T: std.Clone>(ready: () -> Option<T> from { ready }) -> Option<T> needs { std.sys.Clock } {
+    for _ in 0..200 {
+        if ready() is .Some(found) { return .Some(found.clone()) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+priv fn bytes_in(home: str, path: str) -> Option<u64> needs { DiskSystem, std.sys.Fs, std.sys.Clock } {
+    let map: Option<DiskMap> = try map_of(home, path, 10)
+    if map is .Some(own) { .Some(own.bytes) } else { .None }
+}
+
+priv fn once(home: str, path: str, bytes: u64) -> Option<bool> needs { DiskSystem, std.sys.Fs, std.sys.Clock } { if bytes_in(home, path) == .Some(bytes) { .Some(true) } else { .None } }
+
+priv fn grown(home: str, path: str, now: i64) -> Option<i64> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
+    let moved: Option<Vec<DiskMoved>> = try moved_of(home, .Hour, now)
+    if moved is .Some(all) { for one in all[0].folders { if one.path == path { return .Some(one.bytes) } } }
+    .None
+}
+
+priv fn some_if(yes: bool) -> Option<bool> { if yes { .Some(true) } else { .None } }
+
+/// The story of a disk that is watched, turned off and on again. It answers what went wrong.
+priv fn tell_story(home: str, root: str) -> str needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.millis(100))
+    if std.sys.Fs.exists(disk_dir(home))? { return "it did something while it was off" }
+    turn(home, true)?
+    if wait_for({ => once(home, root, 1024 * 1024) }) is .None { return "the first pass did not end" }
+    if !is_watched(home) { return "nobody says it is watching" }
+    if disks_now(home)[0].state is .None { return "it does not say what it is doing" }
+    file("$root/a/b/big", 150 * 1024)?
+    if wait_for({ => once(home, "$root/a/b".replace("/", "\\"), 151 * 1024 * 1024) }) is .None { return "the new file was not seen" }
+    let where = "$root/a/b".replace("/", "\\")
+    if wait_for({ => grown(home, where, now_ms()) }) != Option<i64>.Some(150 * 1024 * 1024) { return "the history does not say what grew" }
+    turn(home, false)?
+    if wait_for({ => some_if(!is_watched(home)) }) is .None { return "it did not stop" }
+    // What happens meanwhile is read from the journal when it goes on, without another pass.
+    let first = if disks_now(home)[0].head is .Some(head) { head.scanned_at } else { 0 }
+    std.sys.Fs.remove_tree("$root/a/b")?
+    turn(home, true)?
+    if wait_for({ => once(home, root, 0) }) is .None { return "what happened while it was off was not seen" }
+    if disks_now(home)[0].head is .Some(head) && head.scanned_at != first { return "it read the whole disk again" }
+    if wait_for({ => some_if(grown(home, where, now_ms()) == Option<i64>.Some(0 - 1024 * 1024) || grown(home, where, now_ms()) is .None) }) is .None { return "the history does not say what went away" }
+    // With the journal lost the whole disk is read again, and what is different is what happened meanwhile.
+    turn(home, false)?
+    if wait_for({ => some_if(!is_watched(home)) }) is .None { return "it did not stop the second time" }
+    if current_dir(home, "T") is .Some(dir) { lose_journal(dir)? }
+    std.sys.Fs.make_dir_all("$root/new")?
+    file("$root/new/big", 120 * 1024)?
+    turn(home, true)?
+    if wait_for({ => once(home, root, 120 * 1024 * 1024) }) is .None { return "the disk was not read again" }
+    if disks_now(home)[0].head is .Some(head) && head.scanned_at == first { return "it says that it was not read again" }
+    if wait_for({ => grown(home, "$root/new".replace("/", "\\"), now_ms()) }) != Option<i64>.Some(120 * 1024 * 1024) { return "the history does not say what grew while nobody watched" }
+    ""
+}
+
+/// Leaves a tree as if the journal had begun again since.
+priv fn lose_journal(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tree = Tree.open(dir, true)?
+    tree.head.journal = JournalAt { list: 1, next: 1 }
+    let written: Result<(), std.sys.IoError> = try tree.publish()
+    Tree.close(move tree)
+    written?
+}
+
+test "a disk is watched only while the person wants, and goes on where it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsdisk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.join("tree")?}".replace("/", "\\")
+        let home = temp.join("home")?
+        std.sys.Fs.make_dir_all("$root/a/b")?
+        file("$root/a/b/small", 1024)?
+        let stopping = quiet()
+        defer std.sync.Channel.release(move stopping)
+        let said = "nothing"
+        provide { OnlyFolder(root) } {
+            scope {
+                let watch = fork { watch(home, stopping, FAST) }
+                let story: Result<str, std.sys.IoError> = try tell_story(home, root)
+                stopping.close()
+                let _ = std.tasks.Task.join(move watch)
+                said = match story { .Ok(text) => text, .Err(e) => "$e" }
+            }
+        }
+        assert said == ""
+    } }
+}
+
+priv fn rows(given: Vec<(str, i64)>) -> Vec<MovedRow> { [MovedRow { path: path.clone(), bytes: mb * 1_048_576 } for (path, mb) in given] }
+
+test "each folder that moved is told with what the ones inside do not explain" {
+    let told = explain(rows([("C:\\", 900), ("C:\\Users", 900), ("C:\\Users\\a", 700), ("C:\\Users\\a\\x", 300), ("C:\\Users\\a\\y", 390), ("C:\\Users\\b\\deep", -200), ("C:\\small", 3)]))
+    let lines: Vec<str> = ["${one.path} ${one.bytes / 1_048_576} ${one.rest / 1_048_576}" for one in told]
+    assert lines == ["C:\\Users 900 400", "C:\\Users\\a\\y 390 390", "C:\\Users\\a\\x 300 300", "C:\\Users\\b\\deep -200 -200", "C:\\Users\\a 700 10", "C:\\ 900 -3"]
+}
+
+test "the history keeps hours and days, and a new process goes on adding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", vstack.sqlite.Options { journal_wal: false }) } {
+        let hour = 480_000 * HOUR_MS
+        sql.exec_script(HISTORY_TABLES)?
+        let mb: i64 = 1_048_576
+        keep_all("C", hour + 5, .Some(Space { total: 1000, free: 400 }), [("hour", hour, [("C:\\a", 150 * mb)]), ("day", start_of(DAY_MS, hour), [("C:\\a", 150 * mb)])])?
+        let ledger = Ledger.new("C", hour + 60_000)
+        assert !ledger.has_ended(hour + HOUR_MS - 1) && ledger.has_ended(hour + HOUR_MS)
+        ledger.recall()?
+        assert ledger.spans[0].paths.lookup("C:\\a") == Option<i64>.Some(150 * mb)
+        // A folder that goes away takes with it what it grew, and its place may be of another one afterwards.
+        ledger.add(Moved { folders: rows_of([(7, 130 * mb), (9, 5 * mb)]), gone: [] })
+        ledger.add(Moved { folders: rows_of([(7, 1 * mb)]), gone: [Gone { at: 7, path: "C:\\gone", bytes: 0 - 500 * mb }] })
+        assert ledger.spans[1].paths.lookup("C:\\gone") == Option<i64>.Some(0 - 370 * mb)
+        assert ledger.spans[1].folders.lookup(7) == Option<i64>.Some(1 * mb)
+        // The same hour again takes the place of what was there; hours older than two days go away.
+        keep_all("C", hour + 10, .None, [("hour", hour, [("C:\\b", 200 * mb)]), ("hour", hour - 60 * HOUR_MS, [("C:\\old", 200 * mb)])])?
+        assert ["${row.path} ${row.bytes / mb}" for row in moved_since("C", "hour", 0)?] == ["C:\\b 200"]
+        assert ["${row.path}" for row in moved_since("C", "day", 0)?] == ["C:\\a"]
+        assert moved_since("D", "hour", 0)?.is_empty()
+        assert space_from("C", hour)? == Option<SpaceAt>.Some(SpaceAt { at: hour + 5, free: 400, total: 1000 })
+        assert space_from("C", hour + 6)? is .None
+        assert last_kept("C")? == Option<i64>.Some(hour + 5) && last_kept("D")? is .None
+    }
+}
+
+priv fn rows_of(given: Vec<(u32, i64)>) -> Map<u32, i64> {
+    let out: Map<u32, i64> = Map.new()
+    for (at, bytes) in given { out.insert(at, bytes) }
+    out
+}
+
+test "a path is looked for in its own disk, whatever its letters and bars" {
+    assert steps_to("C:\\", "c:/Users/Ana/") == Option<Vec<str>>.Some(["Users", "Ana"])
+    assert steps_to("C:\\", "C:\\") == Option<Vec<str>>.Some([])
+    assert steps_to("C:\\", "D:\\x") is .None
+    assert steps_to("C:\\tmp\\one", "C:\\tmp\\one two") is .None
+}
+
+test "a folder that may not be read is told apart from one that is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsdisk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("tree")?
+        std.sys.Fs.make_dir_all("$root/closed")?
+        std.sys.Fs.make_dir_all("$root/open")?
+        file("$root/closed/one", 64)?
+        let shut = std.sys.command("icacls.exe")
+        shut.args = ["$root/closed".replace("/", "\\"), "/deny", "*S-1-1-0:(RD,REA,RA,S)"]
+        let _ = std.sys.Process.run(shut)?
+        let own = watched(root, temp.join("kept")?)?
+        let with_it = drawn(own.dir)?
+        std.sys.Fs.remove_tree("$root/open")?
+        let _ = catch_up(mut own)?
+        let reopen = std.sys.command("icacls.exe")
+        reopen.args = ["$root/closed".replace("/", "\\"), "/remove:d", "*S-1-1-0"]
+        let _ = std.sys.Process.run(reopen)?
+        assert with_it.contains("/closed/ 0 own 0 in 4294967295")
+        assert drawn(own.dir)? == "/ 0 own 0 in 0\n/closed/ 0 own 0 in 4294967295\nfolders 2 files 0 busy 0"
+        // Once it can be read and something changes in it, it counts like any other.
+        file("$root/closed/two", 8)?
+        let _ = catch_up(mut own)?
+        assert drawn(own.dir)? == "/ 73728 own 0 in 0\n/closed/ 73728 own 73728 in 2\nfolders 2 files 2 busy 0"
+        DiskSystem.close(own.place)
+    } }
+}
+
+test "hundreds of folders that come and go keep being found" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsdisk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("tree")?
+        std.sys.Fs.make_dir_all(root)?
+        let own = watched(root, temp.join("kept")?)?
+        for i in 0..300u64 { std.sys.Fs.make_dir_all("$root/f$i/in")? }
+        let _ = catch_up(mut own)?
+        for i in 0..300u64 { if i % 3 != 0 { std.sys.Fs.remove_tree("$root/f$i")? } }
+        let _ = catch_up(mut own)?
+        for i in 0..90u64 { std.sys.Fs.make_dir_all("$root/g$i")? }
+        let _ = catch_up(mut own)?
+        // `drawn` looks for each folder by its number.
+        assert drawn(own.dir)?.ends_with("folders 291 files 0 busy 0")
+        assert drawn(own.dir)? == from_nothing(root, temp.join("again")?)?
+        DiskSystem.close(own.place)
+    } }
+}
+
+priv fn seen_in(folder: str) -> Option<InUse> needs { DiskSystem } {
+    let found = DiskSystem.in_use(folder)
+    if found.held && !found.programs.is_empty() { .Some(found) } else { .None }
+}
+
+test "who runs from a folder or is in it is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsdisk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = "${temp.join("app")?}".replace("/", "\\")
+        std.sys.Fs.make_dir_all("$folder/bin")?
+        let _ = std.sys.Fs.copy_file("C:/Windows/System32/ping.exe", "$folder/bin/waits.exe")?
+        assert DiskSystem.in_use(folder) == InUse { programs: [], held: false }
+        let command = std.sys.command("$folder/bin/waits.exe")
+        command.args = ["-n", "30", "127.0.0.1"]
+        command.cwd = folder.clone()
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let found = wait_for({ => seen_in(folder) }) ?? InUse { programs: [], held: false }
+        child.abort()
+        assert found.held && found.programs.len() == 1 && found.programs[0].ends_with("waits.exe")
+    } }
+}

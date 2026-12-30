@@ -1,0 +1,282 @@
+namespace vstack.disk
+
+@derive(Copy)
+priv struct Held {
+    folder: Folder,
+    changed: bool,
+}
+
+/// The open files of one disk. What a round changes waits in `held` and goes to the files all at once in `publish`.
+pub struct Tree {
+    priv tree: std.os.Fd,
+    priv names: std.os.Fd,
+    priv ids: std.os.Fd,
+    pub head: Header,
+    priv held: Map<u32, Held>,
+    priv new_names: Vec<u8>,
+    priv buffer: std.bytes.Bytes,
+}
+
+pub fn broken(path: str) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: path.clone() } }
+
+priv fn part(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
+
+pub fn Tree.open(dir: str, write: bool) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how: std.sys.OpenHow = if write { .ReadWrite } else { .Read }
+    let tree = std.sys.Fs.open(part(dir, "tree"), how)?
+    errdefer std.sys.Fs.close_quiet(move tree)
+    let names = std.sys.Fs.open(part(dir, "names"), how)?
+    errdefer std.sys.Fs.close_quiet(move names)
+    let ids = std.sys.Fs.open(part(dir, "ids"), how)?
+    errdefer std.sys.Fs.close_quiet(move ids)
+    let buffer = std.bytes.Bytes.new()
+    std.sys.Fs.read_at(tree, 0, HEADER_BYTES, mut buffer)?
+    let .Some(head) = decode_header(buffer.view_of()) else { fail broken(dir) }
+    Tree { tree, names, ids, head, held: Map.new(), new_names: [], buffer }
+}
+
+pub fn Tree.close(move tree: Tree) needs { std.sys.Fs } {
+    let Tree { tree: folders, names, ids, .. } = move tree
+    std.sys.Fs.close_quiet(move folders)
+    std.sys.Fs.close_quiet(move names)
+    std.sys.Fs.close_quiet(move ids)
+}
+
+/// Reads the header again and forgets what was read before.
+pub fn Tree.refresh(mut t: Tree) needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.held.clear()
+    t.buffer.clear()
+    std.sys.Fs.read_at(t.tree, 0, HEADER_BYTES, mut t.buffer)?
+    if decode_header(t.buffer.view_of()) is .Some(head) { t.head = head }
+}
+
+pub fn Tree.folder(mut t: Tree, at: u32) -> Folder needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.held.lookup(at) is .Some(own) { return own.folder }
+    t.buffer.clear()
+    if std.sys.Fs.read_at(t.tree, place_of(at), RECORD_BYTES, mut t.buffer)? < RECORD_BYTES { fail broken("folder $at") }
+    let found = folder_in(t.buffer.view_of(), 0)
+    t.held.insert(at, Held { folder: found, changed: false })
+    found
+}
+
+/// Lets go of what was read and not changed.
+pub fn Tree.forget(mut t: Tree) { t.held.clear() }
+
+/// The folders from `at` on, a piece of the file at a time.
+pub fn Tree.run(mut t: Tree, at: u64) -> Vec<Folder> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let many = std.num.min(RUN_RECORDS, t.head.count - at)
+    t.buffer.clear()
+    if std.sys.Fs.read_at(t.tree, place_of(at.to_u32()), many * RECORD_BYTES, mut t.buffer)? < many * RECORD_BYTES { fail broken("tree") }
+    [folder_in(t.buffer.view_of(), i * RECORD_BYTES) for i in 0..many]
+}
+
+pub fn Tree.set(mut t: Tree, at: u32, folder: Folder) { t.held.insert(at, Held { folder, changed: true }) }
+
+pub fn Tree.name(mut t: Tree, folder: Folder) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = folder.name.to_u64()
+    if from >= t.head.names {
+        let at = from - t.head.names
+        let len = std.bytes.load_u16_le(t.new_names.view_of(), at).to_u64()
+        return std.text.from_utf8_lossy(t.new_names.view_of()[at + 2..at + 2 + len])
+    }
+    t.buffer.clear()
+    std.sys.Fs.read_at(t.names, from, 66, mut t.buffer)?
+    let len = std.bytes.load_u16_le(t.buffer.view_of(), 0).to_u64()
+    if len > 64 { std.sys.Fs.read_at(t.names, from + 66, len - 64, mut t.buffer)? }
+    std.text.from_utf8_lossy(t.buffer.view_of()[2..2 + len])
+}
+
+pub fn Tree.add_name(mut t: Tree, name: str) -> u32 {
+    let at = t.head.names + t.new_names.len()
+    push_stored_name(mut t.new_names, std.bytes.of_str(name).view_of())
+    at.to_u32()
+}
+
+/// The folders from the one at the top down to `at`, joined as the system writes a path.
+pub fn Tree.path(mut t: Tree, at: u32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let here = at
+    loop {
+        let folder = t.folder(here)?
+        names.push(t.name(folder)?)
+        if folder.parent == NOBODY || names.len() > 4096 { break }
+        here = folder.parent
+    }
+    let out = "${names[names.len() - 1]}"
+    for step in 1..names.len() { out = part(out, names[names.len() - 1 - step]) }
+    out
+}
+
+pub fn Tree.children(mut t: Tree, at: u32) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u32> = []
+    let here = t.folder(at)?.first
+    while here != NOBODY {
+        if out.len() > t.head.count { fail broken("the folders of $at") }
+        out.push(here)
+        here = t.folder(here)?.next
+    }
+    out
+}
+
+/// Makes `children` the folders of `at`, in that order.
+pub fn Tree.set_children(mut t: Tree, at: u32, children: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let after = NOBODY
+    for step in 0..children.len() {
+        let child = children[children.len() - 1 - step]
+        let folder = t.folder(child)?
+        if folder.next != after || folder.parent != at { t.set(child, Folder { next: after, parent: at, ..folder }) }
+        after = child
+    }
+    let folder = t.folder(at)?
+    if folder.first != after { t.set(at, Folder { first: after, ..folder }) }
+}
+
+/// Says in the file that the tree is being changed, before its first change.
+priv fn Tree.start_changing(mut t: Tree) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.head.busy != 0 { return }
+    t.head.busy = 1
+    let _ = std.sys.Fs.write_at(t.tree, 16, [1u8, 0, 0, 0, 0, 0, 0, 0])?
+}
+
+priv fn Tree.slots_at(mut t: Tree, slot: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let many = std.num.min(LOOKED_AT_ONCE, t.head.slots - slot)
+    t.buffer.clear()
+    if std.sys.Fs.read_at(t.ids, slot * SLOT_BYTES, many * SLOT_BYTES, mut t.buffer)? < many * SLOT_BYTES { fail broken("ids") }
+    many
+}
+
+/// Where the folder with that number is, and its place in `ids`.
+priv fn Tree.look_up(mut t: Tree, id: u64) -> Option<(u32, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tag = tag_of(id)
+    let slot = tag & t.head.slots - 1
+    let looked = 0u64
+    while looked < t.head.slots {
+        let words: Vec<u64> = []
+        for i in 0..t.slots_at(slot)? { words.push(std.bytes.load_u64_le(t.buffer.view_of(), i * SLOT_BYTES)) }
+        for i in 0..words.len() {
+            let word = words[i]
+            if word == 0 { return .None }
+            if word >> 32 != tag { continue }
+            let at = ((word & 0xffff_ffff) - 1).to_u32()
+            if at.to_u64() < t.head.count && t.folder(at)?.id == id { return .Some((at, slot + i)) }
+        }
+        looked += words.len()
+        slot = slot + words.len() & t.head.slots - 1
+    }
+    .None
+}
+
+pub fn Tree.find(mut t: Tree, id: u64) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.look_up(id)? is .Some((at, _)) { .Some(at) } else { .None }
+}
+
+priv fn Tree.slot(mut t: Tree, slot: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.buffer.clear()
+    if std.sys.Fs.read_at(t.ids, slot * SLOT_BYTES, SLOT_BYTES, mut t.buffer)? < SLOT_BYTES { fail broken("ids") }
+    std.bytes.load_u64_le(t.buffer.view_of(), 0)
+}
+
+priv fn Tree.write_slot(t: Tree, slot: u64, word: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = []
+    raw.push_u64_le(word)
+    let _ = std.sys.Fs.write_at(t.ids, slot * SLOT_BYTES, raw.view_of())?
+}
+
+/// A place for a folder that was not known, which `find` finds from now on.
+pub fn Tree.add(mut t: Tree, folder: Folder) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.start_changing()?
+    let at = t.head.first_free
+    if at == NOBODY {
+        at = t.head.count.to_u32()
+        t.head.count += 1
+    } else {
+        t.head.first_free = t.folder(at)?.next
+        t.head.free -= 1
+    }
+    t.set(at, folder)
+    if t.head.folders() * 4 > t.head.slots * 3 { t.make_ids()? } else {
+        let slot = tag_of(folder.id) & t.head.slots - 1
+        while t.slot(slot)? != 0 { slot = slot + 1 & t.head.slots - 1 }
+        t.write_slot(slot, slot_word(folder.id, at))?
+    }
+    at
+}
+
+/// Frees the place of a folder. Whoever calls it takes it out of its parent.
+pub fn Tree.drop(mut t: Tree, at: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.start_changing()?
+    let id = t.folder(at)?.id
+    if t.look_up(id)? is .Some((_, slot)) {
+        let hole = slot
+        let from = slot
+        loop {
+            from = from + 1 & t.head.slots - 1
+            let word = t.slot(from)?
+            if word == 0 { break }
+            if may_fill(hole, word >> 32 & t.head.slots - 1, from) {
+                t.write_slot(hole, word)?
+                hole = from
+            }
+        }
+        t.write_slot(hole, 0)?
+    }
+    t.set(at, Folder { id: 0, total: 0, own: 0, shared: 0, parent: NOBODY, files: 0, name: 0, first: NOBODY, next: t.head.first_free })
+    t.head.first_free = at
+    t.head.free += 1
+}
+
+/// Makes `ids` again from the folders, with room for more of them.
+priv fn Tree.make_ids(mut t: Tree) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slots = slots_for(t.head.folders())
+    let table: Vec<u8> = Vec.filled(slots * SLOT_BYTES, 0u8)
+    let at = 0u64
+    while at < t.head.count {
+        let many = std.num.min(RUN_RECORDS, t.head.count - at)
+        t.buffer.clear()
+        std.sys.Fs.read_at(t.tree, place_of(at.to_u32()), many * RECORD_BYTES, mut t.buffer)?
+        for i in 0..many {
+            let own = (at + i).to_u32()
+            let id = 0u64
+            if t.held.lookup(own) is .Some(newer) { id = newer.folder.id } else if (i + 1) * RECORD_BYTES <= t.buffer.len() { id = std.bytes.load_u64_le(t.buffer.view_of(), i * RECORD_BYTES) }
+            if id != 0 { put_in_table(mut table[..], slots, id, own) }
+        }
+        at += many
+    }
+    std.sys.Fs.write_at(t.ids, 0, table.view_of())?
+    t.head.slots = slots
+}
+
+/// Writes what the round changed. Who reads meanwhile sees an odd `sequence` and reads again.
+pub fn Tree.publish(mut t: Tree) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !t.new_names.is_empty() {
+        std.sys.Fs.write_at(t.names, t.head.names, t.new_names.view_of())?
+        t.head.names += t.new_names.len()
+        t.new_names.clear()
+    }
+    let changed: Vec<u32> = []
+    for (at, own) in t.held.entries() { if own.changed { changed.push(at) } }
+    if changed.is_empty() {
+        t.head.busy = 0
+        std.sys.Fs.write_at(t.tree, 0, encode_header(t.head).view_of())?
+        t.held.clear()
+        return
+    }
+    changed.sort()
+    t.head.sequence += 1
+    t.head.busy = 1
+    std.sys.Fs.write_at(t.tree, 0, encode_header(t.head).view_of())?
+    let raw: Vec<u8> = []
+    let from = 0u64
+    while from < changed.len() {
+        let to = from + 1
+        while to < changed.len() && changed[to] == changed[to - 1] + 1 { to += 1 }
+        raw.clear()
+        for i in from..to { if t.held.lookup(changed[i]) is .Some(own) { push_folder(mut raw, own.folder) } }
+        std.sys.Fs.write_at(t.tree, place_of(changed[from]), raw.view_of())?
+        from = to
+    }
+    t.head.sequence += 1
+    t.head.busy = 0
+    std.sys.Fs.write_at(t.tree, 0, encode_header(t.head).view_of())?
+    t.held.clear()
+}

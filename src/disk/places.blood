@@ -1,0 +1,82 @@
+/// Where the engine keeps what it knows, in `<home>/disk`. All of it can be deleted: it is made again.
+///
+/// `on` is there while the person wants the disk watched. `history.db` says what was free and what grew. Each disk has a
+/// folder with `current`, the name of the folder that has its tree, and `state.json`, what the engine is doing.
+namespace vstack.disk
+
+pub fn disk_dir(home: str) -> str { part(home, "disk") }
+
+priv fn own_dir(home: str, disk: str) -> str { part(disk_dir(home), disk) }
+
+priv fn switch_file(home: str) -> str { part(disk_dir(home), "on") }
+
+/// The lock of the process that watches. None while another one has it.
+priv fn take_lock(home: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    try { std.sys.Fs.try_lock_path(part(disk_dir(home), "watch"))? } catch { _ => .None }
+}
+
+pub fn history_file(home: str) -> str { part(disk_dir(home), "history.db") }
+
+pub fn is_on(home: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(switch_file(home)) ?? false }
+
+pub fn turn(home: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if on {
+        std.sys.Fs.make_dir_all(disk_dir(home))?
+        std.sys.Fs.write_atomic(switch_file(home), b"")?
+        return
+    }
+    try { std.sys.Fs.remove(switch_file(home))? } catch { e => if !(e.kind is .NotFound) { fail e } }
+}
+
+/// The folder of the tree in use, none before the first pass ends.
+priv fn current_dir(home: str, disk: str) -> Option<str> needs { std.sys.Fs } {
+    let own = own_dir(home, disk)
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(part(own, "current"))
+    let .Ok(bytes) = read else { return .None }
+    let name = std.text.from_utf8_lossy(bytes.view_of())
+    if !is_pass_name(name) { return .None }
+    .Some(part(own, name))
+}
+
+/// A pass is named by when it began. Nothing else in the folder of a disk is ever removed.
+priv fn is_pass_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for at in 0..name.len() { if name.byte(at) < '0' || name.byte(at) > '9' { return false } }
+    true
+}
+
+/// Removes the trees of other passes: those replaced and those that somebody cut in the middle.
+priv fn remove_others(home: str, disk: str, kept: str) needs { std.sys.Fs } {
+    let own = own_dir(home, disk)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(own)
+    let .Ok(entries) = listed else { return }
+    for entry in entries {
+        if !is_pass_name(entry.name) || part(own, entry.name) == kept { continue }
+        for name in ["tree", "names", "ids"] { let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(part(part(own, entry.name), name)) }
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(part(own, entry.name))
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiskState {
+    /// `reading` the whole disk, `watching` its changes, or `failed`.
+    pub doing: str,
+    /// When it said so.
+    pub at: i64,
+    /// When it began to do it.
+    pub since: i64,
+    pub files: u64 = 0,
+    pub folders: u64 = 0,
+    @std.Json(omit_empty: true) pub why: Option<str> = .None,
+}
+
+priv fn write_state(home: str, disk: str, state: DiskState) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(part(own_dir(home, disk), "state.json"), std.bytes.of_str(std.json.encode(state)).view_of())
+}
+
+pub fn read_state(home: str, disk: str) -> Option<DiskState> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(part(own_dir(home, disk), "state.json"))
+    let .Ok(bytes) = read else { return .None }
+    let state: Option<DiskState> = try std.json.decode<DiskState>(std.text.from_utf8_lossy(bytes.view_of()))
+    state
+}

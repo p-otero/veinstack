@@ -1,0 +1,52 @@
+namespace vstack.disk
+
+/// The pass as the probe measures it.
+pub fn measure_pass(request: PassRequest, stopping: std.sync.Channel<bool>) -> str needs { DiskSystem, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let done = full_pass(request, stopping, 0, { _ => true })?
+        let .Some(meanwhile) = done else { return "stopped" }
+        let tree = Tree.open(request.dir, false)?
+        let top: Result<Folder, std.sys.IoError> = try tree.folder(0)
+        let head = tree.head
+        Tree.close(move tree)
+        let all = top?
+        "${head.count} folders, ${head.files} files, ${head.denied} not readable, ${all.total / 1_048_576} MB, ${meanwhile.changes.count} changes meanwhile in ${meanwhile.changes.folders.len()} folders, journal whole: ${meanwhile.at is .Some(_)}"
+    } catch {
+        DiskError { message } => message,
+        e => "$e",
+    }
+}
+
+/// Goes on from the tree that a pass left in `dir`: a first round with all that changed since, and then one every
+/// `every_ns`, as `vstack serve` does. It says what each round cost.
+pub fn measure_rounds(root: str, dir: str, rounds: u64, every_ns: u64, tell: str -> () from { tell }) -> str needs { DiskSystem, std.sys.Clock, std.sys.Fs } {
+    try {
+        let place = DiskSystem.open(root)?
+        defer DiskSystem.close(place)
+        let left = Unsettled.none()
+        for round in 0..rounds {
+            if round > 0 { std.sys.Clock.sleep(std.time.nanos(every_ns)) }
+            let begun = std.sys.Clock.now()
+            let tree = Tree.open(dir, true)?
+            let changes = Changes.new()
+            let read: Result<JournalAt, JournalLost> = try DiskSystem.changes(place, tree.head.journal, mut changes)
+            if read is .Ok(at) { tree.head.journal = at } else {
+                Tree.close(move tree)
+                return "the journal was lost"
+            }
+            let listed = std.sys.Clock.now()
+            let (count, folders) = (changes.count, changes.folders.len())
+            let moved = Moved.new()
+            let went: Result<Unsettled, std.sys.IoError> = try follow(place, mut tree, move changes, left, mut moved)
+            let written: Result<(), std.sys.IoError> = try tree.publish()
+            Tree.close(move tree)
+            left = went?
+            written?
+            tell("$count changes in $folders folders: ${(std.sys.Clock.now() - begun) / 1_000_000} ms, ${(listed - begun) / 1_000_000} of them reading the journal")
+        }
+        "done"
+    } catch {
+        DiskError { message } => message,
+        e => "$e",
+    }
+}

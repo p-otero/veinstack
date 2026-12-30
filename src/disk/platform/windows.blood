@@ -1,0 +1,311 @@
+/// NTFS: folders are opened by their number, a listing brings the real size of each file, and the change
+/// journal says which folders to look at again. None of it needs an administrator.
+namespace vstack.disk
+
+priv const NO_HANDLE: u64 = 18_446_744_073_709_551_615
+priv const LIST_FOLDER: u32 = 0x1
+/// The least that opens a whole disk, which is enough to read its journal.
+priv const TRAVERSE: u32 = 0x20
+priv const READ_ATTRIBUTES: u32 = 0x80
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+/// FILE_FLAG_BACKUP_SEMANTICS, which opens folders, and FILE_FLAG_OPEN_REPARSE_POINT, which never enters a link.
+priv const AS_FOLDER: u32 = 0x0220_0000
+
+/// FileIdFullDirectoryInformation: size on disk and number of each entry, without its short name.
+priv const ENTRIES_WITH_ID: i32 = 38
+priv const ENTRY_HEAD: u64 = 80
+priv const IS_FOLDER: u32 = 0x10
+priv const IS_REPARSE: u32 = 0x400
+/// The bit of a reparse tag that says it stands for another place. The files of OneDrive do not have it.
+priv const STANDS_FOR_ANOTHER: u32 = 0x2000_0000
+priv const STATUS_NO_MORE_FILES: i32 = -2_147_483_642
+
+priv const QUERY_JOURNAL: u32 = 0x0009_00f4
+/// FSCTL_READ_UNPRIVILEGED_USN_JOURNAL.
+priv const READ_JOURNAL: u32 = 0x0009_03ab
+priv const JOURNAL_BYTES: u64 = 262_144
+priv const GREW: u32 = 0x2
+priv const SHRANK: u32 = 0x4
+priv const CREATED: u32 = 0x100
+priv const DELETED: u32 = 0x200
+priv const OLD_NAME: u32 = 0x1000
+priv const NEW_NAME: u32 = 0x2000
+priv const LINK_CHANGED: u32 = 0x1_0000
+priv const COMPRESSED: u32 = 0x2_0000
+priv const REPARSE_CHANGED: u32 = 0x10_0000
+/// Only what can change a size or a place, so that Windows does not even hand over the rest.
+priv const MATTERS: u32 = 0x13_3306
+
+priv const FIXED_DRIVE: u32 = 3
+priv const PRIORITY_IDLE: i32 = -15
+priv const PRIORITY_NORMAL: i32 = 0
+priv const LOOK_AT_PROCESS: u32 = 0x1000
+
+pub shareable extern service WindowsDisk {
+    priv fn create(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    priv fn open_by_id(hint: u64, @ptr id: [u64], access: u32, share: u32, security: u64, flags: u32) -> u64 = "OpenFileById";
+    priv fn close(handle: u64) -> i32 = "CloseHandle";
+    priv fn last_error() -> u32 = "GetLastError";
+    priv fn about(handle: u64, @ptr mut info: [u32]) -> i32 = "GetFileInformationByHandle";
+    priv fn entries(folder: u64, event: u64, routine: u64, context: u64, @ptr mut status: [u64], @ptr mut into: [u8], bytes: u32, class: i32, single: i32, pattern: u64, restart: i32) -> i32 = "NtQueryDirectoryFile";
+    priv fn ask(device: u64, code: u32, @ptr given: [u64], given_bytes: u32, @ptr mut into: [u8], bytes: u32, @ptr mut got: [u32], overlapped: u64) -> i32 = "DeviceIoControl";
+    priv fn space(@ptr root: [u16], @ptr mut mine: [u64], @ptr mut total: [u64], @ptr mut free: [u64]) -> i32 = "GetDiskFreeSpaceExW";
+    priv fn drives() -> u32 = "GetLogicalDrives";
+    priv fn drive_kind(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    priv fn volume(@ptr root: [u16], label: u64, label_len: u32, serial: u64, longest: u64, flags: u64, @ptr mut system: [u16], system_len: u32) -> i32 = "GetVolumeInformationW";
+    priv fn this_thread() -> u64 = "GetCurrentThread";
+    priv fn priority(thread: u64, level: i32) -> i32 = "SetThreadPriority";
+    priv fn processes(@ptr mut into: [u32], bytes: u32, @ptr mut written: [u32]) -> i32 = "K32EnumProcesses";
+    priv fn process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    priv fn program(process: u64, flags: u32, @ptr mut into: [u16], @ptr mut len: [u32]) -> i32 = "QueryFullProcessImageNameW";
+}
+
+priv fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+/// The name from UTF-16 to UTF-8. Half a pair, which NTFS allows, becomes the mark of a broken character.
+priv fn push_name(mut out: Vec<u8>, raw: [u8], from: u64, bytes: u64) {
+    let at = from
+    let end = from + bytes
+    while at < end {
+        let unit = std.bytes.load_u16_le(raw, at).to_u32()
+        at += 2
+        if unit < 0x80 {
+            out.push(unit.to_u8())
+            continue
+        }
+        let c = unit
+        if unit >= 0xd800 && unit < 0xe000 {
+            c = 0xfffd
+            if unit < 0xdc00 && at < end {
+                let low = std.bytes.load_u16_le(raw, at).to_u32()
+                if low >= 0xdc00 && low < 0xe000 {
+                    c = 0x1_0000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                    at += 2
+                }
+            }
+        }
+        if c < 0x800 {
+            out.push((0xc0 | c >> 6).to_u8())
+        } else {
+            if c < 0x1_0000 {
+                out.push((0xe0 | c >> 12).to_u8())
+            } else {
+                out.push((0xf0 | c >> 18).to_u8())
+                out.push((0x80 | c >> 12 & 0x3f).to_u8())
+            }
+            out.push((0x80 | c >> 6 & 0x3f).to_u8())
+        }
+        out.push((0x80 | c & 0x3f).to_u8())
+    }
+}
+
+/// `.` and `..`.
+priv fn is_dots(raw: [u8], name: u64, bytes: u64) -> bool {
+    if bytes == 2 { return std.bytes.load_u16_le(raw, name) == 46 }
+    bytes == 4 && std.bytes.load_u32_le(raw, name) == 0x002e_002e
+}
+
+priv fn read_entries(raw: [u8], mut files: Vec<FileSeen>, mut folders: Vec<FolderSeen>, mut names: Vec<u8>) {
+    let at = 0u64
+    loop {
+        let next = std.bytes.load_u32_le(raw, at).to_u64()
+        let kind = std.bytes.load_u32_le(raw, at + 56)
+        let name_bytes = std.bytes.load_u32_le(raw, at + 60).to_u64()
+        let stands_for_another = kind & IS_REPARSE != 0 && std.bytes.load_u32_le(raw, at + 64) & STANDS_FOR_ANOTHER != 0
+        if !stands_for_another {
+            let id = std.bytes.load_u64_le(raw, at + 72)
+            if kind & IS_FOLDER == 0 {
+                files.push(FileSeen { id, bytes: std.bytes.load_u64_le(raw, at + 48) })
+            } else if !is_dots(raw, at + ENTRY_HEAD, name_bytes) {
+                let from = names.len()
+                push_name(mut names, raw, at + ENTRY_HEAD, name_bytes)
+                folders.push(FolderSeen { id, name_at: from.to_u32(), name_len: (names.len() - from).to_u32() })
+            }
+        }
+        if next == 0 { return }
+        at += next
+    }
+}
+
+priv fn open_id(place: Place, id: u64, access: u32) -> u64 needs { WindowsDisk } {
+    let descriptor: [u64; 3] = [24, id, 0]
+    WindowsDisk.open_by_id(place.root, descriptor, access, SHARE_ALL, 0, AS_FOLDER)
+}
+
+/// What Windows says of something that is there and may not be opened: no permission, or somebody has it for themselves.
+priv fn is_refusal(error: u32) -> bool { error == 5 || error == 32 }
+
+priv fn windows_list(place: Place, id: u64, mut into: Listing) -> Look needs { WindowsDisk } {
+    into.clear()
+    let folder = open_id(place, id, LIST_FOLDER)
+    if folder == NO_HANDLE { return if is_refusal(WindowsDisk.last_error()) { .Denied } else { .Gone } }
+    let status: [u64; 2] = [0, 0]
+    let first = 1i32
+    let answer = 0i32
+    loop {
+        answer = WindowsDisk.entries(folder, 0, 0, 0, mut status, mut into.raw[..], LISTING_BYTES.to_u32(), ENTRIES_WITH_ID, 0, 0, first)
+        if answer < 0 { break }
+        first = 0
+        read_entries(into.raw.view_of(), mut into.files, mut into.folders, mut into.names)
+    }
+    let _ = WindowsDisk.close(folder)
+    if answer == STATUS_NO_MORE_FILES || first == 0 { .Read } else { .Denied }
+}
+
+priv fn windows_exists(place: Place, id: u64) -> bool needs { WindowsDisk } {
+    let found = open_id(place, id, 0)
+    if found == NO_HANDLE { return is_refusal(WindowsDisk.last_error()) }
+    let _ = WindowsDisk.close(found)
+    true
+}
+
+priv fn windows_names_of(place: Place, file: u64) -> u32 needs { WindowsDisk } {
+    let found = open_id(place, file, 0)
+    if found == NO_HANDLE { return 0 }
+    let info: [u32; 13] = [0; 13]
+    let told = WindowsDisk.about(found, mut info)
+    let _ = WindowsDisk.close(found)
+    if told == 0 { 0 } else { info[10] }
+}
+
+priv fn windows_open(root: str) -> Place needs { WindowsDisk } fails { DiskError } {
+    let name = wide(root)
+    let folder = WindowsDisk.create(name.view_of(), LIST_FOLDER, SHARE_ALL, 0, OPEN_EXISTING, AS_FOLDER, 0)
+    if folder == NO_HANDLE { fail DiskError { message: "$root cannot be opened" } }
+    let info: [u32; 13] = [0; 13]
+    let _ = WindowsDisk.about(folder, mut info)
+    let journal = NO_HANDLE
+    if root.len() >= 2 && root.byte(1) == ':' {
+        let device = wide("\\\\.\\${root[..2]}")
+        journal = WindowsDisk.create(device.view_of(), TRAVERSE, SHARE_ALL, 0, OPEN_EXISTING, AS_FOLDER, 0)
+    }
+    Place { root: folder, journal, top: info[11].to_u64() << 32 | info[12].to_u64() }
+}
+
+priv fn windows_close(place: Place) needs { WindowsDisk } {
+    let _ = WindowsDisk.close(place.root)
+    if place.journal != NO_HANDLE { let _ = WindowsDisk.close(place.journal) }
+}
+
+priv fn windows_journal_end(place: Place) -> Option<JournalAt> needs { WindowsDisk } {
+    if place.journal == NO_HANDLE { return .None }
+    let told: [u8; 80] = [0; 80]
+    let got: [u32; 1] = [0]
+    if WindowsDisk.ask(place.journal, QUERY_JOURNAL, [0u64], 0, mut told, 80, mut got, 0) == 0 { return .None }
+    .Some(JournalAt { list: std.bytes.load_u64_le(told, 0), next: std.bytes.load_u64_le(told, 16) })
+}
+
+priv fn read_records(raw: [u8], got: u64, mut into: Changes) {
+    let at = 8u64
+    while at + 60 <= got {
+        let length = std.bytes.load_u32_le(raw, at).to_u64()
+        if length == 0 { return }
+        let parent = std.bytes.load_u64_le(raw, at + 16)
+        let reason = std.bytes.load_u32_le(raw, at + 40)
+        let is_folder = std.bytes.load_u32_le(raw, at + 52) & IS_FOLDER != 0
+        into.count += 1
+        if is_folder {
+            into.mark(parent, FOLDERS_CHANGED)
+            if reason & NEW_NAME != 0 { let _ = into.renamed.insert(std.bytes.load_u64_le(raw, at + 8)) }
+        } else if reason & LINK_CHANGED != 0 {
+            into.mark(parent, FILES_CHANGED | LINKS_CHANGED)
+            let _ = into.linked.insert((std.bytes.load_u64_le(raw, at + 8), parent))
+        } else {
+            into.mark(parent, FILES_CHANGED)
+        }
+        at += length
+    }
+}
+
+priv fn windows_changes(place: Place, since: JournalAt, mut into: Changes) -> JournalAt needs { WindowsDisk } fails { JournalLost } {
+    let raw: Vec<u8> = Vec.filled(JOURNAL_BYTES, 0u8)
+    let got: [u32; 1] = [0]
+    let next = since.next
+    loop {
+        // READ_USN_JOURNAL_DATA_V1: from where, which reasons, nothing to wait for, which journal, records of version 2.
+        let question: [u64; 6] = [next, MATTERS.to_u64(), 0, 0, since.list, 0x0002_0002]
+        if WindowsDisk.ask(place.journal, READ_JOURNAL, question, 48, mut raw[..], JOURNAL_BYTES.to_u32(), mut got, 0) == 0 { fail JournalLost {} }
+        let reached = std.bytes.load_u64_le(raw.view_of(), 0)
+        if got[0] <= 8 { return JournalAt { list: since.list, next: reached } }
+        read_records(raw.view_of(), got[0].to_u64(), mut into)
+        next = reached
+    }
+}
+
+priv fn windows_space(root: str) -> Option<Space> needs { WindowsDisk } {
+    let mine: [u64; 1] = [0]
+    let total: [u64; 1] = [0]
+    let free: [u64; 1] = [0]
+    let name = wide(root)
+    if WindowsDisk.space(name.view_of(), mut mine, mut total, mut free) == 0 { return .None }
+    .Some(Space { total: total[0], free: free[0] })
+}
+
+priv fn windows_disks() -> Vec<Disk> needs { WindowsDisk } {
+    let out: Vec<Disk> = []
+    let there = WindowsDisk.drives()
+    for at in 0u32..26 {
+        if there >> at & 1 == 0 { continue }
+        let name = std.text.from_utf8_lossy([('A' + at.to_u8())])
+        let root = "$name:\\"
+        let path = wide(root)
+        if WindowsDisk.drive_kind(path.view_of()) != FIXED_DRIVE { continue }
+        let system: [u16; 32] = [0; 32]
+        if WindowsDisk.volume(path.view_of(), 0, 0, 0, 0, 0, mut system, 32) == 0 { continue }
+        // "NTFS"
+        if system[0] == 78 && system[1] == 84 && system[2] == 70 && system[3] == 83 && system[4] == 0 { out.push(Disk { name, root }) }
+    }
+    out
+}
+
+/// The program of a process, empty for one that may not be asked.
+priv fn program_of(pid: u32) -> str needs { WindowsDisk } {
+    let process = WindowsDisk.process(LOOK_AT_PROCESS, 0, pid)
+    if process == 0 { return "" }
+    let name: Vec<u16> = Vec.filled(1024, 0u16)
+    let len: [u32; 1] = [1024]
+    let told = WindowsDisk.program(process, 0, mut name[..], mut len)
+    let _ = WindowsDisk.close(process)
+    if told == 0 { "" } else { std.utf16.utf16_to_utf8_lossy(name.view_of()[..len[0].to_u64()]) }
+}
+
+priv fn opens(folder: str, share: u32) -> bool needs { WindowsDisk } {
+    let name = wide(folder)
+    let handle = WindowsDisk.create(name.view_of(), LIST_FOLDER, share, 0, OPEN_EXISTING, AS_FOLDER, 0)
+    if handle == NO_HANDLE { return false }
+    let _ = WindowsDisk.close(handle)
+    true
+}
+
+priv fn windows_in_use(folder: str) -> InUse needs { WindowsDisk } {
+    let pids: Vec<u32> = Vec.filled(8192, 0u32)
+    let written: [u32; 1] = [0]
+    let _ = WindowsDisk.processes(mut pids[..], 32_768, mut written)
+    let inside = std.text.ascii_lower_str(folder.replace("/", "\\"))
+    if !inside.ends_with("\\") { inside.push("\\") }
+    let programs: Vec<str> = []
+    for at in 0u64..written[0].to_u64() / 4 {
+        let program = program_of(pids[at])
+        if std.text.ascii_lower_str(program).starts_with(inside) && !programs.contains(program) { programs.push(program) }
+    }
+    InUse { programs, held: opens(folder, SHARE_ALL) && !opens(folder, 0) }
+}
+
+pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
+    fn disks() -> Vec<Disk> { windows_disks() }
+    fn space(root: str) -> Option<Space> { windows_space(root) }
+    fn open(root: str) -> Place fails { DiskError } { windows_open(root)? }
+    fn close(place: Place) { windows_close(place) }
+    fn list(place: Place, id: u64, mut into: Listing) -> Look { windows_list(place, id, mut into) }
+    fn exists(place: Place, id: u64) -> bool { windows_exists(place, id) }
+    fn names_of(place: Place, file: u64) -> u32 { windows_names_of(place, file) }
+    fn journal_end(place: Place) -> Option<JournalAt> { windows_journal_end(place) }
+    fn changes(place: Place, since: JournalAt, mut into: Changes) -> JournalAt fails { JournalLost } { windows_changes(place, since, mut into)? }
+    fn in_use(folder: str) -> InUse { windows_in_use(folder) }
+    fn step_aside(aside: bool) { let _ = WindowsDisk.priority(WindowsDisk.this_thread(), if aside { PRIORITY_IDLE } else { PRIORITY_NORMAL }) }
+}

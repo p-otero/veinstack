@@ -1,0 +1,59 @@
+namespace vstack.disk_probe
+
+pub shareable extern service Measures {
+    priv fn own() -> u64 = "GetCurrentProcess";
+    priv fn times(process: u64, @ptr mut born: [u64], @ptr mut ended: [u64], @ptr mut kernel: [u64], @ptr mut user: [u64]) -> i32 = "GetProcessTimes";
+    priv fn memory(process: u64, @ptr mut into: [u64], bytes: u32) -> i32 = "K32GetProcessMemoryInfo";
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("$text\n") }
+
+priv fn cpu_ms() -> str needs { Measures } {
+    let born: [u64; 1] = [0]
+    let ended: [u64; 1] = [0]
+    let kernel: [u64; 1] = [0]
+    let user: [u64; 1] = [0]
+    let _ = Measures.times(Measures.own(), mut born, mut ended, mut kernel, mut user)
+    "${(kernel[0] + user[0]) / 10_000} ms (${user[0] / 10_000} of its own)"
+}
+
+/// The most it has had in memory, and the most it has asked for.
+priv fn peaks() -> str needs { Measures } {
+    let told: [u64; 9] = [0; 9]
+    let _ = Measures.memory(Measures.own(), mut told, 72)
+    "memory ${told[2] / 1024} KB now, peak ${told[1] / 1024} KB, own peak ${told[8] / 1024} KB"
+}
+
+priv fn number(at: u64, other: u64) -> u64 needs { std.sys.Env } {
+    let given: Option<u64> = try std.num.parse_u64(std.sys.Env.arg(at) ?? "")
+    given ?? other
+}
+
+/// `ROOT FOLDER [AT_ONCE] [CALM]` reads the disk whole; `follow ROOT FOLDER [ROUNDS] [SECONDS]` goes on from what that
+/// left. What it writes goes to FOLDER.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let follows = std.sys.Env.arg(0) == Option<str>.Some("follow")
+    let first: u64 = if follows { 1 } else { 0 }
+    let .Some(root) = std.sys.Env.arg(first) else { return 2 }
+    let .Some(dir) = std.sys.Env.arg(first + 1) else { return 2 }
+    provide { std.tasks.PoolTasks, vstack.disk.WindowsDisk, Measures } {
+        say("before: ${peaks()}")
+        provide { vstack.disk.DiskSystem.Windows } {
+            let begun = std.sys.Clock.now()
+            let done = if follows { follow_it(root, dir) } else { read_it(root, dir) }
+            say("$done")
+            say("${(std.sys.Clock.now() - begun) / 1_000_000} ms, processor ${cpu_ms()}, ${peaks()}")
+        }
+    }
+    0
+}
+
+priv fn read_it(root: str, dir: str) -> str needs { vstack.disk.DiskSystem, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let stopping: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move stopping)
+    vstack.disk.measure_pass(vstack.disk.PassRequest { root: root.clone(), dir: dir.clone(), at_once: number(2, 4), calm: number(3, 0) == 1 }, stopping)
+}
+
+priv fn follow_it(root: str, dir: str) -> str needs { vstack.disk.DiskSystem, Measures, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    vstack.disk.measure_rounds(root, dir, number(3, 1), number(4, 15) * 1_000_000_000) { line => say("$line; processor until now ${cpu_ms()}") }
+}
