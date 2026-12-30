@@ -95,6 +95,8 @@ const selectByPointer = (surface, ownsDrag) => {
     }
     if (press.selecting) e.stopImmediatePropagation()
   })
+  // A finger starts captured by what is under it, and the surface taking it is not the end of the press.
+  listen('lostpointercapture', e => { if (e.target !== surface && surface.contains(e.target)) e.stopImmediatePropagation() })
   listen('focusin', e => { if (press && e.target.matches?.('button')) press.control ??= e.target })
   let blockingTouch = false
   const stopTouch = e => { if (e.cancelable && ownsDrag()) e.preventDefault() }
