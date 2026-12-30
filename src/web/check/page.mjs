@@ -170,7 +170,21 @@ const CASES = {
   },
   "the ring follows the keyboard, and not the pointer": async (open, shot) => {
     const page = await open()
-    const ringed = () => page.evaluate("document.getElementById('access').classList.contains('blood-focus')")
+    const ringed = async () => {
+      const { data } = await page.call("Page.captureScreenshot", { format: "png" })
+      return page.evaluate(`(async () => {
+        const picture = new Image()
+        picture.src = 'data:image/png;base64,${data}'
+        await picture.decode()
+        const paper = Object.assign(document.createElement('canvas'), { width: picture.width, height: picture.height }).getContext('2d')
+        paper.drawImage(picture, 0, 0)
+        const scale = picture.width / innerWidth, own = document.activeElement.getBoundingClientRect()
+        const light = (x, y) => paper.getImageData(x * scale, y * scale, 1, 1).data.slice(0, 3).reduce((sum, one) => sum + one, 0) / 3
+        const x = own.left + own.width / 2, y = own.top + own.height / 2
+        const lined = (at) => [-1.5, -0.5, 0.5, 1.5, 2.5, 3.5].some((out) => Math.abs(light(...at(out)) - light(...at(-3.5))) > 60)
+        return [(out) => [own.left - out, y], (out) => [own.right + out, y], (out) => [x, own.top - out], (out) => [x, own.bottom + out]].every(lined)
+      })()`)
+    }
     const tab = async () => { await page.key("Tab", { vk: 9 }); await page.settle() }
     await tab()
     assert(await ringed(), "after the first Tab")
@@ -179,6 +193,7 @@ const CASES = {
     assert(await ringed(), "after the second")
     await press(page, "Table")
     assert(!(await ringed()), "none after a press")
+    await page.settle(600)
     await tab()
     assert(await ringed(), "and again with the keyboard")
     await page.key("k", { code: "KeyK", vk: 75, modifiers: CTRL })
