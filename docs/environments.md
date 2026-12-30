@@ -305,8 +305,8 @@ variables con la dirección de una base. Lo que VeinStack no puede saber es si e
 
 ### Cuándo pregunta
 
-**El agente lo marca** en su informe, que es su último mensaje: `MIGRATIONS: 0014_berth_layers`, o `none`. Quien lo manda con
-una orden usa `vstack attempt report … --migrations "0014_berth_layers"`.
+**El agente lo marca** en su informe: una línea `MIGRATIONS: 0014_berth_layers`, o `none`. También vale
+`vstack attempt report … --migrations "0014_berth_layers"`.
 
 | El agente dice | «Try it» |
 |---|---|

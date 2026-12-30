@@ -192,7 +192,8 @@ flowchart LR
   C -->|"task add --to"| V
   C -->|delegate_task, en el mismo turno| A[Otro agente]
   A -->|brief| V
-  A -->|"su último mensaje, por T3 Code"| C
+  A -->|"attempt report: el informe entero"| V
+  A -->|"su último mensaje, una línea, por T3 Code"| C
   C -->|task deliver| V
   V -->|siguiente paso| C
 ```
@@ -229,10 +230,10 @@ llamadas, no palabras:
 - **El encargo va en un turno.** El coordinador llama a la vez a `run` y a `delegate_task` de T3 Code. El agente no sabe
   todavía qué intento es: `vstack brief`, sin más, lo encuentra por el título de la tarea entre los que mandó ese coordinador
   (`delegated_bindings`), y espera unos segundos si su registro aún no está.
-- **El último mensaje del agente es el informe.** T3 Code ya se lo entrega al coordinador. VeinStack lo lee de T3 Code cuando el
-  coordinador vuelve a mirar el trabajo (`take_reports`), con sus comprobaciones, sus commits y el veredicto si es una
-  revisión. Empieza por `RESULT:` o `VERDICT:`; sin esa línea no se anota nada. `vstack attempt report` sigue ahí para quien
-  no trabaja en un chat de T3 Code y para la tarea que hace el propio chat.
+- **El informe va al tablero y al chat solo llega una línea.** El agente lo manda entero con `vstack attempt report`, que
+  anota sus comprobaciones, sus commits y el veredicto si es una revisión, y le contesta la línea con la que acaba. Empieza por
+  `RESULT:` o `VERDICT:`. Un agente que solo lo deja en su último mensaje no lo pierde: VeinStack lo lee de T3 Code cuando el
+  coordinador vuelve a mirar el trabajo (`take_reports`); sin esa primera línea no se anota nada.
 
 Los agentes no usan la terminal: `vstack mcp` les da una herramienta, `run`. Las respuestas nombran las órdenes como
 `vstack task show`, y `run` las ejecuta. Acepta varias seguidas (`commands`), para en la primera que falla, y `folder` dice de
@@ -272,8 +273,14 @@ versión de VeinStack que no conozca `check:` rechaza el archivo entero, así qu
 
 - Por MCP, una respuesta de más de 4 KB se corta en una línea y dice en qué archivo está entera (`~/.veinstack/answers`, las 40
   últimas). `note` y `models` tienen 8 KB y `coordinate`, 16. `brief`, `guide` y `help` no se cortan.
-- El último mensaje de un agente tiene como mucho 900 caracteres. Si no cabe, o lleva más de tres `SHOW:`, lo anota entero con
-  `vstack attempt report` y en el chat deja su primera línea, `GAPS` y cuántas imágenes hay en el tablero.
+- **El informe de un agente tiene un resumen y un detalle.** El resumen son la primera línea, `GAPS` y las líneas con número:
+  `attempt report` lo rechaza si pasa de 900 caracteres (`summary_too_long`) y no anota nada. Lo que va después no tiene tope.
+- `task deliver` enseña el resumen y la ruta del informe entero (`~/.veinstack/reports/<INTENTO>-<id>.md`), nunca el detalle.
+- **Lo que ocupa el último mensaje se mide, no se pregunta.** VeinStack lo lee de la base de T3 Code cuando acaba el turno
+  (`note_last_messages`) y lo guarda en el intento. Si pasa de 900, el tablero lo dice en «Who did what» con cuántas veces se
+  ha pasado ese modelo, y `vstack models` se lo dice al coordinador. Mide lo que acaba desde que existe la medida y hasta un
+  día después; de lo anterior no se sabe, y no se cuenta. El tope es de lo que VeinStack recibe: el mensaje del chat es de
+  T3 Code y no se puede cortar, solo marcar.
 
 ### Lo que recuerda el coordinador
 
