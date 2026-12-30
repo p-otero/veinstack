@@ -1,0 +1,110 @@
+/// Asking the coordinator of an invented project for what its start needs: what is said of the last request, what is
+/// sent and what the page does when it does not arrive.
+namespace vstack.page.tests
+
+priv const HARBOUR: str = "{\"thread\":\"th-1\",\"title\":\"Harbour works\"}"
+
+priv fn request_told(last: str) -> str { "{\"coordinator\":$HARBOUR,\"last\":${if last == "" { "null" } else { "$last" }}}" }
+
+priv fn request_last(state: str, at: str, reason: str, waits: bool) -> str {
+    "{\"id\":\"M1\",\"chat\":$HARBOUR,\"state\":\"$state\",\"at\":\"$at\",\"reason\":${if reason == "" { "null" } else { std.json.encode(reason) }},\"waits\":$waits}"
+}
+
+priv const REQUESTS: str = "GET /api/environments/request?project=TDW"
+priv const CLOSED: str = "No running T3 Code server uses C:/t3."
+
+test "the coordinator is asked from how the app starts, with a comment, and the page says when it got it" {
+    let d = Desk.environments(1440.0, .Start)
+    assert !d.says(vstack.page.project_request.ASK)
+    d.tells("request", 200, request_told(""))
+    assert d.says("Meta can look at how this starts and propose what has to change. Nothing changes until you accept it.")
+    d.hit(vstack.page.project_request.ASK)
+    assert d.name(d.w.focused()) == "What has changed? (optional)" && d.says("Meta looks at how this project starts and proposes what has to change. Only you accept it, here. The request goes to the chat Harbour works, in T3 Code.")
+    d.s.pieces.write(vstack.page.project_request.DRAFT, "The web is in \"site\".\nNo Redis.")
+    d.hit(vstack.page.project_request.SEND)
+    assert d.wanted() == ["POST /api/environments/request/send?project=TDW {\"comment\":\"The web is in \\\"site\\\".\\nNo Redis.\"}"]
+    d.hit(vstack.page.project_request.SEND)
+    assert d.wanted().is_empty()
+    d.tells("ask", 200, request_told(request_last("sent", vstack.domain.iso_text(d.s.now_ms - 180_000), "", false)))
+    assert d.s.overlay is .None && d.says("Sent 3 minutes ago")
+    assert d.says("To Meta, in the chat Harbour works. What it proposes shows here, and nothing changes until you accept it.")
+    d.tells("setup", 200, project_proposed("p1"))
+    assert d.says("To Meta, in the chat Harbour works.")
+    // It can be asked again, and the comment that was sent is gone.
+    d.hit(vstack.page.project_request.ASK)
+    assert d.s.pieces.written(vstack.page.project_request.DRAFT) == ""
+}
+
+test "a request that was refused stays in its dialog, and what was written stays when it is closed" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("request", 200, request_told(""))
+    d.hit(vstack.page.project_request.ASK)
+    d.s.pieces.write(vstack.page.project_request.DRAFT, "No Redis")
+    d.hit(vstack.page.project_request.SEND)
+    d.tells("ask", 409, "{\"error\":\"the last request is still on its way\",\"code\":\"already_asked\"}")
+    assert d.s.overlay is .Screen && d.says("The last request is still on its way.")
+    d.hit(vstack.page.project_request.CANCEL)
+    d.hit(vstack.page.project_request.ASK)
+    assert d.s.pieces.written(vstack.page.project_request.DRAFT) == "No Redis"
+    d.send(.Close)
+    d.send(.Project(.Some("LMN")))
+    assert d.s.pieces.written(vstack.page.project_request.DRAFT) == ""
+}
+
+test "a request that has not arrived says why, is looked at until it does, and is sent again by hand" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("request", 200, request_told(request_last("failed", "2026-01-01T00:00:00.000Z", CLOSED, true)))
+    assert d.says("It has not arrived yet") && d.says("It is for Meta, in the chat Harbour works. $CLOSED VeinStack keeps trying.")
+    assert !d.says(vstack.page.project_request.ASK)
+    d.wait(1u64)
+    d.wait(5100u64)
+    assert d.wanted().contains(REQUESTS)
+    d.hit("Send the request again")
+    assert d.wanted() == ["POST /api/messages/M1/retry {}"] && d.says("One moment…")
+    d.tells("resend", 200, "{}")
+    assert d.wanted() == [REQUESTS]
+    d.tells("request", 200, request_told(request_last("pending", "2026-01-01T00:00:00.000Z", "", true)))
+    assert d.says("On its way") && !d.says("Send the request again") && !d.says(vstack.page.project_request.ASK)
+    d.tells("request", 200, request_told(request_last("sent", vstack.domain.iso_text(d.s.now_ms), "", false)))
+    d.wait(5100u64)
+    assert !d.wanted().contains(REQUESTS)
+}
+
+test "one that T3 refused can be asked again, and so can one for a chat that no longer coordinates" {
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("request", 200, request_told(request_last("failed", "2026-01-01T00:00:00.000Z", "Thread th-1 is deleted", false)))
+    assert d.says("It did not arrive") && d.says("It was for Meta, in the chat Harbour works. Thread th-1 is deleted.") && d.says(vstack.page.project_request.ASK)
+    d.tells("request", 200, request_told(request_last("failed", "2026-01-01T00:00:00.000Z", CLOSED, true)).replace("{\"coordinator\":$HARBOUR", "{\"coordinator\":{\"thread\":\"th-2\",\"title\":null}"))
+    assert d.says(vstack.page.project_request.ASK) && !d.says("Send the request again")
+}
+
+test "without a coordinator it says how to have one and offers the request to be copied, once" {
+    let none = "{\"coordinator\":null,\"last\":null}"
+    let d = Desk.environments(1440.0, .Start)
+    d.tells("request", 200, none)
+    assert d.says("This project has no Meta Thread yet") && !d.says(vstack.page.project_request.ASK)
+    d.hit("Copy the request")
+    let copied = false
+    for ask in d.s.take_asks() { if ask is .Copy(text) { copied = text == vstack.page.project_proposal.REQUEST } }
+    assert copied || d.says("Copied")
+    let empty = Desk.environments(1440.0, .Start)
+    empty.tells("setup", 200, "{\"settings\":{},\"prepare\":[],\"parts\":[]}")
+    empty.tells("request", 200, none)
+    assert empty.says("This project has no Meta Thread yet") && empty.says("VeinStack found no app here")
+    empty.hit("Copy the request")
+}
+
+test "a phone asks the coordinator too, and the request is read only with its tab in view" {
+    let d = Desk.environments(390.0, .Worktrees)
+    d.s.environments.phone = true
+    d.send(.Environments(.Show(.Shared)))
+    assert !d.wanted().contains(REQUESTS)
+    d.send(.Environments(.Show(.Start)))
+    assert d.wanted().contains(REQUESTS)
+    d.tells("request", 200, request_told(""))
+    d.hit(vstack.page.project_request.ASK)
+    d.hit(vstack.page.project_request.SEND)
+    assert d.wanted() == ["POST /api/environments/request/send?project=TDW {\"comment\":\"\"}"]
+    d.tells("ask", 200, request_told(request_last("failed", "2026-01-01T00:00:00.000Z", CLOSED, true)))
+    assert d.s.overlay is .None && d.says("It has not arrived yet")
+}

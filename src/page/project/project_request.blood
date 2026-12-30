@@ -1,0 +1,173 @@
+/// Asking the project's coordinator, in T3 Code, to look at how the project starts and propose what has to change: what
+/// became of the last request, and the dialog that sends another.
+namespace vstack.page.project_request
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const MARK: f32 = 16.0
+
+@derive(std.Json, Eq, Show)
+pub struct Chat {
+    pub thread: str
+    pub title: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Asked {
+    pub id: str
+    pub chat: Chat
+    pub state: vstack.contracts.CoordinatorMessageState
+    pub at: str
+    pub reason: Option<str> = .None
+    /// VeinStack goes on trying by itself.
+    pub waits: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    pub coordinator: Option<Chat> = .None
+    pub last: Option<Asked> = .None
+}
+
+pub const ASK: str = "Ask Meta to update it"
+pub const RETRY: str = "Try again"
+pub const CANCEL: str = "Cancel"
+pub const SEND: str = "Send it"
+/// Where `pieces` keeps the comment. It stays there when the dialog is closed without sending it.
+pub const DRAFT: str = "setup-request"
+
+fn Request.is_on_its_way(own: Request) -> bool { own.last is .Some(last) && !(last.state is .Sent) && last.waits }
+
+/// Which button goes with what is said.
+@derive(Copy, Eq, Show)
+priv enum Way { Ask, Retry, Copy, None }
+
+@derive(Eq, Show)
+priv struct Words {
+    title: str
+    text: str
+    mark: str
+    tone: vstack.kit.theme.Tone = .Neutral
+    way: Way
+}
+
+priv fn name_of(chat: Chat) -> str { if chat.title is .Some(title) { "the chat $title" } else { "its chat" } }
+
+/// `copies` says that the page already has the request to be copied, and `proposed` that a proposal waits in it.
+priv fn words(own: Request, now_ms: i64, copies: bool, proposed: bool) -> Words {
+    let .Some(chat) = own.coordinator else {
+        let other = if copies { "" } else { " You can also copy the request and give it to any agent that works here." }
+        return Words { title: "This project has no Meta Thread yet", text: "Write /vstack in one of its chats in T3 Code, and that chat is its Meta Thread. Then you can ask Meta from here to look at how this starts.$other", mark: vstack.kit.icon.UNASSIGNED, way: if copies { .None } else { .Copy } }
+    }
+    let .Some(last) = own.last else {
+        return Words { title: "Does this need an update?", text: "Meta can look at how this starts and propose what has to change. Nothing changes until you accept it.", mark: vstack.kit.icon.REFRESH, way: .Ask }
+    }
+    let to = name_of(last.chat)
+    match last.state {
+        .Sent => Words { title: "Sent ${vstack.view.format_ago(last.at, now_ms)}", text: if proposed { "To Meta, in $to." } else { "To Meta, in $to. What it proposes shows here, and nothing changes until you accept it." }, mark: vstack.kit.icon.CIRCLE_CHECK, tone: .Success, way: .Ask },
+        .Pending | .Sending => Words { title: "On its way", text: "To Meta, in $to.", mark: vstack.kit.icon.CLOCK, way: .None },
+        .Failed => {
+            let why = if last.reason is .Some(reason) { " ${vstack.page.env_words.sentence(reason)}" } else { "" }
+            if last.waits { return Words { title: "It has not arrived yet", text: "It is for Meta, in $to.$why VeinStack keeps trying.", mark: vstack.kit.icon.TRIANGLE_ALERT, tone: .Warning, way: if last.chat.thread == chat.thread { .Retry } else { .Ask } } }
+            Words { title: "It did not arrive", text: "It was for Meta, in $to.$why", mark: vstack.kit.icon.TRIANGLE_ALERT, tone: .Warning, way: .Ask }
+        }
+    }
+}
+
+priv fn button_width(way: Way, sp: vstack.kit.theme.Space) -> f32 {
+    match way { .Ask => vstack.kit.bars.button_width(ASK, "", sp) + MARK + sp.inline, .Retry => vstack.kit.bars.button_width(RETRY, "", sp), .Copy => vstack.kit.bars.button_width(vstack.page.project_proposal.COPY, vstack.kit.icon.COPY, sp), .None => 0.0 }
+}
+
+/// What the words and the button of a card take in a page `room` wide.
+@derive(Copy)
+priv struct Measure { inner: f32, words: f32, button: f32, beside: bool, text: f32, tall: f32 }
+
+priv fn measure(own: Words, room: f32, sp: vstack.kit.theme.Space) -> Measure {
+    let inner = room - 2.0 - 2.0 * sp.group
+    let button = button_width(own.way, sp)
+    let beside = button == 0.0 || inner - button >= 380.0
+    let words = inner - MARK - sp.items - (if beside && button > 0.0 { button + sp.section } else { 0.0 })
+    let text = vstack.kit.prose.height(own.text, TEXT, REGULAR, words)
+    let said = TEXT.line + 2.0 + text
+    let h = if button == 0.0 { said } else if beside { said.max(sp.pressed(sp.control)) } else { said + sp.group + sp.pressed(sp.control) }
+    Measure { inner, words, button, beside, text, tall: h + 2.0 + 2.0 * sp.group }
+}
+
+priv fn shown(s: vstack.page.State, copies: bool) -> Option<Words> { if s.environments.request.data is .Some(own) { .Some(words(own, s.now_ms, copies, s.environments.setup.data is .Some(setup) && setup.proposal is .Some(_))) } else { .None } }
+
+/// Nothing until the server says who coordinates.
+pub fn height(s: vstack.page.State, copies: bool, room: f32, sp: vstack.kit.theme.Space) -> f32 { if shown(s, copies) is .Some(own) { measure(own, room, sp).tall } else { 0.0 } }
+
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, copies: bool, room: f32, t: vstack.kit.theme.Theme) {
+    let .Some(own) = shown(s, copies) else { return }
+    let sp = t.space
+    let at = measure(own, room, sp)
+    let style = v.style(ui.Style { border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(at.tall), pad: ui.Insets.all(sp.group + 1.0) })
+    v.col("request-card", ui.Box { w: .Fixed(room), h: .Fixed(at.tall), gap: sp.group, style }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(at.inner), h: .Hug, gap: if at.beside && at.button > 0.0 { sp.section } else { 0.0 }, align: .Center }) { mut v =>
+            said(mut v, own, at, t)
+            if at.beside { button(mut v, s, own.way, t) }
+        }
+        if !at.beside { button(mut v, s, own.way, t) }
+    }
+}
+
+priv fn said(mut v: ui.View<vstack.page.Msg>, own: Words, at: Measure, t: vstack.kit.theme.Theme) {
+    v.row("said", ui.Box { w: .Fixed(MARK + t.space.items + at.words), h: .Fixed(TEXT.line + 2.0 + at.text), gap: t.space.items }) { mut v =>
+        let ink = if own.tone is .Neutral { t.quiet } else { t.tint(own.tone).solid }
+        v.col("mark", ui.Box { w: .Fixed(MARK), h: .Fixed(TEXT.line), justify: .Center }) { mut v => vstack.kit.controls.glyph(mut v, "icon", own.mark, MARK, ink) }
+        v.col("words", ui.Box { w: .Fixed(at.words), h: .Hug, gap: 2.0 }) { mut v =>
+            vstack.kit.controls.clipped(mut v, "title", own.title, TEXT.size, MEDIUM, t.ink, TEXT.line, at.words)
+            vstack.kit.prose.draw(mut v, "text", own.text, TEXT, REGULAR, t.quiet, at.words)
+        }
+    }
+}
+
+priv fn button(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, way: Way, t: vstack.kit.theme.Theme) {
+    match way {
+        .None => {},
+        .Copy => vstack.page.project_proposal.copy(mut v, s.pieces.copied == vstack.page.project_proposal.REQUEST, .Plain, t),
+        .Ask => {
+            let hit = v.scope_id().child("ask").child("hit")
+            let sp = t.space
+            let h = sp.pressed(sp.control)
+            let skin = vstack.kit.controls.Skin.outline(t, t.page, t.shape.control_at(h))
+            vstack.kit.controls.pressable(mut v, "ask", ASK, button_width(way, sp), h, skin, .Environments(.AskCoordinator(hit)), 0u8) { mut v =>
+                vstack.kit.controls.gap_w(mut v, "lead", sp.control_pad + 1.0)
+                vstack.page.drawing.t3(mut v, "logo", MARK)
+                vstack.kit.controls.gap_w(mut v, "gap", sp.inline)
+                vstack.kit.controls.line(mut v, "text", ASK, TEXT.size, MEDIUM, t.ink, TEXT.line)
+            }
+        }
+        .Retry => if s.environments.resending { vstack.kit.controls.line(mut v, "waits", "One moment…", TEXT.size, REGULAR, t.quiet, t.space.pressed(t.space.control)) }
+            else { vstack.page.project_database.button(mut v, "again", "Send the request again", RETRY, "", .Plain, .Environments(.ResendRequest), t) },
+    }
+}
+
+pub fn comment_id() -> ui.Id { vstack.page.area.field_id(vstack.page.dialog.body_id().child("field"), DRAFT) }
+
+/// The dialog that sends it, with what the person wants to add.
+pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    let .Some(own) = s.environments.request.data else { return }
+    let .Some(chat) = own.coordinator else { return }
+    let sp = t.space
+    let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp, s.dialog_maximized)
+    let kind = sp.entry()
+    let first = if v.width() < vstack.page.dialog.SHEET { SEND } else { CANCEL }
+    let spec = vstack.page.area.Spec { name: DRAFT, after: vstack.page.dialog.button_id(first), label: "What has changed? (optional)", hint: "For example: the web moved to apps/site and no longer needs Redis.", w: room }
+    let frame = vstack.page.dialog.Frame {
+        title: ASK, about: "Meta looks at how this project starts and proposes what has to change. Only you accept it, here. The request goes to ${name_of(chat)}, in T3 Code.", wrong: s.environments.wrong.clone()
+        body: TEXT.line + sp.inline + vstack.page.area.height(s, spec, sp, kind)
+        buttons: [
+            vstack.page.dialog.Button { text: CANCEL, look: .Plain, msg: .Close }
+            vstack.page.dialog.Button { text: SEND, look: .Primary, msg: .Environments(.Confirm), waits: s.environments.waits }
+        ]
+    }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
+        v.col("field", ui.Box { w: .Fixed(room), h: .Hug, gap: t.space.inline }) { mut v =>
+            vstack.kit.controls.line(mut v, "label", spec.label, TEXT.size, MEDIUM, t.ink, TEXT.line)
+            vstack.page.area.draw(mut v, s, spec, t, kind)
+        }
+    }
+}
