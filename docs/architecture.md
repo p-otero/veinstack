@@ -231,6 +231,26 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
 `asked`.
 
+## Un proyecto con varios repositorios
+
+El de `vstack init` es el **principal**. Los que están dentro de su carpeta son del proyecto por estar ahí; uno de fuera se nombra una vez
+con `vstack project repo add`. Un repositorio es de un solo proyecto, y uno registrado aparte sigue siendo suyo aunque esté dentro de otro.
+
+- `current_project` busca, por orden: `--project`, un proyecto registrado justo ahí, uno que lo nombró, el mismo remoto si solo hay uno, y
+  el proyecto más cercano cuya carpeta lo contiene. Vale también desde un worktree o un submódulo.
+- **Una tarea puede tocar varios** (P), como el back y el front. `--repo` en `task add` y `task set` dice cuáles; lo que un agente haga en
+  otro sin que nadie lo previera se anota igual, si su informe nombra la carpeta.
+- Las columnas de siempre de `attempts` son del primer repositorio del intento (`attempts.repository`, vacío si es el principal). Los demás
+  van en `attempt_repositories`, cada uno con su worktree, su rama, su base y sus commits.
+- Quien lee un intento pasa por `vstack.work.work_by_repository`, que da el trabajo de la tarea aparte por repositorio. La revisión, «ya en
+  main» y la base de una reparación se preguntan en cada uno. Si la carpeta ya no está, se dice y no se lee otra.
+- T3 Code solo sabe copiar el repositorio de su proyecto. En los demás el agente trabaja en la copia principal o, si otro escribe ahí, en
+  `~/.veinstack/worktrees/<repositorio>/<INTENTO>`, que hace él con la orden de su encargo.
+- Lo que dice `projects/<PREFIJO>.yaml` (rama, etapas, base de datos, cómo arranca) es del principal. «Try it» de una tarea que no lo toca
+  dice que no está preparado; `TaskView.places` ya lleva dónde está cada parte, para arrancarlas juntas.
+- `GET /api/tasks/<KEY>/branch?repo=` da la rama en cada repositorio, y `repos` los que tocó. Uno de fuera solo se lee si el proyecto lo
+  nombró o un intento suyo trabajó en él.
+
 ## Las políticas y los modelos
 
 «Policies» (`src/page/policies`) y «Models» (`src/page/models`) cambian ajustes que no ejecutan nada, así que valen también

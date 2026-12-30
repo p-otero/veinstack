@@ -2,7 +2,7 @@
 // invented project, with an invented T3 Code and a home of their own. It says who may do what, when a change is reviewed, what each agent
 // is told and that nobody is asked to do more than the person set. The last lines are what each of them has to read, in bytes.
 import { execFileSync, spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -38,6 +38,23 @@ const MAIN = "chat:main", NEXT = "chat:next", read = {}
 const t3 = (use) => { const db = new DatabaseSync(env.VSTACK_T3_STATE); try { return use(db) } finally { db.close() } }
 const wrote = (thread, text, createdBy = "user") => t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'r', 'user', ?, ?, ?)").run(`m${Math.random()}`, thread, new Date().toISOString(), "", JSON.stringify({ createdBy, text })))
 const pause = () => new Promise((done) => setTimeout(done, 15))
+
+// The one line that every agent gets, by which a chat of T3 Code is known as one of them, and the chats it opens and ends.
+let line = ""
+const now = () => new Date().toISOString()
+const sent = (name, title, model, tree = null) => {
+  const thread = `thread:delegated-task:${name}`
+  t3((db) => {
+    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'x', NULL, NULL, ?)").run(thread, title, JSON.stringify({ modelSelection: { instanceId: "harbour", model }, worktreePath: tree }))
+    db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?)").run(`s:${name}`, MAIN, thread, now(), JSON.stringify({ prompt: line, title, model }))
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'running', ?, NULL, '{}')").run(`run:${name}`, thread, now())
+  })
+  return thread
+}
+const ended = (name, text) => t3((db) => {
+  db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'assistant', ?, ?, ?)").run(`last:${name}`, `thread:delegated-task:${name}`, `run:${name}`, now(), now(), JSON.stringify({ text }))
+  db.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = ?").run(now(), `run:${name}`)
+})
 
 // A chat that has the MCP server of VeinStack.
 const byMcp = (thread) => {
@@ -100,7 +117,8 @@ const stories = {
     const asked = call(said)
     same([asked.role, asked.target, asked.isolation], ["implementation", { providerInstanceId: "harbour", model: "gull-5", options: { effort: "high" } }, "shared"], "the call of T3 Code")
     assert(asked.task.length < 300 && asked.title === "High tide" && asked.task.includes('{"commands":[["brief"]]}'), "the agent gets one line", asked)
-    has(did(MAIN, ["coordinate"]), asked.task)
+    line = asked.task
+    has(did(MAIN, ["coordinate"]), line)
     same(JSON.parse(did(MAIN, ["attempt", "show", "TD-001-A1", "--json"])).coordinator_thread_id, MAIN, "who hands it out is who coordinates")
     did(MAIN, ["task", "add", "--title", "Low tide", "--goal", "g", "--acceptance", "a"])
     same(call(did(MAIN, ["delegate", "TD-002", "--to", "harbour:crab-2", "--why", "x"])).isolation, "worktree", "two that write at once have a checkout each")
@@ -431,22 +449,8 @@ const stories = {
   async "what is handed out in one turn finds its attempt, and its last message is its report"() {
     t3((db) => db.exec(`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT);
       CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT, thread_id TEXT, child_thread_id TEXT, started_at TEXT, payload_json TEXT)`))
-    const line = call(did(MAIN, ["delegate", "TD-022", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])).task
+    did(MAIN, ["delegate", "TD-022", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])
     for (const old of ["TD-022-A1", "TD-022-A2", "TD-023-A1"]) did(MAIN, ["attempt", "finish", old, "--status", "cancelled"])
-    const now = () => new Date().toISOString()
-    const sent = (name, title, model, tree = null) => {
-      const thread = `thread:delegated-task:${name}`
-      t3((db) => {
-        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'x', NULL, NULL, ?)").run(thread, title, JSON.stringify({ modelSelection: { instanceId: "harbour", model }, worktreePath: tree }))
-        db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?)").run(`s:${name}`, MAIN, thread, now(), JSON.stringify({ prompt: line, title, model }))
-        db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'running', ?, NULL, '{}')").run(`run:${name}`, thread, now())
-      })
-      return thread
-    }
-    const ended = (name, text) => t3((db) => {
-      db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'assistant', ?, ?, ?)").run(`last:${name}`, `thread:delegated-task:${name}`, `run:${name}`, now(), now(), JSON.stringify({ text }))
-      db.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = ?").run(now(), `run:${name}`)
-    })
     const attempt = (key) => JSON.parse(did(MAIN, ["attempt", "show", key, "--json"]))
 
     const quay = sent("quay", "Paint the quay", "gull-5")
@@ -501,6 +505,90 @@ const stories = {
     lacks(deltaAfter, "You coordinate tide")
     read.sinceDelta = deltaAfter.length
     git("worktree", "remove", "--force", other)
+  },
+  "a project of several repositories: one task in two of them, from the hand-out to its review"() {
+    const yard = join(dir, "yard"), api = join(yard, "api"), web = join(yard, "tools", "web"), site = join(dir, "site")
+    const run = (folder, ...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", ...args], { cwd: folder, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+    const write = (folder, name) => { writeFileSync(join(folder, name), `${name}\n`); run(folder, "add", "-A"); run(folder, "commit", "-qm", name); return run(folder, "rev-parse", "HEAD") }
+    put("yard/.gitignore", "/api/\n/tools/\n")
+    for (const folder of [yard, api, web, site]) { mkdirSync(folder, { recursive: true }); run(folder, "init", "-q", "-b", "main"); write(folder, "start.txt") }
+    const inside = (folder, thread, args) => spawnSync(exe, args, { cwd: folder, encoding: "utf8", input: "", env: { ...env, T3CODE_THREAD_ID: thread } })
+    const ran = (folder, args, thread = MAIN) => { const made = inside(folder, thread, args); assert(made.status === 0, `vstack ${args.join(" ")}`, made.stderr); return made.stdout }
+    const no = (folder, args, why) => { const made = inside(folder, MAIN, args); assert(made.status !== 0 && made.stderr.includes(why), `vstack ${args.join(" ")} says ${why}`, made.stderr + made.stdout) }
+    const slashes = (path) => path.replaceAll("\\", "/"), same_path = (a, b, what) => same(slashes(a).toLowerCase(), slashes(b).toLowerCase(), what)
+    const attempt = (key) => JSON.parse(ran(yard, ["attempt", "show", key, "--json"]))
+
+    ran(yard, ["init", "--name", "yard", "--prefix", "YD"])
+    no(site, ["status"], "is not registered")
+    no(yard, ["project", "repo", "add", app], "already a repository of tide (TD)")
+    has(ran(yard, ["project", "repo", "add", site]), "site", "is now a repository of yard")
+    has(ran(yard, ["project", "repo", "add", api]), "it is inside the folder of the project")
+    same(JSON.parse(ran(yard, ["project", "repo", "list", "--json"])).map((own) => `${own.name} ${own.place}`), ["yard main", "api inside", "web inside", "site outside"], "its repositories")
+    no(yard, ["project", "repo", "remove", "api"], "only one added with")
+    has(ran(yard, ["coordinate"]), "Its repositories, by name", "--repo <name>", "site  outside")
+    lacks(did(MAIN, ["coordinate"]), "Its repositories, by name")
+
+    // Another writes in api, so whoever comes next needs a copy of its own there.
+    ran(yard, ["task", "add", "--title", "Alone", "--goal", "g", "--acceptance", "a", "--repo", "api"])
+    same(call(ran(yard, ["delegate", "YD-001", "--to", "harbour:gull-5", "--why", "x"])).isolation, "shared", "T3 Code has no copy of api to make")
+    same_path(attempt("YD-001-A1").worktree, api, "the first works in its main copy")
+
+    no(yard, ["task", "add", "--title", "Pay", "--goal", "g", "--acceptance", "a", "--repo", "nothing"], "it has yard, api, web, site")
+    const both = sent("both", "Pay", "gull-5")
+    const asked = call(ran(yard, ["task", "add", "--title", "Pay", "--goal", "A person can pay", "--acceptance", "it pays", "--acceptance", "it has a button", "--no-ui", "--repo", "api", "--repo", "site", "--to", "harbour:gull-5", "--to-why", "x"]))
+    same(asked.isolation, "shared", "nor of these two")
+    const text = ran(yard, ["brief"], both)
+    has(text, "YD-002-A1: you do this yourself.", "Work in each repository in its own folder", `site: ${slashes(site)}, from commit`, "This project has more repositories: yard", "web (")
+    const own = text.match(/git -C "([^"]+)" worktree add -b (\S+) "([^"]+)" (\S+)/)
+    assert(own, "it says how to make its copy of api", text)
+    run(own[1], ...["worktree", "add", "-q", "-b", own[2], own[3], own[4]])
+    run(site, "checkout", "-qb", "pay-page")
+    const [apiBase, siteBase] = [run(api, "rev-parse", "HEAD"), run(site, "rev-parse", "HEAD")]
+    const pay = write(own[3], "pay.txt"), page = write(site, "page.txt"), button = write(site, "button.txt")
+    ended("both", `RESULT: READY - It pays, keep it\nGAPS: none\n1: it pays | ${own[3]}\n2: there it is | ${site}`)
+
+    for (const folder of [api, web, site, own[3], join(yard, "tools")]) same(JSON.parse(ran(folder, ["status", "--json"])).project.prefix, "YD", `the project of ${folder}`)
+    const known = attempt("YD-002-A1")
+    same([known.branch, known.commits, known.reports.length], ["yd-002-a1", [pay], 1], "what it did in api")
+    same_path(known.repository, api, "its first repository"); same_path(known.worktree, own[3], "its folder there")
+    same([known.other_repositories.length, known.other_repositories[0].branch, known.other_repositories[0].commits], [1, "pay-page", [page, button]], "what it did in site")
+    same_path(known.other_repositories[0].repository, site, "its second repository")
+
+    ran(yard, ["task", "deliver", "YD-002", "--pass", "all"])
+    ran(yard, ["delegate", "YD-002", "--kind", "review", "--to", "harbour:crab-2", "--why", "x"])
+    const judge = sent("both-judge", "Pay", "crab-2")
+    const review = ran(yard, ["brief"], judge)
+    has(review, `in api: git -C "${slashes(api)}" diff ${apiBase.slice(0, 12)}..${pay.slice(0, 12)}`, `in site: git -C "${slashes(site)}" diff ${siteBase.slice(0, 12)}..${button.slice(0, 12)}`)
+    ended("both-judge", "VERDICT: changes\n1 PASS\nBLOCKER button.txt:1 it has no colour")
+    no(yard, ["task", "accept", "YD-002"], "--repair-of YD-002-A1")
+    const judged = attempt("YD-002-A2")
+    same([judged.verdict, judged.reviewed_head, judged.other_repositories[0].reviewed_head], ["changes", pay, button], "it read both")
+
+    ran(yard, ["delegate", "YD-002", "--repair-of", "YD-002-A1"])
+    const repair = attempt("YD-002-A3")
+    same([repair.base_commit, repair.other_repositories[0].base_commit], [pay, button], "a repair starts in each where its work ended")
+    has(ran(yard, ["brief", "YD-002-A3"], both), "api: ", "(branch yd-002-a1)", "site: ", "(branch pay-page)", "it has no colour")
+    const colour = write(site, "colour.txt")
+    t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES ('run:both-2', ?, 2, 'running', ?, NULL, '{}')").run(both, now()))
+    t3((db) => { db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES ('last:both-2', ?, 'run:both-2', 'assistant', ?, ?, ?)").run(both, now(), now(), JSON.stringify({ text: "RESULT: READY - It has a colour\nGAPS: none\n1: it pays\n2: blue" })); db.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = 'run:both-2'").run(now()) })
+    ran(yard, ["task", "deliver", "YD-002", "--pass", "all"])
+    same([attempt("YD-002-A3").commits, attempt("YD-002-A3").other_repositories[0].commits], [[], [colour]], "what the repair did, only where it did it")
+
+    no(yard, ["try", "YD-001", "--no-open"], "nobody has said yet how that is started")
+
+    // One that moved: with nothing to know it by, its name says which it was.
+    const moved = join(dir, "moved-site")
+    run(site, "checkout", "-q", "main"); renameSync(site, moved)
+    has(ran(yard, ["project", "repo", "list"]), "NOT THERE")
+    has(ran(yard, ["project", "repo", "add", moved, "--name", "site"]), "site is now at", "3 attempts", "git worktree repair")
+    same_path(attempt("YD-002-A1").other_repositories[0].repository, moved, "its work goes with it")
+    has(ran(yard, ["project", "repo", "remove", "site"]), "is no longer of yard")
+    run(moved, "remote", "add", "origin", "https://example.test/site.git")
+    has(ran(yard, ["project", "repo", "add", moved]), "moved-site", "is now a repository of yard")
+    const again = join(dir, "again")
+    renameSync(moved, again)
+    has(ran(yard, ["project", "repo", "add", again]), "is now at")
+    same(JSON.parse(ran(yard, ["project", "repo", "list", "--json"])).filter((one) => one.place === "outside").map((one) => [one.name, one.missing]), [["moved-site", undefined]], "it is the same one")
   },
 }
 
