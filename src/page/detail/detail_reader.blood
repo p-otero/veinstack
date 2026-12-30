@@ -10,9 +10,10 @@ priv const MARK: f32 = 16.0
 /// With less room than this, what the agent called a file is left out.
 pub const LEAST_TITLE: f32 = 64.0
 
-/// The area that scrolls and the diff of a patch, over the page and beside the other files.
+/// The area that scrolls and the diff of a patch: over the page, beside the other files, and beside what names it.
 pub const NAME: str = "task-reader"
 pub const BESIDE: str = "task-file"
+pub const NAMED: str = "named-file"
 
 @derive(Copy, Eq, Show)
 pub enum Form { Prose, Patch, Code, Picture }
@@ -20,7 +21,8 @@ pub enum Form { Prose, Patch, Code, Picture }
 /// A file of this computer, and the text that names it.
 pub struct Named {
     pub path: str
-    /// The question that names it, and the link that was pressed.
+    /// The task or the question that names it, and the link that was pressed.
+    pub task: str = ""
     pub question: str
     pub opener: ui.Id
 }
@@ -78,65 +80,85 @@ priv fn ask(mut s: vstack.page.State, id: str) -> bool {
 }
 
 /// Reads a file beside the others.
-pub fn read(mut s: vstack.page.State, id: str) { let _ = ask(mut s, id) }
+pub fn read(mut s: vstack.page.State, id: str) {
+    shut(mut s)
+    let _ = ask(mut s, id)
+}
 
 /// Reads a file over the page. Once closed, `opener` has the keyboard.
 pub fn enlarge(mut s: vstack.page.State, id: str, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
-    if s.overlay is .None && ask(mut s, id) { cover(mut s, opener, mut cmds) }
+    if !(s.overlay is .None) { return }
+    shut(mut s)
+    if ask(mut s, id) { cover(mut s, opener, mut cmds) }
 }
 
 /// Shows over the page the file that is being read.
 priv fn cover(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
     s.overlay = .Reader
     s.opener = opener
-    s.pieces.scroll(NAME, s.pieces.offset(BESIDE))
+    s.pieces.scroll(NAME, s.pieces.offset(if s.detail.named is .Some(_) { NAMED } else { BESIDE }))
     settle(mut s)
     cmds.focus(first_id())
     land(s, mut cmds)
 }
 
+/// Whether its text can be moved with the keyboard; a diff has keys of its own.
+priv fn Paper.takes_keys(own: Paper) -> bool { own.text != "" && !(own.form is .Patch) }
+
 /// Gives the keyboard to the text, for its keys to move it.
 priv fn land(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
-    let .Some(own) = s.detail.paper else { return }
-    if own.text == "" || own.form is .Patch { return }
-    if s.overlay is .Reader { cmds.focus(vstack.page.detail.reader_id().child("page").child(NAME)) } else if s.overlay is .None && own.named is .Some(_) && !s.pieces.typing() { cmds.focus(vstack.page.inbox.file_id().child("page").child(BESIDE)) }
+    let named = s.detail.named is .Some(_)
+    let ready = if s.detail.named is .Some(own) { own.takes_keys() } else if s.detail.paper is .Some(own) { own.takes_keys() } else { false }
+    if !ready { return }
+    if s.overlay is .Reader { cmds.focus(vstack.page.detail.reader_id().child("page").child(NAME)); return }
+    if !(s.overlay is .None) || !named || s.pieces.typing() { return }
+    let pane = if s.detail.task == "" { vstack.page.inbox.file_id() } else { vstack.page.detail.file_id() }
+    cmds.focus(pane.child("page").child(NAMED))
 }
 
-/// Reads a file of this computer beside the text that names it or, without room there, over the page.
+/// Whether the view has a side for a file that its texts name: beside the questions, and over what a task delivers.
+priv fn has_side(s: vstack.page.State) -> bool {
+    if s.detail.task == "" { s.screen is .Inbox && vstack.page.inbox.has_room(s) } else { s.detail.tab is .Review && !vstack.page.detail.is_compact(s) }
+}
+
+/// Reads a file of this computer beside the text that names it or, where that has no side, over the page.
 pub fn read_named(mut s: vstack.page.State, move named: Named, mut cmds: ui.Cmds<vstack.page.Msg>) {
     if !(s.overlay is .None) { return }
     let (path, opener) = ("${named.path}", named.opener)
     s.asks.push(.Call { key: "places:read:$path", method: "POST", path: "${vstack.page.places.READ}", body: vstack.page.places.body_of(path) })
-    dropped(mut s)
+    shut(mut s)
     let name = "${path[(path.rfind("\\") ?? 0u64) + 1u64..]}"
     let ending = vstack.domain.text_ending(path) ?? ""
     let own = vstack.contracts.AttachmentView { id: "$path", name: "$name", kind: .File, src: "", alt: "", text: .Some("$ending"), file: .Some(move name) }
-    s.detail.paper = .Some(Paper { own, form: form_by(ending), named: .Some(move named), seen: [std.sync.Atomic.new(0u64)] })
-    for area in [BESIDE, NAME] { s.pieces.scroll(area, vstack.kit.scroller.Offset {}) }
-    if !vstack.page.inbox.has_room(s) { cover(mut s, opener, mut cmds) }
+    s.detail.named = .Some(Paper { own, form: form_by(ending), named: .Some(move named), seen: [std.sync.Atomic.new(0u64)] })
+    for area in [NAMED, NAME] { s.pieces.scroll(area, vstack.kit.scroller.Offset {}) }
+    if !has_side(s) { cover(mut s, opener, mut cmds) }
 }
 
 /// The server's answer to [[read_named]].
 pub fn heard(mut s: vstack.page.State, path: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let found: Option<vstack.contracts.PlaceFile> = if status == 200 { (try std.json.decode<vstack.contracts.PlaceFile>(body)).ok() } else { .None }
-    let .Some(file) = found else { answered(mut s, path, if status == 200 { 500 } else { status }, body, mut cmds); return }
-    let .Some(source) = file.picture else { answered(mut s, path, 200, file.text ?? "", mut cmds); return }
-    let .Some(paper) = move s.detail.paper else { s.detail.paper = .None; return }
-    if paper.own.id == path {
-        paper.waits = false
-        paper.form = .Picture
-        paper.own.kind = .Image
-        paper.own.src = "$source"
+    let .Some(paper) = move s.detail.named else { s.detail.named = .None; return }
+    if paper.own.id != path || !paper.waits { s.detail.named = .Some(move paper); return }
+    let picture: Option<str> = if found is .Some(file) { file.picture.clone() } else { .None }
+    let .Some(source) = picture else {
+        s.detail.named = .Some(if found is .Some(file) { filled(move paper, 200, file.text ?? "") } else { filled(move paper, if status == 200 { 500 } else { status }, body) })
+        settle(mut s)
+        land(s, mut cmds)
+        return
     }
-    s.detail.paper = .Some(move paper)
+    paper.waits = false
+    paper.form = .Picture
+    paper.own.kind = .Image
+    paper.own.src = move source
+    s.detail.named = .Some(move paper)
     let opener = s.opener
     if s.overlay is .Reader { enlarge_named(mut s, opener, mut cmds) }
 }
 
 /// Shows over the page the file of this computer that is being read: a picture with what the viewer does to it.
 pub fn enlarge_named(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
-    let .Some(paper) = s.detail.paper else { return }
-    if paper.named is .None { return }
+    let .Some(paper) = s.detail.named else { return }
     if !(paper.form is .Picture) { cover(mut s, opener, mut cmds); return }
     s.overlay = .None
     s.opener = opener
@@ -145,44 +167,58 @@ pub fn enlarge_named(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<
 
 /// The file of this computer that is being read, when it is beside what names it.
 pub fn named_beside(s: vstack.page.State) -> Option<Named> {
-    if s.detail.task != "" || !(s.screen is .Inbox) { return .None }
-    let .Some(paper) = s.detail.paper else { return .None }
+    let .Some(paper) = s.detail.named else { return .None }
     let .Some(named) = paper.named else { return .None }
-    .Some(Named { path: "${named.path}", question: "${named.question}", opener: named.opener })
+    let here = if s.detail.task == "" { s.screen is .Inbox } else { s.detail.tab is .Review }
+    if here && named.task == s.detail.task { .Some(named.clone()) } else { .None }
 }
 
 pub fn answered(mut s: vstack.page.State, id: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let .Some(paper) = move s.detail.paper else { s.detail.paper = .None; return }
     if paper.own.id != id || !paper.waits { s.detail.paper = .Some(move paper); return }
+    s.detail.paper = .Some(filled(move paper, status, body))
+    settle(mut s)
+    if s.detail.named is .None { land(s, mut cmds) }
+}
+
+/// The file with what the server said of it.
+priv fn filled(move own: Paper, status: i64, body: str) -> Paper {
+    let paper = move own
     paper.waits = false
     if status != 200 { paper.error = vstack.page.project.refusal(status, body).error } else if body.contains("\0") { paper.error = "The file is not text." } else if vstack.domain.js_trim(body) == "" { paper.error = "The file is empty." } else {
         paper.text = "$body"
         // Words that only call themselves a patch are still there to read.
         if paper.form is .Patch && vstack.view.parse_patch(body).is_empty() { paper.form = .Code }
     }
-    s.detail.paper = .Some(move paper)
-    settle(mut s)
-    land(s, mut cmds)
+    move paper
 }
 
-pub fn dropped(mut s: vstack.page.State) {
+/// Ends the reading of the file that a text names; what was in its place is there again.
+pub fn shut(mut s: vstack.page.State) {
+    if s.detail.named is .None { return }
+    s.detail.named = .None
+    for name in [NAMED, NAME] { s.pieces.empty_diff(name) }
+}
+
+priv fn dropped(mut s: vstack.page.State) {
     s.detail.paper = .None
     for name in [BESIDE, NAME] { s.pieces.empty_diff(name) }
 }
 
 /// Nothing is over the page any more; what is beside the files stays.
 pub fn closed(mut s: vstack.page.State) {
-    if named_beside(s) is .Some(_) && !vstack.page.inbox.has_room(s) { dropped(mut s); return }
+    if !has_side(s) { shut(mut s) }
     s.pieces.empty_diff(NAME)
-    match move s.detail.paper {
-        .Some(paper) => s.detail.paper = .Some(Paper { large: vstack.page.paper.Sheet {}, ..move paper }),
-        .None => s.detail.paper = .None,
-    }
+    s.detail.named = small(move s.detail.named)
+    s.detail.paper = small(move s.detail.paper)
 }
+
+/// The file without the text that was laid for over the page.
+priv fn small(move own: Option<Paper>) -> Option<Paper> { if own is .Some(paper) { .Some(Paper { large: vstack.page.paper.Sheet {}, ..move paper }) } else { .None } }
 
 /// Keeps a file of the task beside the others: the one that was chosen or, until then, the first that can be read.
 priv fn choose(mut s: vstack.page.State) {
-    if s.overlay is .Reader || named_beside(s) is .Some(_) { return }
+    if s.overlay is .Reader { return }
     let next: str = ""
     if s.detail.task != "" && !vstack.page.detail.is_compact(s) {
         if !(s.detail.tab is .Review || s.detail.tab is .Details) { return }
@@ -196,37 +232,42 @@ priv fn choose(mut s: vstack.page.State) {
 }
 
 pub fn copy(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
-    let .Some(paper) = s.detail.paper else { return }
-    let text = "${paper.text}"
+    let text = if s.detail.named is .Some(own) { "${own.text}" } else if s.detail.paper is .Some(own) { "${own.text}" } else { return }
     vstack.page.pieces.on(mut s, .Copy(move text), mut cmds)
 }
 
-/// Lays the text again when the window, or how close things are, changed.
+/// Lays the texts again when the window, or how close things are, changed.
 pub fn settle(mut s: vstack.page.State) {
+    if s.overlay is .None && named_beside(s) is .None { shut(mut s) }
     choose(mut s)
-    let sp = s.theme().space
     let over = s.overlay is .Reader && s.width > 0.0
-    let (narrow, wide) = (if s.detail.paper is .Some(own) { own.width() } else { 0.0 }, if over { width(s.width, s.dialog_maximized, sp) } else { 0.0 })
-    let (lay, large) = (false, false)
-    if s.detail.paper is .Some(own) {
-        if own.text == "" { return }
-        if own.form is .Patch {
-            let source = (own.own.id.clone(), name_of(own.own), own.text.clone())
-            for name in [BESIDE, NAME] { if (if name == NAME { over } else if own.named is .Some(_) { vstack.page.inbox.has_room(s) } else { !vstack.page.detail.is_compact(s) }) && !holds(s, name, source.0) { s.pieces.show_diff(name, vstack.page.diff.Source.of(source.0, source.1, source.2)) } }
-            return
+    let named = s.detail.named is .Some(_)
+    let paper = move s.detail.paper
+    s.detail.paper = .None
+    s.detail.paper = settled(mut s, move paper, BESIDE, !vstack.page.detail.is_compact(s), over && !named)
+    let file = move s.detail.named
+    s.detail.named = .None
+    s.detail.named = settled(mut s, move file, NAMED, has_side(s), over)
+}
+
+/// A file with its text laid for each place where it is in view: `name`, when it is `there`, and `over` the page.
+priv fn settled(mut s: vstack.page.State, move own: Option<Paper>, name: str, there: bool, over: bool) -> Option<Paper> {
+    let .Some(paper) = move own else { return .None }
+    if paper.text == "" { return .Some(move paper) }
+    if paper.form is .Patch {
+        for (area, seen) in [(name.clone(), there), (NAME.clone(), over)] {
+            if seen && !holds(s, area, paper.own.id) { s.pieces.show_diff(area, vstack.page.diff.Source.of(paper.own.id.clone(), name_of(paper.own), paper.text.clone())) }
         }
-        lay = narrow > 0.0 && !own.sheet.fits(narrow, sp)
-        large = over && !own.large.fits(wide, sp)
+        return .Some(move paper)
     }
-    if !lay && !large { return }
-    match move s.detail.paper {
-        .Some(paper) => {
-            if lay { paper.sheet = laid(paper, narrow, sp) }
-            if large { paper.large = laid(paper, wide, sp) }
-            s.detail.paper = .Some(move paper)
-        }
-        .None => s.detail.paper = .None,
+    let sp = s.theme().space
+    let narrow = paper.width()
+    if narrow > 0.0 && !paper.sheet.fits(narrow, sp) { paper.sheet = laid(paper, narrow, sp) }
+    if over {
+        let wide = width(s.width, s.dialog_maximized, sp)
+        if !paper.large.fits(wide, sp) { paper.large = laid(paper, wide, sp) }
     }
+    .Some(move paper)
 }
 
 priv fn holds(s: vstack.page.State, name: str, id: str) -> bool { s.pieces.diff(name) is .Some(at) && s.pieces.diffs[at].1.source.key == id }
@@ -276,7 +317,7 @@ priv fn width(window: f32, maximized: bool, sp: vstack.kit.theme.Space) -> f32 {
 
 /// The file beside the text that names it: the same head as over the page, and what it says under it.
 pub fn pane(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, w: f32, h: f32, t: vstack.kit.theme.Theme) {
-    let .Some(paper) = s.detail.paper else { return }
+    let .Some(paper) = s.detail.named else { return }
     let sp = t.space
     let round = t.shape.surface_at(h)
     let style = v.style(ui.Style { bg: .Some(t.stat), border_w: 1.0, border: .Some(t.edge_on(t.stat)), radius: round, pad: ui.Insets.all(1.0), clip_children: true })
@@ -287,11 +328,12 @@ pub fn pane(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, w: f32, h: f3
     paper.seen[0u64].store(inside.to_bits().to_u64(), .Relaxed)
     v.col("file", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
         v.describe(0u8, name_of(paper.own))
-        if s.overlay is .None { v.key(.Escape, ui.Mods {}, .Place(.Shut)) }
+        // In a task the key is the page's, which knows what it closes first.
+        if s.overlay is .None && s.detail.task == "" { v.key(.Escape, ui.Mods {}, .Place(.Shut)) }
         let large = v.scope_id().child("head").child("maximize").child("hit")
         head(mut v, s, paper, Bar { w: inside, h: head_h, pad, side, base: t.stat, larger: .Some(("Open large", vstack.kit.icon.MAXIMIZE, .Place(.Enlarge(large)))), close: .Place(.Shut) }, t)
         edge(mut v, inside, t.stat, t)
-        v.stack("page", ui.Box { w: .Fixed(inside), h: .Fixed(left) }) { mut v => page(mut v, s, paper, BESIDE, inside, left, false, t, t.stat) }
+        v.stack("page", ui.Box { w: .Fixed(inside), h: .Fixed(left) }) { mut v => page(mut v, s, paper, NAMED, inside, left, false, t, t.stat) }
     }
 }
 
@@ -312,8 +354,12 @@ priv fn first_id() -> ui.Id { vstack.page.detail.reader_id().child("head").child
 
 pub fn ends() -> vstack.kit.place.Ends { vstack.kit.place.Ends { first: first_id(), before: vstack.page.detail.reader_id().child("head").child("close").child("hit") } }
 
+/// Draws over the page the file that is being read: the one that a text names, before the one of the task.
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
-    let .Some(paper) = s.detail.paper else { return }
+    if s.detail.named is .Some(own) { large(mut v, s, own, t) } else if s.detail.paper is .Some(own) { large(mut v, s, own, t) }
+}
+
+priv fn large(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, paper: Paper, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let (window, tall) = (v.width(), v.height() - t.strip)
     let sheet = window < vstack.page.dialog.SHEET

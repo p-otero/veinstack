@@ -41,9 +41,10 @@ Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pa
 - **Una ruta de Windows, un `file://` o una dirección web dentro de un texto es un enlace** (`view/text/links` los encuentra y
   `page/parts/places` los dibuja y los abre). Una ruta solo lo es cuando el servidor contesta que existe. Si lleva
   espacios se proponen varias lecturas y vale la más larga que exista.
-- **Un archivo se lee sin salir de la bandeja.** `page/detail/detail_reader`, el mismo lector de la revisión, lo pinta a la derecha de las
-  preguntas, que se quedan en una columna; donde no caben los dos, en un diálogo. Lee texto de hasta 1 MB y fotos PNG o JPEG de
-  hasta 32 MB. En las demás pantallas un archivo se enseña marcado en su carpeta.
+- **Un archivo se lee sin salir de donde se nombra.** `page/detail/detail_reader`, el mismo lector de los adjuntos, lo pinta a la
+  derecha de las preguntas de la bandeja, que se quedan en una columna, y en la revisión de una tarea sobre los ficheros que
+  entrega, que vuelven como estaban al cerrarlo. En el resto de la tarea, en Memory, en Git y donde no caben los dos, se abre en
+  un diálogo. Lee texto de hasta 1 MB y fotos PNG o JPEG de hasta 32 MB. En las demás pantallas se enseña marcado en su carpeta.
 - **Nunca se ejecuta nada.** Una carpeta se abre en el Explorador; de un archivo se enseña lo que dice o dónde está.
 - **Son texto normal, a propósito**, las rutas de red y las unidades de red, porque solo mirarlas puede mandar a otro equipo la
   contraseña cifrada de Windows, y esos textos los escriben agentes. También todas las rutas desde el móvil.

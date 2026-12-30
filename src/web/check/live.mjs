@@ -988,6 +988,29 @@ const CASES = {
     }
     same(asked, [there, there], "what was read")
   },
+  "a file that a task names is read beside its review, and over the page in its details": async (open, server, shot) => {
+    const there = "C:\\Invented\\harbour\\plan.md"
+    server.task("TDW-005").goal = `The map goes as ${there} says.`
+    server.rules["/api/places"] = async (request) => {
+      let text = ""
+      for await (const part of request) text += part
+      return [200, { places: JSON.parse(text).paths.map((path) => ({ path, kind: "file" })) }]
+    }
+    server.rules["/api/places/read"] = () => [200, { path: there, text: "# Tides\n\nThe ferry sails at six.\n", picture: null }]
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    const link = () => page.evaluate("[...document.querySelectorAll('#access button')].some((own) => own.ariaLabel.startsWith('Open file'))")
+    for (const [tab, over] of [["Review", false], ["Details", true]]) {
+      if (over) await press(page, tab)
+      await until("the link", link, 3000)
+      await hit(page, "Open file")
+      await shows(page, "The ferry sails at six.", 2000)
+      same(Boolean(await control(page, "Maximize dialog (M)")), over, "whether it is over the page")
+      await shot(page, `file-${tab.toLowerCase()}`)
+      await page.key("Escape")
+      await until("the file to close", async () => !(await seen(page, "The ferry sails at six.")), 2000)
+      await inTask(page, "TDW-005")
+    }
+  },
   "answers a question, sends its message again and finds it in the history": async (open, server, shot) => {
     const page = await open({ query: "?project=TDW&view=inbox" })
     await shows(page, "Keep the price it was sold at")
