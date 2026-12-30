@@ -23,6 +23,8 @@ pub enum Dialog {
     Services
     /// What the person has to know before it is done.
     Order(vstack.page.project_orders.Order)
+    /// What the coordinator is asked about how the app starts.
+    Request
 }
 
 /// Something that did not go as asked, over the list.
@@ -47,6 +49,10 @@ pub struct State {
     pub trees: vstack.view.Fetched<vstack.page.project_data.Environments> = unread<vstack.page.project_data.Environments>()
     pub setup: vstack.view.Fetched<vstack.page.project_data.Setup> = unread<vstack.page.project_data.Setup>()
     pub services: vstack.view.Fetched<vstack.page.project_services.Services> = unread<vstack.page.project_services.Services>()
+    /// What the coordinator was asked last about how the app starts.
+    pub request: vstack.view.Fetched<vstack.page.project_request.Request> = unread<vstack.page.project_request.Request>()
+    /// The last request is being sent again.
+    pub resending: bool = false
     /// The service whose log is in view.
     pub log: Option<str> = .None
     pub orders: vstack.page.project_orders.State = vstack.page.project_orders.State {}
@@ -132,6 +138,9 @@ pub enum Msg {
     Service(vstack.page.project_orders.Msg)
     AcceptProposal
     DiscardProposal
+    /// Opens the dialog that asks the coordinator. The node is what opened it.
+    AskCoordinator(ui.Id)
+    ResendRequest
 }
 
 /// The scroll area of the screen.
@@ -156,12 +165,13 @@ pub fn call(mut s: vstack.page.State, what: str, path: str, body: str = "") {
 
 pub fn read(mut s: vstack.page.State, what: str) {
     let query = "?project=${s.environments.prefix}"
-    call(mut s, what, match what { "setup" => "$API/app$query", "shared" => "$API/shared$query", "services" => "$API/services$query", _ => "$API$query" })
+    call(mut s, what, match what { "setup" => "$API/app$query", "shared" => "$API/shared$query", "services" => "$API/services$query", "request" => "$API/request$query", _ => "$API$query" })
 }
 
 priv fn read_all(mut s: vstack.page.State) {
     for what in ["trees", "setup", "shared"] { read(mut s, what) }
     vstack.page.project_orders.read(mut s)
+    if s.environments.tab is .Start { read(mut s, "request") }
 }
 
 priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
@@ -189,7 +199,8 @@ priv fn opened(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
         s.environments.shared = old.shared
         s.environments.services = old.services
         s.environments.names = old.names
-    }
+        s.environments.request = old.request
+    } else { s.pieces.write(vstack.page.project_request.DRAFT, "") }
     read_all(mut s)
     arm(s, mut cmds)
 }
@@ -205,6 +216,7 @@ priv fn poll(mut s: vstack.page.State, turn: u64, mut cmds: ui.Cmds<vstack.page.
     arm(s, mut cmds)
     if s.hidden || s.detail.task != "" { return }
     s.environments.beats += 1u64
+    if s.environments.tab is .Start && s.environments.request.data is .Some(own) && own.is_on_its_way() && !s.environments.resending { read(mut s, "request") }
     vstack.page.project_orders.look(mut s)
     if s.environments.beats % WHOLE == 0u64 {
         read(mut s, "trees")
@@ -434,12 +446,38 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
             s.environments.phone = status == 403 && refusal(status, body).code == "env_on_computer"
             if s.environments.phone { read_names(mut s) } else { s.environments.shared = fetched(s.environments.shared.data.clone(), status, body) }
         }
+        "request" => if !s.environments.resending && !(s.environments.waits && s.environments.dialog is .Request) { s.environments.request = fetched(s.environments.request.data.clone(), status, body) },
+        "ask" => asked(mut s, status, body, mut cmds),
+        "resend" => resent(mut s, status, body),
         "names" => s.environments.names = fetched(s.environments.names.data.clone(), status, body),
         "port" => port_told(mut s, status, body, mut cmds),
         "save" => saved(mut s, status, body, mut cmds),
         "accept" | "discard" => settled(mut s, what == "accept", status, body, mut cmds),
         _ => {},
     }
+}
+
+priv fn asked(mut s: vstack.page.State, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let mine = s.environments.waits && s.environments.dialog is .Request && s.overlay is .Screen
+    s.environments.waits = false
+    if status != 200 {
+        let why = refusal(status, body).error
+        if mine { s.environments.wrong = move why } else { notice(mut s, "The coordinator was not asked", why, "") }
+        read(mut s, "request")
+        return
+    }
+    s.environments.request = fetched(s.environments.request.data.clone(), status, body)
+    s.pieces.write(vstack.page.project_request.DRAFT, "")
+    if mine { vstack.page.close(mut s, mut cmds) }
+    let arrived = s.environments.request.data is .Some(own) && own.last is .Some(last) && last.state is .Sent
+    s.asks.push(.Say(if arrived { "Sent to the coordinator" } else { "It has not arrived yet. VeinStack keeps trying" }))
+}
+
+priv fn resent(mut s: vstack.page.State, status: i64, body: str) {
+    s.environments.resending = false
+    // Another try may have been under way, and then what it says now is what counts.
+    if status != 200 && status != 409 { notice(mut s, "The request was not sent again", refusal(status, body).error, "") }
+    read(mut s, "request")
 }
 
 priv const BRANCHES: str = "branches="
@@ -457,6 +495,11 @@ priv fn confirm(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     if s.environments.waits { return }
     match s.environments.dialog.clone() {
         .None => {},
+        .Request => {
+            s.environments.wrong = ""
+            s.environments.waits = true
+            call(mut s, "ask", "$API/request/send?project=${s.environments.prefix}", "{\"comment\":${std.json.encode(s.pieces.written(vstack.page.project_request.DRAFT))}}")
+        }
         .Order(order) => {
             vstack.page.close(mut s, mut cmds)
             vstack.page.project_orders.send(mut s, order.clone(), mut cmds)
@@ -561,7 +604,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
             vstack.page.env.clear(mut s)
             if s.environments.prefix == "" { return }
-            match tab { .Worktrees => read(mut s, "trees"), .Services => vstack.page.project_orders.read(mut s), .Shared => read(mut s, "shared"), .Start => read(mut s, "setup") }
+            match tab { .Worktrees => read(mut s, "trees"), .Services => vstack.page.project_orders.read(mut s), .Shared => read(mut s, "shared"), .Start => { read(mut s, "setup"); read(mut s, "request") } }
             look_soon(mut s, mut cmds)
         }
         .Poll(turn) => poll(mut s, turn, mut cmds),
@@ -648,5 +691,17 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Service(own) => vstack.page.project_orders.on(mut s, move own, mut cmds),
         .AcceptProposal => settle(mut s, "accept"),
         .DiscardProposal => settle(mut s, "discard"),
+        .AskCoordinator(opener) => {
+            if !s.pieces.has(vstack.page.project_request.DRAFT) { s.pieces.write(vstack.page.project_request.DRAFT, "") }
+            s.pieces.enter(vstack.page.project_request.DRAFT)
+            open(mut s, .Request, vstack.page.project_request.comment_id(), opener, mut cmds)
+        }
+        .ResendRequest => {
+            let .Some(own) = s.environments.request.data.clone() else { return }
+            let .Some(last) = own.last else { return }
+            if s.environments.resending { return }
+            s.environments.resending = true
+            call(mut s, "resend", "/api/messages/${last.id}/retry", "{}")
+        }
     }
 }
