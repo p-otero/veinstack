@@ -25,4 +25,4 @@ if (host === "web") {
   blood("build", "vstack.web", "--cdylib", "--target", "wasm32-unknown-unknown", "-o", join(page, "surface.wasm"))
   execFileSync(process.execPath, [join(folder, "src/web/build.mjs"), page, "--keep-wasm"], { stdio: "inherit" })
   for (const name of readdirSync(join(root, "src/samples/pictures"))) copyFileSync(join(root, "src/samples/pictures", name), join(page, "pictures", name))
-} else blood("build", "vstack.desktop.main", "--release", "-o", join(folder, "samples.exe"))
+} else blood("build", "vstack.desktop.dev.main", "--release", "-o", join(folder, "samples.exe"))
