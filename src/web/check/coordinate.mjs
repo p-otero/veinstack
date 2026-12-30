@@ -96,7 +96,7 @@ const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
     const text = did(MAIN, ["coordinate"])
-    has(text, "COORD rev=", "proto=v2", "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
+    has(text, "COORD rev=", "proto=v2", "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "Never paste every picture: at most three", "the link to its review", "at most three of them", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
     read.coordinator = text.length
     const rev = text.match(/COORD rev=(\d+)/)[1]
     const noop = did(MAIN, ["coordinate", "--since", rev])
