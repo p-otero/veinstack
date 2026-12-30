@@ -1,0 +1,233 @@
+/// The files a task left, as a small tree with the one that is being read beside it. Without room beside it, or when
+/// none can be read here, the tree is a card of its own and a file opens over the page.
+namespace vstack.page.detail_tree
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const MARK: f32 = 14.0
+priv const ICON: f32 = 16.0
+/// The least a file needs beside the tree.
+priv const LEAST_PAGE: f32 = 320.0
+/// A card wider than this leaves the names far from what kind they are.
+priv const CARD: f32 = 480.0
+
+/// The part of the page that is open while the tree is put away.
+pub const AWAY: str = "tree"
+
+/// What opens the file large.
+pub const LARGE: str = "file-large"
+
+/// The files of one attempt.
+priv struct Folder {
+    attempt: str
+    files: Vec<vstack.contracts.AttachmentView>
+}
+
+priv fn folders(task: vstack.contracts.TaskView) -> Vec<Folder> {
+    let out: Vec<Folder> = []
+    for group in vstack.view.attachment_groups(task) {
+        let files: Vec<vstack.contracts.AttachmentView> = [own.clone() for own in group.attachments if own.kind is .File]
+        if !files.is_empty() { out.push(Folder { attempt: "${group.attempt ?? vstack.page.detail_files.NO_ATTEMPT}", files: move files }) }
+    }
+    out
+}
+
+pub fn row_key(id: str) -> str { "file-$id" }
+
+pub fn folder_key(attempt: str) -> str { "folder-$attempt" }
+
+priv fn fold_name(attempt: str) -> str { "tree:$attempt" }
+
+/// The letters after the last dot of a file's name.
+fn file_kind(name: str) -> str {
+    let at = name.rfind(".") ?? name.len
+    if at + 1u64 >= name.len || name.len - at > 6u64 { return "" }
+    for i in at + 1u64..name.len {
+        let c = name.byte(i)
+        if !(c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8) { return "" }
+    }
+    vstack.domain.js_upper(name[at + 1u64..name.len])
+}
+
+/// What the row of a file calls it: its ending, which the name often leaves out.
+priv fn kind_of(own: vstack.contracts.AttachmentView) -> str { if own.text is .Some(ending) { vstack.domain.js_upper(ending) } else { file_kind(own.name) } }
+
+/// A line of the tree: the attempt `folder`, or one of its files.
+@derive(Copy)
+priv struct Row {
+    folder: u64
+    file: Option<u64>
+}
+
+priv struct Tree {
+    list: Vec<Folder>
+    /// Whether the attempts have lines of their own.
+    named: bool
+    open: Vec<bool>
+    rows: Vec<Row>
+}
+
+priv fn Tree.of(s: vstack.page.State, task: vstack.contracts.TaskView) -> Tree {
+    let list = folders(task)
+    let named = list.len() > 1u64
+    // The last attempt is open until somebody closes it, and the others the other way round.
+    let open: Vec<bool> = [!named || (i == 0u64) != s.detail.is_open(fold_name(list[i].attempt)) for i in 0..list.len()]
+    let rows: Vec<Row> = []
+    for i in 0..list.len() {
+        if named { rows.push(Row { folder: i, file: .None }) }
+        if open[i] { for at in 0..list[i].files.len() { rows.push(Row { folder: i, file: .Some(at) }) } }
+    }
+    Tree { list: move list, named, open: move open, rows: move rows }
+}
+
+priv fn Tree.count(own: Tree) -> u64 {
+    let all: u64 = 0
+    for folder in own.list { all += folder.files.len() }
+    all
+}
+
+priv fn Tree.reads(own: Tree) -> bool {
+    for folder in own.list { for file in folder.files { if file.text is .Some(_) { return true } } }
+    false
+}
+
+/// The files of the task from `at` on; gives their height.
+pub fn build(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let own = Tree.of(s, task)
+    if own.list.is_empty() { return 0.0 }
+    let beside = own.reads() && !vstack.page.detail.is_compact(s) && at.w >= vstack.page.diff.TREE + t.space.group + LEAST_PAGE
+    if beside && s.detail.paper is .Some(paper) { return open(mut out, s, own, paper, at, t, base) }
+    card(mut out, s, own, at, t, base)
+}
+
+/// The tree and the file that is being read, under a line with its name and what can be done with it.
+priv fn open(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, own: Tree, paper: vstack.page.reader.Paper, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let sp = t.space
+    let several = own.count() > 1u64
+    let listed = several && !s.detail.is_open(AWAY)
+    let x = at.x
+    if several {
+        let round = t.shape.control_at(sp.control)
+        let skin = if listed { vstack.kit.controls.Skin.primary(t, round) } else { vstack.kit.controls.Skin.outline(t, base, round) }
+        icon(mut out, "files", "Files", vstack.kit.icon.PANEL_LEFT, x, at.y, sp.control, skin, if listed { t.primary_ink } else { t.ink }, .Detail(.Toggle("$AWAY")), if listed { ui.EXPANDED } else { 0u8 })
+        x += sp.control + sp.items
+    }
+    head(mut out, s, paper, x, at.y, at.x + at.w - x, t, base)
+    let y = at.y + sp.control + sp.items
+    let left = if listed { vstack.page.diff.TREE + sp.group } else { 0.0 }
+    let deep = if listed { lines(mut out, own, paper.own.id, at.x, y, vstack.page.diff.TREE, true, t) } else { 0.0 }
+    let w = at.w - left
+    let h = vstack.page.reader.height(s, paper, w, t)
+    out.add("file-page", at.x + left, y, w, h, .Paper)
+    sp.control + sp.items + h.max(deep)
+}
+
+priv fn icon(mut out: vstack.page.detail_sheet.Sheet, key: str, name: str, mark: str, x: f32, y: f32, side: f32, skin: vstack.kit.controls.Skin, ink: ui.Color, move msg: vstack.page.Msg, flags: u8) {
+    out.add(key, x, y, side, side, .Press(vstack.page.detail_sheet.Press { name: "$name", skin, msg: move msg, flags, tip: "$name" }))
+    out.glyph("$key-mark", x + (side - ICON) / 2.0, y + (side - ICON) / 2.0, mark, ICON, ink)
+}
+
+priv fn head(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, paper: vstack.page.reader.Paper, x: f32, y: f32, w: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let sp = t.space
+    let side = sp.control
+    let skin = vstack.kit.controls.Skin.ghost(t, base, t.shape.control_at(side))
+    let right = x + w - side
+    icon(mut out, LARGE, "Open large", vstack.kit.icon.MAXIMIZE, right, y, side, skin, t.ink, .Detail(.Enlarge("${paper.own.id}", vstack.page.detail_sheet.hit_id(vstack.page.detail.body_home(), LARGE))), 0u8)
+    if paper.text != "" {
+        right -= side + sp.inline
+        let done = s.pieces.copied == paper.text
+        icon(mut out, "file-copy", if done { "Copied" } else { "Copy text" }, if done { vstack.kit.icon.CHECK } else { vstack.kit.icon.COPY }, right, y, side, skin, if done { t.tint(.Success).solid } else { t.ink }, .Detail(.CopyText), 0u8)
+    }
+    right -= side + sp.inline
+    icon(mut out, "file-original", "Open original", vstack.kit.icon.EXTERNAL_LINK, right, y, side, skin, t.ink, .Link("${paper.own.href ?? paper.own.src}"), 0u8)
+    let count = paper.count_text()
+    if count != "" {
+        right -= vstack.kit.metrics.width(count, sp.caption.size, REGULAR) + sp.items
+        let _ = out.line("file-count", right, y + (side - sp.caption.line) / 2.0, count, sp.caption, REGULAR, t.quiet)
+    }
+    out.glyph("file-mark", x, y + (side - ICON) / 2.0, vstack.page.reader.mark_of(.Some(paper.form), paper.own.text ?? ""), ICON, t.quiet)
+    let from = x + ICON + sp.inline
+    let _ = out.clipped("file-name", from, y + (side - TEXT.line) / 2.0, paper.own.name, TEXT, MEDIUM, t.ink, right - sp.items - from)
+}
+
+/// The tree by itself, which opens and closes.
+priv fn card(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, own: Tree, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let sp = t.space
+    let w = at.w.min(CARD)
+    let high = sp.pressed(sp.control)
+    let fill = t.card_on(base)
+    let shown = !s.detail.is_open(AWAY)
+    let box = out.open_box("files-card", vstack.page.detail_sheet.Slot { x: at.x, y: at.y, w }, fill, t.edge_on(base))
+    let count = vstack.view.files_text(own.count().to_i64())
+    let skin = vstack.kit.controls.Skin.ghost(t, fill, t.shape.control_at(high))
+    out.add("files", at.x + 1.0, at.y + 1.0, w - 2.0, high, .Press(vstack.page.detail_sheet.Press { name: "Files, $count", skin, msg: .Detail(.Toggle("$AWAY")), flags: if shown { ui.EXPANDED } else { 0u8 } }))
+    let x = at.x + 1.0 + sp.item_pad_x
+    let line = at.y + 1.0 + (high - TEXT.line) / 2.0
+    out.glyph("files-mark", x, at.y + 1.0 + (high - ICON) / 2.0, vstack.kit.icon.PANEL_LEFT, ICON, t.quiet)
+    x += ICON + sp.inline
+    x += out.line("files-text", x, line, "Files", TEXT, MEDIUM, t.ink) + sp.inline
+    let _ = out.line("files-count", x, at.y + 1.0 + (high - sp.caption.line) / 2.0, count, sp.caption, REGULAR, t.quiet)
+    out.glyph("files-arrow", at.x + w - 1.0 - sp.item_pad_x - ICON, at.y + 1.0 + (high - ICON) / 2.0, if shown { vstack.kit.icon.CHEVRON_UP } else { vstack.kit.icon.CHEVRON_DOWN }, ICON, t.quiet)
+    let h = high + 2.0
+    if shown { h += lines(mut out, own, "", at.x + sp.inline, at.y + 1.0 + high, w - 2.0 * sp.inline, false, t) + sp.inline }
+    out.close_box(box, h, t)
+    h
+}
+
+/// The lines of the tree; `here` is the file beside it. Gives their height.
+priv fn lines(mut out: vstack.page.detail_sheet.Sheet, own: Tree, here: str, x: f32, y: f32, w: f32, beside: bool, t: vstack.kit.theme.Theme) -> f32 {
+    let sp = t.space
+    let kind = sp.dense()
+    let tall = sp.pressed(kind.line + 2.0 * sp.item_pad_y)
+    for i in 0..own.rows.len() {
+        let (up, down) = (i > 0u64, i + 1u64 < own.rows.len())
+        let top = y + i.to_f32() * tall
+        let folder = own.list[own.rows[i].folder]
+        let words = top + (tall - kind.line) / 2.0
+        let mark = top + (tall - MARK) / 2.0
+        let end = x + w - sp.inline
+        let .Some(at) = own.rows[i].file else {
+            let shown = own.open[own.rows[i].folder]
+            let key = folder_key(folder.attempt)
+            let name = vstack.view.attempt_name(folder.attempt)
+            let count = vstack.view.files_text(folder.files.len().to_i64())
+            let turn = vstack.page.Msg.Detail(.Toggle(fold_name(folder.attempt)))
+            let skin = vstack.kit.controls.Skin { fill: ui.Color.clear(), hover: t.muted, radius: t.shape.control_at(tall) }
+            out.add(key, x, top, w, tall, .Press(vstack.page.detail_sheet.Press {
+                name: "$name, $count", skin, msg: turn.clone(), flags: if shown { ui.EXPANDED } else { 0u8 }, keys: [(if shown { ui.KeyIn.Left } else { ui.KeyIn.Right }, turn.clone())], up, down
+            }))
+            out.glyph("$key-arrow", x + sp.inline, mark, if shown { vstack.kit.icon.CHEVRON_DOWN } else { vstack.kit.icon.CHEVRON_RIGHT }, MARK, t.ink)
+            out.glyph("$key-mark", x + 2.0 * sp.inline + MARK, mark, vstack.kit.icon.FOLDER, MARK, t.quiet)
+            let from = x + 3.0 * sp.inline + 2.0 * MARK
+            let tail = end - vstack.kit.metrics.width(count, sp.caption.size, REGULAR)
+            let _ = out.line("$key-count", tail, top + (tall - sp.caption.line) / 2.0, count, sp.caption, REGULAR, t.quiet)
+            let _ = out.clipped("$key-text", from, words, name, kind, REGULAR, t.ink, tail - sp.inline - from)
+            continue
+        }
+        let file = folder.files[at].clone()
+        let key = row_key(file.id)
+        let form = vstack.page.reader.form_of(file)
+        let picked = file.id == here
+        let skin = vstack.kit.controls.Skin { fill: if picked { t.muted } else { ui.Color.clear() }, hover: t.muted, radius: t.shape.control_at(tall) }
+        let msg: vstack.page.Msg = if form is .None { .Link("${file.href ?? file.src}") } else if beside { .Detail(.Read("${file.id}")) } else { .Detail(.Enlarge("${file.id}", vstack.page.detail_sheet.hit_id(vstack.page.detail.body_home(), key))) }
+        let flags = if beside && form is .Some(_) { ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }) } else { 0u8 }
+        out.add(key, x, top, w, tall, .Press(vstack.page.detail_sheet.Press { name: "Open ${file.name}", skin, msg: move msg, flags, tip: "${file.name}", up, down }))
+        let from = x + sp.inline + (if own.named { sp.group } else { 0.0 })
+        out.glyph("$key-mark", from, mark, vstack.page.reader.mark_of(form, file.text ?? ""), MARK, t.quiet)
+        from += MARK + sp.inline
+        if form is .None {
+            end -= MARK
+            out.glyph("$key-away", end, mark, vstack.kit.icon.EXTERNAL_LINK, MARK, t.quiet)
+            end -= sp.inline
+        }
+        let ending = kind_of(file)
+        if ending != "" {
+            end -= vstack.kit.metrics.width(ending, sp.caption.size, REGULAR)
+            let _ = out.line("$key-kind", end, top + (tall - sp.caption.line) / 2.0, ending, sp.caption, REGULAR, t.quiet)
+            end -= sp.inline
+        }
+        let _ = out.clipped("$key-name", from, words, file.name, kind, REGULAR, t.ink, end - from)
+    }
+    own.rows.len().to_f32() * tall
+}

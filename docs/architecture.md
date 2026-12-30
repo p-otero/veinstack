@@ -105,9 +105,12 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
     gráfica si puede. Otro sistema es otra implementación de ese servicio. Se abre fuera del hilo que pinta, y sin sonido.
   - En la web, el `<video>` del navegador (`film.js`), que pide el fichero por partes con `Range`.
   - Los fotogramas por segundo salen del fichero. Si no los dice, la página enseña «—» en lugar del número.
-- Un adjunto de texto se lee en la página (`detail_reader`): Markdown compuesto, parches en rojo y verde, y código con colores y
-  números de línea. El servidor dice en `AttachmentView.text` cuáles puede leer. Los de más de 2 MiB, los binarios y los de una
-  copia fija del tablero se abren como fichero.
+- Los adjuntos que no son imagen ni vídeo son un árbol, como el de Changes, con el fichero elegido al lado (`detail_tree`). El
+  árbol se pliega. Con ficheros de varios intentos, cada intento es una carpeta. Sin sitio al lado, como en el móvil, el árbol es
+  una tarjeta y el fichero se abre sobre la página.
+- `detail_reader` lee los de texto: Markdown compuesto, parches en rojo y verde, y código con colores y números de línea. El
+  servidor dice en `AttachmentView.text` cuáles puede leer. Los de más de 2 MiB, los binarios y los de una copia fija del tablero
+  se abren como fichero.
 - El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono del proveedor del último. La flecha
   enseña todos los que trabajaron en ella.
 

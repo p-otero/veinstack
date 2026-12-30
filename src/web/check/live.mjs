@@ -343,7 +343,7 @@ const CASES = {
     same((await page.evaluate("window.__opened")).at(-1), own.attempts[0].thread.href, "the one that was chosen")
     await until("the list to be gone", async () => !(await seen(page, "Threads of")), 1500)
   },
-  "an attachment that is text is read in the page": async (open, server, shot) => {
+  "an attachment that is text is read beside its tree": async (open, server, shot) => {
     const own = server.task("TDW-005"), attempt = own.attempts.at(-1).id
     const file = (id, name, text) => ({ id, attempt, name, kind: "file", src: `/artifacts/${id}`, href: `/artifacts/${id}`, alt: name, text })
     own.attachments = [file("M1", "Report", "md"), file("K1", "Layers", "ts"), file("P1", "The fix", "patch")]
@@ -351,25 +351,29 @@ const CASES = {
     server.files["/artifacts/K1"] = Array.from({ length: 5000 }, (_, i) => `export const tide${i} = ${i} // ñ`).join("\n")
     server.files["/artifacts/P1"] = "diff --git a/tide.ts b/tide.ts\n--- a/tide.ts\n+++ b/tide.ts\n@@ -1 +1 @@\n-const tide = 1\n+const tide = 2\n"
     const page = await open({ query: "?project=TDW&task=TDW-005" })
-    await hit(page, "Open Report")
     await shows(page, "Tide report", 3000)
     assert(!(await seen(page, "# Tide")) && !(await seen(page, "**")), "Markdown without its signs")
     await shot(page, "read-markdown")
-    await page.key("Escape", { vk: 27 })
     await hit(page, "Open Layers")
     await shows(page, "export const tide0 = 0 // ñ", 3000)
+    assert(await seen(page, "Harbour map"), "the page of the task stays")
     await shot(page, "read-code")
-    await page.key("End", { vk: 35 })
-    await shows(page, "export const tide4999 =", 2000)
-    assert(!(await seen(page, "export const tide10 ")), "only what is in sight is drawn")
     await hit(page, "Copy text")
     await until("the button to say so", () => control(page, "Copied"), 1500)
+    await hit(page, "Open large")
+    await until("the file over the page", () => control(page, "Close (Esc)"), 1500)
+    await page.key("End", { vk: 35 })
+    await shows(page, "export const tide4999 =", 2000)
+    assert(!(await seen(page, "export const tide100 ")), "only what is in sight is drawn")
+    await shot(page, "read-large")
     await page.key("Escape", { vk: 27 })
+    await until("the page of the task", async () => (await holder(page)).startsWith("Open large"), 1500)
     await hit(page, "Open The fix")
     await shows(page, "tide.ts", 3000)
     await shot(page, "read-patch")
-    await page.key("Escape", { vk: 27 })
-    await until("the page of the task", async () => (await holder(page)).startsWith("Open The fix"), 1500)
+    await hit(page, "Files")
+    await until("the tree to be put away", async () => !(await control(page, "Open Layers")), 1500)
+    await shot(page, "read-alone")
   },
   "a task has its address": async (open) => {
     const page = await open()
