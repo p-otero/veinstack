@@ -13,9 +13,18 @@ pub fn git_info(cwd: str) -> Option<GitInfo> needs { Git, std.sys.Fs } {
     let common = Git.plain(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) ?? ""
     if common.len() == 0 { return .None }
     let bare = Git.plain(cwd, ["rev-parse", "--is-bare-repository"]) == .Some("true")
-    let root = if bare { common } else { resolve_from(resolve_path(common), "..") }
+    let root = if bare { common } else if last_part(common) == ".git" { resolve_from(resolve_path(common), "..") } else { checkout_apart(cwd, common) }
     let remote = Git.plain(cwd, ["config", "--get", "remote.origin.url"]) ?? ""
     .Some(GitInfo { root: normalize_path(root), remote_url: some_text(remote) })
+}
+
+/// The checkout of a repository whose git folder is elsewhere, as that of a submodule is.
+priv fn checkout_apart(cwd: str, common: str) -> str needs { Git, std.sys.Fs } {
+    let place = resolve_path(common)
+    if Git.plain(cwd, ["config", "--file", "$place/config", "--get", "core.worktree"]) is .Some(folder) && folder.len() > 0 { return resolve_from(place, folder) }
+    let own = Git.plain(cwd, ["rev-parse", "--absolute-git-dir"]) ?? ""
+    if path_key(own) == path_key(place) && Git.plain(cwd, ["rev-parse", "--show-toplevel"]) is .Some(top) && top.len() > 0 { return top.clone() }
+    resolve_from(place, "..")
 }
 
 /// The same settings for both halves of the diff, so `numstat` and `name-status` agree on paths.
@@ -80,6 +89,23 @@ pub fn repository_of_checkout(folder: str) -> Option<str> needs { std.sys.Fs } {
     let text = vstack.domain.js_trim(std.text.from_utf8_lossy(bytes.view_of())).replace("\\", "/")
     if !text.starts_with("gitdir:") { return .None }
     let at = text.rfind(WORKTREES) ?? text.len()
-    if at == text.len() { return .Some(folder.clone()) }
+    if at == text.len() { return repository_apart(folder, vstack.domain.js_trim(text["gitdir:".len()..])) }
     .Some(vstack.domain.js_trim(text["gitdir:".len()..at]))
+}
+
+/// The repository of a checkout whose `.git` names the folder `place`: its own unless it is a worktree of one, which
+/// only a worktree says with a `commondir`.
+priv fn repository_apart(folder: str, place: str) -> Option<str> needs { std.sys.Fs } {
+    let own = resolve_from(resolve_path(folder), place)
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("$own/commondir")
+    let .Ok(bytes) = read else { return .Some(folder.clone()) }
+    let common = resolve_from(own, vstack.domain.js_trim(std.text.from_utf8_lossy(bytes.view_of())))
+    if last_part(common) == ".git" { return .Some(forward_slashes(resolve_from(common, ".."))) }
+    let settings: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("$common/config")
+    let .Ok(text) = settings else { return .Some(folder.clone()) }
+    for line in std.text.split(std.text.from_utf8_lossy(text.view_of()), "\n") {
+        let parts = std.text.splitn(line, "=", 2)
+        if parts.len() == 2 && vstack.domain.js_lower(vstack.domain.js_trim(parts[0])) == "worktree" { return .Some(forward_slashes(resolve_from(common, vstack.domain.js_trim(parts[1])))) }
+    }
+    .Some(folder.clone())
 }
