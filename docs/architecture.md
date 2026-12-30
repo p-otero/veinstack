@@ -352,12 +352,12 @@ agentes trabajando. El prototipo en C solo sirvió para comparar:
 | Qué | Antes, en Python | Prototipo en C | Motor en Blood |
 |---|---|---|---|
 | Pasada con prioridad normal y 4 tareas | 204 s | 103 s. Junto al motor: 78 y 58 s | 102 y 63 s |
-| Pasada como la hace `vstack serve` | — | 323 s | 209 s. Con el PC al 100 % por otros programas, 17 min |
+| Pasada como la hace `vstack serve` | — | 323 s | 209 s, y 4 y 7 min dentro del servidor. Con el PC al 100 % por otros programas, 17 min |
 | Procesador de una pasada | — | 119–166 s | 114–150 s |
 | Memoria máxima | — | 42–49 MB | 22 MB, y 35 MB reservados |
-| Seguir los cambios | — | 0,6 % de un núcleo | 0,33 % de un núcleo, con 47.000 cambios en 76 s |
+| Seguir los cambios | — | 0,6 % de un núcleo | 0,33 % de un núcleo, con 47.000 cambios en 76 s. El servidor entero, 0,34 y 0,55 % |
 | Ponerse al día | — | 2,5 s con 100.000 cambios | 0,1 s con 155.401 de crear; 2,0 s con 86.032 de borrar |
-| Contestar `disk map` | — | — | 70–80 ms |
+| Contestar `disk map` | — | — | 50–80 ms |
 
 El Python y los 103 y 323 s del prototipo son de horas antes, con otro estado del disco. De tú a tú, uno detrás del
 otro, solo se midieron los 78 y 58 s de C y los 102 y 63 s de Blood: Blood tarda entre un 8 y un 31 % más y usa la mitad
@@ -367,6 +367,8 @@ Lo que no sabe:
 
 - Al volver a leer una carpeta no se ve cuál de los nombres de un fichero es el contado. Lo compartido queda como estaba
   hasta la pasada siguiente.
+- Entre dos pasadas, un fichero con varios nombres puede contar en otra carpeta. Eso no es un cambio: el historial compara
+  también con todos los nombres contados y dice el menor de los dos, así que puede quedarse corto, pero no inventa.
 - NTFS solo apunta el tamaño de un fichero cuando se cierra: uno que crece abierto se ve al cerrarlo.
 - El diario de un disco con mucho movimiento guarda pocos minutos. Si `vstack serve` está parado más que eso, hay otra pasada.
 - Las carpetas sin permiso, y lo que el disco guarda para sí, salen aparte en `vstack disk`, no se esconden.
