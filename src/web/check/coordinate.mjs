@@ -664,7 +664,7 @@ const stories = {
     ran(yard, ["task", "deliver", "YD-002", "--pass", "all"])
     same([attempt("YD-002-A3").commits, attempt("YD-002-A3").other_repositories[0].commits], [[], [colour]], "what the repair did, only where it did it")
 
-    no(yard, ["try", "YD-001", "--no-open"], "nobody has said yet how that is started")
+    no(yard, ["try", "YD-001", "--no-open"], "found no app to start in YD; describe its parts under 'try'")
 
     // One that moved: with nothing to know it by, its name says which it was.
     const moved = join(dir, "moved-site")
