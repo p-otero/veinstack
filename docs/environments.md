@@ -291,7 +291,7 @@ repetirla. Las órdenes se aceptan con las demás de la app.
    corrige o la descarta. También puede escribir la ficha a mano.
 4. Aceptar la ficha no acepta sus órdenes: el primer arranque las enseña, como siempre.
 
-**Pedírsela al coordinador.** «How it starts» tiene el botón «Ask the coordinator to update it», con un comentario opcional.
+**Pedírsela al coordinador.** «How it starts» tiene el botón «Ask Meta to update it», con un comentario opcional.
 VeinStack manda un mensaje al chat de T3 Code que coordina el proyecto: que siga `vstack guide setup` y lo proponga con
 `vstack try setup --propose -`, y que nunca lo acepte. También se puede pedir desde el móvil, porque solo pide.
 

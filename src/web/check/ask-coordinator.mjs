@@ -43,12 +43,12 @@ const vstack = (args, { input, thread } = {}) => {
 const got = () => readdirSync(inbox).filter((name) => name.endsWith(".json")).sort().map((name) => JSON.parse(readFileSync(join(inbox, name), "utf8")))
 const told = async () => (await fetch(`http://localhost:${port}/api/environments/request?project=HA`)).json()
 
-const ASK = "Ask the coordinator to update it", WORDS = "The web moved to apps/site.\nIt no longer needs Redis."
+const ASK = "Ask Meta to update it", WORDS = "The web moved to apps/site.\nIt no longer needs Redis."
 const LOOKS = { "desktop-dark": ["dark", {}], "phone-dark": ["dark", { width: 390, height: 844, touch: true }], "desktop-light": ["light", {}], "phone-light": ["light", { width: 390, height: 844, touch: true }] }
 let chrome = null
 const visit = (theme, how) => chrome.open(`http://localhost:${port}/?project=HA&view=environments&tab=start`, { before: helpers, media: { "prefers-color-scheme": theme }, ...how })
 const shows = (page, words, ms = 40_000) => until(`"${words}" to show`, () => seen(page, words), ms)
-const write = async (page) => { await hit(page, ASK, 20_000); await shows(page, "It goes to"); await page.call("Input.insertText", { text: WORDS.split("\n")[0] }); await page.settle(150) }
+const write = async (page) => { await hit(page, ASK, 20_000); await shows(page, "Meta looks at"); await page.call("Input.insertText", { text: WORDS.split("\n")[0] }); await page.settle(150) }
 /** The same view on a desktop and on a phone, dark and light. */
 const picture = async (name, words, doing) => {
   await Promise.all((shots ? Object.entries(LOOKS) : []).map(async ([look, [theme, how]]) => {
@@ -77,11 +77,11 @@ try {
   const page = await visit("dark", {})
   await chrome.send("Browser.grantPermissions", { browserContextId: page.context, origin: `http://localhost:${port}`, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] })
 
-  await shows(page, "No chat coordinates this project yet")
+  await shows(page, "This project has no Meta Thread yet")
   same(await control(page, ASK), null, "nobody can be asked")
   await hit(page, "Copy the request")
   assert((await page.evaluate("navigator.clipboard.readText()")).includes("Do not start or change anything."), "the request is in the clipboard")
-  await picture("1-no-coordinator", "No chat coordinates this project yet")
+  await picture("1-no-coordinator", "This project has no Meta Thread yet")
   console.log("ok   without a coordinator it says how to have one, and the request can be copied")
 
   vstack(["coordinate"], { thread: "chat:harbour" })
