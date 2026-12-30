@@ -188,3 +188,32 @@ test "the schema refuses by itself a second writer, a repeated request, a loop a
         assert refused(try exec(sql"DELETE FROM attempt_reports")) == "store_failed: attempt_reports is append-only"
     }
 }
+
+priv fn design_task(project_id: str, ui: bool = false) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    add_task(project_id, AddTaskInput { title: "d", goal: "g", acceptance: ["it is clear", "Approved by the user"], kind: .Some("design"), ui })?.key.clone()
+}
+
+test "a design carries its task to review with nothing checked, and only when it succeeds" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = design_task(id)?
+        let designing = StartAttemptInput { kind: "design", ..implementation() }
+        let failed = started(id, key, designing)?
+        assert get_task(id, key)?.status is .Working
+        assert finished(id, failed.key, "failed")?.review_block is .None && get_task(id, key)?.status is .Working
+        let one = started(id, key, designing)?
+        let other = started(id, key, designing)?
+        assert finished(id, one.key, "succeeded")?.review_block is .None && get_task(id, key)?.status is .Review
+        assert finished(id, other.key, "succeeded")?.attempt.status is .Succeeded && get_task(id, key)?.status is .Review
+        assert reject_review(id, key, "too tight", .User)?.task.status is .Working
+        let again = started(id, key, StartAttemptInput { repair_of: .Some(other.key.clone()), ..designing.clone() })?
+        let _ = set_status(id, key, "blocked", TransitionOptions {})?
+        let _ = finished(id, again.key, "succeeded")?
+        assert get_task(id, key)?.status is .Review && get_task(id, key)?.decision_needed is .None
+        let built = new_task(id, "a")?
+        let sketch = started(id, built, designing)?
+        assert get_task(id, built)?.status is .Todo
+        let _ = finished(id, sketch.key, "succeeded")?
+        assert get_task(id, built)?.status is .Todo
+    }
+}

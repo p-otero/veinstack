@@ -121,3 +121,38 @@ test "a later writing attempt inherits screenshots from earlier attempts since t
         assert bare.contains("a light screenshot on $third") && bare.contains("a dark screenshot on $third")
     }
 }
+
+test "approving a design settles what nobody checked, but not what fails" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = design_task(id, true)?
+        let designing = StartAttemptInput { kind: "design", ..implementation() }
+        let _ = finished(id, started(id, key, designing)?.key, "succeeded")?
+        let _ = check_item(id, key, 1, "fail", .Some("no"), .Coordinator)?
+        let approval = AcceptOptions { approved_by_user: true }
+        assert refused(try accept_task(id, key, approval)) == "acceptance_incomplete: T-001: cannot be done; acceptance not passing: #1 fail"
+        let _ = check_item(id, key, 1, "unverified", .None, .Coordinator)?
+        assert refused(try accept_task(id, key, AcceptOptions {})).starts_with("design_needs_approval")
+        let done = accept_task(id, key, approval)?.task
+        assert done.status is .Done && !done.acceptance.any({ item => !(item.result is .Pass) || item.evidence != .Some("approved by the user") })
+        // One that finished before designs went to review by themselves.
+        let old = design_task(id)?
+        assert refused(try accept_task(id, old, approval)).starts_with("illegal_transition")
+        let _ = depend(id, new_task(id, "waits for it")?, old, .None)?
+        let _ = finished(id, started(id, old, designing)?.key, "succeeded")?
+        exec(sql"UPDATE tasks SET status = 'todo' WHERE key = $old")?
+        assert accept_task(id, old, approval)?.task.status is .Done && kinds(id, old)?.ends_with("status check check accept")
+    }
+}
+
+test "calling a ui task a design in the call that closes it skips no check" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = design_task(id, true)?
+        let was = TransitionOptions { previous_kind: .Some(.Implementation), person_approved: true, approved_by_user: true }
+        let _ = set_status(id, key, "working", TransitionOptions {})?
+        assert refused(try set_status(id, key, "review", was)).starts_with("acceptance_unverified")
+        let _ = set_status(id, key, "review", TransitionOptions {})?
+        assert refused(try set_status(id, key, "done", was)).starts_with("ui_not_approved")
+    }
+}

@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { deflateSync } from "node:zlib"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { freePort } from "./harbour.mjs"
 import { assert, same } from "./person.mjs"
@@ -22,7 +23,7 @@ put("t3/caches/reef.json", JSON.stringify(provider("reef", 0, Array.from({ lengt
 put("t3/userdata/settings.json", JSON.stringify({ providerModelPreferences: { harbour: { hiddenModels: ["old-1"] } } }))
 put("home/config.yaml", "serve:\n  autoStart: false\n")
 put("tide/tide.txt", "low\n")
-const env = { ...process.env, VSTACK_HOME: home, NF_HOME: join(dir, "nf"), LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "t3/userdata/statev2.sqlite"), NF_T3_STATE: join(dir, "none"), VSTACK_PI_SESSIONS: join(dir, "pi"), NF_PI_SESSIONS: join(dir, "pi"), VSTACK_OFFLINE: "1" }
+const env = { ...process.env, VSTACK_HOME: home, NF_HOME: join(dir, "nf"), LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "t3/userdata/statev2.sqlite"), VSTACK_T3_CLI: join(dir, "no-t3.exe"), NF_T3_STATE: join(dir, "none"), VSTACK_PI_SESSIONS: join(dir, "pi"), NF_PI_SESSIONS: join(dir, "pi"), VSTACK_OFFLINE: "1" }
 const git = (...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", ...args], { cwd: app, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 git("init", "-q", "-b", "main"); git("add", "."); git("commit", "-qm", "low tide")
 
@@ -57,6 +58,20 @@ const ended = (name, text) => t3((db) => {
   db.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = ?").run(now(), `run:${name}`)
 })
 
+const chunk = (kind, data) => {
+  let crc = ~0
+  for (const byte of Buffer.concat([Buffer.from(kind), data])) { crc ^= byte; for (let bit = 0; bit < 8; bit += 1) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1 }
+  const size = Buffer.alloc(4), sum = Buffer.alloc(4)
+  size.writeUInt32BE(data.length); sum.writeUInt32BE(~crc >>> 0)
+  return Buffer.concat([size, Buffer.from(kind), data, sum])
+}
+/** A plain picture of 64 by 64, of its own grey. */
+const picture = (grey) => {
+  const head = Buffer.alloc(13)
+  head.writeUInt32BE(64, 0); head.writeUInt32BE(64, 4); head[8] = 8
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", head), chunk("IDAT", deflateSync(Buffer.alloc(64 * 65, Buffer.concat([Buffer.from([0]), Buffer.alloc(64, grey)])))), chunk("IEND", Buffer.alloc(0))])
+}
+
 // A chat that has the MCP server of VeinStack.
 const byMcp = (thread) => {
   const server = spawn(exe, ["mcp"], { cwd: app, env: { ...env, T3CODE_THREAD_ID: thread } })
@@ -81,7 +96,7 @@ const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
     const text = did(MAIN, ["coordinate"])
-    has(text, "COORD rev=", "proto=v1", "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
+    has(text, "COORD rev=", "proto=v2", "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
     read.coordinator = text.length
     const rev = text.match(/COORD rev=(\d+)/)[1]
     const noop = did(MAIN, ["coordinate", "--since", rev])
@@ -517,10 +532,69 @@ const stories = {
     refused(MAIN, ["task", "accept", "TD-027"], "--repair-of TD-027-A1")
     has(did(MAIN, ["attempt", "show", "TD-027-A2"]), "TD-027-A2  succeeded", "verdict: changes")
     const deltaAfter = did(MAIN, ["coordinate", "--since", "0"])
-    has(deltaAfter, "proto=v1 unchanged")
+    has(deltaAfter, "proto=v2 unchanged")
     lacks(deltaAfter, "You coordinate tide")
     read.sinceDelta = deltaAfter.length
     git("worktree", "remove", "--force", other)
+  },
+  async "a finished design reaches Review by itself with all it shows, and the person approves it or sends it back"() {
+    const shots = join(dir, "shots"), slashed = shots.replaceAll("\\", "/")
+    mkdirSync(shots)
+    writeFileSync(join(shots, "sheet.md"), "# The sheet\n")
+    for (let i = 0; i < 60; i += 1) writeFileSync(join(shots, `s${i}.png`), picture(i * 4))
+    const design = (name, ...more) => {
+      const key = did(MAIN, ["task", "add", "--title", `Design ${name}`, "--goal", "g", "--acceptance", "it is clear", "--acceptance", "The person approves it", "--kind", "design", "--to", "harbour:gull-5", "--to-why", "x", ...more]).match(/TD-\d+/)[0]
+      const agent = sent(name, `Design ${name}`, "gull-5")
+      has(did(agent, ["brief"]), `${key}-A1`, "Change no product code", "each point you really checked")
+      return { key, agent, name }
+    }
+    const ready = design("ready"), choice = design("choice"), blocked = design("blocked"), drop = design("drop", "--ui")
+    const wall = did(MAIN, ["task", "add", "--title", "Build the design", "--goal", "g", "--acceptance", "a", "--depends-on", ready.key]).match(/TD-\d+/)[0]
+    const shows = Array.from({ length: 60 }, (_, i) => `SHOW: ${slashed}/s${i}.png :: Screen ${i}`)
+    ended("ready", `RESULT: READY - Build it so\n${shows.join("\n")}\nSHOW: ${slashed}/lost.png :: The lost one\nSHOW: ${slashed}/sheet.md :: The sheet\nGAPS: none\n1: it is clear | sheet.md`)
+    ended("choice", `RESULT: CHOICE - Red or blue, I advise blue\nSHOW: ${slashed}/sheet.md :: The sheet\nGAPS: none`)
+    ended("blocked", "RESULT: BLOCKED - Who is it for?\nGAPS: all")
+    const port = await freePort()
+    await start(exe, ["serve", "--port", String(port)], { cwd: app, env })
+    try {
+      const at = `http://localhost:${port}`, board = async () => (await (await fetch(`${at}/api/board`)).json()).tasks
+      const token = /"token":"([^"]+)"/.exec(await (await fetch(at)).text())[1]
+      const post = async (path, body) => { const answer = await fetch(`${at}${path}`, { method: "POST", headers: { origin: at, "x-vstack-board-token": token, "content-type": "application/json" }, body: JSON.stringify(body) }); const text = await answer.text(); assert(answer.status === 200, path, text); return JSON.parse(text) }
+      // Only the board is read: a command of whoever coordinates would take the reports too.
+      const until = async (key, status) => { for (const from = Date.now(); Date.now() - from < 45_000; await new Promise((done) => setTimeout(done, 250))) { const task = (await board()).find((one) => one.id === key); if (task.status === status) return task } throw Error(`${key} did not get to ${status}`) }
+      await until(choice.key, "review")
+      const seen = await until(ready.key, "review")
+      same(seen.handover.unseen, ["The lost one"], "the review names the one that is missing")
+      ended("drop", `RESULT: DROP - It is not worth it\nSHOW: ${slashed}/sheet.md :: The sheet\nGAPS: none`)
+      await until(drop.key, "review")
+      same((await board()).find((one) => one.id === blocked.key).status, "working", "one that is blocked stays where it is")
+      has(did(MAIN, ["attempt", "show", `${blocked.key}-A1`]), "active")
+      const state = (key) => JSON.parse(did(MAIN, ["task", "show", key, "--json"]))
+      const files = JSON.parse(did(MAIN, ["attempt", "show", `${ready.key}-A1`, "--attachments", "--json"])).attachments
+      same([files.length, new Set(files.map((one) => one.sha256)).size, files.every((one) => existsSync(one.path))], [61, 61, true], "its sixty pictures and its sheet, each of them")
+      has(did(MAIN, ["coordinate"]), "Designs in Review, for the person:", `${ready.key}  Design ready`, "never ask in the chat if it is approved")
+      refused(MAIN, ["task", "deliver", ready.key, "--pass", "all"], "it goes to review by itself")
+      refused(MAIN, ["task", "accept", ready.key], "a person accepts it")
+
+      const shown = (task) => ({ attempt: `${task.key}-A${task.last ?? 1}`, commit: null, updatedAt: state(task.key).updated_at })
+      const image = files.find((one) => one.name === "Screen 7")
+      const { notes } = await post(`/api/tasks/${ready.key}/notes`, { spot: { target: "media", place: image.id, name: "Screen 7", mark: { tool: "pin", x: 0.5, y: 0.5, x2: 0.5, y2: 0.5 } }, colour: "red", text: "too tight" })
+      same((await post(`/api/tasks/${ready.key}/reject`, { shown: shown(ready), comment: "almost", notes: [{ id: notes[0].id, text: "too tight" }] })).status, "working", "sent back")
+      did(MAIN, ["delegate", ready.key, "--repair-of", `${ready.key}-A1`])
+      same(state(ready.key).status, "working", "while it is drawn again")
+      const again = did(ready.agent, ["brief"])
+      has(again, `${ready.key}-A2: repair`, "Change no product code.", "almost", "Screen 7", "too tight")
+      const drawn = again.match(/drawn on (.+?\.png)/)
+      assert(drawn && existsSync(drawn[1]) && !readFileSync(drawn[1]).equals(picture(28)), "with the picture that has the mark", again)
+      const chatOf = ready.agent
+      t3((db) => { db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES ('run:ready-2', ?, 2, 'running', ?, NULL, '{}')").run(chatOf, now()); db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES ('last:ready-2', ?, 'run:ready-2', 'assistant', ?, ?, ?)").run(chatOf, now(), now(), JSON.stringify({ text: `RESULT: READY - Wider now\nSHOW: ${slashed}/s7.png :: Screen 7\nGAPS: none` })); db.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = 'run:ready-2'").run(now()) })
+      await until(ready.key, "review")
+      ready.last = 2
+      for (const task of [ready, choice, drop]) same((await post(`/api/tasks/${task.key}/accept`, { shown: shown(task) })).status, "done", `${task.name} is approved`)
+      same(state(ready.key).acceptance.map((one) => [one.result, one.evidence]), [["pass", "approved by the user"], ["pass", "approved by the user"]], "and that settles what nobody checked")
+      has(did(MAIN, ["task", "list", "--status", "todo"]), wall)
+    } finally { await stopAll() }
+    did(MAIN, ["attempt", "finish", `${blocked.key}-A1`, "--status", "cancelled"])
   },
   "a project of several repositories: one task in two of them, from the hand-out to its review"() {
     const yard = join(dir, "yard"), api = join(yard, "api"), web = join(yard, "tools", "web"), site = join(dir, "site")

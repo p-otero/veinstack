@@ -139,6 +139,20 @@ un vídeo. En las imágenes se marca con un número, un rectángulo o una flecha
 
 La página está en `src/page/detail/notes*.blood` y el dibujo del PNG en `src/boarddata/board/annotated_image.blood`.
 
+### Un diseño llega solo a Review
+
+Una tarea de diseño (`--kind design`) avanza con su intento, sin que nadie la entregue:
+
+- Si el informe dice `READY`, `CHOICE` o `DROP`, pasa a Review. Con `BLOCKED` se queda donde está y el intento sigue vivo.
+- Lo hace el servidor del tablero (`take_designs`), que mira cada 30 segundos los chats que acabaron en todos los proyectos. Si no
+  está en marcha, lo hace la siguiente orden del coordinador que lea el trabajo.
+- Lo que nadie comprobó no la retiene: al aprobarla queda dado por bueno. Un punto que falla sí impide cerrarla.
+- Basta con su hoja o con una captura; no se pide una por tema.
+- Se guardan todos los ficheros de sus líneas `SHOW:`. Los que no están se nombran en la revisión.
+- Reject la devuelve a Working. La reparación va al mismo agente, con las notas y las capturas marcadas.
+
+En un trabajo grande, el diseño es una tarea aparte y las que lo construyen dependen de ella.
+
 ## Quién reparte y quién hace
 
 Un chat es el coordinador cuando la persona lo dice (`/vstack`, o con sus palabras). Trabaja aquí mismo y queda anotado con `/vstack direct`.

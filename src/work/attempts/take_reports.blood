@@ -8,6 +8,8 @@ pub struct TakeReportsInput {
     pub home: str = "",
     /// The project's configured default branch, if any.
     pub default_branch: Option<str> = .None,
+    /// Only those of the design tasks, which wait for nobody to reach their review.
+    pub only_designs: bool = false,
 }
 
 @derive(Eq, Show)
@@ -62,22 +64,34 @@ priv fn checkout_of(project: vstack.contracts.Project, attempt: vstack.contracts
     project.root_path.clone()
 }
 
-priv fn take_report(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, body: str, told: vstack.domain.LastReport, cwd: str, input: TakeReportsInput) -> Vec<str> needs { vstack.store.Store, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
+/// Another look at the same chat may have ended it meanwhile.
+priv fn end_unless_ended(project: vstack.contracts.Project, key: str, cwd: str) needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if vstack.store.get_attempt(project.id, key)?.status.is_live() { end_reported(project, key, .None, .None, cwd)? }
+}
+
+/// Ends a design whose agent reported that it is done without saying that it ended.
+priv fn end_reported_design(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt) needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let results = vstack.store.list_reports(project.id, attempt.key)?.filter { report => report.kind is .Result }
+    if results.is_empty() { return }
+    if vstack.domain.last_report(results[results.len() - 1].body) is .Some(told) && told.end is .Succeeded { end_unless_ended(project, attempt.key, project.root_path)? }
+}
+
+priv fn take_report(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, body: str, told: vstack.domain.LastReport, cwd: str, since: str, input: TakeReportsInput) -> Vec<str> needs { vstack.store.Store, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
     let proposals: Vec<EvidenceProposal> = []
-    if attempt.kind is .Implementation {
+    if attempt.kind is .Implementation | .Design {
         let task = vstack.store.get_task(project.id, attempt.task_key)?
         for check in told.checks {
             if task.acceptance.any({ item => item.position == check.item }) { proposals.push(EvidenceProposal { item: check.item, evidence: check.evidence.clone() }) }
         }
     }
     let done = report_attempt(project.id, attempt.key, ReportAttemptInput {
-        kind: "result", body: body.clone(), cwd: cwd.clone(), home: input.home.clone(), t3_state: input.t3_state.clone(), default_branch: input.default_branch.clone(), proposals,
+        kind: "result", body: body.clone(), cwd: cwd.clone(), home: input.home.clone(), t3_state: input.t3_state.clone(), default_branch: input.default_branch.clone(), proposals, since: .Some(since.clone()),
     })?
     if attempt.kind is .Review {
         let verdict: Option<str> = match told.end { .Accept => .Some("accept"), .Changes => .Some("changes"), _ => .None }
         if verdict is .Some(_) { end_reported(project, attempt.key, verdict, .None, cwd)? }
     } else if !attempt.kind.is_writing() && told.end is .Succeeded {
-        end_reported(project, attempt.key, .None, .None, cwd)?
+        end_unless_ended(project, attempt.key, cwd)?
     }
     done.notes
 }
@@ -86,8 +100,13 @@ priv fn take_report(project: vstack.contracts.Project, attempt: vstack.contracts
 /// messages is left as it is: whoever coordinates reads it.
 pub fn take_reports(project_id: str, input: TakeReportsInput) -> Vec<TakenReport> needs { vstack.store.Store, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
     // Without it only the links to its chat, its folder and its branch are missing, as before.
-    let _ = try note_places(input.t3_state)
-    let live = vstack.store.live_attempts(project_id)?.filter({ attempt => !(attempt.mechanism is .Direct) })
+    if !input.only_designs { let _ = try note_places(input.t3_state) }
+    let live: Vec<vstack.contracts.Attempt> = []
+    for attempt in vstack.store.live_attempts(project_id)? {
+        if attempt.mechanism is .Direct { continue }
+        if input.only_designs && !vstack.domain.designs_task(vstack.store.get_task(project_id, attempt.task_key)?.kind, attempt.kind) { continue }
+        live.push(attempt.clone())
+    }
     if live.is_empty() { return [] }
     let project = vstack.store.get_project(project_id)?
     let judged = judge_attempts(live, AttemptLivenessOptions { t3_state: input.t3_state.clone(), best_effort: true }, vstack.store.attempt_threads(project_id)?, vstack.store.live_titles(project_id)?)?
@@ -96,17 +115,28 @@ pub fn take_reports(project_id: str, input: TakeReportsInput) -> Vec<TakenReport
         if !(entry.view.liveness is .Some(.FinishedOk)) { continue }
         let .Some(thread) = entry.view.thread_id.clone() else { continue }
         let .Some(since) = entry.view.run_requested_at.clone() else { continue }
-        if is_reported(project_id, entry.attempt.key, since)? { continue }
+        if is_reported(project_id, entry.attempt.key, since)? {
+            if entry.attempt.kind is .Design { let _ = try end_reported_design(project, entry.attempt) }
+            continue
+        }
         let read: Option<Option<vstack.sources.SaidByAgent>> = try vstack.sources.read_agent(input.t3_state, thread, since)
         let .Some(.Some(chat)) = read else { continue }
         for body in chat.messages {
             let .Some(told) = vstack.domain.last_report(body) else { continue }
             let cwd = checkout_of(project, entry.attempt, chat)?
-            let taken: Result<Vec<str>, vstack.contracts.VstackError> = try take_report(project, entry.attempt, body, told, cwd, input)
+            let taken: Result<Vec<str>, vstack.contracts.VstackError> = try take_report(project, entry.attempt, body, told, cwd, since, input)
+            if taken is .Err(e) && e.code == ALREADY_REPORTED { break }
             let notes: Vec<str> = match taken { .Ok(said) => said.clone(), .Err(e) => ["its last message could not be recorded: ${e.message}"] }
             out.push(TakenReport { attempt: entry.attempt.key.clone(), body: body.clone(), cwd, writes: entry.attempt.kind.is_writing(), notes })
             break
         }
     }
     out
+}
+
+/// Records the designs that ended in every project, so each reaches its review without a chat that asks for it. One
+/// project that cannot be read stops none of the others.
+pub fn take_designs(t3_state: str, home: str) needs { vstack.store.Store, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
+    let _ = try note_places(t3_state)
+    for project in vstack.store.list_projects()? { let _ = try take_reports(project.id, TakeReportsInput { t3_state: t3_state.clone(), home: home.clone(), only_designs: true }) }
 }

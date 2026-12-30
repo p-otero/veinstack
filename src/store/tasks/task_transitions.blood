@@ -5,7 +5,7 @@ pub struct TransitionOptions {
     pub actor: vstack.contracts.ActorRole = .Coordinator,
     pub reopen: bool = false,
     pub kind: Option<str> = .None,
-    /// A design task whose criteria asking for a person's approval are met by this approval.
+    /// A design task that a person approves, which settles every criterion that nobody has checked.
     pub person_approved: bool = false,
     /// A `ui` change verdict to gate the user's approval and record beside the transition.
     pub ui_change: Option<vstack.domain.UiChange> = .None,
@@ -146,6 +146,9 @@ priv fn require_ui_evidence(row: TaskRow, opts: TransitionOptions) needs { sql.D
     if missing.len() > 0 { fail rejection("ui_not_approved", "${row.key} is a UI task; acceptance is missing ${std.text.join(missing, "; ")}") }
 }
 
+/// A design task that was one before this call too, so changing the kind gets around no check. Its sheet may be all it shows.
+priv fn is_only_design(row: TaskRow, opts: TransitionOptions) -> bool { row.kind.value is .Design && (opts.previous_kind ?? .Design) is .Design }
+
 /// The refusals every path to `done` shares with `task accept`: a person approves a design task, its
 /// children are closed, no review that asked for changes stands and a `ui` task carries its evidence.
 /// A call that changes the kind or the `ui` flag is checked against both, so neither can slip past a
@@ -172,7 +175,7 @@ priv fn require_accept_checks(row: TaskRow, opts: TransitionOptions) -> Option<s
         if !opts.override { fail rejection(code, std.text.join(refusals, "; ")) }
         bypass = .Some(override_reason(row.key, opts)?)
     }
-    if is_ui(row) || opts.previous_ui { require_ui_evidence(row, opts)? }
+    if (is_ui(row) || opts.previous_ui) && !is_only_design(row, opts) { require_ui_evidence(row, opts)? }
     bypass
 }
 
@@ -195,7 +198,7 @@ priv fn refuse_illegal(row: TaskRow, target: vstack.contracts.TaskStatus, opts: 
 /// The reason an override into review records, or the refusal of what is still unchecked.
 priv fn require_checked(row: TaskRow, opts: TransitionOptions) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let pending = pending_acceptance(row.id)?
-    if pending.len() == 0 { return .None }
+    if pending.len() == 0 || is_only_design(row, opts) { return .None }
     if !opts.override { fail rejection("acceptance_unverified", "${row.key}: cannot move to review; ${vstack.domain.pending_acceptance_text(pending)}") }
     .Some(override_reason(row.key, opts)?)
 }
@@ -208,13 +211,13 @@ priv fn refuse_live_attempt(row: TaskRow) needs { sql.Db, vstack.sqlite.Info } f
     }
 }
 
-/// Every criterion passes, those a person's approval answers included.
+/// Every criterion passes. The approval of a design answers those that nobody has checked; one that fails still stands.
 priv fn settle_acceptance(row: TaskRow, opts: TransitionOptions) needs { Store } fails { vstack.contracts.VstackError } {
     let approved: Vec<vstack.contracts.AcceptanceItem> = []
     let bad: Vec<str> = []
     for item in task_acceptance(row.id)? {
         if vstack.domain.is_passing(item) { continue }
-        if opts.person_approved && vstack.domain.asks_for_person_approval(item.text) { approved.push(item.clone()) } else { bad.push(vstack.domain.unmet_ref(row.key, item)) }
+        if opts.person_approved && (vstack.domain.needs_check(item) || vstack.domain.asks_for_person_approval(item.text)) { approved.push(item.clone()) } else { bad.push(vstack.domain.unmet_ref(row.key, item)) }
     }
     if bad.len() > 0 { fail rejection("acceptance_incomplete", "${row.key}: cannot be done; acceptance not passing: ${std.text.join(bad, ", ")}") }
     let dropped = [vstack.domain.result_ref(item) for item in opts.previous_acceptance if !vstack.domain.is_passing(item)]
@@ -266,7 +269,19 @@ pub fn accept_task(project_id: str, ref_text: str, opts: AcceptOptions) -> TaskD
     transaction { tx => provide { sql.InTx(tx) } { accept(project_id, ref_text, opts)? } }?
 }
 
+/// The approval of a design that is done and never got to review, as those of before did not.
+priv fn review_finished_design(row: TaskRow, actor: vstack.contracts.ActorRole) needs { Store } fails { vstack.contracts.VstackError } {
+    if !(row.status.value is .Todo | .Working | .Blocked) { return }
+    let design = one<AttemptRefRow>(sql"SELECT id, key, status FROM attempts
+        WHERE task_id = ${row.id} AND status = 'succeeded' AND kind IN ('design','implementation') ORDER BY seq DESC LIMIT 1")?
+    if design is .Some(attempt) { step_task_status(row, .Review, attempt.id, actor, attempt.key)? }
+}
+
 priv fn accept(project_id: str, ref_text: str, opts: AcceptOptions) -> TaskDecision needs { Store } fails { vstack.contracts.VstackError } {
+    if opts.approved_by_user {
+        let asked = find_task_row(project_id, ref_text)?
+        if asked.kind.value is .Design { review_finished_design(asked, opts.actor)? }
+    }
     let row = find_task_row(project_id, ref_text)?
     let status = row.status.value
     let from_parent = vstack.domain.is_parent_accept_from(status) && dependents_of(row.id)?.len() > 0
