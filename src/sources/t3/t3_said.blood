@@ -19,7 +19,7 @@ pub struct SaidByAgent {
     pub messages: Vec<str>,
 }
 
-/// What the person wrote in a chat, as they wrote it.
+/// A message of a chat: what the person wrote, or what its agent answered.
 @derive(Eq, Show)
 pub struct SaidMessage {
     pub at: str,
@@ -93,6 +93,35 @@ pub fn read_said(file: str, thread: str, after: str, until: str) -> Vec<SaidMess
     }?
 }
 
+priv fn answer_rows(thread: str, most: i64) -> Vec<SaidMessage> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if !has_table("orchestration_v2_projection_messages")? { return [] }
+    let rows: Vec<SaidRow> = source_rows(sql"SELECT created_at, payload_json FROM (
+            SELECT created_at, message_id, payload_json, row_number() OVER (PARTITION BY run_id ORDER BY created_at DESC, message_id DESC) AS back
+            FROM orchestration_v2_projection_messages WHERE thread_id = $thread AND role = 'assistant')
+        WHERE back = 1 ORDER BY created_at DESC, message_id DESC LIMIT $most")?
+    let out: Vec<SaidMessage> = []
+    for row in rows {
+        let .Some(payload) = object_of(row.payload_json) else { continue }
+        let text = vstack.domain.js_trim(vstack.domain.text_field(payload, "text") ?? "")
+        if !text.is_empty() { out.push(SaidMessage { at: row.created_at.text.clone() ?? "", text }) }
+    }
+    out.reverse()
+    out
+}
+
+/// How the last `most` turns of `thread` ended, in its agent's words and the last one last: what it says between two
+/// calls of a turn is not an answer to anybody.
+pub fn read_answers(file: str, thread: str, most: i64) -> Vec<SaidMessage> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(answer_rows(thread, most)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
+
 /// How many messages back a report is looked for: a chat may say something else after it, such as that a process ended.
 priv const LAST_MESSAGES: i64 = 5
 
@@ -120,6 +149,20 @@ pub fn read_agent(file: str, thread: str, since: str) -> Option<SaidByAgent> nee
     }?
 }
 
+/// Of a quoted answer, what is kept of its start and of its end, where what was asked usually is.
+priv const QUOTE_START: u64 = 90
+priv const QUOTE_END: u64 = 90
+
+/// The quote in one line, without its middle when it is long: what matters is what the person said of it.
+priv fn quote_of(text: str) -> str {
+    let line = std.text.join(std.text.split_whitespace(text), " ")
+    if line.len() <= QUOTE_START + QUOTE_END + 3 { return line }
+    let (start, end) = (QUOTE_START, line.len() - QUOTE_END)
+    while !line.is_char_boundary(start) { start -= 1 }
+    while !line.is_char_boundary(end) { end += 1 }
+    "${line[..start]}…${line[end..]}"
+}
+
 priv const CITATION: str = "[Assistant quote](t3-citation://"
 
 priv fn form_value(address: str, name: str) -> str {
@@ -133,7 +176,7 @@ priv fn form_value(address: str, name: str) -> str {
     ""
 }
 
-/// T3 keeps a quoted answer as a link with everything in its address; here it is the quote and what they said of it.
+/// T3 keeps a quoted answer as a link with everything in its address; here it is the quote, shortened, and what they said of it.
 pub fn without_citations(text: str) -> str {
     let out = ""
     let rest = text.clone()
@@ -143,7 +186,7 @@ pub fn without_citations(text: str) -> str {
         let from = "${rest[at + CITATION.len()..]}"
         let end = from.find(")") ?? from.len()
         let (quote, comment) = (form_value("${from[..end]}", "text"), form_value("${from[..end]}", "comment"))
-        out.push("(on “$quote”) $comment")
+        out.push("(on “${quote_of(quote)}”) $comment")
         rest = if end < from.len() { "${from[end + 1..]}" } else { "" }
         if rest.starts_with(" ") { rest = "\n${rest[1..]}" }
     }
