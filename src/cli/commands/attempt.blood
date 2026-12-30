@@ -330,14 +330,15 @@ priv fn refuse_ending(a: Args, attempt: vstack.contracts.Attempt) fails { UsageE
     if a.flag("done") && (attempt.kind.is_writing() || attempt.kind is .Review) { fail UsageError { message: "--done ends research or a design; ${attempt.key} is ${attempt.kind.text()}" } }
 }
 
-/// Worker-facing: evidence for exactly one attempt. Only a design that ends moves its task, and only
-/// `--verdict` and `--done` end the attempt.
+/// Worker-facing: evidence for exactly one attempt. Only a design that ends moves its task. Who judges or looks something
+/// up ends its attempt with what its report says; `--verdict` and `--done` say it for one that does not.
 priv fn attempt_report(cli: Cli, input: Input) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let a = input.args
     let project = current_project(cli)?
     let key = a.pos(0, "attempt")?
     let attempt = vstack.store.get_attempt(project.id, key)?
     refuse_ending(a, attempt)?
+    if a.need("kind")? == "result" { refuse_long_summary(input.text)? }
     let named = proposals_of(a.texts("check"))?
     let done = vstack.work.report_attempt(project.id, key, vstack.work.ReportAttemptInput {
         kind: a.need("kind")?,
@@ -351,10 +352,16 @@ priv fn attempt_report(cli: Cli, input: Input) needs { Work } fails { UsageError
     })?
     for note in done.notes { write_err("note: $note\n") }
     if done.report.kind is .Result && unsaid_migrations(cli, project, input.text) is .Some(note) { write_err("note: $note\n") }
-    let stopped = !a.has("verdict") && vstack.domain.last_report(input.text) is .Some(told) && told.end is .Stopped
+    let told: Option<vstack.domain.LastReport> = if done.report.kind is .Result { vstack.domain.last_report(input.text) } else { .None }
+    let stopped = !a.has("verdict") && told is .Some(own) && own.end is .Stopped
     if stopped && a.flag("done") { write_err("note: it says BLOCKED, so $key goes on; whoever coordinates decides\n") }
-    if (a.has("verdict") || a.flag("done")) && !stopped { vstack.work.end_reported(project, key, a.text("verdict"), a.text("reviewed-head"), vstack.sources.resolve_path("."))? }
-    emit(cli, done.report, "reported ${done.report.kind.text()} for ${done.report.attempt_key}")
+    let verdict = a.text("verdict")
+    let ends = a.has("verdict") || a.flag("done")
+    if !ends && attempt.status.is_live() && told is .Some(own) {
+        if attempt.kind is .Review { verdict = own.verdict(); ends = verdict is .Some(_) } else { ends = !attempt.kind.is_writing() && own.end is .Succeeded }
+    }
+    if ends && !stopped { vstack.work.end_reported(project, key, verdict, a.text("reviewed-head"), vstack.sources.resolve_path("."))? }
+    emit(cli, done.report, reported_text(attempt, done.report, if done.report.kind is .Result { report_file(cli.home, done.report) } else { .None }, verdict))
 }
 
 priv fn attempt_reconcile_input(argv: Vec<str>) -> Input fails { UsageError } {

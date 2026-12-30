@@ -477,7 +477,7 @@ const stories = {
       git("worktree", "remove", "--force", other)
     }
   },
-  async "what is handed out in one turn finds its attempt, and its last message is its report"() {
+  async "what is handed out in one turn finds its attempt, and its report goes to the board"() {
     t3((db) => db.exec(`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT);
       CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT, thread_id TEXT, child_thread_id TEXT, started_at TEXT, payload_json TEXT)`))
     did(MAIN, ["delegate", "TD-022", "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])
@@ -493,8 +493,8 @@ const stories = {
     did(MAIN, ["task", "add", "--title", "Paint the quay", "--goal", "It is blue", "--acceptance", "blue", "--acceptance", "dry", "--no-ui", "--to", "harbour:gull-5", "--to-why", "x"])
     const text = (await asked).text
     await new Promise((done) => { late.server.on("exit", done); late.server.stdin.end() })
-    has(text, "TD-025-A1: you do this yourself.", "RESULT: READY | CHOICE | DROP | BLOCKED - ", "\n  SHOW: ", "\n  GAPS: ", "your last message is the report")
-    has(text, "At most 900 characters", "vstack attempt report TD-025-A1 --kind result, with the report as its input")
+    has(text, "TD-025-A1: you do this yourself.", "RESULT: READY | CHOICE | DROP | BLOCKED - ", "\n  SHOW: ", "\n  GAPS: ", "vstack attempt report TD-025-A1 --kind result, with this form as its input:")
+    has(text, "900 characters at most, or it is refused", "It answers one line: your whole last message")
     lacks(text, "--check", "MIGRATIONS")
     read.worker = text.length
     has(did(MAIN, ["attempt", "show", "TD-025-A1"]), "TD-025-A1  active", `thread: ${quay}`)
@@ -503,9 +503,26 @@ const stories = {
     same(attempt("TD-025-A1").reports, [], "while it works nothing is taken")
     const seen = join(dir, "quay.png")
     writeFileSync(seen, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"))
-    ended("quay", `RESULT: READY - The quay is blue, keep it\nSHOW: ${seen} :: The quay from the sea\nGAPS: none\n1: it is blue | cat tide.txt\n2: it is dry`)
+    const story = "The whole story of the paint. ".repeat(200)
+    const report = (dry) => `RESULT: READY - The quay is blue, keep it\nSHOW: ${seen} :: The quay from the sea\nGAPS: Not seen at night\n1: it is blue | cat tide.txt\n2: ${dry}\n\n${story}`
+    const painter = byMcp(quay)
+    await painter.ask("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "check", version: "1" } })
+    const reports = (dry) => painter.use([["attempt", "report", "TD-025-A1", "--kind", "result"]], { input: report(dry) })
+    const long = await reports("it is dry ".repeat(90))
+    assert(long.bad && long.text.includes("900 is the most") && attempt("TD-025-A1").reports.length === 0, "a summary that is too long is refused, and nothing is recorded", long.text)
+    const kept = await reports("it is dry")
+    await new Promise((done) => { painter.server.on("exit", done); painter.server.stdin.end() })
+    const last = kept.text.split("and nothing else:\n")[1]?.split("\n")[0].trim()
+    same([kept.bad, last], [false, "RESULT: READY - The quay is blue, keep it"], "it is told the line to end with")
+    ended("quay", last)
+    const shown = did(MAIN, ["task", "deliver", "TD-025"])
+    has(shown, "RESULT: READY - The quay is blue, keep it", "GAPS: Not seen at night", "PICTURES: 1 on the board", "(proposed: it is blue | cat tide.txt)", "(proposed: it is dry)")
+    lacks(shown, "The whole story")
+    same(readFileSync(shown.match(/its whole report: (.+)/)[1].trim(), "utf8"), `${report("it is dry").trim()}\n`, "the whole report is in the file it names")
+    same(attempt("TD-025-A1").last_message_chars, last.length, "how long its last message was comes from T3")
+    lacks(did(MAIN, ["models"]), "last messages over")
     const closed = did(MAIN, ["task", "deliver", "TD-025", "--pass", "all", "--accept"])
-    has(closed, "TD-025  done")
+    has(closed, "TD-025  done", "1: it is blue | cat tide.txt")
     same([attempt("TD-025-A1").commits, attempt("TD-025-A1").reports.length], [[head], 1], "its commit and its report, once")
     has(did(MAIN, ["attempt", "show", "TD-025-A1", "--attachments"]), "The quay from the sea")
 
@@ -517,10 +534,12 @@ const stories = {
     has(did(crab, ["brief"]), "TD-027-A1"); has(did(gull, ["brief"]), "TD-026-A1")
     writeFileSync(join(other, "tide.txt"), "aside\n")
     execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", "commit", "-qam", "aside"], { cwd: other })
-    ended("crab", "Done.\n\n**RESULT: SUCCEEDED**\n- 1: seen\n"); ended("gull", "I could not find the paint.")
+    ended("crab", `Done.\n\n**RESULT: SUCCEEDED**\n- 1: seen\n\n${story}`); ended("gull", "I could not find the paint.")
     const both = did(MAIN, ["attempt", "reconcile"])
     has(both, "TD-026-A1", "TD-027-A1")
     same([attempt("TD-027-A1").branch, attempt("TD-027-A1").checks.length, attempt("TD-026-A1").reports], ["aside", 1, []], "each from its own checkout, and what is no report is left alone")
+    has(did(MAIN, ["attempt", "show", "TD-027-A1"]), "characters, over the 900 it may have")
+    has(did(MAIN, ["models", "crab"]), "1 of 1 last messages over 900 characters")
     did(MAIN, ["attempt", "finish", "TD-026-A1", "--status", "cancelled"])
     did(MAIN, ["task", "deliver", "TD-027", "--pass", "all"])
 
@@ -566,7 +585,7 @@ const stories = {
       await until(choice.key, "review")
       const seen = await until(ready.key, "review")
       same(seen.handover.unseen, ["The lost one"], "the review names the one that is missing")
-      ended("drop", `RESULT: DROP - It is not worth it\nSHOW: ${slashed}/sheet.md :: The sheet\nGAPS: none`)
+      ended("drop", `RESULT: DROP - It is not worth it\nSHOW: ${slashed}/sheet.md :: The sheet\nGAPS: none\n${"why ".repeat(300)}`)
       await until(drop.key, "review")
       same((await board()).find((one) => one.id === blocked.key).status, "working", "one that is blocked stays where it is")
       has(did(MAIN, ["attempt", "show", `${blocked.key}-A1`]), "active")
@@ -574,6 +593,8 @@ const stories = {
       const files = JSON.parse(did(MAIN, ["attempt", "show", `${ready.key}-A1`, "--attachments", "--json"])).attachments
       same([files.length, new Set(files.map((one) => one.sha256)).size, files.every((one) => existsSync(one.path))], [61, 61, true], "its sixty pictures and its sheet, each of them")
       has(did(MAIN, ["coordinate"]), "Designs in Review, for the person:", `${ready.key}  Design ready`, "never ask in the chat if it is approved")
+      const marked = (await board()).flatMap((one) => one.attempts).filter((one) => one.longMessage).map((one) => [one.id, one.longMessage.characters > 900, one.longMessage.model.model])
+      assert(marked.some(([id, over]) => id === `${drop.key}-A1` && over) && !marked.some(([id]) => id === `${choice.key}-A1`), "the board marks the one that said too much", marked)
       refused(MAIN, ["task", "deliver", ready.key, "--pass", "all"], "it goes to review by itself")
       refused(MAIN, ["task", "accept", ready.key], "a person accepts it")
 

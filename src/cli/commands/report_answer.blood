@@ -1,0 +1,47 @@
+/// A whole report is of the board; a chat gets its summary and the file that has all of it.
+namespace vstack
+
+/// What whoever coordinates gets of the report of an attempt.
+priv struct ShownReport {
+    body: str,
+    file: Option<str> = .None,
+}
+
+/// The report in a file of its own, for who has to read it whole; none when it cannot be written.
+priv fn report_file(home: str, report: vstack.contracts.Report) -> Option<str> needs { std.sys.Fs } {
+    let folder = child_path(home, "reports")
+    let file = child_path(folder, "${report.attempt_key}-${report.id}.md")
+    if vstack.sources.path_exists(file) { return .Some(file) }
+    let kept: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, "${report.body}\n")?
+    }
+    if kept is .Err(_) { .None } else { .Some(file) }
+}
+
+priv fn shown_report(home: str, project_id: str, attempt: str) -> Option<ShownReport> needs { Work } fails { vstack.contracts.VstackError } {
+    let results = vstack.store.list_reports(project_id, attempt)?.filter { report => report.kind is .Result }
+    if results.is_empty() { return .None }
+    let last = results[results.len() - 1].clone()
+    .Some(ShownReport { body: last.body.clone(), file: report_file(home, last) })
+}
+
+/// Refuses a result whose summary would not fit in a chat: only who wrote it can say it in fewer words.
+priv fn refuse_long_summary(body: str) fails { vstack.contracts.VstackError } {
+    let long = vstack.domain.utf16_len(vstack.domain.summary_of(body))
+    if long <= vstack.domain.MESSAGE_MOST { return }
+    let what = if vstack.domain.last_report(body) is .Some(_) { "the first line, GAPS and the numbered lines have $long characters; ${vstack.domain.MESSAGE_MOST} is the most. Say them in fewer words and leave the detail in the text after them, which has no limit" } else { "a result of $long characters has to start with its summary: a line RESULT: READY | CHOICE | DROP | BLOCKED - <one sentence>, or VERDICT: accept | changes in a review, then GAPS and the numbered lines, ${vstack.domain.MESSAGE_MOST} characters at most, and after them the rest" }
+    fail vstack.contracts.VstackError { code: "summary_too_long", message: "nothing was recorded: $what" }
+}
+
+/// What the command says to an agent that reported: where it is, and the line that is its whole last message.
+priv fn reported_text(attempt: vstack.contracts.Attempt, report: vstack.contracts.Report, file: Option<str>, verdict: Option<str>) -> str {
+    let out: Vec<str> = ["reported ${report.kind.text()} for ${report.attempt_key}${if file is .Some(path) { "; all of it is in $path" } else { "" }}"]
+    if report.kind is .Result && !(attempt.mechanism is .Direct) {
+        let line = if verdict is .Some(own) && vstack.domain.last_report(report.body) is .None { "VERDICT: $own" } else { vstack.domain.ending_line(report.body) }
+        // Work is read with task deliver; what a review or a study found has no other way to be read.
+        let where = if attempt.kind.is_writing() { "" } else { " (read it: vstack attempt show ${attempt.key} --reports)" }
+        append(mut out, ["Your whole last message is now this line, and nothing else:", "$line$where"])
+    }
+    std.text.join(out, "\n")
+}

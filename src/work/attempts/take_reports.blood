@@ -52,6 +52,12 @@ priv fn is_reported(project_id: str, key: str, since: str) -> bool needs { sql.D
     vstack.store.list_reports(project_id, key)?.any({ report => report.kind is .Result && (vstack.domain.date_ms(report.created_at) ?? from) >= from })
 }
 
+/// Whether `body` is only the line that an agent ends with once its report is on the board.
+priv fn is_ending(project_id: str, key: str, body: str) -> bool needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let line = vstack.domain.js_trim(body)
+    !line.contains("\n") && vstack.store.list_reports(project_id, key)?.any({ report => report.kind is .Result && line.starts_with(vstack.domain.ending_line(report.body)) })
+}
+
 /// The folder of its chat is that of a T3 project, which may be another repository than the one it works in.
 priv fn checkout_of(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, chat: vstack.sources.SaidByAgent) -> str needs { sql.Db, vstack.sqlite.Info, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
     if attempt.repository is .Some(own) {
@@ -94,7 +100,7 @@ priv fn take_report(project: vstack.contracts.Project, attempt: vstack.contracts
         kind: "result", body: body.clone(), cwd: cwd.clone(), home: input.home.clone(), t3_state: input.t3_state.clone(), default_branch: input.default_branch.clone(), proposals, since: .Some(since.clone()),
     })?
     if attempt.kind is .Review {
-        let verdict: Option<str> = match told.end { .Accept => .Some("accept"), .Changes => .Some("changes"), _ => .None }
+        let verdict = told.verdict()
         if verdict is .Some(_) { end_reported(project, attempt.key, verdict, .None, cwd)? }
     } else if !attempt.kind.is_writing() && told.end is .Succeeded {
         end_unless_ended(project, attempt.key, cwd)?
@@ -106,7 +112,10 @@ priv fn take_report(project: vstack.contracts.Project, attempt: vstack.contracts
 /// messages is left as it is: whoever coordinates reads it.
 pub fn take_reports(project_id: str, input: TakeReportsInput) -> Vec<TakenReport> needs { vstack.store.Store, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
     // Without it only the links to its chat, its folder and its branch are missing, as before.
-    if !input.only_designs { let _ = try note_places(input.t3_state) }
+    if !input.only_designs {
+        let _ = try note_places(input.t3_state)
+        let _ = try note_last_messages(input.t3_state)
+    }
     let live: Vec<vstack.contracts.Attempt> = []
     for attempt in vstack.store.live_attempts(project_id)? {
         if attempt.mechanism is .Direct { continue }
@@ -129,6 +138,7 @@ pub fn take_reports(project_id: str, input: TakeReportsInput) -> Vec<TakenReport
         let .Some(.Some(chat)) = read else { continue }
         for body in chat.messages {
             let .Some(told) = vstack.domain.last_report(body) else { continue }
+            if is_ending(project_id, entry.attempt.key, body)? { break }
             let cwd = checkout_of(project, entry.attempt, chat)?
             let taken: Result<Vec<str>, vstack.contracts.VstackError> = try take_report(project, entry.attempt, body, told, cwd, since, input)
             if taken is .Err(e) && e.code == ALREADY_REPORTED { break }
