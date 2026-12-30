@@ -1,0 +1,153 @@
+/// Empties the context of a coordinator's chat, which stays the same chat: every turn reads its context whole, so a long
+/// one costs more with each. It runs in `vstack serve`, because T3 Code ends whatever the chat itself had started.
+namespace vstack.work
+
+/// From here on a coordinator is told to start clean.
+pub const CONTEXT_MOST: i64 = 150_000
+/// What a context that has just started clean may hold; below it there is nothing to gain.
+pub const CONTEXT_CLEAN: i64 = 80_000
+/// How long nobody writes to it before it is asked to start clean.
+pub const IDLE_MS: i64 = 50 * 60_000
+/// Its provider keeps what it read for an hour. After that, asking it to note anything costs as much as going on.
+priv const CACHE_MS: i64 = 60 * 60_000
+/// How often it looks while something waits for a turn to end, and while nothing does.
+priv const WAITING_LOOK_MS: i64 = 2_000
+priv const IDLE_LOOK_MS: i64 = 5_000
+priv const IDLE_ASK_MS: i64 = 30_000
+priv const CLEAR_MAX_TRIES: i64 = 5
+
+/// Writes the first message of an empty context, with everything that happened until now.
+pub service FirstMessage {
+    fn compose(project_id: str, thread: str) -> str fails { vstack.contracts.VstackError }
+}
+
+/// Everything clearing a chat touches.
+pub bundle Clearing = { Delivery, FirstMessage }
+
+/// Why the context cannot be emptied now, none when it can.
+pub fn hold_of(chat: vstack.sources.ChatActivity, question: Option<str>) -> Option<str> {
+    if chat.asking { return .Some("the chat waits for an answer of the person") }
+    if chat.queued { return .Some("a message waits its turn in the chat") }
+    if chat.in_turn { return .Some("its turn goes on") }
+    lasting_hold(chat, question)
+}
+
+/// The same without what ends with the turn, for who asks from inside it.
+pub fn lasting_hold(chat: vstack.sources.ChatActivity, question: Option<str>) -> Option<str> {
+    if question is .Some(key) { return .Some("the person has not answered $key") }
+    if chat.running.is_empty() { return .None }
+    let more = if chat.running.len() > 1 { " and ${chat.running.len() - 1} more" } else { "" }
+    .Some("it still runs “${short_reason(chat.running[0])}”$more")
+}
+
+/// The question this chat asked last, while the person has not written to it since. An older one that they left waiting
+/// is on the board, where a clean chat finds it.
+pub fn unanswered(t3_state: str, thread: str) -> Option<str> needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let said = vstack.sources.read_said(t3_state, thread, "", "")?
+    vstack.store.question_asked_since(thread, if said.is_empty() { "" } else { said[said.len() - 1].at.clone() })?
+}
+
+/// Whether nobody has written to the chat for long enough, and its context is worth emptying. What VeinStack itself sent
+/// last does not count as somebody.
+pub fn is_idle(chat: vstack.sources.ChatActivity, last: Option<vstack.store.ChatClear>, now: i64) -> bool {
+    let .Some(tokens) = chat.tokens else { return false }
+    if tokens < CONTEXT_CLEAN { return false }
+    let (.Some(asked), .Some(ended)) = (chat.last_asked_at.clone(), chat.last_ended_at.clone()) else { return false }
+    if last is .Some(own) && !(own.state is .Withdrawn) && ms_of(own.updated_at) >= ms_of(asked) { return false }
+    let quiet = now - ms_of(ended)
+    quiet >= IDLE_MS && quiet < CACHE_MS
+}
+
+priv fn idle_text(tokens: i64) -> str {
+    "[VeinStack] Nobody has written here for ${IDLE_MS / 60_000} minutes and this chat holds ${tokens / 1000}k tokens, which every answer reads again. Start it clean now: vstack coordinate clean, note what is missing, and what it says next. Start no other work."
+}
+
+/// Asks each coordinator that nobody writes to that it starts clean, once until somebody does.
+priv fn ask_idle_chats(t3_state: str, now: i64) needs { Clearing } fails { vstack.contracts.VstackError } {
+    for project in vstack.store.list_projects()? {
+        let seat = vstack.store.seat(project.id)?
+        let .Some(thread) = seat.thread_id else { continue }
+        if !(seat.clean is .Whole) { continue }
+        let last = vstack.store.last_clear(thread)?
+        if last is .Some(own) && (own.state is .Waiting | .Sending) { continue }
+        let read: Option<vstack.sources.ChatActivity> = try vstack.sources.read_activity(t3_state, thread)
+        let .Some(chat) = read else { continue }
+        if chat.gone || !is_idle(chat, last, now) || hold_of(chat, unanswered(t3_state, thread)?) is .Some(_) { continue }
+        vstack.store.ask_clear(project.id, thread, .Ask, chat.tokens)?
+    }
+}
+
+/// Whether what waits to be sent no longer has to be: the person came first, or another chat coordinates.
+priv fn overtaken(t3_state: str, clear: vstack.store.ChatClear) -> Option<str> needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    if vstack.store.seat(clear.project_id)?.thread_id != .Some(clear.thread_id.clone()) { return .Some("another chat coordinates the project") }
+    if !vstack.sources.read_said(t3_state, clear.thread_id, clear.created_at, "")?.is_empty() { return .Some("the person wrote first") }
+    .None
+}
+
+/// Whether nothing stands in the way right now. One that no longer has to be sent is closed here.
+priv fn may_send(t3_state: str, clear: vstack.store.ChatClear) -> bool needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    if overtaken(t3_state, clear)? is .Some(why) {
+        vstack.store.mark_clear(clear.id, .Withdrawn, .Some(why), .None)?
+        return false
+    }
+    let chat = vstack.sources.read_activity(t3_state, clear.thread_id)?
+    if chat.gone {
+        vstack.store.mark_clear(clear.id, .Failed, .Some("the chat is gone"), .None)?
+        return false
+    }
+    hold_of(chat, unanswered(t3_state, clear.thread_id)?) is .None
+}
+
+/// Whether a try that nobody knows the end of did get there.
+priv fn already_there(t3_state: str, clear: vstack.store.ChatClear) -> bool needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let .Some(text) = clear.text else { return false }
+    let found = landed(t3_state, vstack.sources.LandedQuery { thread_id: clear.thread_id.clone(), text: text.clone(), since: clear.created_at.clone() })?
+    let .Some(.Sent { run_id, .. }) = found else { return false }
+    vstack.store.mark_clear(clear.id, .Sent, .None, run_id)?
+    true
+}
+
+priv fn note_result(clear: vstack.store.ChatClear, result: vstack.store.NoticeResult) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    match result {
+        .Sent { run_id, .. } => vstack.store.mark_clear(clear.id, .Sent, .None, run_id)?,
+        .Failed { error_kind, reason } => {
+            let kind: Option<vstack.contracts.NoticeErrorKind> = try vstack.domain.one_of("notice error kind", .Some(error_kind.clone()))
+            // T3 Code being closed is no try: it goes on when it opens. One that only asks is not worth insisting on.
+            let again = clear.kind is .Clear && !needs_person(kind) && (vstack.store.never_reached_t3(kind) || clear.tries + 1 < CLEAR_MAX_TRIES)
+            vstack.store.mark_clear(clear.id, if again { .Waiting } else { .Failed }, reason, .None)?
+        }
+    }
+}
+
+/// One step of what waits: sent when its chat is quiet, and looked at again just before, since writing it takes a while.
+priv fn settle_clear(t3_state: str, clear: vstack.store.ChatClear, now: i64) needs { Clearing } fails { vstack.contracts.VstackError } {
+    let since = now - ms_of(clear.updated_at)
+    if clear.state is .Sending && since < STALE_SENDING_MS { return }
+    if clear.tries > 0 && already_there(t3_state, clear)? { return }
+    if clear.state is .Waiting && clear.tries > 0 && since < CLOSED_T3_RETRY_MS { return }
+    if !may_send(t3_state, clear)? { return }
+    let text = if clear.kind is .Ask { idle_text(clear.tokens ?? 0) } else { FirstMessage.compose(clear.project_id, clear.thread_id)? }
+    if !may_send(t3_state, clear)? || !vstack.store.claim_clear(clear, text)? { return }
+    note_result(clear, if clear.kind is .Ask { T3Sender.send(clear.thread_id, text) } else { T3Sender.start_clean(clear.thread_id, text) })?
+}
+
+/// When each of its looks was last done.
+@derive(Copy)
+pub struct ClearWatch {
+    pub idle_at: i64 = 0,
+}
+
+/// One look: sends what can be sent and answers how many milliseconds to sleep. One chat that fails does
+/// not stop the others, and is said after them.
+pub fn ClearWatch.step(mut watch: ClearWatch, t3_state: str) -> i64 needs { Clearing } fails { vstack.contracts.VstackError } {
+    let now = now_ms()
+    if now - watch.idle_at >= IDLE_ASK_MS {
+        watch.idle_at = now
+        ask_idle_chats(t3_state, now)?
+    }
+    let waiting = vstack.store.open_clears()?
+    let wrong: Option<vstack.contracts.VstackError> = .None
+    for clear in waiting { if (try settle_clear(t3_state, clear, now)) is .Err(e) { wrong = .Some(e.clone()) } }
+    if wrong is .Some(e) { fail e.clone() }
+    if waiting.is_empty() { IDLE_LOOK_MS } else { WAITING_LOOK_MS }
+}

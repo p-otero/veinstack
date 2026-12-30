@@ -285,7 +285,8 @@ versión de VeinStack que no conozca `check:` rechaza el archivo entero, así qu
 ### Lo que recuerda el coordinador
 
 Un chat largo cuesta más en cada respuesta y, cuando su proveedor lo resume, se pierden cosas sin avisar. Por eso lo que importa
-se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo entero (o solo cuando lo pide la persona).
+se guarda en VeinStack y el chat puede empezar limpio cuando es largo o acaba un trabajo entero (o solo cuando lo pide la
+persona).
 
 | Qué | Dónde | Cuándo se lee |
 |---|---|---|
@@ -301,7 +302,7 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
 - **Un límite solo lo quita la persona.** El coordinador avisa en el chat cuando lo anota y cuando lo aplica, con el motivo.
 - **Antes de limpiar comprueba el programa, no la memoria del modelo**: `vstack coordinate clean` enseña lo que dijo la persona
   desde la última vez, y no sigue si un diseño abierto no tiene hoja, si acabó un estudio que nadie anotó o si la persona ha
-  escrito mientras tanto. Después imprime la llamada de T3 Code que limpia su mismo chat; la persona lo sigue viendo entero.
+  escrito mientras tanto. Tampoco si acaba de preguntar algo en el chat, ni sin saber en qué idioma habla la persona.
 - **Una tarea que alguien está haciendo no necesita nota para limpiar**: su encargo ya está en el tablero. Se nombra, por si se habló
   de ella después de repartirla.
 - **Sin notas de todo el proyecto no se limpia**: pide las normas de la persona o `--no-rules`, si nunca dijo ninguna.
@@ -312,6 +313,21 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
   otros temas hablados para que se puedan leer.
 - **Un proyecto, un coordinador.** Si otro chat ejecuta `vstack coordinate`, se le dice quién lo lleva y pregunta a la persona;
   con `--take-over` lo recibe todo, y el anterior ya no puede repartir, entregar, aceptar ni anotar.
+
+**Quién lo vacía.** El chat no puede hacerlo solo: T3 Code cierra lo que el chat haya arrancado. `--checked` lo deja pedido
+(`chat_clears`) y `vstack serve` (`src/work/inbox/chat_clear.blood`) lo hace cuando acaba el turno, con `t3 thread send --fresh`. Es el
+mismo chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen despertando.
+
+- **Cuándo.** Con 150.000 tokens o más, cada respuesta de `vstack` a ese chat lo dice en una línea `CONTEXT` (por stderr, para no
+  romper un `--json`). Con 80.000 o más y 50 minutos sin que nadie escriba, `vstack serve` se lo pide, una vez, antes de que su
+  proveedor olvide lo leído, que es a la hora. Si T3 Code no sabe cuánto ocupa el chat, no hay ni aviso ni petición.
+- **Espera** mientras siga el turno, haya un mensaje en cola, una pregunta abierta en el chat (T3 Code tomaría el envío como la
+  respuesta), una del tablero hecha después de lo último que escribió la persona, o algo que el chat dejó en marcha. Si la persona
+  escribe antes u otro chat coordina, no lo hace, y el siguiente `CONTEXT` dice por qué.
+- **El primer mensaje lo lleva todo**: el idioma de la persona, las normas, el traspaso, el tablero y las notas, en 16 KB como mucho. Se
+  escribe al enviarlo, no al pedirlo. No depende del proveedor ni de ganchos suyos.
+- Si T3 Code está cerrado, espera. Si no se sabe si un envío llegó, lo busca en el chat antes de repetirlo.
+- Sin un `vstack serve` que lo haga (`serve.autoStart: false`), `--checked` imprime la llamada de T3 Code, como antes.
 
 «Memory» (`src/page/memory`) lo enseña y no deja editarlo: se cambia hablando con el coordinador. Las rutas están en
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o

@@ -1,0 +1,125 @@
+/// Keeps the chat of a coordinator short: what it is told once it is long, and the first message of its empty context.
+namespace vstack
+
+/// What the first message says before what `vstack coordinate` says.
+priv fn opening_text(language: Option<str>, at: str, rev: i64) -> str {
+    let speak = if language is .Some(name) { "The person speaks $name: write to them only in $name, though this text is in English." } else { "Write to the person in the language of their own words below, though this text is in English." }
+    "[VeinStack] This chat starts clean here; the person still sees all of it above. This is what vstack coordinate says now, with your rules, your handover, the board and your notes: do not run it again. If the handover says that the person approved something and your notes do not, ask them before you do it.\n$speak First tell them in one line who is working, what you wait for and what you do next. Do not start again what is being done.\nWhat reached this chat after ${minute_of(at)} UTC and is not here: vstack coordinate --since $rev"
+}
+
+/// The whole message in `COORDINATE_MOST` bytes. When the board is so full that it does not fit, what the chat itself
+/// still has goes first, and what is left out is said.
+priv fn first_message(found: Coordination, at: str) -> str {
+    let opening = opening_text(found.language, at, found.rev)
+    let most = COORDINATE_MOST - opening.len() - 2
+    let text = coordinate_text(Coordination { language: .None, ..found.clone() }, most)
+    if text.len() > most { text = coordinate_text(Coordination { language: .None, answers: [], accepted: [], ..found.clone() }, most) }
+    if text.len() > most {
+        let rest = "\n… cut here to fit: vstack coordinate says it whole, so run it now"
+        let end = most - rest.len()
+        while !text.is_char_boundary(end) { end -= 1 }
+        text = "${text[..end]}$rest"
+    }
+    "$opening\n\n$text"
+}
+
+/// Written when it is sent, so that it has what happened while the chat was finishing its turn.
+priv fn compose_first(cli: Cli, project_id: str, thread: str) -> str needs { Telling } fails { vstack.contracts.VstackError } {
+    let project = vstack.store.get_project(project_id)?
+    let own = vstack.store.seat(project_id)?
+    let at = vstack.domain.iso_text(std.sys.Clock.wall().ns / 1_000_000)
+    let seen_at = latest_said_at(thread)
+    if !seen_at.is_empty() { vstack.store.mark_said_seen(project_id, seen_at)? }
+    first_message(everything_known(cli, project, own, .None, vstack.store.coord_rev(project_id)?)?, at)
+}
+
+priv layer Handed(cli: Cli): vstack.work.FirstMessage needs { Telling } {
+    fn compose(project_id: str, thread: str) -> str fails { vstack.contracts.VstackError } { compose_first(cli, project_id, thread)? }
+}
+
+/// Whether a `vstack serve` of this home clears the chat, now or as soon as this command starts it.
+priv fn serves_itself(cli: Cli) -> bool needs { System } { vstack.board.is_served(board_caller(cli, starts_alone(cli.home))) }
+
+/// What clearing chats uses. It opens the database by itself, as each look does.
+priv bundle Clearer = { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, vstack.sqlite.Sys, vstack.sources.Git, vstack.board.WindowsProcesses }
+
+priv fn over_clears(cli: Cli, move watch: vstack.work.ClearWatch) -> (vstack.work.ClearWatch, i64) needs { Clearer } fails { vstack.contracts.VstackError } {
+    let options = vstack.store.Options { home: cli.home.clone(), keep: vstack.sources.backup_keep() }
+    let database = vstack.store.database(options)?
+    let machine = vstack.store.machine_id(cli.home)?
+    try {
+        provide { vstack.store.Notice.Silent } {
+            provide { vstack.sqlite.Open(database, vstack.store.connection()), vstack.store.Records.Live(machine), vstack.work.T3Sender.Cli(vstack.work.t3_cli()) } {
+                provide { vstack.store.Migrated(options), Handed(cli) } {
+                    let wait = watch.step(vstack.sources.t3_state_path())?
+                    (watch, wait)
+                }
+            }
+        }
+    } catch {
+        vstack.contracts.VstackError { code, message } => fail vstack.contracts.VstackError { code, message },
+        e => fail vstack.store.sql_error(e),
+    }
+}
+
+/// Clears the chats that wait for it, until `stopping` closes. What goes wrong is in the log once, not at every look.
+priv fn clear_chats(cli: Cli, stopping: std.sync.Channel<bool>) needs { Clearer } {
+    let watch = vstack.work.ClearWatch {}
+    let told = ""
+    loop {
+        let sleep: i64 = 30_000
+        let looked: Result<(vstack.work.ClearWatch, i64), vstack.contracts.VstackError> = try over_clears(cli, watch)
+        match looked {
+            .Ok(found) => { watch = found.0; sleep = found.1; told = "" },
+            .Err(e) => {
+                if e.message != told { vstack.board.log_line(cli.home, "starting chats clean: ${e.message}") }
+                told = e.message.clone()
+            },
+        }
+        if stopping.recv_timeout(sleep.to_u64() * 1_000_000) is .Err(.Closed) { break }
+    }
+}
+
+/// `CONTEXT 186k tokens of 150k: …`, for the chat that coordinates once it holds too much; none for any other.
+priv fn context_line(thread: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info, std.sys.Clock, std.sys.Env, std.sys.Fs, vstack.sqlite.Sys, vstack.store.Records } fails { vstack.contracts.VstackError } {
+    let .Some(project_id) = vstack.store.project_coordinated_by(thread)? else { return .None }
+    if !(vstack.store.seat(project_id)?.clean is .Whole) { return .None }
+    let t3_state = vstack.sources.t3_state_path()
+    let chat = vstack.sources.read_activity(t3_state, thread)?
+    let last = vstack.store.last_clear(thread)?
+    if last is .Some(own) && own.kind is .Clear && (own.state is .Waiting | .Sending) { return .Some("CONTEXT: this chat starts clean when your turn ends. End it, unless the person has just written.") }
+    let .Some(tokens) = chat.tokens else { return .None }
+    if tokens < vstack.work.CONTEXT_MOST { return .None }
+    let before = if last is .Some(own) && own.kind is .Clear && (own.state is .Withdrawn | .Failed) && own.reason is .Some(why) { " The last time it did not start clean: $why." } else { "" }
+    let what = if vstack.work.unanswered(t3_state, thread)? is .Some(key) { "Start clean as soon as the person answers $key" } else { "Finish what this turn is for, start nothing new, and before it ends" }
+    .Some("CONTEXT ${tokens / 1000}k tokens of ${vstack.work.CONTEXT_MOST / 1000}k, and each call reads them all again. $what: vstack coordinate clean, also with agents at work.$before")
+}
+
+/// In the environment of a command whose caller adds the note itself.
+priv const NOTE_IS_OURS: str = "VSTACK_CONTEXT_SAID"
+
+/// Commands whose answer already says it, or that nobody reads.
+priv fn says_no_context(argv: Vec<str>) -> bool {
+    argv.is_empty() || argv[0] == "mcp" || argv[0] == "serve" || argv[0] == "app" || argv[0] == "run" || (argv[0] == "coordinate" && argv.contains("clean"))
+}
+
+/// The same as an answer has it. It never makes a command fail.
+priv fn context_note() -> str needs { System } {
+    let thread = own_thread() ?? ""
+    let home = vstack.sources.vstack_home()
+    let file = vstack.store.db_path(home)
+    if thread.is_empty() || !vstack.sources.path_exists(file) { return "" }
+    let machine: Option<str> = try vstack.store.machine_id(home)
+    let found: Option<str> = try {
+        provide { vstack.sqlite.Open(file, vstack.store.connection()), vstack.store.Records.Live(machine ?? "") } { context_line(thread)? }
+    } catch { _ => .None }
+    if found is .Some(line) { "$line\n" } else { "" }
+}
+
+/// Runs one command line and adds what the coordinator has to know of its own chat. It goes to stderr, so what reads
+/// the output of a command still gets only that.
+priv fn run_and_note(argv: Vec<str>) -> u8 needs { System } {
+    let code = run(argv)
+    if !says_no_context(argv) && std.sys.Env.var(NOTE_IS_OURS) is .None { write_err(context_note()) }
+    code
+}

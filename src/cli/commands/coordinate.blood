@@ -8,16 +8,16 @@ priv fn coordinate_input(argv: Vec<str>) -> Input fails { UsageError } {
     Input { args }
 }
 
-priv fn refs_in(project_id: str, status: vstack.contracts.TaskStatus) -> Vec<vstack.contracts.TaskRef> needs { Work } fails { vstack.contracts.VstackError } {
+priv fn refs_in(project_id: str, status: vstack.contracts.TaskStatus) -> Vec<vstack.contracts.TaskRef> needs { Telling } fails { vstack.contracts.VstackError } {
     [vstack.contracts.TaskRef { key: task.key.clone(), title: task.title.clone() } for task in vstack.store.list_tasks(.Some(project_id.clone()), .Some(status))?]
 }
 
 /// The designs in review, which wait for the person, or the rest, which wait for whoever coordinates.
-priv fn reviews_in(project_id: str, designs: bool) -> Vec<vstack.contracts.TaskRef> needs { Work } fails { vstack.contracts.VstackError } {
+priv fn reviews_in(project_id: str, designs: bool) -> Vec<vstack.contracts.TaskRef> needs { Telling } fails { vstack.contracts.VstackError } {
     [vstack.contracts.TaskRef { key: task.key.clone(), title: task.title.clone() } for task in vstack.store.list_tasks(.Some(project_id.clone()), .Some(.Review))? if (task.kind is .Design) == designs]
 }
 
-priv fn app_unknown(cli: Cli, project: vstack.contracts.Project) -> bool needs { Work } {
+priv fn app_unknown(cli: Cli, project: vstack.contracts.Project) -> bool needs { Telling } {
     let found: Option<vstack.board.AppSetup> = try vstack.boarddata.project_app(cli.home, project.prefix)
     let .Some(setup) = found else { return false }
     setup.parts.len() == 0 && setup.proposal is .None
@@ -35,7 +35,7 @@ priv struct CoordinateView {
     text: str,
 }
 
-priv fn latest_said_at(thread: str) -> str needs { Work } {
+priv fn latest_said_at(thread: str) -> str needs { Telling } {
     if thread.is_empty() { return "" }
     let all = said_in(thread, "", "")
     if all.is_empty() { "" } else { all[all.len() - 1].at.clone() }
@@ -108,10 +108,17 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
     let taken: Option<TakenOver> = if own.since != before.since && own.before is .Some(other) {
         .Some(TakenOver { chat: chat_name(other, t3_chat(other)), thread: other.clone(), working: waiting_for(project, other)? })
     } else { .None }
+    let text = coordinate_text(everything_known(cli, project, own, taken, rev)?)
+    if thread.is_empty() { write_err("note: this is no T3 chat, so no coordinator was recorded; pass --thread <id>\n") }
+    emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, rev: .Some(rev), proto: .Some(proto), text: text.clone() }, text)
+}
+
+/// All that a chat reads when it takes the project or goes on with it from nothing.
+priv fn everything_known(cli: Cli, project: vstack.contracts.Project, own: vstack.store.Seat, taken: Option<TakenOver>, rev: i64) -> Coordination needs { Telling } fails { vstack.contracts.VstackError } {
     let waiting = vstack.store.count_waiting_questions()?
-    let text = coordinate_text(Coordination {
+    Coordination {
         rev,
-        setting: setting.clone(),
+        setting: vstack.store.project_review_rule(project.id)?,
         summary: living_summary(cli, project)?,
         in_review: reviews_in(project.id, false)?,
         designs: reviews_in(project.id, true)?,
@@ -129,13 +136,12 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         answers: answers_before(own),
         handover: own.handover.clone(),
         handover_at: own.handover_at.clone(),
+        language: own.language.clone(),
         doing: vstack.store.tasks_being_done(project.id)?,
         accepted: accepted_lately(cli, project)?,
         cleans: own.clean,
-        taken,
-    })
-    if thread.is_empty() { write_err("note: this is no T3 chat, so no coordinator was recorded; pass --thread <id>\n") }
-    emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, rev: .Some(rev), proto: .Some(proto), text: text.clone() }, text)
+        taken: taken.clone(),
+    }
 }
 
 /// The attempts whose end wakes `thread`.
@@ -149,7 +155,7 @@ priv const ANSWERS_BACK: i64 = 8
 priv const ACCEPTED_LOOKED_AT: u64 = 12
 
 /// How the last turns ended in the chat that started clean, or in the one it took the project from.
-priv fn answers_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Work } {
+priv fn answers_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Telling } {
     let from = if own.cleaned_at is .Some(_) { own.thread_id.clone() } else { own.before.clone() }
     let .Some(thread) = from else { return [] }
     let found: Option<Vec<vstack.sources.SaidMessage>> = try vstack.sources.read_answers(vstack.sources.t3_state_path(), thread, ANSWERS_BACK)
@@ -157,7 +163,7 @@ priv fn answers_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage
 }
 
 /// What was closed in the last day, with where its code is.
-priv fn accepted_lately(cli: Cli, project: vstack.contracts.Project) -> Vec<Accepted> needs { Work } fails { vstack.contracts.VstackError } {
+priv fn accepted_lately(cli: Cli, project: vstack.contracts.Project) -> Vec<Accepted> needs { Telling } fails { vstack.contracts.VstackError } {
     let since = vstack.domain.iso_text(std.sys.Clock.wall().ns / 1_000_000 - DAY_MS)
     let all = vstack.work.repositories_of(project)?
     let default_branch = project_config(cli, project).default_branch
@@ -171,7 +177,7 @@ priv fn accepted_lately(cli: Cli, project: vstack.contracts.Project) -> Vec<Acce
 
 /// What the person said since it was last noted, up to now: also what they wrote while the chat was starting clean. And in
 /// the chat it took the project from.
-priv fn said_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Work } {
+priv fn said_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Telling } {
     let out: Vec<vstack.sources.SaidMessage> = []
     if own.before is .Some(other) { for one in said_in(other, "", own.since ?? "") { out.push(one.clone()) } }
     if own.thread_id is .Some(thread) && own.cleaned_at is .Some(_) {
@@ -211,7 +217,7 @@ priv fn clean_chat(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
     if !a.flag("checked") {
         let text = before_clean_text(BeforeClean {
             since: since.clone(), behind: behind.clone(), said: said_in(thread, since, ""), size: vstack.store.notes_size(notes), topics: vstack.store.open_topics(project.id)?,
-            doing: vstack.store.tasks_being_done(project.id)?, handover: own.handover.clone(), handover_at: own.handover_at.clone(),
+            doing: vstack.store.tasks_being_done(project.id)?, handover: own.handover.clone(), handover_at: own.handover_at.clone(), language: own.language.clone(),
         })
         vstack.store.mark_looked(project.id)?
         emit(cli, CleanView { ready: false, behind, arguments: .None, text: text.clone() }, text)
@@ -226,15 +232,32 @@ priv fn clean_chat(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         fail vstack.contracts.VstackError { code: "no_rules", message: "there are no notes of the whole project, so the rules of the person would be lost: $STANDING_RULES. Note each one with vstack note add --kind limit|decision --text \"…\" --why \"…\"; if they never said any, add --no-rules" }
     }
     let .Some(handover) = filled(a.text("handover")) else { fail vstack.contracts.VstackError { code: "no_handover", message: "missing --handover \"…\": $HANDOVER_SAYS" } }
+    let language = filled(a.text("language"))
+    if language is .None && own.language is .None { fail vstack.contracts.VstackError { code: "no_language", message: "missing --language <name>: the one the person writes to you in, such as Spanish, because everything a clean chat reads is in English. Once is enough" } }
+    let t3_state = vstack.sources.t3_state_path()
+    let question: Option<Option<str>> = try vstack.work.unanswered(t3_state, thread)
+    if question is .Some(.Some(key)) { fail vstack.contracts.VstackError { code: "unanswered", message: "you asked $key and the person has not written since: end your turn, and start clean once they answer" } }
     vstack.store.mark_cleaned(project.id, handover)?
+    if language is .Some(name) { vstack.store.set_language(project.id, name)? }
+    if !serves_itself(cli) { by_its_own_hand(cli, thread, behind); return }
+    let read: Option<vstack.sources.ChatActivity> = try vstack.sources.read_activity(t3_state, thread)
+    let chat = read ?? vstack.sources.ChatActivity {}
+    vstack.store.ask_clear(project.id, thread, .Clear, chat.tokens)?
+    let held = if vstack.work.lasting_hold(chat, .None) is .Some(why) { " It waits, because $why." } else { "" }
+    let text = "Everything is noted. When your turn ends VeinStack starts this same chat clean, with your rules, this handover, the board and your notes in its first message.$held Tell the person in one line that you start clean and go on by yourself, and end your turn now. If they write before, it does not start clean: do what they say, and then vstack coordinate clean again."
+    emit(cli, CleanView { ready: true, behind, arguments: .None, text: text.clone() }, text)
+}
+
+/// With no `vstack serve` to do it, the chat sends itself the message that starts it clean.
+priv fn by_its_own_hand(cli: Cli, thread: str, behind: Vec<vstack.contracts.TaskRef>) needs { Work } {
     let call = CleanCall {
-        threadId: thread,
+        threadId: thread.clone(),
         message: "Your chat starts clean here; the person still sees all of it. Call the run tool of the vstack MCP server with {\"commands\":[[\"coordinate\"]]} and go on from its handover and its notes. If nothing is waiting for you, say so in one line.",
         mode: "queue",
         freshContext: true,
     }
     let text = "Everything is noted. Tell the person in one line that you start clean and go on with your notes, call t3_thread_send with exactly this, and end your turn:\n${vstack.contracts.encode(call)}"
-    emit(cli, CleanView { ready: true, behind, arguments: .Some(call), text: text.clone() }, text)
+    emit(cli, CleanView { ready: true, behind: behind.clone(), arguments: .Some(call), text: text.clone() }, text)
 }
 
 /// After the last task of a whole work, the chat that coordinates it can start clean.

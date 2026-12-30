@@ -1,0 +1,91 @@
+/// What is about to be sent to the chat of a coordinator so that its context starts empty, and what was sent before.
+namespace vstack.store
+
+@derive(Eq, Show)
+pub struct ChatClear {
+    pub id: str,
+    pub project_id: str,
+    pub thread_id: str,
+    pub kind: vstack.contracts.ClearKind,
+    pub state: vstack.contracts.ClearState,
+    /// What its context held when this was asked, none when T3 Code does not know.
+    pub tokens: Option<i64>,
+    /// What was last sent, to find it in the chat when nobody knows if it got there.
+    pub text: Option<str>,
+    pub reason: Option<str>,
+    pub run_id: Option<str>,
+    pub tries: i64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct ChatClearRow {
+    priv id: str,
+    priv project_id: str,
+    priv thread_id: str,
+    priv kind: Word<vstack.contracts.ClearKind>,
+    priv state: Word<vstack.contracts.ClearState>,
+    priv context_tokens: Option<i64>,
+    priv text: Option<str>,
+    priv reason: Option<str>,
+    priv t3_run_id: Option<str>,
+    priv tries: i64,
+    priv created_at: str,
+    priv updated_at: str,
+}
+
+priv fn clears(rest: sql.Query) -> Vec<ChatClear> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<ChatClearRow>(sql"SELECT id, project_id, thread_id, kind, state, context_tokens, text, reason, t3_run_id, tries, created_at, updated_at FROM chat_clears $rest")?
+    [
+        ChatClear {
+            id: row.id.clone(), project_id: row.project_id.clone(), thread_id: row.thread_id.clone(), kind: row.kind.value, state: row.state.value, tokens: row.context_tokens,
+            text: row.text.clone(), reason: row.reason.clone(), run_id: row.t3_run_id.clone(), tries: row.tries, created_at: row.created_at.clone(), updated_at: row.updated_at.clone(),
+        }
+        for row in found
+    ]
+}
+
+/// What this computer has not sent yet.
+pub fn open_clears() -> Vec<ChatClear> needs { Store } fails { vstack.contracts.VstackError } {
+    clears(sql"WHERE state IN ('waiting','sending') AND machine_id = ${Records.machine()} ORDER BY created_at, id")?
+}
+
+/// The last one of a chat, whatever became of it.
+pub fn last_clear(thread: str) -> Option<ChatClear> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = clears(sql"WHERE thread_id = $thread ORDER BY created_at DESC, id DESC LIMIT 1")?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// Leaves one waiting for the turn of `thread` to end. It takes the place of one that was not sent yet.
+pub fn ask_clear(project_id: str, thread: str, kind: vstack.contracts.ClearKind, tokens: Option<i64>) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } {
+        let at = now_text()
+        exec(sql"UPDATE chat_clears SET state = 'withdrawn', reason = 'asked again', updated_at = $at WHERE thread_id = $thread AND state IN ('waiting','sending')")?
+        let id = Records.fresh_id()?
+        exec(sql"INSERT INTO chat_clears (id, machine_id, project_id, thread_id, kind, state, context_tokens, created_at, updated_at)
+            VALUES ($id, ${Records.machine()}, $project_id, $thread, ${kind.text()}, 'waiting', $tokens, $at, $at)")?
+    } }?
+}
+
+/// Takes it for sending `text`; false when another sender has it or it no longer waits.
+pub fn claim_clear(seen: ChatClear, text: str) -> bool needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    changed(sql"UPDATE chat_clears SET state = 'sending', text = $text, tries = tries + 1, updated_at = ${now_text()}
+        WHERE id = ${seen.id} AND state = ${seen.state.text()} AND updated_at = ${seen.updated_at} AND tries = ${seen.tries} RETURNING 1 AS found")?
+}
+
+/// What became of it. One that goes back to waiting keeps its text, which may still have got there.
+pub fn mark_clear(id: str, state: vstack.contracts.ClearState, reason: Option<str>, run_id: Option<str>) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE chat_clears SET state = ${state.text()}, reason = $reason, t3_run_id = $run_id, updated_at = ${now_text()} WHERE id = $id")?
+}
+
+/// The project that `thread` coordinates now.
+pub fn project_coordinated_by(thread: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    one_cell(sql"SELECT project_id AS cell FROM coordinators WHERE thread_id = $thread LIMIT 1")?
+}
+
+/// The newest question of `thread` that waits for the person and was asked after `at`.
+pub fn question_asked_since(thread: str, at: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    one_cell(sql"SELECT p.prefix || '-Q' || q.seq AS cell FROM questions q JOIN projects p ON p.id = q.project_id
+        WHERE q.thread_id = $thread AND q.state = 'waiting' AND q.asked_at > $at ORDER BY q.asked_at DESC LIMIT 1")?
+}

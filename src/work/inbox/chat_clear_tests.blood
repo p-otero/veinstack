@@ -1,0 +1,160 @@
+namespace vstack.work
+
+/// Says which chat it is for, and nothing else.
+priv layer Brief(): FirstMessage { fn compose(project_id: str, thread: str) -> str { "first of $thread" } }
+
+/// A coordinator's chat that holds `tokens`, whose last turn ended `quiet` minutes ago.
+priv fn full_chat(tokens: i64, quiet: i64) -> Vec<str> needs { std.sys.Clock } {
+    let rows = chat_of(THREAD, "completed", minutes_ago(quiet + 5), .Some(minutes_ago(quiet)))
+    for row in [
+        "CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, thread_id TEXT, provider TEXT, payload_json TEXT)",
+        "ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN status TEXT",
+        "UPDATE orchestration_v2_projection_threads SET payload_json = '{\"activeProviderThreadId\":\"p1\"}'",
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('p1', '$THREAD', 'reef', '{\"contextUsage\":{\"usedTokens\":$tokens}}')",
+    ] { rows.push(row.clone()) }
+    rows
+}
+
+priv fn change(state: str, statement: str) needs { vstack.sqlite.Sys } fails { sql.Error } {
+    provide { vstack.sqlite.Open(state, vstack.sqlite.Options {}) } { let _ = sql.exec(statement, [])? }
+}
+
+priv fn person_writes(state: str, text: str) needs { vstack.sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    change(state, "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, updated_at, payload_json) VALUES ('$text', '$THREAD', 'r', 'user', '${minutes_ago(0)}', '', '{\"createdBy\":\"user\",\"text\":\"$text\"}')")?
+}
+
+priv fn sender(answer: vstack.store.NoticeResult) -> std.sync.Shared<std.sync.Mutex<FakeT3>> { std.sync.Shared.new_mutex(FakeT3 { answer: answer.clone(), sent: [] }) }
+
+priv fn looks_anew(state: str) -> i64 needs { Clearing } fails { vstack.contracts.VstackError } {
+    let watch = ClearWatch {}
+    watch.step(state)?
+}
+
+priv fn became() -> (vstack.contracts.ClearState, str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let .Some(last) = vstack.store.last_clear(THREAD)? else { return (.Failed, "there is none") }
+    (last.state, last.reason ?? "")
+}
+
+test "a chat starts clean only once nothing stands in the way" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-clear")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .Some("run-2") })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let watch = ClearWatch {}
+                assert watch.step(state)? == IDLE_LOOK_MS
+                vstack.store.ask_clear(project, THREAD, .Clear, .Some(186_000))?
+                // Each of these stands in the way alone, and goes before the next one comes.
+                let holds = [
+                    ("UPDATE orchestration_v2_projection_runs SET status = 'running'", "UPDATE orchestration_v2_projection_runs SET status = 'completed'"),
+                    ("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at) VALUES ('q', '$THREAD', 2, 'queued', '2026-01-01')", "DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'q'"),
+                    ("INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id) VALUES ('a', '$THREAD')", "UPDATE orchestration_v2_projection_runtime_requests SET resolved_at = '2026-01-01'"),
+                    ("UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{\"pendingBackgroundTasks\":[{\"command\":\"node wait.mjs\"}]}'", "UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{}'"),
+                    ("INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, type, status) VALUES ('c', '$THREAD', 'command_execution', 'running')", "UPDATE orchestration_v2_projection_turn_items SET status = 'completed'"),
+                ]
+                for (comes, goes) in holds {
+                    change(state, comes)?
+                    assert watch.step(state)? == WAITING_LOOK_MS
+                    assert sent_so_far(fake).is_empty()
+                    change(state, goes)?
+                }
+                let question = asked(project, THREAD, "Blue or green?")?
+                assert unanswered(state, THREAD)? == .Some(question.key.clone())
+                let _ = watch.step(state)?
+                assert sent_so_far(fake).is_empty()
+                let _ = withdraw_question(project, question.key, "not needed", Closer { thread: .Some(THREAD.clone()) })?
+                // An agent of its own that still works does not.
+                let _ = at_work(project, "elsewhere")?
+                let _ = watch.step(state)?
+                assert sent_so_far(fake) == ["$THREAD: CLEAN first of $THREAD"]
+                assert became()?.0 is .Sent
+                let _ = watch.step(state)?
+                assert sent_so_far(fake).len() == 1
+            }
+        }
+    }
+}
+
+test "whoever writes first, or takes the project, keeps the chat as it is" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-clear")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .None })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let watch = ClearWatch {}
+                vstack.store.ask_clear(project, THREAD, .Clear, .None)?
+                provide { Later(1000) } { person_writes(state, "wait")? }
+                let _ = watch.step(state)?
+                assert became()? == (.Withdrawn, "the person wrote first")
+                provide { Later(2000) } {
+                    vstack.store.ask_clear(project, THREAD, .Clear, .None)?
+                    let _ = vstack.store.take_seat(project, "another")?
+                    let _ = watch.step(state)?
+                }
+                assert became()? == (.Withdrawn, "another chat coordinates the project")
+                assert sent_so_far(fake).is_empty()
+            }
+        }
+    }
+}
+
+test "T3 Code closed is waited for, and a send nobody knows the end of is not repeated" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-clear")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        let fake = sender(.Failed { error_kind: "server_not_running", reason: .Some("closed") })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let watch = ClearWatch {}
+                vstack.store.ask_clear(project, THREAD, .Clear, .None)?
+                for again in 0i64..8 { provide { Later(again * (CLOSED_T3_RETRY_MS + 1000)) } { let _ = watch.step(state)? } }
+                assert sent_so_far(fake).len() == 8 && became()? == (.Waiting, "closed")
+                change(state, "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, updated_at, payload_json) VALUES ('x', '$THREAD', 'run-9', 'user', '${vstack.domain.iso_text(now_ms() + 60_000)}', '', '{\"createdBy\":\"agent\",\"text\":\"first of $THREAD\"}')")?
+                provide { Later(9 * (CLOSED_T3_RETRY_MS + 1000)) } { let _ = watch.step(state)? }
+                assert sent_so_far(fake).len() == 8 && became()?.0 is .Sent
+            }
+        }
+    }
+}
+
+test "a chat nobody writes to is asked once, while its provider still remembers it" {
+    let full = vstack.sources.ChatActivity { tokens: .Some(CONTEXT_CLEAN), last_asked_at: .Some("2026-01-01T09:00:00.000Z"), last_ended_at: .Some("2026-01-01T10:00:00.000Z") }
+    let ended = ms_of("2026-01-01T10:00:00.000Z")
+    assert is_idle(full, .None, ended + IDLE_MS) && !is_idle(full, .None, ended + IDLE_MS - 1) && !is_idle(full, .None, ended + CACHE_MS)
+    assert !is_idle(vstack.sources.ChatActivity { tokens: .Some(CONTEXT_CLEAN - 1), ..full.clone() }, .None, ended + IDLE_MS)
+    assert !is_idle(vstack.sources.ChatActivity { tokens: .None, ..full.clone() }, .None, ended + IDLE_MS)
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-idle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(120_000, 52))?
+        let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .None })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                vstack.store.set_clean_when(project, .Asked)?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake).is_empty()
+                vstack.store.set_clean_when(project, .Whole)?
+                for _ in 0..2 { let _ = looks_anew(state)? }
+                let sent = sent_so_far(fake)
+                assert sent.len() == 1 && sent[0].contains("[VeinStack] Nobody has written here for 50 minutes and this chat holds 120k tokens")
+            }
+        }
+    }
+}

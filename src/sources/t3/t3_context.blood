@@ -1,0 +1,114 @@
+namespace vstack.sources
+
+/// What a chat is doing, for whoever has to know if its context can be emptied.
+@derive(Eq, Show)
+pub struct ChatActivity {
+    /// The person deleted or archived it, or T3 Code never had it.
+    pub gone: bool = false,
+    /// Tokens its context holds, none when its provider does not say.
+    pub tokens: Option<i64> = .None,
+    /// A turn of its own goes on. The agents it handed work to do not count.
+    pub in_turn: bool = false,
+    pub queued: bool = false,
+    /// It asked the person something and T3 Code would take any message as the answer.
+    pub asking: bool = false,
+    /// What it started and still runs, which would end with its context.
+    pub running: Vec<str> = [],
+    pub last_asked_at: Option<str> = .None,
+    pub last_ended_at: Option<str> = .None,
+}
+
+@derive(sql.Row)
+priv struct PayloadRow {
+    priv payload_json: Cell,
+}
+
+@derive(sql.Row)
+priv struct StatusRow {
+    priv status: Cell,
+}
+
+priv fn payloads(q: sql.Query) -> Vec<std.json.Value> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Vec<std.json.Value> = []
+    for row in source_rows<PayloadRow>(q)? { if object_of(row.payload_json) is .Some(payload) { out.push(payload.clone()) } }
+    out
+}
+
+priv fn used_tokens(payload: std.json.Value, field: str) -> Option<i64> {
+    let .Some(usage) = vstack.domain.object_field(payload, field) else { return .None }
+    vstack.domain.token_count(usage, "usedTokens")
+}
+
+/// The turn that goes on says it before the context as a whole does. A context that has had no turn holds none of what
+/// the one before it held.
+priv fn context_tokens(thread: str, provider_thread: str) -> Option<i64> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if has_table("orchestration_v2_projection_provider_turns")? {
+        for turn in payloads(sql"SELECT payload_json FROM orchestration_v2_projection_provider_turns
+            WHERE thread_id = $thread AND provider_thread_id = $provider_thread ORDER BY started_at DESC LIMIT 2")? {
+            if used_tokens(turn, "tokenUsage") is .Some(tokens) { return .Some(tokens) }
+        }
+    }
+    if !has_table("orchestration_v2_projection_provider_threads")? { return .None }
+    for whole in payloads(sql"SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = $provider_thread")? {
+        if used_tokens(whole, "contextUsage") is .Some(tokens) { return .Some(tokens) }
+    }
+    .None
+}
+
+/// Commands and helpers of its own that outlive a turn. What T3 Code handed to another chat is not here.
+priv fn left_running(thread: str, provider_thread: str, in_turn: bool) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Vec<str> = []
+    if has_table("orchestration_v2_projection_provider_threads")? {
+        for whole in payloads(sql"SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = $provider_thread")? {
+            let .Some(tasks) = whole.get_view("pendingBackgroundTasks") else { continue }
+            for i in 0..tasks.len() {
+                let .Some(task) = tasks.at_view(i) else { continue }
+                out.push(vstack.domain.text_field(task, "description") ?? vstack.domain.text_field(task, "command") ?? "a command")
+            }
+        }
+    }
+    // Those of a turn that goes on end with it.
+    if in_turn || !out.is_empty() || !has_table("orchestration_v2_projection_turn_items")? { return out }
+    for item in payloads(sql"SELECT payload_json FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = $thread AND type = 'command_execution' AND status IN ('pending','running','waiting')")? {
+        out.push(vstack.domain.text_field(item, "title") ?? vstack.domain.text_field(item, "input") ?? "a command")
+    }
+    out
+}
+
+priv fn activity_of(thread: str) -> ChatActivity needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let .Some(chat) = chat_row(thread)? else { return ChatActivity { gone: true } }
+    let out = ChatActivity { gone: chat.gone }
+    if has_table("orchestration_v2_projection_runs")? {
+        for row in source_rows<StatusRow>(sql"SELECT DISTINCT status FROM orchestration_v2_projection_runs WHERE thread_id = $thread")? {
+            let status = id_of(row.status) ?? ""
+            if status == "queued" { out.queued = true } else if GOES_ON.any({ own => own == status }) { out.in_turn = true }
+        }
+        for last in source_rows<LastRunRow>(sql"SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = $thread ORDER BY requested_at DESC, ordinal DESC LIMIT 1")? {
+            out.last_asked_at = time_of(last.requested_at)
+            out.last_ended_at = time_of(last.completed_at)
+        }
+    }
+    if has_table("orchestration_v2_projection_runtime_requests")? {
+        out.asking = source_rows<OpenRow>(sql"SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE thread_id = $thread AND resolved_at IS NULL LIMIT 1")?.len() > 0
+    }
+    let known = payloads(sql"SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = $thread")?
+    let provider_thread = if known.is_empty() { "" } else { vstack.domain.text_field(known[0], "activeProviderThreadId") ?? "" }
+    if !provider_thread.is_empty() {
+        out.tokens = context_tokens(thread, provider_thread)?
+        out.running = left_running(thread, provider_thread, out.in_turn)?
+    }
+    out
+}
+
+/// What T3 Code's `statev2.sqlite` says that `thread` is doing and how full its context is, read-only.
+pub fn read_activity(file: str, thread: str) -> ChatActivity needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(activity_of(thread)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
