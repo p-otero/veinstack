@@ -57,12 +57,14 @@ priv fn own_attempt_key() -> str needs { Work } fails { UsageError, vstack.contr
     fail vstack.contracts.VstackError { code: "no_assignment", message: "nothing is recorded for this chat. If your assignment names an attempt: vstack brief <ATTEMPT>. If not, do nothing and say so: whoever sent you has to hand it out again" }
 }
 
-/// Where T3 put the work, when it is not where whoever handed it out said.
-priv fn moved_checkout(attempt: vstack.contracts.Attempt, chat: Option<vstack.sources.T3Chat>) -> Option<str> needs { Work } {
+/// Where T3 put the work, when it is not where whoever handed it out said. T3 knows one repository: a folder of another one
+/// says nothing of this attempt.
+priv fn moved_checkout(all: vstack.work.Repositories, attempt: vstack.contracts.Attempt, chat: Option<vstack.sources.T3Chat>) -> Option<str> needs { Work } {
     if !(attempt.mechanism is .DelegateTask) || !attempt.kind.is_writing() { return .None }
     let .Some(said) = attempt.worktree.clone() else { return .None }
     let .Some(found) = chat else { return .None }
     let .Some(place) = found.worktree.clone() else { return .None }
+    if all.of_folder(place) is .Some(root) && vstack.sources.path_key(root) != vstack.sources.path_key(attempt.repository.clone() ?? all.project.root_path.clone()) { return .None }
     let same = vstack.sources.path_key(vstack.sources.real_path(said)) == vstack.sources.path_key(vstack.sources.real_path(place))
     if same || !vstack.sources.path_exists(place) { .None } else { .Some(vstack.sources.normalize_path(place)) }
 }
@@ -75,20 +77,60 @@ priv fn take_attempt(project: vstack.contracts.Project, attempt: vstack.contract
     vstack.store.update_attempt(project.id, attempt.key, vstack.store.AttemptPatch {
         thread_id: if attempt.thread_id is .None { .Some(.Some(thread.clone())) } else { .None },
         status: if attempt.status is .Dispatching { .Some("active") } else { .None },
-        worktree: if moved_checkout(attempt, t3_chat(thread)) is .Some(place) { .Some(.Some(place.clone())) } else { .None },
+        worktree: if moved_checkout(vstack.work.repositories_of(project)?, attempt, t3_chat(thread)) is .Some(place) { .Some(.Some(place.clone())) } else { .None },
         actor: .Worker,
     })?
 }
 
-priv fn change_to_read(project: vstack.contracts.Project, task: vstack.contracts.Task, attempt: vstack.contracts.Attempt) -> ChangeToRead needs { Work } fails { vstack.contracts.VstackError } {
-    let attempts = vstack.store.list_attempts(project.id, task.key)?
-    let base: Option<str> = match vstack.work.task_change_base(project.root_path, attempt, attempts) { .Base { sha } => .Some(sha.clone()), _ => attempt.base_commit.clone() }
-    let head = vstack.work.reported_head(project.root_path, attempt)
+/// The work of an attempt as whoever goes on with it or reviews it has to read it: one change for each repository.
+priv fn changes_to_read(all: vstack.work.Repositories, task: vstack.contracts.Task, attempt: vstack.contracts.Attempt) -> Vec<ChangeToRead> needs { Work } fails { vstack.contracts.VstackError } {
     let claims: Vec<str> = []
     for item in task.acceptance {
         if vstack.domain.proposed_evidence(attempt.checks, item.position, item.text) is .Some(said) { claims.push("${item.position} $said") }
     }
-    ChangeToRead { attempt: attempt.key.clone(), title: task.title.clone(), base, head, branch: attempt.branch.clone(), claims }
+    let out: Vec<ChangeToRead> = []
+    let works = vstack.work.work_by_repository(all, vstack.store.list_attempts(all.project.id, task.key)?)
+    for work in works {
+        // Whoever repaired one repository may have left the other as it was.
+        let same = work.attempts.find({ other => other.key == attempt.key })
+        let .Some(own) = if same is .Some(_) { same } else { vstack.work.subject_of(work.attempts) } else { continue }
+        let base: Option<str> = match vstack.work.task_change_base(work.root, own, work.attempts) { .Base { sha } => .Some(sha.clone()), _ => own.base_commit.clone() }
+        out.push(ChangeToRead {
+            attempt: attempt.key.clone(), title: task.title.clone(), base, head: vstack.work.reported_head(work.root, own), branch: own.branch.clone(),
+            claims: if out.is_empty() { claims.clone() } else { [] },
+            repository: all.name_of(work.root),
+            root: work.root.clone(),
+            is_apart: works.len() > 1 || !all.is_main(work.root),
+        })
+    }
+    out
+}
+
+/// Where an attempt that writes works in each repository; none when it is only the main one, which is where its chat is.
+priv fn work_places(all: vstack.work.Repositories, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>, changes: Vec<ChangeToRead>) -> Vec<WorkPlace> needs { Work } {
+    if !attempt.kind.is_writing() || (attempt.repository is .None && attempt.other_repositories.is_empty()) { return [] }
+    let out: Vec<WorkPlace> = []
+    for root in vstack.work.roots_of(all, attempt, attempts) {
+        let own = vstack.work.seen_in(all, attempt, attempts, root)
+        let branch = own.branch.clone()
+        for change in changes { if branch is .None && vstack.sources.path_key(change.root) == vstack.sources.path_key(root) { branch = change.branch.clone() } }
+        out.push(WorkPlace {
+            name: all.name_of(root),
+            root: root.clone(),
+            folder: own.worktree.clone(),
+            is_there: own.worktree is .Some(folder) && vstack.sources.path_exists(folder),
+            base: own.base_commit.clone(),
+            branch,
+        })
+    }
+    out
+}
+
+/// The other repositories of the project, for who may find that its task needs a change there too.
+priv fn others_near(all: vstack.work.Repositories, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>) -> Vec<vstack.work.Repository> needs { Work } {
+    if !attempt.kind.is_writing() { return [] }
+    let own = vstack.work.roots_of(all, attempt, attempts)
+    [other.clone() for other in all.all() if other.missing is .None && !vstack.work.is_among(own, other.path)]
 }
 
 /// Why the attempt a repair takes up was not right: the last review that asked for changes (capped), what the
@@ -216,12 +258,13 @@ priv fn say_brief(cli: Cli, key: str, force_repair: bool = false, force_full: bo
     let whole: Option<vstack.contracts.Task> = if vstack.store.parent_key(task.id)? is .Some(parent) { .Some(vstack.store.get_task(project.id, parent)?) } else { .None }
     let repair_ctx = RepairContext {}
     let changes: Vec<ChangeToRead> = []
+    let all = vstack.work.repositories_of(project)?
     if attempt.kind is .Review {
-        for (own, subject) in written_for(project, task)? { changes.push(change_to_read(project, own, subject)?) }
+        for (own, subject) in written_for(project, task)? { for change in changes_to_read(all, own, subject)? { changes.push(change.clone()) } }
     } else if attempt.repair_of is .Some(source) {
         let before = vstack.store.get_attempt(project.id, source)?
         repair_ctx = what_was_wrong(project, task, attempts, before)?
-        changes.push(change_to_read(project, task, before)?)
+        changes = changes_to_read(all, task, before)?
     }
     let compact_repair = !force_full && !(attempt.kind is .Review) && (force_repair || (attempt.context_mode is .Reuse && attempt.repair_of is .Some(_)))
     let database: Option<Option<Vec<str>>> = try vstack.boarddata.migrations_at(cli.home, project.prefix, vstack.sources.resolve_path("."))
@@ -239,6 +282,8 @@ priv fn say_brief(cli: Cli, key: str, force_repair: bool = false, force_full: bo
         review_notes: repair_ctx.review_notes,
         person_notes: repair_ctx.person_notes,
         compact_repair,
+        places: work_places(all, attempt, attempts, changes),
+        others_near: others_near(all, attempt, attempts),
         changes,
         themes: if task.ui { vstack.sources.load_project_config(cli.home, project.prefix)?.themes } else { [] },
         has_database: database is .Some(.Some(_)),

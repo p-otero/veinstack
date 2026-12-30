@@ -110,18 +110,24 @@ priv fn refuse_own_review(route: vstack.contracts.RouteRef, written: Vec<(vstack
     }
 }
 
-/// Two writers at once need a checkout each.
-priv fn isolation_of(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, asked: bool) -> str needs { Work } fails { vstack.contracts.VstackError } {
-    if asked { return "worktree" }
-    if !attempt.kind.is_writing() { return "shared" }
-    for other in vstack.store.live_attempts(project.id)? { if other.key != attempt.key && other.kind.is_writing() { return "worktree" } }
-    "shared"
+/// Two writers at once in the main repository need a checkout each. T3 Code copies that one only: in the others an attempt
+/// has its own folder already.
+priv fn isolation_of(all: vstack.work.Repositories, attempt: vstack.contracts.Attempt, in_main: bool, asked: bool) -> str needs { Work } fails { vstack.contracts.VstackError } {
+    if !attempt.kind.is_writing() { return if asked { "worktree" } else { "shared" } }
+    if !in_main { return "shared" }
+    if asked || vstack.work.is_written_in(all, all.project.root_path, vstack.store.live_attempts(all.project.id)?, attempt.key) { "worktree" } else { "shared" }
 }
 
 /// It works in the checkout of whoever delegates, so what it commits there on top of its base is its own.
-priv fn assign_here(project: vstack.contracts.Project, key: str) needs { Work } fails { vstack.contracts.VstackError } {
-    let .Some(checkout) = vstack.sources.Git.text_or_none(vstack.sources.resolve_path("."), ["rev-parse", "--show-toplevel"]) else { return }
-    let _ = vstack.store.update_attempt(project.id, key, vstack.store.AttemptPatch { worktree: .Some(.Some(vstack.sources.normalize_path(checkout))), actor: .Coordinator })?
+priv fn assign_here(all: vstack.work.Repositories, attempt: vstack.contracts.Attempt) needs { Work } fails { vstack.contracts.VstackError } {
+    let here = vstack.sources.resolve_path(".")
+    let root = all.project.root_path.clone()
+    let elsewhere = all.of_folder(here) is .Some(own) && !all.is_main(own)
+    let .Some(checkout) = vstack.sources.Git.text_or_none(if elsewhere { root.clone() } else { here }, ["rev-parse", "--show-toplevel"]) else { return }
+    let folder = vstack.sources.normalize_path(checkout)
+    let patch = vstack.store.AttemptPatch { actor: .Coordinator }
+    if attempt.repository is .None { patch.worktree = .Some(.Some(folder)) } else { patch.repositories = [vstack.store.RepositoryPatch { repository: root, worktree: .Some(folder) }] }
+    let _ = vstack.store.update_attempt(all.project.id, attempt.key, patch)?
 }
 
 priv fn json_of<T: std.Json>(x: T) -> std.json.Value { vstack.contracts.parse_json(vstack.contracts.encode(x)) ?? .Null }
@@ -159,6 +165,8 @@ priv fn hand_out(cli: Cli, a: Args, project: vstack.contracts.Project, task: vst
     let insisted = a.flag("override")
     if kind is .Review && !insisted { refuse_own_review(route, written_for(project, task)?)? }
     let policy = machine_policy(cli.home)?
+    let all = vstack.work.repositories_of(project)?
+    let places = if kind.is_writing() { places_of(cli, a, all, task, repair_of, false)? } else { vstack.work.StartPlaces {} }
     let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
         kind: kind.text(),
         mechanism: "delegate_task",
@@ -170,13 +178,16 @@ priv fn hand_out(cli: Cli, a: Args, project: vstack.contracts.Project, task: vst
         coordinator_thread: own_thread(),
         repair_of: repair_of.clone(),
         branch: a.text("branch"),
-        base_commit: if kind.is_writing() { start_of(a, project, task, repair_of)? } else { .None },
+        base_commit: places.base_commit.clone(),
+        repository: places.repository.clone(),
+        worktree: places.worktree.clone(),
+        other_repositories: places.others.clone(),
         limits: if policy is .Some(found) { found.limits.clone() } else { .None },
         override: insisted,
         actor: a.actor(.Coordinator)?,
     })?
-    let isolation = isolation_of(project, attempt, a.flag("worktree"))?
-    if isolation == "shared" && kind.is_writing() { assign_here(project, attempt.key)? }
+    let isolation = isolation_of(all, attempt, places.in_main, a.flag("worktree"))?
+    if isolation == "shared" && kind.is_writing() && places.in_main { assign_here(all, attempt)? }
     let call = WorkerCall {
         task: ASSIGNMENT,
         title: task.title.clone(),
@@ -191,14 +202,22 @@ priv fn hand_out(cli: Cli, a: Args, project: vstack.contracts.Project, task: vst
     emit(cli, DelegateView { attempt, tool: "delegate_task", arguments: json_of(call) }, human)
 }
 
-/// The commit a writer starts from: the work it repairs, or the checkout of whoever delegates.
-priv fn start_of(a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task, repair_of: Option<str>) -> Option<str> needs { Work } fails { vstack.contracts.VstackError } {
-    if a.text("base-commit") is .Some(given) { return .Some(given.clone()) }
-    if repair_of is .Some(key) {
-        let source = vstack.store.get_attempt(project.id, key)?
-        return .Some(vstack.work.repair_base(project.root_path, source, vstack.store.list_attempts(project.id, task.key)?)?)
-    }
-    vstack.work.resolve_commit(vstack.sources.resolve_path("."), "HEAD")
+/// Where a writer starts: with the work it repairs, or in the repositories its task is planned in.
+priv fn places_of(cli: Cli, a: Args, all: vstack.work.Repositories, task: vstack.contracts.Task, repair_of: Option<str>, by_itself: bool) -> vstack.work.StartPlaces needs { Work } fails { vstack.contracts.VstackError } {
+    let attempts = vstack.store.list_attempts(all.project.id, task.key)?
+    vstack.work.start_places(vstack.work.StartPlacesInput {
+        repositories: all.clone(),
+        key: vstack.domain.format_attempt_key(task.key, attempts.len().to_i64() + 1),
+        roots: vstack.work.planned_roots(all, task),
+        source: if repair_of is .Some(key) { .Some(vstack.store.get_attempt(all.project.id, key)?) } else { .None },
+        attempts,
+        live: vstack.store.live_attempts(all.project.id)?,
+        home: cli.home.clone(),
+        cwd: vstack.sources.resolve_path("."),
+        base_commit: a.text("base-commit"),
+        apart: a.flag("worktree"),
+        by_itself,
+    })?
 }
 
 /// A repair without `--to` goes on in the chat of who did it, which already knows the work.
@@ -208,7 +227,7 @@ priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, ta
     if before.provider_instance_id is .Some(provider) && before.model is .Some(id) {
         let _ = chosen_model(vstack.contracts.RouteRef { provider: provider.clone(), model: id.clone() }, vstack.usage.model_providers(vstack.sources.t3_state_path())?, a.flag("override"))?
     }
-    let found = vstack.work.repair_start(vstack.work.RepairStartInput { task: task.clone(), repair_of: source.clone(), root: project.root_path.clone(), base_commit: a.text("base-commit"), actor: a.actor(.Coordinator)? })?
+    let found = vstack.work.repair_start(vstack.work.RepairStartInput { task: task.clone(), repair_of: source.clone(), repositories: vstack.work.repositories_of(project)?, base_commit: a.text("base-commit"), actor: a.actor(.Coordinator)? })?
     let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
         kind: found.kind.text(),
         mechanism: found.mechanism.text(),
@@ -218,6 +237,9 @@ priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, ta
         environment_id: found.environment_id.clone(),
         branch: found.branch.clone(),
         base_commit: found.base_commit.clone(),
+        repository: found.repository.clone(),
+        worktree: before.worktree.clone(),
+        other_repositories: found.others.clone(),
         repair_of: .Some(source.clone()),
         reason: .Some(a.text("why") ?? "goes on with what it did in ${before.key}"),
         instructions: a.text("do"),
@@ -225,7 +247,6 @@ priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, ta
         override: a.flag("override"),
         actor: a.actor(.Coordinator)?,
     })?
-    if before.worktree is .Some(place) { let _ = vstack.store.update_attempt(project.id, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some(place.clone())), actor: .Coordinator })? }
     let call = RepairCall {
         threadId: found.source_thread,
         message: "Your work in ${before.key} is not right yet, and you go on with it as ${attempt.key}. Call the run tool of the vstack MCP server with {\"commands\":[[\"brief\",\"${attempt.key}\"]]}: it says what is wrong and how to report it.",

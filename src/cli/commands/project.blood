@@ -53,6 +53,77 @@ priv fn project_set(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack
     emit(cli, project, std.text.join(said, "\n"))
 }
 
+/// `vstack project repo add|list|remove`.
+priv fn project_repo(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let verb = a.pos(0, "add|list|remove")?
+    let project = current_project(cli)?
+    if verb != "list" && verb != "add" && verb != "remove" { fail UsageError { message: "unknown project repo command '$verb' (add|list|remove)" } }
+    if a.has("name") && verb != "add" { fail UsageError { message: "--name goes with 'project repo add'" } }
+    let all = vstack.work.repositories_of(project)?
+    if verb == "list" {
+        if a.positionals.len() > 1 { fail UsageError { message: "'project repo list' takes no more words" } }
+        let found = all.all()
+        emit(cli, found, std.text.join(repository_lines(found), "\n"))
+        return
+    }
+    if verb == "add" { add_repo(cli, a, all, a.pos(1, "folder")?)? } else { remove_repo(cli, all, a.pos(1, "repository")?)? }
+}
+
+/// Whose repository another project says this is.
+priv fn owner_of(all: vstack.work.Repositories, root: str) -> Option<vstack.contracts.Project> needs { Work } fails { vstack.contracts.VstackError } {
+    let key = vstack.sources.path_key(root)
+    for other in vstack.store.list_projects()? { if other.id != all.project.id && vstack.sources.path_key(other.root_path) == key { return .Some(other.clone()) } }
+    for own in vstack.store.named_repositories()? { if own.project_id != all.project.id && vstack.sources.path_key(own.path) == key { return .Some(vstack.store.get_project(own.project_id)?) } }
+    .None
+}
+
+/// The repository of the project that is no longer in its place and that this one is: by its remote, or by its name when
+/// it has none. One inside the folder has no record of its own besides what its attempts say.
+priv fn moved_from(all: vstack.work.Repositories, git: vstack.sources.GitInfo, name: Option<str>) -> Option<str> needs { Work } fails { vstack.contracts.VstackError } {
+    let gone = all.named.filter({ own => !vstack.sources.path_exists(own.path) })
+    if filled(git.remote_url) is .Some(url) {
+        let same = gone.filter({ own => own.remote_url == .Some(url.clone()) })
+        if same.len() == 1 { return .Some(same[0].path.clone()) }
+    }
+    let .Some(said) = name else { return .None }
+    for own in gone { if own.remote_url is .None && own.name == said { return .Some(own.path.clone()) } }
+    let worked = vstack.store.worked_repositories(all.project.id)?.filter({ path => !vstack.sources.path_exists(path) && vstack.sources.last_part(path) == said && !all.named.any({ own => own.path == path }) })
+    if worked.len() == 1 { .Some(worked[0].clone()) } else { .None }
+}
+
+priv fn add_repo(cli: Cli, a: Args, all: vstack.work.Repositories, folder: str) needs { Work } fails { vstack.contracts.VstackError } {
+    let project = all.project.clone()
+    let .Some(git) = vstack.sources.git_info(vstack.sources.resolve_path(folder)) else { fail vstack.contracts.VstackError { code: "no_git", message: "$folder is not inside a Git repository" } }
+    if owner_of(all, git.root)? is .Some(other) { fail vstack.contracts.VstackError { code: "conflict", message: "${git.root} is already a repository of ${other.name} (${other.prefix}); a repository has one project" } }
+    let name = filled(a.text("name"))
+    let every = all.all()
+    let own = every.find({ one => vstack.sources.path_key(one.path) == vstack.sources.path_key(git.root) })
+    if !(own is .Some(there) && !(there.place is .Inside)) && moved_from(all, git, name)? is .Some(from) {
+        let moved = vstack.store.move_repository(project.id, from, git.root)?
+        emit(cli, vstack.work.repositories_of(project)?.all(), "${vstack.sources.last_part(from)} is now at ${git.root}, and with it ${count_of(moved.to_u64(), "attempt")} that worked there. It was at $from\nnext: git worktree repair, in ${git.root}, when it has worktrees")
+        return
+    }
+    if own is .Some(there) {
+        let why = match there.place { .Main => "it is the main repository", .Inside => "it is inside the folder of the project", .Outside => "it was already added" }
+        emit(cli, every, "${there.name} is already of ${project.name}: $why")
+        return
+    }
+    let called = name ?? vstack.sources.last_part(git.root)
+    if every.any({ one => vstack.domain.js_lower(one.name) == vstack.domain.js_lower(called) }) { fail vstack.contracts.VstackError { code: "conflict", message: "${project.name} already has a repository named '$called'; pass --name" } }
+    let _ = vstack.store.add_repository(project.id, vstack.store.AddRepositoryInput { path: git.root.clone(), name: called.clone(), remote_url: git.remote_url.clone() })?
+    emit(cli, vstack.work.repositories_of(project)?.all(), "$called (${git.root}) is now a repository of ${project.name}")
+}
+
+priv fn remove_repo(cli: Cli, all: vstack.work.Repositories, text: str) needs { Work } fails { vstack.contracts.VstackError } {
+    let root = all.find(text)?
+    let key = vstack.sources.path_key(root)
+    let .Some(own) = all.named.find({ one => vstack.sources.path_key(one.path) == key }) else {
+        fail vstack.contracts.VstackError { code: "conflict", message: "${all.name_of(root)} is of ${all.project.name} because it is ${if all.is_main(root) { "its main repository" } else { "inside its folder" }}; only one added with 'vstack project repo add' can be removed" }
+    }
+    vstack.store.remove_repository(own.id)?
+    emit(cli, vstack.work.repositories_of(all.project)?.all(), "${own.name} is no longer of ${all.project.name}. Its folder and what its tasks did there stay as they are")
+}
+
 /// The themes that `--themes` names: light, dark, both, or none.
 priv fn themes_of(asked: str) -> Vec<vstack.contracts.AttachmentTheme> fails { UsageError } {
     if vstack.domain.js_trim(asked) == "none" { return [] }

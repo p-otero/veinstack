@@ -56,6 +56,13 @@ priv fn task_range(root: str, attempts: Vec<vstack.contracts.Attempt>) -> Option
 
 priv fn names_of(brought: Vec<vstack.board.BranchMigration>) -> Vec<vstack.board.MigrationView> { [vstack.board.MigrationView { name: one.name.clone(), changed: one.changed } for one in brought] }
 
+/// The attempts of a task as the main repository sees them; none when all its work is in others.
+priv fn work_in_main(project: vstack.contracts.Project, attempts: Vec<vstack.contracts.Attempt>) -> Option<Vec<vstack.contracts.Attempt>> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = vstack.work.repositories_of(project)?
+    for work in vstack.work.work_by_repository(all, attempts) { if all.is_main(work.root) { return .Some(work.attempts.clone()) } }
+    .None
+}
+
 pub fn task_migrations(home: str, key: str) -> vstack.board.TaskMigrations needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let task = task_by_key(key)?
     let project = vstack.store.get_project(task.project_id)?
@@ -65,15 +72,17 @@ pub fn task_migrations(home: str, key: str) -> vstack.board.TaskMigrations needs
     let out = vstack.board.TaskMigrations { migrations: vstack.board.DatabasePlan { said: said.clone() }.names(), marked: said.marked, delivered: said.delivered }
     let places = migration_places(settings)
     if places.is_empty() { return out }
+    // What the settings say of the database is of the main repository.
+    let .Some(own) = work_in_main(project, attempts)? else { return out }
     let worktree: Option<str> = .None
-    if code_attempt(task)? is .Some(found) && found.worktree is .Some(path) && vstack.sources.path_exists(path) { worktree = .Some(path.clone()) }
+    if latest_code(own) is .Some(found) && found.worktree is .Some(path) && vstack.sources.path_exists(path) { worktree = .Some(path.clone()) }
     // Once merged, its worktree no longer differs from the main branch, and its commits still do.
     if worktree is .Some(path) && !vstack.domain.is_closed_status(task.status) {
         let found = names_of(brought_migrations(path, landing_branch(home, .Some(project.prefix.clone()))?, places))
         if !found.is_empty() { out.migrations = found }
         return out
     }
-    let .Some(range) = task_range(project.root_path, attempts) else { return out }
+    let .Some(range) = task_range(project.root_path, own) else { return out }
     let found: Vec<vstack.board.MigrationView> = [vstack.board.MigrationView { name: one.name.clone(), changed: !one.added } for one in grouped(touched_between(project.root_path, range, places), places)]
     if !found.is_empty() { out.migrations = found }
     out

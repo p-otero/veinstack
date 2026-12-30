@@ -89,27 +89,57 @@ priv fn is_during(attempt: vstack.contracts.Attempt, at: i64, now_ms: i64) -> bo
     at >= from - MARGIN_MS && at <= now_ms + MARGIN_MS
 }
 
-/// The work of an attempt in a repository that is not the project's: the only checkout that its assignment or its
-/// report names whose last commit was made meanwhile. Two of them say nothing.
-pub fn work_elsewhere(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, body: str, now_ms: i64) -> Option<WorkRecord> needs { vstack.sources.Git, std.sys.Fs } {
+/// A checkout whose last commit was made while an attempt worked.
+@derive(Eq, Show)
+pub struct FoundWork {
+    /// The repository of the project it is of; none when it is of none.
+    pub repository: Option<str>,
+    pub record: WorkRecord,
+    /// The commit before the first of them.
+    pub base: Option<str>,
+}
+
+/// The work of an attempt in one checkout, when its last commit was made meanwhile.
+pub fn work_made_in(all: Repositories, checkout: str, attempt: vstack.contracts.Attempt, now_ms: i64) -> Option<FoundWork> needs { vstack.sources.Git, std.sys.Fs } {
+    let .Some(status) = status_of(checkout) else { return .None }
+    let .Some(head) = status.head.clone() else { return .None }
+    let .Some(at) = made_at(checkout, head) else { return .None }
+    if !is_during(attempt, at, now_ms) { return .None }
+    let repository = all.of_folder(checkout)
+    let commits = if repository is .Some(root) && same_path(root, checkout) { commits_made_during(checkout, head, attempt, now_ms) } else { commits_since_trunk(checkout, head) }
+    let notes: Vec<str> = []
+    if status.uncommitted != 0 { notes.push(uncommitted_note(checkout, status.uncommitted)) }
+    let base = resolve_commit(checkout, "${commits[0]}^")
+    .Some(FoundWork { repository, record: WorkRecord { worktree: .Some(vstack.sources.normalize_path(checkout)), branch: status.branch.clone(), add_commits: commits, notes }, base })
+}
+
+/// The checkouts that the assignment of an attempt or its report names with work made meanwhile, each once.
+pub fn work_named(all: Repositories, attempt: vstack.contracts.Attempt, body: str, now_ms: i64) -> Vec<FoundWork> needs { vstack.sources.Git, std.sys.Fs } {
     let seen: Vec<str> = []
-    let found: Option<(str, vstack.sources.GitStatus, str)> = .None
+    let out: Vec<FoundWork> = []
     for path in paths_in("${attempt.instructions ?? ""}\n$body") {
         let .Some(checkout) = checkout_over(path) else { continue }
         if seen.contains(checkout) || seen.len() >= MOST_PLACES { continue }
         seen.push(checkout.clone())
-        if is_checkout_of(project, checkout) { continue }
-        let .Some(status) = status_of(checkout) else { continue }
-        let .Some(head) = status.head.clone() else { continue }
-        let .Some(at) = made_at(checkout, head) else { continue }
-        if !is_during(attempt, at, now_ms) { continue }
-        if found is .Some(_) { return .None }
-        found = .Some((checkout, status, head))
+        if work_made_in(all, checkout, attempt, now_ms) is .Some(found) { out.push(found) }
     }
-    let .Some((checkout, status, head)) = found else { return .None }
-    let notes: Vec<str> = []
-    if status.uncommitted != 0 { notes.push(uncommitted_note(checkout, status.uncommitted)) }
-    .Some(WorkRecord { worktree: .Some(vstack.sources.normalize_path(checkout)), branch: status.branch.clone(), add_commits: commits_since_trunk(checkout, head), notes })
+    out
+}
+
+/// The last commits of a branch that were made while an attempt worked, oldest first; the main checkout of a repository
+/// may be on its default branch, where nothing else tells them from those of before.
+priv fn commits_made_during(checkout: str, head: str, attempt: vstack.contracts.Attempt, now_ms: i64) -> Vec<str> needs { vstack.sources.Git } {
+    let listed = vstack.sources.Git.text_or_none(checkout, ["log", "--first-parent", "--max-count=100", "--format=%H %ct", head.clone()]) ?? ""
+    let newest_first: Vec<str> = []
+    for line in std.text.split(listed, "\n") {
+        let parts = std.text.split(vstack.domain.js_trim(line), " ")
+        if parts.len() != 2 { break }
+        let seconds: Option<i64> = try std.text.parse_i64(parts[1])
+        if !is_during(attempt, (seconds ?? 0) * 1000, now_ms) { break }
+        newest_first.push(parts[0].clone())
+    }
+    if newest_first.is_empty() { return [head.clone()] }
+    [newest_first[newest_first.len() - 1 - i].clone() for i in 0..newest_first.len()]
 }
 
 /// The commits of a branch since the default one, oldest first; only the last when nobody can tell.

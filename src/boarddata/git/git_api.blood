@@ -36,8 +36,16 @@ priv struct Repo {
 priv fn repo_of(places: GitPlaces, prefix: str, repo: str) -> Repo needs { GitReads } fails { vstack.contracts.VstackError } {
     let workspace = workspace_of(places, project_by_prefix(prefix)?)
     if vstack.sources.is_within(workspace.root, vstack.sources.resolve_from(workspace.root, repo)) { return Repo { path: vstack.sources.resolve_repo(workspace.root, repo)?, workspace } }
+    if named_repository(workspace, repo)? is .Some(path) { return Repo { workspace, path } }
     let .Some(path) = worked_repository(workspace, repo)? else { return Repo { path: vstack.sources.resolve_repo(workspace.root, repo)?, workspace } }
     Repo { workspace, path }
+}
+
+/// A repository outside the workspace that the project named as its own.
+priv fn named_repository(workspace: Workspace, repo: str) -> Option<str> needs { GitReads } fails { vstack.contracts.VstackError } {
+    let wanted = vstack.sources.path_key(vstack.sources.resolve_from(workspace.root, repo))
+    for own in vstack.store.named_repositories()? { if own.project_id == workspace.project.id && vstack.sources.path_key(own.path) == wanted && vstack.sources.path_exists(own.path) { return .Some(own.path.clone()) } }
+    .None
 }
 
 /// A repository outside the workspace, only when an attempt of the project did its work in it.
@@ -55,9 +63,13 @@ priv fn task_by_key(key: str) -> vstack.contracts.Task needs { sql.Db, vstack.sq
 
 /// The latest attempt that recorded a branch or worktree, writing attempts first.
 priv fn code_attempt(task: vstack.contracts.Task) -> Option<vstack.contracts.Attempt> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    latest_code(vstack.store.list_attempts(task.project_id, task.key)?)
+}
+
+priv fn latest_code(attempts: Vec<vstack.contracts.Attempt>) -> Option<vstack.contracts.Attempt> {
     let writing: Option<vstack.contracts.Attempt> = .None
     let latest: Option<vstack.contracts.Attempt> = .None
-    for attempt in vstack.store.list_attempts(task.project_id, task.key)? {
+    for attempt in attempts {
         if attempt.branch is .None && attempt.worktree is .None { continue }
         latest = .Some(attempt.clone())
         if attempt.kind.is_writing() { writing = .Some(attempt.clone()) }
@@ -72,10 +84,26 @@ priv struct Checkout {
     repo: str,
     /// The attempt's worktree when it still exists.
     worktree: Option<str>,
+    /// Every repository the task worked in, when there is more than one.
+    repos: Vec<str>,
 }
 
-priv fn task_checkout(places: GitPlaces, task: vstack.contracts.Task) -> Option<Checkout> needs { GitReads } fails { vstack.contracts.VstackError } {
+/// The work of a task in the repository that `asked` names, its first without it; none when it did nothing there.
+priv fn task_checkout(places: GitPlaces, task: vstack.contracts.Task, asked: Option<str>) -> Option<Checkout> needs { GitReads } fails { vstack.contracts.VstackError } {
     let workspace = workspace_of(places, vstack.store.get_project(task.project_id)?)
+    let all = vstack.work.repositories_of(workspace.project)?
+    let works = vstack.work.work_by_repository(all, vstack.store.list_attempts(task.project_id, task.key)?)
+    let repos: Vec<str> = if works.len() > 1 { [vstack.sources.repo_id(workspace.root, work.root) for work in works] } else { [] }
+    if works.len() > 1 || asked is .Some(_) || !all.is_main(works[0].root) {
+        for work in works {
+            if asked is .Some(id) && vstack.sources.path_key(vstack.sources.resolve_from(workspace.root, id)) != vstack.sources.path_key(work.root) { continue }
+            let .Some(own) = latest_code(work.attempts) else { continue }
+            let repo = repo_of(places, workspace.project.prefix, vstack.sources.repo_id(workspace.root, work.root))?.path
+            let folder: Option<str> = if own.worktree is .Some(path) && vstack.sources.path_exists(path) { .Some(path.clone()) } else { .None }
+            return .Some(Checkout { workspace, attempt: own, repo, worktree: folder, repos })
+        }
+        return .None
+    }
     let .Some(attempt) = code_attempt(task)? else { return .None }
     let worktree: Option<str> = .None
     if attempt.worktree is .Some(path) && vstack.sources.path_exists(path) { worktree = .Some(path.clone()) }
@@ -84,7 +112,7 @@ priv fn task_checkout(places: GitPlaces, task: vstack.contracts.Task) -> Option<
     } else {
         vstack.sources.resolve_repo(workspace.root, workspace.project.root_path)?
     }
-    .Some(Checkout { workspace, attempt: attempt.clone(), repo, worktree })
+    .Some(Checkout { workspace, attempt: attempt.clone(), repo, worktree, repos })
 }
 
 /// A checkout and the id of its repository.
@@ -96,7 +124,7 @@ priv struct Folder {
 /// A checkout of a workspace repository, or a task attempt's worktree.
 priv fn git_folder(places: GitPlaces, project: Option<str>, repo: Option<str>, task: Option<str>, worktree: Option<str>) -> Folder needs { GitReads } fails { vstack.contracts.VstackError } {
     if task is .Some(key) {
-        let found = task_checkout(places, task_by_key(key)?)?
+        let found = task_checkout(places, task_by_key(key)?, repo)?
         if found is .Some(checkout) && checkout.worktree is .Some(path) {
             return Folder { repo: vstack.sources.repo_id(checkout.workspace.root, checkout.repo), path: path.clone() }
         }
@@ -146,9 +174,9 @@ priv fn pull_request_of(attempt: vstack.contracts.Attempt, remote_url: Option<st
 }
 
 /// The task's branch: its distance from the base and upstream, its commits and its worktree.
-priv fn task_branch_of(places: GitPlaces, key: str) -> Option<vstack.contracts.TaskBranch> needs { GitReads } fails { vstack.contracts.VstackError } {
+priv fn task_branch_of(places: GitPlaces, key: str, repo: Option<str>) -> Option<vstack.contracts.TaskBranch> needs { GitReads } fails { vstack.contracts.VstackError } {
     let task = task_by_key(key)?
-    let .Some(checkout) = task_checkout(places, task)? else { return .None }
+    let .Some(checkout) = task_checkout(places, task, repo)? else { return .None }
     let config = vstack.sources.load_project_config(places.home, checkout.workspace.project.prefix)?
     let .Some(facts) = vstack.sources.task_branch(vstack.sources.TaskCheckout {
         task: task.key.clone(),
@@ -157,8 +185,9 @@ priv fn task_branch_of(places: GitPlaces, key: str) -> Option<vstack.contracts.T
         branch: checkout.attempt.branch.clone(),
         repo: checkout.repo.clone(),
         worktree: checkout.worktree.clone(),
-    }, config.default_branch)? else { return .None }
+    }, if vstack.sources.path_key(checkout.repo) == vstack.sources.path_key(checkout.workspace.project.root_path) { config.default_branch } else { .None })? else { return .None }
     let branch = facts.branch.clone()
+    branch.repos = checkout.repos.clone()
     branch.pullRequest = pull_request_of(checkout.attempt, facts.remote_url, branch.name)
     .Some(branch)
 }
@@ -186,6 +215,6 @@ pub fn git_answer(places: GitPlaces, read: vstack.board.GitRead) -> vstack.board
         .Compare { project, repo, base, head, patches } => .Compare(vstack.sources.compare_refs(repo_of(places, project, repo)?.path, base, head, patches)?),
         .Worktree { project, repo, task, worktree, patches } => .Worktree(git_worktree(git_folder(places, project, repo, task, worktree)?, patches)?),
         .Patch { of, files } => .Patch(git_patch(places, of, files)?),
-        .TaskBranch { task } => .TaskBranch(task_branch_of(places, task)?),
+        .TaskBranch { task, repo } => .TaskBranch(task_branch_of(places, task, repo)?),
     }
 }

@@ -92,7 +92,7 @@ priv fn attempt_start(cli: Cli, a: Args) needs { Work } fails { UsageError, vsta
         repair = .Some(vstack.work.repair_start(vstack.work.RepairStartInput {
             task: task.clone(),
             repair_of: source.clone(),
-            root: project.root_path.clone(),
+            repositories: vstack.work.repositories_of(project)?,
             base_commit: a.text("base-commit"),
             actor: a.actor(.Coordinator)?,
         })?)
@@ -128,6 +128,15 @@ priv fn attempt_start(cli: Cli, a: Args) needs { Work } fails { UsageError, vsta
         if input.branch is .None { input.branch = found.branch.clone() }
         if input.base_commit is .None { input.base_commit = found.base_commit.clone() }
         if input.environment_id is .None { input.environment_id = found.environment_id.clone() }
+        input.repository = found.repository.clone()
+        if found.repository is .Some(_) { input.worktree = found.worktree.clone() }
+        input.other_repositories = found.others.clone()
+    } else if !task.repositories.is_empty() && vstack.domain.one_of<vstack.contracts.AttemptKind>("kind", .Some(input.kind.clone()))?.is_writing() {
+        let places = places_of(cli, a, vstack.work.repositories_of(project)?, task, input.repair_of.clone(), input.mechanism == "direct")?
+        input.base_commit = places.base_commit.clone()
+        input.repository = places.repository.clone()
+        input.worktree = places.worktree.clone()
+        input.other_repositories = places.others.clone()
     }
     if route is .Some(resolution) {
         if resolution.profile is .Some(profile) { input.profile = .Some(profile.clone()) }
@@ -180,6 +189,22 @@ priv fn attempt_update_input(argv: Vec<str>) -> Input fails { UsageError } {
     Input { args }
 }
 
+/// The worktree, the branch and the commits of a patch are of the repository that `--repo` names.
+priv fn move_patch(project: vstack.contracts.Project, key: str, name: str, mut patch: vstack.store.AttemptPatch) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    if patch.worktree is .None && patch.branch is .None && patch.add_commits.is_empty() { fail UsageError { message: "--repo says where --worktree, --branch and --add-commit are; pass one of them" } }
+    let all = vstack.work.repositories_of(project)?
+    let root = all.find(name)?
+    let attempt = vstack.store.get_attempt(project.id, key)?
+    if vstack.sources.path_key(vstack.work.root_of(all, attempt, vstack.store.list_attempts(project.id, attempt.task_key)?)) == vstack.sources.path_key(root) { return }
+    let worktree: Option<str> = patch.worktree.clone() ?? .None
+    let branch: Option<str> = patch.branch.clone() ?? .None
+    let commits = patch.add_commits.clone()
+    patch.repositories = [vstack.store.RepositoryPatch { repository: root, worktree, branch, add_commits: commits }]
+    patch.worktree = .None
+    patch.branch = .None
+    patch.add_commits = []
+}
+
 priv fn attempt_update(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let project = current_project(cli)?
     let pr_url: Option<Option<str>> = .None
@@ -193,7 +218,7 @@ priv fn attempt_update(cli: Cli, a: Args) needs { Work } fails { UsageError, vst
         let CheckInput { command, result, detail } = check_input(value)?
         checks.push(vstack.store.CheckInput { command, result, detail })
     }
-    let attempt = vstack.store.update_attempt(project.id, a.pos(0, "attempt")?, vstack.store.AttemptPatch {
+    let patch = vstack.store.AttemptPatch {
         status: a.text("status"),
         thread_id: given(a, "thread-id"),
         thread_link: given(a, "thread-link"),
@@ -208,7 +233,10 @@ priv fn attempt_update(cli: Cli, a: Args) needs { Work } fails { UsageError, vst
         add_commits: a.texts("add-commit"),
         add_checks: checks,
         actor: a.actor(.Coordinator)?,
-    })?
+    }
+    let key = a.pos(0, "attempt")?
+    if a.text("repo") is .Some(name) { move_patch(project, key, name, mut patch)? }
+    let attempt = vstack.store.update_attempt(project.id, key, patch)?
     emit(cli, attempt, "${attempt.key}  ${attempt.status.text()}")
 }
 

@@ -95,6 +95,9 @@ struct ProjectBoard {
     places: Map<str, u64>,
     /// The attachments whose file is not there.
     missing: Set<str>,
+    repositories: vstack.work.Repositories,
+    /// Those that its attempts name besides the main one, whose git answers are part of the page.
+    other_roots: Vec<str>,
 }
 
 /// Changes with everything the views of a project show that is neither in the store nor said by git or GitHub.
@@ -149,7 +152,20 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
         notices: latest_notice_views(project.id)?,
         places,
         missing: missing_files(records),
+        repositories: vstack.work.repositories_of(project)?,
+        other_roots: other_roots(records),
     }
+}
+
+priv fn other_roots(records: ProjectRecords) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    for attempts in records.records.attempts.values_view() {
+        for attempt in attempts {
+            if attempt.repository is .Some(root) { out.insert(root.clone()) }
+            for own in attempt.other_repositories { out.insert(own.repository.clone()) }
+        }
+    }
+    out.items()
 }
 
 /// What git and GitHub say of one task.
@@ -162,14 +178,41 @@ priv fn recorded_code(attempt: vstack.contracts.Attempt) -> AttemptCode {
     AttemptCode { branch: attempt.branch.clone(), commits: attempt.commits.clone(), pr_url: attempt.pr_url.clone() ?? .None }
 }
 
-fn task_code(board: ProjectBoard, records: ProjectRecords, at: u64, ctx: LocationContext) -> TaskCode needs { Located, vstack.sources.Git } {
+/// The stages and the branch of the settings are of the main repository; any other has what git says of it.
+priv fn other_context(board: ProjectBoard, root: str) -> LocationContext needs { Located } {
+    location_context(root, git_says_text(root, ["config", "--get", "remote.origin.url"]), vstack.sources.default_project_config())
+}
+
+/// How far a change got: nowhere known, its branch, its pull request, or where it had to land.
+priv fn reach(location: Option<vstack.contracts.TaskLocation>) -> i64 {
+    let .Some(place) = location else { return 0 }
+    if place.stage == BRANCH { 1 } else if place.stage == PR { 2 } else { 3 }
+}
+
+/// Where the code of a task is, in all its repositories: as far as the one that is furthest behind.
+priv fn evidence_in_all(board: ProjectBoard, attempts: Vec<vstack.contracts.Attempt>, ctx: LocationContext) -> CodeEvidence needs { Located, std.sys.Fs } {
+    let out = CodeEvidence {}
+    let first = true
+    let works = vstack.work.work_by_repository(board.repositories, attempts)
+    for work in works {
+        if works.len() > 1 && !work.attempts.any({ own => own.branch is .Some(_) || !own.commits.is_empty() }) { continue }
+        let codes = [recorded_code(own) for own in work.attempts]
+        let part = if board.repositories.is_main(work.root) { code_evidence(codes, ctx) } else { code_evidence(codes, other_context(board, work.root)) }
+        if first || reach(part.location) < reach(out.location) { out.location = part.location.clone() }
+        for link in part.links { out.links.push(link.clone()) }
+        first = false
+    }
+    out
+}
+
+fn task_code(board: ProjectBoard, records: ProjectRecords, at: u64, ctx: LocationContext) -> TaskCode needs { Located, vstack.sources.Git, std.sys.Fs } {
     let id = records.records.tasks[at].id.clone()
     let attempts = records.records.attempts.lookup(id) ?? []
-    let evidence = code_evidence([recorded_code(attempt) for attempt in attempts], ctx)
+    let evidence = evidence_in_all(board, attempts, ctx)
     if !records.records.tasks[at].ui { return TaskCode { evidence } }
     let events = records.records.ui_events.lookup(id) ?? []
     let root = board.project.root_path.clone()
-    let ui_change = provide { LocatedGit(root) } { vstack.work.task_ui_change(root, attempts, board.config.ui_review, events) }
+    let ui_change = provide { LocatedGit(root) } { vstack.work.project_task_ui_change(board.repositories, attempts, board.config.ui_review, events) }
     TaskCode { evidence, ui_change }
 }
 
@@ -206,16 +249,32 @@ priv fn handover_view(attempts: [vstack.contracts.Attempt], records: ProjectReco
     })
 }
 
+priv fn newest_commit(attempt: vstack.contracts.Attempt) -> Option<str> { if attempt.commits.is_empty() { .None } else { .Some(attempt.commits[attempt.commits.len() - 1].clone()) } }
+
+/// Where a task that worked in more than the main repository is in each: what starting its parts together needs.
+priv fn repository_places(all: vstack.work.Repositories, attempts: Vec<vstack.contracts.Attempt>) -> Vec<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
+    if !attempts.any({ attempt => attempt.repository is .Some(_) || !attempt.other_repositories.is_empty() }) { return [] }
+    let out: Vec<vstack.contracts.WorkPlaceView> = []
+    for work in vstack.work.work_by_repository(all, attempts) {
+        for own in work.attempts {
+            if !own.kind.is_writing() || !vstack.work.has_record(own) { continue }
+            let here = vstack.contracts.WorkPlaceView { attempt: own.key.clone(), repo: all.name_of(work.root), root: .Some(work.root.clone()), folder: own.worktree.clone(), branch: own.branch.clone(), commit: newest_commit(own) }
+            if !out.is_empty() && out[out.len() - 1].root == here.root { out[out.len() - 1] = here } else { out.push(here) }
+        }
+    }
+    out
+}
+
 /// Where the last work that says where it is is.
-priv fn place_view(project: vstack.contracts.Project, attempts: [vstack.contracts.Attempt]) -> Option<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
+priv fn place_view(all: vstack.work.Repositories, attempts: [vstack.contracts.Attempt]) -> Option<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
     let found: Option<vstack.contracts.Attempt> = .None
     for attempt in attempts { if attempt.kind.is_writing() && (attempt.worktree is .Some(_) || attempt.branch is .Some(_) || !attempt.commits.is_empty()) { found = .Some(attempt.clone()) } }
     let .Some(own) = found else { return .None }
-    let commit: Option<str> = if own.commits.is_empty() { .None } else { .Some(own.commits[own.commits.len() - 1].clone()) }
-    let repo = if own.worktree is .Some(folder) { vstack.sources.repository_of_checkout(folder) ?? project.root_path } else { project.root_path.clone() }
-    let elsewhere = vstack.sources.path_key(repo) != vstack.sources.path_key(project.root_path)
+    let said = own.repository.clone() ?? all.project.root_path.clone()
+    let repo = if own.worktree is .Some(folder) { vstack.sources.repository_of_checkout(folder) ?? said } else { said }
+    let elsewhere = own.repository is .None && all.known(repo) is .None
     .Some(vstack.contracts.WorkPlaceView {
-        attempt: own.key.clone(), repo: vstack.sources.last_part(repo), elsewhere: if elsewhere { .Some(true) } else { .None }, folder: own.worktree.clone(), branch: own.branch.clone(), commit,
+        attempt: own.key.clone(), repo: all.name_of(repo), elsewhere: if elsewhere { .Some(true) } else { .None }, folder: own.worktree.clone(), branch: own.branch.clone(), commit: newest_commit(own),
     })
 }
 
@@ -247,9 +306,11 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
     }
     let handover: Option<vstack.contracts.HandoverView> = .None
     let place: Option<vstack.contracts.WorkPlaceView> = .None
+    let places: Vec<vstack.contracts.WorkPlaceView> = []
     if records.records.attempts.get_view(task.id) is .Some(attempts) {
         handover = handover_view(attempts.view_of(), records)
-        place = place_view(board.project, attempts.view_of())
+        place = place_view(board.repositories, attempts.view_of())
+        places = repository_places(board.repositories, attempts.view_of().to_vec())
     }
     let depends_on: Vec<vstack.contracts.TaskDependencyView> = []
     for key in task.depends_on {
@@ -286,6 +347,7 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         location: code.evidence.location.clone(),
         handover,
         place,
+        places,
         reviewNotes: records.records.notes.lookup(task.id) ?? [],
         updatedAt: task.updated_at.clone(),
         notice: board.notices.lookup(task.key),

@@ -43,6 +43,21 @@ priv fn warn_person_approval(texts: Vec<str>) needs { std.sys.Stdio } {
     }
 }
 
+/// The folders of the repositories that `--repo` names; none for the main one alone, which nobody has to say.
+priv fn planned_in(all: vstack.work.Repositories, names: Vec<str>) -> Vec<str> needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out: Vec<str> = []
+    for name in names {
+        let root = all.find(name)?
+        if !vstack.work.is_among(out, root) { out.push(root) }
+    }
+    if out.len() == 1 && all.is_main(out[0]) { [] } else { out }
+}
+
+/// A chat that does a task itself does it in the repository it is in, when nobody named another.
+priv fn planned_here(all: vstack.work.Repositories) -> Vec<str> needs { vstack.sources.Git, std.sys.Fs } {
+    if all.of_folder(vstack.sources.resolve_path(".")) is .Some(own) && !all.is_main(own) { [own.clone()] } else { [] }
+}
+
 priv fn task_add(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let project = current_project(cli)?
     let acceptance = a.texts("acceptance")
@@ -52,7 +67,9 @@ priv fn task_add(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
     let chosen: Option<ChosenRoute> = if a.has("to") { .Some(chosen_route(a)?) } else { .None }
     if chosen is .Some(_) { refuse_relieved(project, "")? }
     let to_why = if chosen is .Some(_) { a.need("to-why")? } else { "" }
+    let all = vstack.work.repositories_of(project)?
     let task = vstack.store.add_task(project.id, vstack.store.AddTaskInput {
+        repositories: if a.has("repo") { planned_in(all, a.texts("repo"))? } else if a.flag("here") { planned_here(all) } else { [] },
         title: a.need("title")?,
         goal: a.need("goal")?,
         acceptance: acceptance.clone(),
@@ -89,13 +106,17 @@ priv fn task_add(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
 /// The chat that adds a task does it itself: its attempt, and the brief it works from.
 priv fn start_here(cli: Cli, a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let chat = t3_chat(own_thread() ?? "")
+    let places = places_of(cli, a, vstack.work.repositories_of(project)?, task, .None, true)?
     let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
         kind: "implementation",
         mechanism: "direct",
         strategy: .Some("direct"),
         provider: if chat is .Some(found) { found.provider.clone() } else { .None },
         model: if chat is .Some(found) { found.model.clone() } else { .None },
-        base_commit: vstack.work.resolve_commit(vstack.sources.resolve_path("."), "HEAD"),
+        base_commit: places.base_commit.clone(),
+        repository: places.repository.clone(),
+        worktree: places.worktree.clone(),
+        other_repositories: places.others.clone(),
         actor: a.actor(.Coordinator)?,
     })?
     say_brief(cli, attempt.key)?
@@ -170,7 +191,7 @@ priv fn task_show(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.c
     if task.ui {
         let review = vstack.sources.load_project_config(cli.home, project.prefix)?.ui_review
         let history = if events is .Some(found) { found.clone() } else { vstack.store.list_events(project.id, key)? }
-        ui_change = vstack.work.task_ui_change(project.root_path, attempts, review, history)
+        ui_change = vstack.work.project_task_ui_change(vstack.work.repositories_of(project)?, attempts, review, history)
     }
     let notes = vstack.store.task_notes(task.id)?
     let human = task_detail(task, attempts, events, ui_change, a.flag("all"))
@@ -192,7 +213,7 @@ priv fn given_or_cleared(a: Args, name: str) -> Option<Option<str>> {
 }
 
 priv fn patch_options() -> Vec<str> {
-    ["profile", "analysis-mode", "strategy", "kind", "ui", "no-ui", "authorization", "source", "design-ref", "decision-needed", "evidence", "superseded-by", "blocker", "reviews", "work-kind", "size", "why", "said"]
+    ["profile", "analysis-mode", "strategy", "kind", "ui", "no-ui", "authorization", "source", "design-ref", "decision-needed", "evidence", "superseded-by", "blocker", "reviews", "work-kind", "size", "why", "said", "repo"]
 }
 
 priv fn has_any(a: Args, names: Vec<str>) -> bool {
@@ -257,7 +278,7 @@ priv fn closing_ui(cli: Cli, project: vstack.contracts.Project, key: str) -> Clo
     if task.ui {
         let attempts = vstack.store.list_attempts(project.id, key)?
         let events = vstack.store.list_events(project.id, key)?
-        ui_change = vstack.work.ui_change_of(project.root_path, attempts, config.ui_review, events)
+        ui_change = vstack.work.project_ui_change(vstack.work.repositories_of(project)?, attempts, config.ui_review, events)
     }
     Closing { themes: .Some(config.themes), ui_change }
 }
@@ -266,6 +287,7 @@ priv fn task_set(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
     let project = current_project(cli)?
     let key = a.pos(0, "task")?
     let patch = task_patch(a)?
+    if a.has("repo") { patch.repositories = .Some(planned_in(vstack.work.repositories_of(project)?, a.texts("repo"))?) }
     let edit = brief_edit(a)?
     let to = a.text("status")
     let patched = has_any(a, patch_options())

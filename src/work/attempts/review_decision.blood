@@ -3,8 +3,7 @@ namespace vstack.work
 pub struct ReviewDecisionInput {
     pub task: vstack.contracts.Task,
     pub attempts: Vec<vstack.contracts.Attempt>,
-    /// The project checkout whose diff the gate counts.
-    pub root: str,
+    pub repositories: Repositories,
     /// None without a `review_gate`: the decision is always a review.
     pub gate: Option<vstack.contracts.ReviewGate>,
     /// What a setting says; it wins over the gate, and no diff is measured for it.
@@ -28,6 +27,18 @@ priv struct GateDiff {
     diff_lines: i64 = 0,
     base: Option<str> = .None,
     head: Option<str> = .None,
+    /// The repository of that range, none for the main one, and what was measured in the others.
+    repository: Option<str> = .None,
+    others: Vec<vstack.contracts.ReviewedRange> = [],
+}
+
+/// What the gate measures of a task in one repository.
+priv struct GateRange {
+    task: vstack.contracts.Task,
+    attempts: Vec<vstack.contracts.Attempt>,
+    root: str,
+    base: Option<str>,
+    head: Option<str>,
 }
 
 /// The `vstack review decide` call that answers a decision which could not be computed.
@@ -66,7 +77,7 @@ priv fn continued_head(root: str, attempt: vstack.contracts.Attempt, attempts: V
 /// The commit the gate diffs: only the attempt's own records or the branch or worktree it
 /// continued on, so neither another attempt's commit nor the checkout's HEAD answers for it. A
 /// continued head the base already contains holds none of the attempt's work.
-priv fn head_of(input: ReviewDecisionInput, subject: Option<vstack.contracts.Attempt>, base: str) -> str needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
+priv fn head_of(input: GateRange, subject: Option<vstack.contracts.Attempt>, base: str) -> str needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
     if input.head is .Some(given) { return given.clone() }
     let .Some(attempt) = subject else { fail ask_for_head("no implementation or repair attempt to review") }
     match recorded_head_of(input.root, attempt) {
@@ -153,7 +164,7 @@ pub fn subject_of(attempts: Vec<vstack.contracts.Attempt>) -> Option<vstack.cont
 }
 
 /// The given base, or the default one, or the refusal that names what stops it.
-priv fn base_of(input: ReviewDecisionInput, subject: Option<vstack.contracts.Attempt>) -> str needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
+priv fn base_of(input: GateRange, subject: Option<vstack.contracts.Attempt>) -> str needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
     if input.base is .Some(given) { return given.clone() }
     let .Some(attempt) = subject else { fail vstack_error("base_required", "${input.task.key} has no attempt with a base commit; pass --base") }
     match task_change_base(input.root, attempt, input.attempts) {
@@ -163,7 +174,7 @@ priv fn base_of(input: ReviewDecisionInput, subject: Option<vstack.contracts.Att
     }
 }
 
-priv fn gate_diff(input: ReviewDecisionInput, gate: vstack.contracts.ReviewGate) -> GateDiff needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
+priv fn range_diff(input: GateRange, gate: vstack.contracts.ReviewGate) -> GateDiff needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
     let attempt = subject_of(input.attempts)
     let base = base_of(input, attempt)?
     let head = head_of(input, attempt, base)?
@@ -184,8 +195,38 @@ priv fn gate_diff(input: ReviewDecisionInput, gate: vstack.contracts.ReviewGate)
     diff
 }
 
+/// `--base` and `--head` name a commit of one repository: in a task of several, the one that has it.
+priv fn given_in(root: str, given: Option<str>, several: bool) -> Option<str> needs { vstack.sources.Git } {
+    if given is .Some(name) && several && resolve_commit(root, name) is .None { .None } else { given.clone() }
+}
+
+/// The change of a task in each repository it touched, counted together.
+priv fn gate_diff(input: ReviewDecisionInput, gate: vstack.contracts.ReviewGate) -> GateDiff needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = input.repositories.clone()
+    let works = work_by_repository(all, input.attempts)
+    let several = works.len() > 1
+    let out = GateDiff {}
+    for i in 0..works.len() {
+        let root = works[i].root.clone()
+        assert_there(all, root)?
+        let part = range_diff(GateRange { task: input.task.clone(), attempts: works[i].attempts.clone(), root: root.clone(), base: given_in(root, input.base, several), head: given_in(root, input.head, several) }, gate)?
+        if i == 0 {
+            out = part
+            if !all.is_main(root) { out.repository = .Some(root) }
+            continue
+        }
+        for path in part.paths { out.paths.push(path.clone()) }
+        for path in part.created_paths { out.created_paths.push(path.clone()) }
+        for found in part.module_collisions { out.module_collisions.push(found.clone()) }
+        for found in part.manifest_changes { out.manifest_changes.push(found.clone()) }
+        out.diff_lines += part.diff_lines
+        out.others.push(vstack.contracts.ReviewedRange { repository: root, base: part.base ?? "", head: part.head ?? "" })
+    }
+    out
+}
+
 /// Applies the policy's review gate to a task and records the outcome as a task event.
-pub fn decide_review(input: ReviewDecisionInput) -> vstack.contracts.ReviewDecision needs { vstack.store.Store, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+pub fn decide_review(input: ReviewDecisionInput) -> vstack.contracts.ReviewDecision needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
     if input.setting is .Some(setting) { return decide_by_setting(input, setting)? }
     let diff = GateDiff {}
     let notes: Vec<str> = []
@@ -213,9 +254,21 @@ pub fn decide_review(input: ReviewDecisionInput) -> vstack.contracts.ReviewDecis
         base: .Some(diff.base.clone()),
         head: .Some(diff.head.clone()),
         module_collisions: .Some(diff.module_collisions.clone()),
+        repository: diff.repository.clone(),
+        others: diff.others.clone(),
     }
     let _ = vstack.store.event(input.task.id, vstack.domain.REVIEW_DECISION_EVENT, input.actor, vstack.store.EventExtra { note: .Some(vstack.contracts.encode(decision)) })?
     decision
+}
+
+/// What a decision measured, one range for each repository.
+pub fn decided_ranges(all: Repositories, decision: vstack.contracts.ReviewDecision) -> Vec<vstack.contracts.ReviewedRange> {
+    let base: Option<str> = decision.base.clone() ?? .None
+    let head: Option<str> = decision.head.clone() ?? .None
+    if base is .None || head is .None { return [] }
+    let out = [vstack.contracts.ReviewedRange { repository: decision.repository.clone() ?? all.project.root_path.clone(), base: base ?? "", head: head ?? "" }]
+    for own in decision.others { out.push(own.clone()) }
+    out
 }
 
 priv fn decide_by_setting(input: ReviewDecisionInput, setting: vstack.contracts.ReviewSetting) -> vstack.contracts.ReviewDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {

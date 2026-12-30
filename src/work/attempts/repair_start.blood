@@ -32,7 +32,7 @@ pub struct RepairStartInput {
     pub task: vstack.contracts.Task,
     /// The attempt key `--repair-of` names.
     pub repair_of: str,
-    pub root: str,
+    pub repositories: Repositories,
     /// An explicit base, which skips looking for one.
     pub base_commit: Option<str> = .None,
     pub actor: vstack.contracts.ActorRole = .Coordinator,
@@ -40,7 +40,7 @@ pub struct RepairStartInput {
 
 /// What a repair inherits from the attempt whose thread it continues; its mechanism is
 /// `thread_send_reuse` and its context mode `reuse`.
-@derive(Eq, Show)
+@derive(Show)
 pub struct RepairStart {
     pub source: str,
     pub kind: vstack.contracts.AttemptKind,
@@ -52,6 +52,10 @@ pub struct RepairStart {
     /// Only an integration starts with a branch: the target it holds.
     pub branch: Option<str>,
     pub base_commit: Option<str>,
+    /// Where it goes on: the places of the attempt it repairs.
+    pub repository: Option<str>,
+    pub worktree: Option<str>,
+    pub others: Vec<vstack.store.RepositoryPatch>,
     /// What a refused reuse adds, unless the thread is busy and a new one would not help.
     pub refusal_hint: Option<str>,
 }
@@ -63,7 +67,7 @@ priv fn refuse_reuse(input: RepairStartInput, reason: str) -> vstack.contracts.V
 
 /// What `vstack attempt start --repair-of <attempt>` inherits to continue that attempt's thread. The start
 /// still runs every reuse check; this only refuses a repair it has nothing to continue from.
-pub fn repair_start(input: RepairStartInput) -> RepairStart needs { vstack.store.Store, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+pub fn repair_start(input: RepairStartInput) -> RepairStart needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let task = input.task.clone()
     let source = try { vstack.store.get_attempt(task.project_id, input.repair_of)? } catch {
         e => fail if e.code == "not_found" {
@@ -86,7 +90,18 @@ pub fn repair_start(input: RepairStartInput) -> RepairStart needs { vstack.store
     let thread_is_live = false
     for attempt in attempts { thread_is_live = thread_is_live || (attempt.thread_id == source.thread_id && attempt.status.is_live()) }
     let base = input.base_commit.clone()
-    if base is .None { base = if source.kind.is_writing() { .Some(repair_base(input.root, source, attempts)?) } else { source.base_commit.clone() } }
+    let all = input.repositories.clone()
+    let roots = roots_of(all, source, attempts)
+    let others: Vec<vstack.store.RepositoryPatch> = []
+    if source.kind.is_writing() {
+        for i in 0..roots.len() {
+            assert_there(all, roots[i])?
+            if i == 0 && base is .Some(_) { continue }
+            let seen = seen_in(all, source, attempts, roots[i])
+            let from = repair_base(roots[i], seen, [seen_in(all, own, attempts, roots[i]) for own in attempts])?
+            if i == 0 { base = .Some(from) } else { others.push(vstack.store.RepositoryPatch { repository: roots[i].clone(), worktree: seen.worktree.clone(), base_commit: .Some(from) }) }
+        }
+    } else if base is .None { base = source.base_commit.clone() }
     RepairStart {
         source: key,
         kind: source.kind,
@@ -97,6 +112,9 @@ pub fn repair_start(input: RepairStartInput) -> RepairStart needs { vstack.store
         environment_id: source.environment_id.clone(),
         branch: if source.kind is .Integration { source.branch.clone() } else { .None },
         base_commit: base,
+        repository: if all.is_main(roots[0]) { .None } else { .Some(roots[0].clone()) },
+        worktree: source.worktree.clone(),
+        others,
         refusal_hint: if thread_is_live { .None } else { .Some(new_thread) },
     }
 }

@@ -70,28 +70,46 @@ priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn no_project(message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "no_project", message: message.clone() } }
 
-/// The project of a checkout nobody registered by its path: the only one with the same remote.
-priv fn project_of_remote(remote: str) -> Option<vstack.contracts.Project> needs { Work } fails { vstack.contracts.VstackError } {
-    let same: Vec<vstack.contracts.Project> = []
-    for project in vstack.store.list_projects()? {
-        if project.remote_url == .Some(remote.clone()) { same.push(project.clone()) }
-    }
+/// The project of a checkout nobody registered by its path: the only one with the same remote, its own or that of a
+/// repository it named.
+priv fn project_of_remote(remote: str, projects: Vec<vstack.contracts.Project>, named: Vec<vstack.contracts.ProjectRepository>) -> Option<vstack.contracts.Project> {
+    let wanted: Option<str> = .Some(remote.clone())
+    let same = projects.filter({ project => project.remote_url == wanted || named.any({ own => own.project_id == project.id && own.remote_url == wanted }) })
     if same.len() == 1 { .Some(same[0].clone()) } else { .None }
 }
 
-/// The project of `--project` or `VSTACK_PROJECT`, else of the Git checkout that contains the current folder.
+/// The project whose folder contains `path`, the nearest one.
+priv fn project_around(path: str, projects: Vec<vstack.contracts.Project>) -> Option<vstack.contracts.Project> needs { std.sys.Fs } {
+    let out: Option<vstack.contracts.Project> = .None
+    let depth = 0u64
+    for project in projects {
+        let size = vstack.sources.path_key(project.root_path).len()
+        if size > depth && vstack.sources.is_within(project.root_path, path) { out = .Some(project.clone()); depth = size }
+    }
+    out
+}
+
+/// The project that has the repository at `root`: registered there, named, with the same remote, or around it.
+priv fn project_of_repository(root: str, remote: Option<str>) -> Option<vstack.contracts.Project> needs { Work } fails { vstack.contracts.VstackError } {
+    let projects = vstack.store.list_projects()?
+    let named = vstack.store.named_repositories()?
+    let key = vstack.sources.path_key(root)
+    for project in projects { if vstack.sources.path_key(project.root_path) == key { return .Some(project.clone()) } }
+    for own in named { if vstack.sources.path_key(own.path) == key { return .Some(vstack.store.get_project(own.project_id)?) } }
+    if filled(remote) is .Some(url) && project_of_remote(url, projects, named) is .Some(found) { return .Some(found) }
+    project_around(root, projects)
+}
+
+/// The project of `--project` or `VSTACK_PROJECT`, else the one that has the repository of the current folder.
 priv fn current_project(cli: Cli) -> vstack.contracts.Project needs { Work } fails { vstack.contracts.VstackError } {
     let named = cli.project.clone() ?? std.sys.Env.var("VSTACK_PROJECT") ?? ""
     if !named.is_empty() { return vstack.store.resolve_project(named)? }
     let here = vstack.sources.resolve_path(".")
     if vstack.sources.git_info(here) is .Some(git) {
-        if vstack.store.find_project_by_path(git.root)? is .Some(found) { return found }
-        if filled(git.remote_url) is .Some(remote) {
-            if project_of_remote(remote)? is .Some(found) { return found }
-        }
+        if project_of_repository(git.root, git.remote_url)? is .Some(found) { return found }
         fail no_project("${git.root} is not registered; run 'vstack init' there (or pass --project)")
     }
-    let .Some(found) = vstack.store.find_project_by_path(here)? else {
+    let .Some(found) = project_around(here, vstack.store.list_projects()?) else {
         fail no_project("not inside a registered Git project; run 'vstack init' in the repo or pass --project")
     }
     found

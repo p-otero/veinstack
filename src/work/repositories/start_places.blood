@@ -1,0 +1,97 @@
+/// Where an attempt that writes starts in each repository of its task.
+namespace vstack.work
+
+/// What a start records of where it works.
+@derive(Show)
+pub struct StartPlaces {
+    /// The repository its own fields are of; none for the main one.
+    pub repository: Option<str> = .None,
+    pub base_commit: Option<str> = .None,
+    pub worktree: Option<str> = .None,
+    pub others: Vec<vstack.store.RepositoryPatch> = [],
+    /// Whether it writes in the main repository, whose copy T3 Code makes.
+    pub in_main: bool = true,
+}
+
+pub struct StartPlacesInput {
+    pub repositories: Repositories,
+    /// The key it will have, which names the folders kept for it.
+    pub key: str,
+    pub roots: Vec<str>,
+    /// The attempt it goes on with, if any.
+    pub source: Option<vstack.contracts.Attempt> = .None,
+    /// Every attempt of its task, oldest first.
+    pub attempts: Vec<vstack.contracts.Attempt> = [],
+    /// Those at work in the project.
+    pub live: Vec<vstack.contracts.Attempt> = [],
+    pub home: str,
+    /// The folder of whoever hands it out.
+    pub cwd: str,
+    pub base_commit: Option<str> = .None,
+    /// It asks for a copy of its own also when nobody else writes.
+    pub apart: bool = false,
+    /// Whoever hands it out does it, in the folder it is in.
+    pub by_itself: bool = false,
+}
+
+/// Whether someone else writes in `root` now.
+pub fn is_written_in(all: Repositories, root: str, live: Vec<vstack.contracts.Attempt>, except: str) -> bool needs { std.sys.Fs } {
+    for other in live {
+        if other.key != except && other.kind.is_writing() && is_among(roots_of(all, other, [other.clone()]), root) { return true }
+    }
+    false
+}
+
+priv fn folder_word(name: str) -> str { std.text.join([part.clone() for part in name.replace("\\", "/").split("/")], "-") }
+
+priv fn is_in(input: StartPlacesInput, root: str) -> bool needs { vstack.sources.Git, std.sys.Fs } {
+    input.repositories.of_folder(input.cwd) is .Some(own) && vstack.sources.path_key(own) == vstack.sources.path_key(root)
+}
+
+/// The folder in which an attempt writes in a repository that is not the main one: its main checkout, or one kept for it
+/// when that is taken.
+priv fn working_folder(input: StartPlacesInput, root: str) -> str needs { vstack.sources.Git, std.sys.Fs } {
+    if input.by_itself && is_in(input, root) && vstack.sources.Git.plain(input.cwd, ["rev-parse", "--show-toplevel"]) is .Some(top) { return vstack.sources.normalize_path(top) }
+    if !input.apart && !is_written_in(input.repositories, root, input.live, input.key) { return root.clone() }
+    vstack.sources.normalize_path("${input.home}/worktrees/${folder_word(input.repositories.name_of(root))}/${input.key}")
+}
+
+/// The commit it starts from in `root`: where the work it goes on with ended, else the one that is there now.
+priv fn starting_commit(input: StartPlacesInput, root: str) -> Option<str> needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if input.source is .Some(source) && is_among(roots_of(input.repositories, source, input.attempts), root) {
+        let seen = seen_in(input.repositories, source, input.attempts, root)
+        let own = vstack.sources.path_key(root_of(input.repositories, source, input.attempts)) == vstack.sources.path_key(root)
+        if own || has_record(seen) || seen.base_commit is .Some(_) { return .Some(repair_base(root, seen, [seen_in(input.repositories, own, input.attempts, root) for own in input.attempts])?) }
+    }
+    resolve_commit(if is_in(input, root) { input.cwd.clone() } else { root.clone() }, "HEAD")
+}
+
+priv fn place_of_source(input: StartPlacesInput, root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(source) = input.source else { return .None }
+    let seen = seen_in(input.repositories, source, input.attempts, root)
+    if seen.worktree is .Some(folder) && vstack.sources.path_exists(folder) { .Some(folder.clone()) } else { .None }
+}
+
+/// The places of an attempt that writes: those of the work it goes on with first, else the main repository, and then as its
+/// task names them. The main one keeps no folder here: T3 Code or whoever hands it out says it.
+pub fn start_places(input: StartPlacesInput) -> StartPlaces needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = input.repositories.clone()
+    let roots = if input.source is .Some(source) { roots_of(all, source, input.attempts) } else { [] }
+    if input.source is .None { for root in input.roots { if all.is_main(root) { roots.push(root.clone()) } } }
+    for root in input.roots { if !is_among(roots, root) && !all.is_main(root) { roots.push(root.clone()) } }
+    let out = StartPlaces { in_main: false }
+    for i in 0..roots.len() {
+        let root = roots[i].clone()
+        assert_there(all, root)?
+        let main = all.is_main(root)
+        if main { out.in_main = true }
+        let base: Option<str> = if i == 0 && input.base_commit is .Some(given) { .Some(given.clone()) } else { starting_commit(input, root)? }
+        let kept = place_of_source(input, root)
+        let folder: Option<str> = if kept is .Some(_) { kept.clone() } else if main { .None } else { .Some(working_folder(input, root)) }
+        if i == 0 {
+            if !main { out.repository = .Some(root.clone()); out.worktree = folder }
+            out.base_commit = base
+        } else { out.others.push(vstack.store.RepositoryPatch { repository: root, worktree: folder, base_commit: base }) }
+    }
+    out
+}

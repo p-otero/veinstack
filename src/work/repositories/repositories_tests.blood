@@ -1,0 +1,290 @@
+namespace vstack.work
+
+/// A folder with its own repository, on main and with one commit from long before.
+priv fn repository(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(path)?
+    let _ = git(path, ["init", "-q", "-b", "main"])?
+    let _ = commit(path, "start.txt")?
+    let _ = git(path, ["-c", "alias.old=!GIT_COMMITTER_DATE='2026-01-01T10:00:00Z' git commit -q --amend --no-edit", "old"])?
+    vstack.sources.normalize_path(path)
+}
+
+/// `app` ignores the repositories `api` and `tools/web` it has inside; `site` is beside it.
+priv struct Shop {
+    app: str,
+    api: str,
+    web: str,
+    site: str,
+}
+
+priv fn shop(dir: str) -> Shop needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let app = at(dir, "app")
+    std.sys.Fs.make_dir_all(app)?
+    std.sys.write_text(at(app, ".gitignore"), "/api/\n/tools/\n")?
+    Shop { app: repository(app)?, api: repository(at(app, "api"))?, web: repository(at(app, "tools/web"))?, site: repository(at(dir, "site"))? }
+}
+
+priv fn shop_project(own: Shop) -> str needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let project = vstack.store.register_project(vstack.store.RegisterProjectInput { name: .Some("shop"), prefix: .Some("T"), root_path: own.app.clone(), remote_url: .None })?.project.id
+    let _ = vstack.store.add_repository(project, vstack.store.AddRepositoryInput { path: own.site.clone(), name: "site" })?
+    project
+}
+
+priv fn all_of(project: str) -> Repositories needs { vstack.store.Store } fails { vstack.contracts.VstackError } { repositories_of(vstack.store.get_project(project)?)? }
+
+priv fn planned(project: str, repositories: Vec<str>) -> vstack.contracts.Task needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.add_task(project, vstack.store.AddTaskInput { title: "A task", goal: "Something observable", acceptance: ["one"], repositories: repositories.clone() })?
+}
+
+/// Hands out a task as `vstack delegate` does, from the folder of the main repository.
+priv fn handed_out(all: Repositories, task: vstack.contracts.Task, home: str, source: Option<vstack.contracts.Attempt>) -> vstack.contracts.Attempt needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let project = all.project.id.clone()
+    let attempts = vstack.store.list_attempts(project, task.key)?
+    let places = start_places(StartPlacesInput {
+        repositories: all.clone(), key: vstack.domain.format_attempt_key(task.key, attempts.len().to_i64() + 1), roots: planned_roots(all, task), source: source.clone(), attempts, live: vstack.store.live_attempts(project)?, home: home.clone(), cwd: all.project.root_path.clone(),
+    })?
+    vstack.store.start_attempt(project, task.key, vstack.store.StartAttemptInput {
+        kind: "implementation", mechanism: "delegate_task", provider: .Some("codex"), model: .Some("model-x"), reason: .Some("test")
+        repair_of: if source is .Some(before) { .Some(before.key.clone()) } else { .None }
+        base_commit: places.base_commit.clone(), repository: places.repository.clone(), worktree: places.worktree.clone(), other_repositories: places.others.clone()
+    })?
+}
+
+priv fn reported(project: str, key: str, cwd: str, body: str) -> Vec<str> needs { vstack.store.Store, std.sys.Clock, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
+    report_attempt(project, key, ReportAttemptInput { kind: "result", body: body.clone(), cwd: cwd.clone(), t3_state: "none.sqlite" })?.notes
+}
+
+priv fn gate() -> vstack.contracts.ReviewGate { vstack.contracts.ReviewGate {} }
+
+priv fn decided(all: Repositories, key: str) -> vstack.contracts.ReviewDecision needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    decide_review(ReviewDecisionInput { task: vstack.store.get_task(all.project.id, key)?, attempts: vstack.store.list_attempts(all.project.id, key)?, repositories: all.clone(), gate: .Some(gate()) })?
+}
+
+/// `folder:base..head` for each repository a decision measured.
+priv fn ranges(all: Repositories, decision: vstack.contracts.ReviewDecision) -> Vec<str> needs { std.sys.Fs } {
+    ["${all.name_of(own.repository)}:${own.base}..${own.head}" for own in decided_ranges(all, decision)]
+}
+
+test "a project has what is inside its folder and what it named, each apart" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-shop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                // A worktree inside the folder is a checkout of its repository, not one more.
+                let inside = at(own.app, "trees/lamp")
+                let _ = git(own.api, ["worktree", "add", "-q", "-b", "lamp", inside.clone()])?
+                let outside = at(dir.path(), "far tree")
+                let _ = git(own.site, ["worktree", "add", "-q", "-b", "far", outside.clone()])?
+                // One with a project of its own is of that project, also inside this folder.
+                let apart = repository(at(own.app, "lodger"))?
+                let lodger = vstack.store.register_project(vstack.store.RegisterProjectInput { name: .Some("lodger"), prefix: .Some("L"), root_path: apart.clone(), remote_url: .None })?.project.id
+                let all = all_of(project)?
+                assert [(found.name.clone(), found.place) for found in all.all()] == [("app", RepositoryPlace.Main), ("api", RepositoryPlace.Inside), ("web", RepositoryPlace.Inside), ("site", RepositoryPlace.Outside)]
+                assert all.of_folder(own.app) == .Some(own.app.clone()) && all.of_folder(own.api) == .Some(own.api.clone())
+                assert all.of_folder(inside) == .Some(own.api.clone()) && all.of_folder(outside) == .Some(own.site.clone())
+                assert all.of_folder(apart) is .None && all_of(lodger)?.of_folder(apart) == .Some(apart.clone())
+                assert all_of(lodger)?.of_folder(own.api) is .None
+                assert all.find("WEB")? == own.web && said(try all.find("nothing")).starts_with("repository_unknown: shop has no repository 'nothing'; it has app, api, web, site.")
+            }
+        }
+    }
+}
+
+test "a submodule is a repository inside the project, and so are its worktrees" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-sub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let library = repository(at(dir.path(), "library"))?
+                let root = repository(at(dir.path(), "app"))?
+                let _ = git(root, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", library.clone(), "lib"])?
+                let _ = commit(root, "with-lib.txt")?
+                let lib = vstack.sources.normalize_path(at(root, "lib"))
+                let project = vstack.store.register_project(vstack.store.RegisterProjectInput { name: .Some("app"), prefix: .Some("T"), root_path: root.clone(), remote_url: .None })?.project.id
+                let tree = at(dir.path(), "lib tree")
+                let _ = git(lib, ["worktree", "add", "-q", "-b", "faster", tree.clone()])?
+                let all = all_of(project)?
+                assert [found.name.clone() for found in all.all()] == ["app", "lib"]
+                assert all.of_folder(lib) == .Some(lib.clone()) && all.of_folder(tree) == .Some(lib.clone()) && all.of_folder(root) == .Some(root.clone())
+                let task = planned(project, [lib.clone()])?
+                let attempt = handed_out(all, task, dir.path(), .None)?
+                let _ = git(tree, ["config", "user.name", "Test"])?
+                let head = commit(tree, "faster.txt")?
+                assert reported(project, attempt.key, tree, "RESULT: READY - Keep it.")? == []
+                let known = vstack.store.get_attempt(project, attempt.key)?
+                assert (known.repository, known.branch, known.commits) == (.Some(lib.clone()), .Some("faster"), [head.clone()])
+                assert ranges(all, decided(all, task.key)?) == ["lib:${attempt.base_commit ?? ""}..$head"]
+            }
+        }
+    }
+}
+
+test "each task is recorded, reviewed and repaired in the repository it was done in" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-each")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                let all = all_of(project)?
+                let roots = [own.api.clone(), own.web.clone(), own.site.clone()]
+                for at_place in 0..roots.len() {
+                    let root = roots[at_place].clone()
+                    let task = planned(project, [root.clone()])?
+                    let attempt = handed_out(all, task, dir.path(), .None)?
+                    let base = git(root, ["rev-parse", "HEAD"])?
+                    assert (attempt.repository, attempt.base_commit, attempt.worktree) == (.Some(root.clone()), .Some(base.clone()), .Some(root.clone()))
+                    let tree = at(dir.path(), "tree-$at_place")
+                    let _ = git(root, ["worktree", "add", "-q", "-b", "part-$at_place", tree.clone()])?
+                    let head = commit(tree, "part.txt")?
+                    // Its chat is in the folder of T3's own project, where others land their work meanwhile: what it
+                    // says it did names the other.
+                    let _ = commit(own.app, "landed-$at_place.txt")?
+                    assert reported(project, attempt.key, own.app, "RESULT: READY - Keep it.\n1: it works | $tree")? == []
+                    let known = vstack.store.get_attempt(project, attempt.key)?
+                    assert (known.repository, known.branch, known.commits) == (.Some(root.clone()), .Some("part-$at_place"), [head.clone()]) && known.other_repositories.is_empty()
+                    assert vstack.sources.path_key(known.worktree ?? "") == vstack.sources.path_key(tree)
+                    let decision = decided(all, task.key)?
+                    assert ranges(all, decision) == ["${all.name_of(root)}:$base..$head"] && decision.diff_lines == 1
+                    let _ = vstack.store.finish_attempt(project, attempt.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                    let again = handed_out(all, task, dir.path(), .Some(vstack.store.get_attempt(project, attempt.key)?))?
+                    assert (again.repository, again.base_commit) == (.Some(root.clone()), .Some(head.clone())) && again.worktree == known.worktree
+                    let _ = vstack.store.finish_attempt(project, again.key, vstack.store.FinishAttemptInput { status: "failed", failure_class: .Some("failed") })?
+                }
+            }
+        }
+    }
+}
+
+test "a task with work in two repositories is recorded and reviewed in both" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-both")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                let all = all_of(project)?
+                let task = planned(project, [own.api.clone(), own.site.clone()])?
+                let attempt = handed_out(all, task, dir.path(), .None)?
+                let (api_base, site_base) = (git(own.api, ["rev-parse", "HEAD"])?, git(own.site, ["rev-parse", "HEAD"])?)
+                assert attempt.base_commit == .Some(api_base.clone()) && attempt.other_repositories.len() == 1 && attempt.other_repositories[0].base_commit == .Some(site_base.clone())
+                let (back, front) = (at(dir.path(), "back"), at(dir.path(), "front"))
+                let _ = git(own.api, ["worktree", "add", "-q", "-b", "feat/pay", back.clone()])?
+                let _ = git(own.site, ["worktree", "add", "-q", "-b", "feat/pay-page", front.clone()])?
+                let api_head = commit(back, "pay.txt")?
+                let _ = commit(front, "page.txt")?
+                let site_head = commit(front, "button.txt")?
+                assert reported(project, attempt.key, own.app, "RESULT: READY - Keep it.\n1: it pays | $back\n2: the button | $front")? == []
+                let known = vstack.store.get_attempt(project, attempt.key)?
+                assert (known.repository, known.branch, known.commits) == (.Some(own.api.clone()), .Some("feat/pay"), [api_head.clone()])
+                let other = known.other_repositories[0].clone()
+                assert (other.repository, other.branch, other.commits.len()) == (own.site.clone(), .Some("feat/pay-page"), 2) && other.commits[1] == site_head
+                assert vstack.sources.path_key(other.worktree ?? "") == vstack.sources.path_key(front)
+                let decision = decided(all, task.key)?
+                assert ranges(all, decision) == ["api:$api_base..$api_head", "site:$site_base..$site_head"] && decision.diff_lines == 3
+                let _ = vstack.store.finish_attempt(project, attempt.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+
+                let review = vstack.store.start_attempt(project, task.key, vstack.store.StartAttemptInput { kind: "review", mechanism: "delegate_task", provider: .Some("codex"), model: .Some("model-y"), reason: .Some("test") })?
+                end_reported(vstack.store.get_project(project)?, review.key, .Some("changes"), .None, own.app)?
+                let read = vstack.store.get_attempt(project, review.key)?
+                assert (read.repository, read.reviewed_head) == (.Some(own.api.clone()), .Some(api_head.clone()))
+                let there = read.other_repositories[0].clone()
+                assert (there.repository, there.reviewed_head) == (own.site.clone(), .Some(site_head.clone()))
+
+                // A repair starts in each where its work ended, and one that only touches the page leaves the rest as it was.
+                let again = handed_out(all, task, dir.path(), .Some(vstack.store.get_attempt(project, attempt.key)?))?
+                assert again.base_commit == .Some(api_head.clone()) && again.other_repositories[0].base_commit == .Some(site_head.clone())
+                let fixed = commit(front, "colour.txt")?
+                assert reported(project, again.key, own.app, "RESULT: READY - Keep it.\n1: the colour | $front")? == []
+                let _ = vstack.store.finish_attempt(project, again.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                let after = decided(all, task.key)?
+                assert ranges(all, after) == ["api:$api_base..$api_head", "site:$site_base..$fixed"] && after.diff_lines == 4
+            }
+        }
+    }
+}
+
+test "work found where nobody planned it is of the repository it is in" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-unsaid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                let all = all_of(project)?
+                let _ = git(own.app, ["checkout", "-q", "-b", "feat/both"])?
+                let task = planned(project, [])?
+                let attempt = started(project, task.key, .Some(git(own.app, ["rev-parse", "HEAD"])?))?
+                let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some(own.app.clone())) })?
+                let head = commit(own.app, "one.txt")?
+                let _ = commit(own.api, "landed.txt")?
+                let _ = git(own.site, ["checkout", "-q", "-b", "feat/site"])?
+                let there = commit(own.site, "two.txt")?
+                let notes = reported(project, attempt.key, own.app, "RESULT: READY - Keep it.\n1: both | ${own.site}\n2: seen | ${own.api}")?
+                assert notes.len() == 1 && notes[0].starts_with("api has new commits on its default branch, so they may be anyone's work")
+                let known = vstack.store.get_attempt(project, attempt.key)?
+                assert known.other_repositories.len() == 1 && known.repository is .None && known.commits == [head.clone()] && known.branch == .Some("feat/both")
+                let beside = known.other_repositories[0].clone()
+                assert (beside.repository, beside.commits) == (own.site.clone(), [there.clone()])
+                assert [work.root.clone() for work in work_by_repository(all, [known.clone()])] == [own.app.clone(), own.site.clone()]
+            }
+        }
+    }
+}
+
+test "two that write at once only need a copy each in the same repository" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                let all = all_of(project)?
+                let first = handed_out(all, planned(project, [own.api.clone()])?, dir.path(), .None)?
+                let beside = handed_out(all, planned(project, [own.site.clone()])?, dir.path(), .None)?
+                let second = handed_out(all, planned(project, [own.api.clone()])?, dir.path(), .None)?
+                assert first.worktree == .Some(own.api.clone()) && beside.worktree == .Some(own.site.clone())
+                assert second.worktree == .Some(vstack.sources.normalize_path(at(dir.path(), "worktrees/api/${second.key}")))
+                assert is_written_in(all, own.api, vstack.store.live_attempts(project)?, first.key) && !is_written_in(all, own.app, vstack.store.live_attempts(project)?, "")
+            }
+        }
+    }
+}
+
+test "a repository that is gone is said, and one that moved takes its work along" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-moved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                let task = planned(project, [own.site.clone()])?
+                let attempt = handed_out(all_of(project)?, task, dir.path(), .None)?
+                let _ = git(own.site, ["checkout", "-q", "-b", "feat/site"])?
+                let head = commit(own.site, "two.txt")?
+                let _ = reported(project, attempt.key, own.app, "RESULT: READY - Keep it.\n1: it | ${own.site}")?
+                let place = at(dir.path(), "moved site")
+                std.sys.Fs.rename(own.site, place)?
+                let gone = all_of(project)?
+                assert [found.name.clone() for found in gone.all() if found.missing == .Some(true)] == ["site"]
+                assert said(try decided(gone, task.key)).starts_with("repository_gone: the repository site is no longer at ${own.site}")
+                let now = vstack.sources.normalize_path(place)
+                assert vstack.store.move_repository(project, own.site, now)? == 1
+                let all = all_of(project)?
+                assert vstack.store.get_task(project, task.key)?.repositories == [now.clone()]
+                let known = vstack.store.get_attempt(project, attempt.key)?
+                assert (known.repository, known.worktree, known.commits) == (.Some(now.clone()), .Some(now.clone()), [head.clone()])
+                assert ranges(all, decided(all, task.key)?) == ["site:${attempt.base_commit ?? ""}..$head"]
+            }
+        }
+    }
+}

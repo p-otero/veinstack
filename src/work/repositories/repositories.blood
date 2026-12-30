@@ -1,0 +1,197 @@
+/// Which repositories a project has, and which one each folder and each attempt is of.
+namespace vstack.work
+
+@derive(std.Json, Eq, Copy, Show)
+pub enum RepositoryPlace {
+    @std.Json(rename: "main") Main,
+    @std.Json(rename: "inside") Inside,
+    @std.Json(rename: "outside") Outside,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Repository {
+    pub name: str,
+    pub path: str,
+    pub place: RepositoryPlace,
+    pub remote_url: Option<str>,
+    /// It is no longer there.
+    @std.Json(omit_empty: true) pub missing: Option<bool> = .None,
+}
+
+/// What tells the repositories of a project from those of the others, without looking for them.
+@derive(Eq, Show)
+pub struct Repositories {
+    pub project: vstack.contracts.Project,
+    /// Those it named outside its folder.
+    pub named: Vec<vstack.contracts.ProjectRepository>,
+    /// The folders that another project is registered at or named.
+    pub foreign: Vec<str>,
+}
+
+pub fn repositories_of(project: vstack.contracts.Project) -> Repositories needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out = Repositories { project: project.clone(), named: [], foreign: [] }
+    for other in vstack.store.list_projects()? { if other.id != project.id { out.foreign.push(other.root_path.clone()) } }
+    for own in vstack.store.named_repositories()? { if own.project_id == project.id { out.named.push(own.clone()) } else { out.foreign.push(own.path.clone()) } }
+    out
+}
+
+/// `path` as the project knows that repository of its own; none when it is not one.
+pub fn Repositories.known(all: Repositories, path: str) -> Option<str> needs { std.sys.Fs } {
+    let key = vstack.sources.path_key(path)
+    if key == vstack.sources.path_key(all.project.root_path) { return .Some(all.project.root_path.clone()) }
+    for own in all.named { if vstack.sources.path_key(own.path) == key { return .Some(own.path.clone()) } }
+    if all.foreign.any({ other => vstack.sources.path_key(other) == key }) || !vstack.sources.is_within(all.project.root_path, path) { return .None }
+    .Some(vstack.sources.normalize_path(path))
+}
+
+/// The repository of the project that a folder is a checkout of, a worktree or a clone as well as its own; none when it is
+/// of none of them.
+pub fn Repositories.of_folder(all: Repositories, folder: str) -> Option<str> needs { vstack.sources.Git, std.sys.Fs } {
+    let .Some(git) = vstack.sources.git_info(folder) else { return .None }
+    if all.known(git.root) is .Some(own) { return .Some(own) }
+    let real = vstack.sources.real_path(git.root)
+    if all.known(real) is .Some(own) { return .Some(own) }
+    if same_path(real, all.project.root_path) { return .Some(all.project.root_path.clone()) }
+    for own in all.named { if same_path(real, own.path) { return .Some(own.path.clone()) } }
+    let .Some(remote) = git.remote_url else { return .None }
+    if all.project.remote_url == .Some(remote.clone()) { return .Some(all.project.root_path.clone()) }
+    if all.foreign.any({ other => same_path(real, other) }) { return .None }
+    let same = all.named.filter({ own => own.remote_url == .Some(remote.clone()) })
+    if same.len() == 1 { .Some(same[0].path.clone()) } else { .None }
+}
+
+pub fn Repositories.is_main(all: Repositories, path: str) -> bool needs { std.sys.Fs } { vstack.sources.path_key(path) == vstack.sources.path_key(all.project.root_path) }
+
+/// What the project calls the repository at `path`.
+pub fn Repositories.name_of(all: Repositories, path: str) -> str needs { std.sys.Fs } {
+    let key = vstack.sources.path_key(path)
+    for own in all.named { if vstack.sources.path_key(own.path) == key { return own.name.clone() } }
+    vstack.sources.last_part(path)
+}
+
+/// Every repository of the project: the main one, those inside its folder and those it named. A worktree is not one, nor
+/// is what another project is registered at.
+pub fn Repositories.all(all: Repositories) -> Vec<Repository> needs { vstack.sources.Git, std.sys.Fs } {
+    let root = all.project.root_path.clone()
+    let out: Vec<Repository> = [Repository { name: vstack.sources.last_part(root), path: root.clone(), place: .Main, remote_url: all.project.remote_url.clone(), missing: absent(root) }]
+    let taken: Set<str> = Set.new()
+    taken.insert(vstack.sources.path_key(root))
+    for own in all.named { taken.insert(vstack.sources.path_key(own.path)) }
+    for found in vstack.sources.scan_repositories(root) {
+        if taken.contains(vstack.sources.path_key(found)) { continue }
+        let .Some(path) = all.known(found) else { continue }
+        let .Some(own) = vstack.sources.repository_of_checkout(path) else { continue }
+        if vstack.sources.path_key(own) != vstack.sources.path_key(path) { continue }
+        let remote: Option<str> = if vstack.sources.git_info(path) is .Some(git) { git.remote_url.clone() } else { .None }
+        out.push(Repository { name: vstack.sources.last_part(path), path, place: .Inside, remote_url: remote })
+    }
+    for own in all.named {
+        out.push(Repository { name: own.name.clone(), path: own.path.clone(), place: if vstack.sources.is_within(root, own.path) { .Inside } else { .Outside }, remote_url: own.remote_url.clone(), missing: absent(own.path) })
+    }
+    // Two folders of one name are told apart by where they are.
+    let names: Map<str, u64> = Map.new()
+    for own in out { names.insert(vstack.domain.js_lower(own.name), (names.lookup(vstack.domain.js_lower(own.name)) ?? 0) + 1) }
+    [if own.place is .Inside && (names.lookup(vstack.domain.js_lower(own.name)) ?? 0) > 1 { Repository { name: vstack.sources.repo_id(root, own.path), ..own.clone() } } else { own.clone() } for own in out]
+}
+
+priv fn absent(path: str) -> Option<bool> needs { std.sys.Fs } { if vstack.sources.path_exists(path) { .None } else { .Some(true) } }
+
+/// The folder of the repository that a person calls `text`: its name or its path.
+pub fn Repositories.find(all: Repositories, text: str) -> str needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let every = all.all()
+    let wanted = vstack.domain.js_lower(vstack.domain.js_trim(text))
+    for own in every { if vstack.domain.js_lower(own.name) == wanted || vstack.sources.path_key(own.path) == vstack.sources.path_key(text) { return own.path.clone() } }
+    fail vstack_error("repository_unknown", "${all.project.name} has no repository '$text'; it has ${std.text.join([own.name.clone() for own in every], ", ")}. One outside its folder is named with 'vstack project repo add <folder>'")
+}
+
+/// The repository that the own fields of an attempt are of: the one it says, else that of its worktree when it is another
+/// of the project, else that of the attempt it goes on with, else the main one.
+pub fn root_of(all: Repositories, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>) -> str needs { std.sys.Fs } {
+    for link in attempt_chain(attempt, attempts) {
+        if link.repository is .Some(own) { return own.clone() }
+        if link.worktree is .Some(folder) && vstack.sources.repository_of_checkout(folder) is .Some(own) && all.known(own) is .Some(path) { return path }
+    }
+    all.project.root_path.clone()
+}
+
+/// Whether `root` is one of these folders.
+pub fn is_among(roots: Vec<str>, root: str) -> bool needs { std.sys.Fs } {
+    let key = vstack.sources.path_key(root)
+    for other in roots { if vstack.sources.path_key(other) == key { return true } }
+    false
+}
+
+/// The repositories a task is planned in, the main one when nobody said another.
+pub fn planned_roots(all: Repositories, task: vstack.contracts.Task) -> Vec<str> {
+    if task.repositories.is_empty() { [all.project.root_path.clone()] } else { task.repositories.clone() }
+}
+
+/// Every repository an attempt has something in, its own first.
+pub fn roots_of(all: Repositories, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [root_of(all, attempt, attempts)]
+    for own in attempt.other_repositories { out.push(own.repository.clone()) }
+    out
+}
+
+/// An attempt as the repository `root` sees it: with the base, the worktree, the branch and the commits it has there.
+pub fn seen_in(all: Repositories, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>, root: str) -> vstack.contracts.Attempt needs { std.sys.Fs } {
+    let key = vstack.sources.path_key(root)
+    if vstack.sources.path_key(root_of(all, attempt, attempts)) == key { return attempt.clone() }
+    let own = attempt.other_repositories.find({ other => vstack.sources.path_key(other.repository) == key }) ?? vstack.contracts.AttemptRepository { repository: root.clone() }
+    let out = attempt.clone()
+    out.repository = .Some(root.clone())
+    out.base_commit = own.base_commit.clone()
+    out.worktree = own.worktree.clone()
+    out.branch = own.branch.clone()
+    out.commits = own.commits.clone()
+    out.reviewed_head = own.reviewed_head.clone()
+    out.pr_url = .None
+    out.other_repositories = []
+    out
+}
+
+/// The attempts of a task as one repository sees them.
+pub struct RepositoryWork {
+    pub root: str,
+    pub attempts: Vec<vstack.contracts.Attempt>,
+}
+
+/// Whether an attempt says anything of where its work is.
+pub fn has_record(attempt: vstack.contracts.Attempt) -> bool { !attempt.commits.is_empty() || attempt.branch is .Some(_) || attempt.worktree is .Some(_) }
+
+/// The work of a task apart by repository, so what reads one reads all of it: in each, only who wrote there. A task whose
+/// attempts are all of one repository has it whole.
+pub fn work_by_repository(all: Repositories, attempts: Vec<vstack.contracts.Attempt>) -> Vec<RepositoryWork> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    for attempt in attempts {
+        if !attempt.kind.is_writing() { continue }
+        for root in roots_of(all, attempt, attempts) {
+            if !is_among(roots, root) && has_record(seen_in(all, attempt, attempts, root)) { roots.push(root.clone()) }
+        }
+    }
+    if roots.len() == 0 {
+        let root = if attempts.is_empty() { all.project.root_path.clone() } else { root_of(all, accepted_attempt(attempts) ?? attempts[0].clone(), attempts) }
+        return [RepositoryWork { root, attempts: [seen_in(all, attempt, attempts, root) for attempt in attempts] }]
+    }
+    if roots.len() == 1 { return [RepositoryWork { root: roots[0].clone(), attempts: [seen_in(all, attempt, attempts, roots[0]) for attempt in attempts] }] }
+    [RepositoryWork { root: root.clone(), attempts: writers_in(all, attempts, root) } for root in roots]
+}
+
+/// Whoever repaired an attempt that wrote nothing here repairs what that one repaired.
+priv fn writers_in(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, root: str) -> Vec<vstack.contracts.Attempt> needs { std.sys.Fs } {
+    let out: Vec<vstack.contracts.Attempt> = []
+    let absent: Map<str, Option<str>> = Map.new()
+    for attempt in attempts {
+        let own = seen_in(all, attempt, attempts, root)
+        while own.repair_of is .Some(before) && absent.lookup(before) is .Some(earlier) { own.repair_of = earlier.clone() }
+        if own.kind.is_writing() && !has_record(own) { absent.insert(own.key.clone(), own.repair_of.clone()) } else { out.push(own) }
+    }
+    out
+}
+
+/// Refuses to read a repository that is not where it was: whatever another one answered would be of other work. The main
+/// one is left to git, which also finds it through another checkout.
+pub fn assert_there(all: Repositories, root: str) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if all.is_main(root) || vstack.sources.path_exists(root) { return }
+    fail vstack_error("repository_gone", "the repository ${all.name_of(root)} is no longer at $root; if it moved, run 'vstack project repo add <its new folder>'")
+}

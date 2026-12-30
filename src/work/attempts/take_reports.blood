@@ -23,14 +23,25 @@ pub struct TakenReport {
 
 /// Ends an attempt whose report says it is over. The commit a review read is the one it names, else the last of the
 /// work, else that of its checkout.
-pub fn end_reported(project: vstack.contracts.Project, key: str, verdict: Option<str>, named_head: Option<str>, cwd: str) needs { vstack.store.Store, vstack.sources.Git } fails { vstack.contracts.VstackError } {
-    let head = named_head.clone()
-    if verdict is .Some(_) && head is .None {
+pub fn end_reported(project: vstack.contracts.Project, key: str, verdict: Option<str>, named_head: Option<str>, cwd: str) needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let head: Option<str> = if verdict is .None { named_head.clone() } else { .None }
+    let others: Vec<vstack.store.ReviewedIn> = []
+    if verdict is .Some(_) {
         let task = vstack.store.get_task(project.id, vstack.store.get_attempt(project.id, key)?.task_key)?
-        if subject_of(vstack.store.list_attempts(project.id, task.key)?) is .Some(subject) { head = reported_head(project.root_path, subject) }
-        if head is .None { head = resolve_commit(cwd, "HEAD") }
+        let all = repositories_of(project)?
+        let works = work_by_repository(all, vstack.store.list_attempts(project.id, task.key)?)
+        for work in works {
+            let .Some(subject) = subject_of(work.attempts) else { continue }
+            let given: Option<str> = if named_head is .Some(sha) && (works.len() == 1 || resolve_commit(work.root, sha) is .Some(_)) { .Some(sha.clone()) } else { reported_head(work.root, subject) }
+            let .Some(read) = given else { continue }
+            if head is .None {
+                head = .Some(read)
+                if !all.is_main(work.root) { let _ = vstack.store.update_attempt(project.id, key, vstack.store.AttemptPatch { repository: .Some(work.root.clone()), actor: .Worker })? }
+            } else { others.push(vstack.store.ReviewedIn { repository: work.root.clone(), head: read }) }
+        }
+        if head is .None { head = if named_head is .Some(_) { named_head.clone() } else { resolve_commit(cwd, "HEAD") } }
     }
-    let _ = vstack.store.finish_attempt(project.id, key, vstack.store.FinishAttemptInput { status: "succeeded", verdict: verdict.clone(), reviewed_head: head, actor: .Worker })?
+    let _ = vstack.store.finish_attempt(project.id, key, vstack.store.FinishAttemptInput { status: "succeeded", verdict: verdict.clone(), reviewed_head: head, reviewed_in: others, actor: .Worker })?
 }
 
 /// Whether the attempt already has the report of what its chat did since `since`.
@@ -39,7 +50,14 @@ priv fn is_reported(project_id: str, key: str, since: str) -> bool needs { sql.D
     vstack.store.list_reports(project_id, key)?.any({ report => report.kind is .Result && (vstack.domain.date_ms(report.created_at) ?? from) >= from })
 }
 
-priv fn checkout_of(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, chat: vstack.sources.SaidByAgent) -> str needs { std.sys.Fs } {
+/// The folder of its chat is that of a T3 project, which may be another repository than the one it works in.
+priv fn checkout_of(project: vstack.contracts.Project, attempt: vstack.contracts.Attempt, chat: vstack.sources.SaidByAgent) -> str needs { sql.Db, vstack.sqlite.Info, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if attempt.repository is .Some(own) {
+        let all = repositories_of(project)?
+        let roots = roots_of(all, attempt, [attempt.clone()])
+        let is_own = chat.worktree is .Some(path) && all.of_folder(path) is .Some(root) && is_among(roots, root)
+        if !is_own { return if attempt.worktree is .Some(path) && vstack.sources.path_exists(path) { path.clone() } else { own.clone() } }
+    }
     for place in [chat.worktree.clone(), attempt.worktree.clone()] { if place is .Some(path) && vstack.sources.path_exists(path) { return path.clone() } }
     project.root_path.clone()
 }
@@ -83,7 +101,7 @@ pub fn take_reports(project_id: str, input: TakeReportsInput) -> Vec<TakenReport
         let .Some(.Some(chat)) = read else { continue }
         for body in chat.messages {
             let .Some(told) = vstack.domain.last_report(body) else { continue }
-            let cwd = checkout_of(project, entry.attempt, chat)
+            let cwd = checkout_of(project, entry.attempt, chat)?
             let taken: Result<Vec<str>, vstack.contracts.VstackError> = try take_report(project, entry.attempt, body, told, cwd, input)
             let notes: Vec<str> = match taken { .Ok(said) => said.clone(), .Err(e) => ["its last message could not be recorded: ${e.message}"] }
             out.push(TakenReport { attempt: entry.attempt.key.clone(), body: body.clone(), cwd, writes: entry.attempt.kind.is_writing(), notes })

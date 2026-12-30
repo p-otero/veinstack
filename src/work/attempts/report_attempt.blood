@@ -61,21 +61,114 @@ priv fn proposed_checks(project_id: str, attempt: vstack.contracts.Attempt, prop
     checks
 }
 
+/// What a report found of the work in one repository.
+@derive(Eq, Show)
+pub struct RepositoryRecord {
+    pub root: str,
+    pub record: WorkRecord,
+    /// Where that work starts, when nobody had said it.
+    pub base: Option<str> = .None,
+}
+
+/// What a report says of the work of its attempt, in each repository.
+@derive(Eq, Show)
+pub struct ReportedWork {
+    /// What goes in the own fields of the attempt.
+    pub own: WorkRecord,
+    /// The repository those fields are of from now on, with the commit its work starts from, when nobody had said it.
+    pub claims: Option<RepositoryRecord> = .None,
+    pub others: Vec<RepositoryRecord> = [],
+}
+
+/// The checkout where the work of an attempt in `root` is: the one it reports from, the one it has there, one its report
+/// names, or the main one. Being in the main one, or having it kept, says less than naming a worktree of it.
+priv fn place_in(root: str, worktree: Option<str>, here: Option<str>, cwd: str, named: Vec<FoundWork>) -> str needs { std.sys.Fs } {
+    let key = vstack.sources.path_key(root)
+    let stands = here is .Some(own) && vstack.sources.path_key(own) == key
+    if stands && !same_path(cwd, root) { return cwd.clone() }
+    if worktree is .Some(folder) && !same_path(folder, root) && vstack.sources.path_exists(folder) { return folder.clone() }
+    let places = [found.record.worktree.clone() ?? root.clone() for found in named if found.repository is .Some(own) && vstack.sources.path_key(own) == key]
+    if places.len() > 0 && !is_among(places, root) { places[0].clone() } else { root.clone() }
+}
+
+/// Whether what was found is on the default branch of the main checkout, where anyone's work lands.
+priv fn is_anyones(root: str, found: FoundWork) -> bool needs { vstack.sources.Git, std.sys.Fs } {
+    let folder = found.record.worktree.clone() ?? return false
+    if !same_path(folder, root) { return false }
+    let trunk = trunk_of(folder, .None)
+    trunk is .None || trunk == found.record.branch
+}
+
+/// Reads the work of an attempt where it is: in the repositories it was planned in or already worked in, in the one it
+/// reports from, and in those whose folder its report names.
+pub fn reported_work(all: Repositories, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>, events: Vec<vstack.contracts.TaskEvent>, input: ReportAttemptInput, now_ms: i64) -> ReportedWork needs { vstack.sources.Git, std.sys.Fs } {
+    if !attempt.kind.is_writing() { return ReportedWork { own: WorkRecord {} } }
+    let roots = roots_of(all, attempt, attempts)
+    let said = attempt.repository is .Some(_) || roots.len() > 1
+    let here = all.of_folder(input.cwd)
+    let named: Vec<FoundWork> = if input.kind == "result" { work_named(all, attempt, input.body, now_ms) } else { [] }
+    let out = ReportedWork { own: WorkRecord {} }
+    // It stands in another repository that nobody had said: its work is there, and what it names besides.
+    let away = here is .Some(place) && !is_among(roots, place)
+    let extra = named.filter({ found => found.repository is .Some(root) && !is_among(roots, root) })
+    if away && !extra.any({ found => found.repository == here }) && work_made_in(all, input.cwd, attempt, now_ms) is .Some(found) { extra.push(found) }
+    for i in 0..roots.len() {
+        let seen = seen_in(all, attempt, attempts, roots[i])
+        if away && !said && attempt.worktree is .None && !extra.is_empty() { continue }
+        let place = if said || away { place_in(roots[i], seen.worktree, here, input.cwd, named) } else { input.cwd.clone() }
+        // A folder that was only kept for it is not where it works.
+        if seen.worktree is .Some(folder) && said && (!vstack.sources.path_exists(folder) || (same_path(folder, roots[i]) && !same_path(place, folder))) { seen.worktree = .None }
+        let other: Option<vstack.contracts.AttemptRepository> = if i == 0 { .None } else { attempt.other_repositories.find({ own => vstack.sources.path_key(own.repository) == vstack.sources.path_key(roots[i]) }) }
+        let record = work_record(WorkRecordInput {
+            repositories: all.clone(),
+            root: roots[i].clone(),
+            attempt: seen,
+            attempts: [seen_in(all, own, attempts, roots[i]) for own in attempts],
+            worktree_reported: if other is .Some(own) { own.from_report == .Some(true) } else { vstack.domain.came_from_report(events, attempt.id, "worktree") },
+            branch_reported: if other is .Some(own) { own.from_report == .Some(true) } else { vstack.domain.came_from_report(events, attempt.id, "branch") },
+            cwd: place,
+            default_branch: if all.is_main(roots[i]) { input.default_branch.clone() } else { .None },
+        })
+        if i == 0 { out.own = record } else { out.others.push(RepositoryRecord { root: roots[i].clone(), record }) }
+    }
+    let unplaced = !said && attempt.worktree is .None && out.own.worktree is .None && out.own.add_commits.is_empty()
+    for found in extra {
+        let .Some(root) = found.repository else { continue }
+        if !unplaced && is_anyones(root, found) {
+            if named.contains(found) { out.own.notes.push("${all.name_of(root)} has new commits on its default branch, so they may be anyone's work; if they are of ${attempt.key}, use 'vstack attempt update ${attempt.key} --repo ${all.name_of(root)} --add-commit <sha>'") }
+            continue
+        }
+        let own = RepositoryRecord { root: root.clone(), record: found.record.clone(), base: found.base.clone() }
+        if unplaced && out.claims is .None && attempt.commits.is_empty() && attempt.branch is .None { out.claims = .Some(own) } else { out.others.push(own) }
+    }
+    if out.claims is .Some(claimed) { out.own = claimed.record.clone() }
+    if unplaced && out.claims is .None {
+        let strange = named.filter({ found => found.repository is .None })
+        if strange.len() == 1 { out.own = strange[0].record.clone() }
+    }
+    out
+}
+
+/// A planned repository where nothing was done is no trouble once another has the work.
+priv fn notes_of(work: ReportedWork) -> Vec<str> {
+    let all: Vec<WorkRecord> = [work.own.clone()]
+    for other in work.others { all.push(other.record.clone()) }
+    let wrote = all.any({ record => !record.add_commits.is_empty() })
+    let out: Vec<str> = []
+    for record in all {
+        if wrote && record.untouched { continue }
+        for note in record.notes { out.push(note.clone()) }
+    }
+    out
+}
+
 /// Stores a worker's report with what its checkout knows about the work; a refusal stores nothing.
 pub fn report_attempt(project_id: str, attempt_key: str, input: ReportAttemptInput) -> ReportedAttempt needs { vstack.store.Store, std.sys.Clock, vstack.sources.Git, T3State } fails { vstack.contracts.VstackError } {
     let project = vstack.store.get_project(project_id)?
     let before = vstack.store.get_attempt(project_id, attempt_key)?
     let at_ms = now_ms()
-    let own = work_record(WorkRecordInput {
-        project: project.clone(),
-        attempt: before.clone(),
-        attempts: vstack.store.list_attempts(project_id, before.task_key)?,
-        events: vstack.store.list_events(project_id, before.task_key)?,
-        cwd: input.cwd.clone(),
-        default_branch: input.default_branch.clone(),
-    })
-    let unplaced = before.kind.is_writing() && before.worktree is .None && own.worktree is .None && own.add_commits.is_empty()
-    let record = if unplaced && input.kind == "result" { work_elsewhere(project, before, input.body, at_ms) ?? own } else { own }
+    let work = reported_work(repositories_of(project)?, before, vstack.store.list_attempts(project_id, before.task_key)?, vstack.store.list_events(project_id, before.task_key)?, input, at_ms)
+    let record = work.own.clone()
     let binding = delegated_thread_binding(project_id, before, input.t3_state)?
     let report = vstack.store.transaction { tx =>
         provide { sql.InTx(tx) } {
@@ -87,6 +180,11 @@ pub fn report_attempt(project_id: str, attempt_key: str, input: ReportAttemptInp
                 from_report: true,
                 actor: input.actor,
             }
+            if work.claims is .Some(claimed) { patch.repository = .Some(claimed.root.clone()); patch.base_commit = claimed.base.clone() }
+            for other in work.others {
+                if other.record.worktree is .None && other.record.branch is .None && other.record.add_commits.is_empty() { continue }
+                patch.repositories.push(vstack.store.RepositoryPatch { repository: other.root.clone(), worktree: other.record.worktree.clone(), branch: other.record.branch.clone(), base_commit: other.base.clone(), add_commits: other.record.add_commits.clone() })
+            }
             if record.worktree is .Some(worktree) { patch.worktree = .Some(.Some(worktree.clone())) }
             if record.branch is .Some(branch) { patch.branch = .Some(.Some(branch.clone())) }
             bind_pending(mut patch, attempt, binding)
@@ -94,7 +192,7 @@ pub fn report_attempt(project_id: str, attempt_key: str, input: ReportAttemptInp
             stored
         }
     }?
-    let notes = record.notes.clone()
+    let notes = notes_of(work)
     if input.home != "" && report.kind is .Result { for note in attach_shown(project_id, before, input.body, input.cwd, input.home, at_ms)? { notes.push(note.clone()) } }
     ReportedAttempt { report, notes }
 }
