@@ -67,10 +67,23 @@ pub fn of_task(s: vstack.page.State, task: str) -> Vec<vstack.contracts.ReviewNo
     board.tasks[at].reviewNotes.clone()
 }
 
-pub fn all(s: vstack.page.State) -> Vec<vstack.contracts.ReviewNote> { of_task(s, s.detail.task) }
+/// The task that the notes on what is in view go to: the one in view or, over a picture of a question of the Inbox, the
+/// one that waits for a decision and for that answer.
+pub fn subject(s: vstack.page.State) -> str {
+    let question = if s.detail.viewer is .Some(viewer) { viewer.question.clone() } else { "" }
+    if question == "" { return "${s.detail.task}" }
+    let .Some(board) = s.board else { return "" }
+    for own in board.inbox.questions {
+        if own.id != question { continue }
+        for blocked in own.blocks { if vstack.page.detail_bar.can_decide(s, blocked.id) { return "${blocked.id}" } }
+    }
+    ""
+}
 
-/// Whether the task in view takes notes.
-pub fn offered(s: vstack.page.State) -> bool { vstack.page.detail_bar.decides(s) }
+pub fn all(s: vstack.page.State) -> Vec<vstack.contracts.ReviewNote> { of_task(s, subject(s)) }
+
+/// Whether what is in view takes notes.
+pub fn offered(s: vstack.page.State) -> bool { vstack.page.detail_bar.can_decide(s, subject(s)) }
 
 /// Whether a press on the page writes a note.
 pub fn active(s: vstack.page.State) -> bool { s.detail.notes.on && offered(s) }
@@ -125,7 +138,7 @@ pub fn on_media(s: vstack.page.State, own: vstack.contracts.AttachmentView) -> V
 /// The attachment in the viewer, when it takes notes.
 pub fn in_viewer(s: vstack.page.State) -> Option<vstack.contracts.AttachmentView> {
     let .Some(viewer) = s.detail.viewer else { return .None }
-    if viewer.question != "" || !offered(s) { return .None }
+    if !offered(s) { return .None }
     let list = vstack.page.detail.viewed(s, viewer)
     if viewer.at < list.len() { .Some(list[viewer.at].clone()) } else { .None }
 }
@@ -297,7 +310,8 @@ priv fn path_of(s: vstack.page.State, task: str) -> Option<str> {
 
 priv fn save(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let .Some(draft) = s.detail.notes.draft.clone() else { return }
-    let .Some(path) = path_of(s, s.detail.task) else { return }
+    let task = subject(s)
+    let .Some(path) = path_of(s, task) else { return }
     if s.detail.notes.sending { return }
     let text = vstack.domain.js_trim(s.pieces.written(FIELD))
     if text == "" {
@@ -306,16 +320,19 @@ priv fn save(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
         return
     }
     let attempt: Option<str> = .None
-    if vstack.page.detail.in_view(s) is .Some(task) { if !task.attempts.is_empty() { attempt = .Some(task.attempts[task.attempts.len() - 1].id.clone()) } }
+    if s.board is .Some(board) && vstack.page.detail.index_of(s, task) is .Some(at) {
+        let list = board.tasks[at].attempts.clone()
+        if !list.is_empty() { attempt = .Some(list[list.len() - 1].id.clone()) }
+    }
     let body = if draft.id == "" { std.json.encode(Written { spot: draft.spot, colour: draft.colour, text, attempt }) } else { std.json.encode(Rewritten { text }) }
-    s.asks.push(.Call { key: "task:note:${s.detail.task}", method: "POST", path: if draft.id == "" { path } else { "$path/${draft.id}" }, body })
+    s.asks.push(.Call { key: "task:note:$task", method: "POST", path: if draft.id == "" { path } else { "$path/${draft.id}" }, body })
     s.detail.notes.sending = true
     s.detail.notes.error = ""
 }
 
 /// Takes a note away, from its card or from the dialog of a decision.
 priv fn remove(mut s: vstack.page.State, id: str) {
-    let task = if s.overlay is .Reject { vstack.page.reject.task_of(s) } else { "${s.detail.task}" }
+    let task = if s.overlay is .Reject { vstack.page.reject.task_of(s) } else { subject(s) }
     let .Some(path) = path_of(s, task) else { return }
     if s.detail.notes.leaving != "" { return }
     s.detail.notes.leaving = "$id"
@@ -334,7 +351,7 @@ pub fn answered(mut s: vstack.page.State, gone: bool, task: str, status: i64, bo
     }
     vstack.page.detail.put_notes(mut s, task, kept.notes.clone())
     let .Some(draft) = s.detail.notes.draft else { return }
-    if s.detail.task == task && (!gone || draft.id == left) { let _ = put_down(mut s, false, mut cmds) }
+    if subject(s) == task && (!gone || draft.id == left) { let _ = put_down(mut s, false, mut cmds) }
 }
 
 /// Closes the card, and with `keep` remembers what was written in it. Says whether there was one.
