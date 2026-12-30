@@ -1,0 +1,59 @@
+/// What an agent gets of an answer that is too long for its chat, where each later step would read it again: its beginning and the
+/// file that has all of it.
+namespace vstack
+
+priv const ANSWER_MOST: u64 = 4_096
+priv const NOTES_ANSWER_MOST: u64 = 8_192
+priv const COORDINATE_ANSWER_MOST: u64 = 16_384
+priv const ANSWERS_KEPT: u64 = 40
+
+/// None for what an agent asks for in order to read it whole: its assignment and the guides.
+priv fn answer_limit(words: Vec<str>) -> Option<u64> {
+    match if words.is_empty() { "" } else { words[0] } {
+        "brief" | "guide" | "help" => .None,
+        "coordinate" => .Some(COORDINATE_ANSWER_MOST),
+        "note" | "models" => .Some(NOTES_ANSWER_MOST),
+        _ => .Some(ANSWER_MOST),
+    }
+}
+
+/// The whole lines at the start of `text` that fit in `most`; of a first line that does not fit, what fits.
+priv fn first_lines(text: str, most: u64) -> str {
+    let end = text.floor_char_boundary(most)
+    let raw: [u8] = text
+    let at = end
+    while at > 0 && raw[at - 1] != '\n' { at -= 1 }
+    text[..if at > 0 { at } else { end }].trim_end().clone()
+}
+
+priv fn is_command_word(word: str) -> bool {
+    let raw: [u8] = word
+    for c in raw { if c < 'a' || c > 'z' { return false } }
+    raw.len > 0
+}
+
+/// Keeps `text` whole in a file of its own, and only the newest of these files.
+priv fn keep_answer(home: str, words: Vec<str>, text: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let folder = vstack.board.child_path(home, "answers")
+    let listed: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(folder)).ok() ?? []
+    let names: Vec<str> = [entry.name.clone() for entry in listed if entry.name.ends_with(".txt")]
+    names.sort()
+    let about: Vec<str> = [word.clone() for word in words if is_command_word(word)]
+    let file = vstack.board.child_path(folder, "${vstack.board.now_ms()}-${if about.is_empty() { "answer" } else { std.text.join(about, "-") }}.txt")
+    let kept: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, text)?
+    }
+    if kept is .Err(_) { return .None }
+    if names.len() >= ANSWERS_KEPT { for i in 0..names.len() - ANSWERS_KEPT + 1 { let _ = try std.sys.Fs.remove(vstack.board.child_path(folder, names[i])) } }
+    .Some(file)
+}
+
+/// `text` as the chat gets it. One that cannot be kept is given whole.
+priv fn short_answer(home: str, words: Vec<str>, text: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(most) = answer_limit(words) else { return text.clone() }
+    if text.len() <= most { return text.clone() }
+    let .Some(file) = keep_answer(home, words, text) else { return text.clone() }
+    let start = first_lines(text, most)
+    "$start\n(cut: ${text.len() - start.len()} more bytes. All of it, to search or read by parts: $file)"
+}
