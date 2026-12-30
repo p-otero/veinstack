@@ -24,9 +24,9 @@ priv const PANEL: f32 = 400.0
 
 /// How many files the branch changes, once that is known.
 pub fn count(s: vstack.page.State) -> Option<i64> {
-    let .Some(own) = s.git.task.changes else { return .None }
-    let .Some(totals) = own.all else { return .None }
-    if totals.files > 0 { .Some(totals.files) } else { .None }
+    let files: i64 = 0
+    for own in s.git.task.parts { if own.changes is .Some(told) && told.all is .Some(totals) { files += totals.files } }
+    if files > 0 { .Some(files) } else { .None }
 }
 
 /// `src/map` and `legend.ts` of `src/map/legend.ts`.
@@ -48,33 +48,56 @@ priv enum Shown {
 }
 
 priv fn shows(g: vstack.page.changes.State) -> Shown {
-    let .Some(own) = g.changes else {
-        return match g.branch {
-            .Failed(_) => .Failed(g.branch.text(), g.branch_href()),
+    let .Some((nth, asked)) = g.chosen() else { return shows_all(g) }
+    let part = g.parts[nth]
+    let .Some(own) = part.changes else {
+        return match part.branch {
+            .Failed(_) => .Failed(part.branch.text(), part.branch_href()),
             .Loading => .Wait("Reading this task's branch"),
             _ => .NoBranch,
         }
     }
-    match own.pane(g.asked) {
+    match own.pane(asked) {
         .Diff { .. } => .Diff,
-        .Worktree => match g.reads.changes(g.worktree_href()) { .Some(at) => .Worktree(at), .None => .Wait("Reading the uncommitted work") },
+        .Worktree => match g.reads.changes(part.worktree_href()) { .Some(at) => .Worktree(at), .None => .Wait("Reading the uncommitted work") },
         .Commit(sha) => {
-            let href = g.commit_href(sha)
+            let href = part.commit_href(sha)
             if g.reads.commit(href) is .Some(at) { return .Commit(at, sha.clone()) }
             if g.reads.failure(href) is .Some(why) { return .Failed(vstack.view.commit_failure_text(why), href) }
             .Wait(vstack.view.reading_commit_text(sha))
         }
         .Waiting(what) => .Wait(what.clone()),
-        .Failed(why) => .Failed(why.clone(), if own.selected(g.asked) == vstack.view.WORKTREE_CHANGES { g.worktree_href() } else { g.compare_href() }),
+        .Failed(why) => .Failed(why.clone(), if own.selected(asked) == vstack.view.WORKTREE_CHANGES { part.worktree_href() } else { part.compare_href() }),
         .Nothing(why) => .Nothing(why.clone()),
     }
+}
+
+/// Everything in all the repositories of a task of several: what there is, once all of them answered.
+priv fn shows_all(g: vstack.page.changes.State) -> Shown {
+    if g.is_waiting() { return .Wait("Reading the changes") }
+    if g.parts.any({ own => own.changes is .Some(told) && told.all is .Some(_) }) { return .Diff }
+    let failures = g.failures()
+    if !failures.is_empty() { return .Failed("${failures[0].repo}: ${failures[0].why}", failures[0].href.clone()) }
+    if g.is_known() { .Nothing("No diff against the base.") } else { .NoBranch }
+}
+
+/// What could not be read of what shows, over it.
+priv fn missing(s: vstack.page.State, own: Shown) -> Vec<vstack.page.git_panes.Failure> {
+    if !(own is .Diff) { return [] }
+    [vstack.page.git_panes.Failure { title: "The changes of ${one.repo} are not here", why: "${one.why}", retry: .Git(.Task(.Retry("${one.href}"))) } for one in s.git.task.failures()]
+}
+
+priv fn missing_height(list: Vec<vstack.page.git_panes.Failure>, w: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let out: f32 = 0.0
+    for one in list { out += vstack.page.git_panes.failure_height(one, w, sp) + sp.items }
+    out
 }
 
 priv fn has_files(own: Shown) -> bool { own is .Diff || own is .Worktree(_) || own is .Commit(_, _) }
 
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32, h: f32, compact: bool) {
     let own = shows(s.git.task)
-    if s.git.task.changes is .None { alone(mut v, s, own, t, w, h); return }
+    if !s.git.task.is_known() { alone(mut v, s, own, t, w, h); return }
     if compact {
         if s.detail.file != "" { code(mut v, s, t, w, h) } else { files(mut v, s, own, t, w, h) }
         return
@@ -158,7 +181,14 @@ priv fn beside(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shown
     v.decorative()
     if !has_files(own) { alone(mut v, s, own, t, room, h); return }
     let around = v.style(ui.Style { pad: ui.Insets { left: sp.section, right: sp.section, top: sp.group, bottom: sp.group } })
-    v.col("changes", ui.Box { w: .Fixed(room), h: .Fixed(h), style: around }) { mut v => lines_of(mut v, s, own, t, across, down) }
+    v.col("changes", ui.Box { w: .Fixed(room), h: .Fixed(h), style: around }) { mut v =>
+        let list = missing(s, own)
+        for i in 0..list.len() {
+            vstack.page.git_panes.failure(mut v, "missing$i", list[i], across, t)
+            vstack.kit.controls.gap_h(mut v, "under-missing$i", sp.items)
+        }
+        lines_of(mut v, s, own, t, across, down - missing_height(list, across, sp))
+    }
 }
 
 priv fn lines_of(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shown, t: vstack.kit.theme.Theme, w: f32, h: f32) {
@@ -190,10 +220,11 @@ pub fn scope_id() -> ui.Id { vstack.page.detail.panes_id().child("files").child(
 priv fn scope_button(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32, h: f32) {
     let sp = t.space
     let g = s.git.task
-    let .Some(own) = g.changes else { return }
-    let picked = own.selected(g.asked)
+    if !g.is_known() { return }
+    let picked = g.selected()
     let title = "Changes"
-    for item in own.items(s.now_ms) { if item.id == picked { title = "${item.title}" } }
+    for item in vstack.page.changes_list.items(g, s.now_ms) { if item.id == picked { title = "${item.title}" } }
+    if g.several() && g.chosen() is .Some((at, _)) { title = "${g.parts[at].repo} · $title" }
     let open = s.overlay is .Scope
     let skin = vstack.kit.controls.Skin.outline(t, t.page, t.shape.control_at(h))
     if open { skin.fill = skin.hover }
@@ -213,21 +244,22 @@ priv fn scope_button(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: v
 pub fn scopes(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let g = s.git.task
-    let .Some(own) = g.changes else { return }
+    if !g.is_known() { return }
+    let commits_cut = g.parts.any({ own => own.changes is .Some(told) && told.commits_cut })
     let compact = vstack.page.detail.compact_at(s, v.width())
     let x = if compact { sp.items } else { vstack.page.sidebar_width(s, sp) + sp.group }
     let y = vstack.page.detail_bar.height(sp, compact) + vstack.page.detail_page.views_height(sp, compact) + sp.group + sp.pressed(sp.control) + DROP
     let w = if compact { v.width() - 2.0 * sp.items } else { PANEL.min(v.width() - x - sp.group) }
     let inner = w - 2.0 - 2.0 * sp.inline
-    let list = vstack.page.changes_list.List.of(g, own, s.now_ms, inner, sp)
-    let cut = if own.commits_cut { vstack.kit.marks.PILL + 2.0 * sp.inline } else { 0.0 }
+    let list = vstack.page.changes_list.List.of(g, s.now_ms, inner, sp)
+    let cut = if commits_cut { vstack.kit.marks.PILL + 2.0 * sp.inline } else { 0.0 }
     let room = list.h.min((v.height() - t.strip - y - sp.group - 2.0 - 2.0 * sp.inline - cut).max(sp.control))
     let area = vstack.kit.scroller.Area { name: "task-scopes", label: "Parts of the branch", w: inner, h: room, inner_w: inner, inner_h: list.h }
     vstack.page.at(mut v, x, y) { mut v =>
         vstack.page.floating(mut v, "scopes", t, w, room + cut + 2.0 + 2.0 * sp.inline, sp.inline, 0.0) { mut v =>
             v.describe(ui.EXPANDED, "Parts of the branch")
             scope_rows(mut v, s, list, area, t, inner)
-            if own.commits_cut { cut_note(mut v, t, cut) }
+            if commits_cut { cut_note(mut v, t, cut) }
         }
     }
 }
@@ -247,16 +279,15 @@ priv fn cut_note(mut v: ui.View<vstack.page.Msg>, t: vstack.kit.theme.Theme, h: 
 
 /// The first of the parts and the last.
 pub fn scopes_ends(s: vstack.page.State) -> vstack.kit.place.Ends {
-    let .Some(own) = s.git.task.changes else { return vstack.kit.place.Ends {} }
-    let items = own.items(s.now_ms)
+    let items = vstack.page.changes_list.items(s.git.task, s.now_ms)
     if items.is_empty() { return vstack.kit.place.Ends {} }
     vstack.kit.place.Ends { first: scope_row(items[0].id), before: scope_row(items[items.len() - 1u64].id) }
 }
 
 /// The part in view, for the keyboard as they open.
 pub fn scopes_landing(s: vstack.page.State) -> ui.Id {
-    let .Some(own) = s.git.task.changes else { return ui.Id.none() }
-    scope_row(own.selected(s.git.task.asked))
+    if !s.git.task.is_known() { return ui.Id.none() }
+    scope_row(s.git.task.selected())
 }
 
 priv fn scope_row(id: str) -> ui.Id {
@@ -295,6 +326,7 @@ priv fn Listing.of(s: vstack.page.State, d: vstack.page.diff.State, sp: vstack.k
     let hides = many && s.detail.is_open(HIDE)
     let out = Listing { lines: [], rows: vstack.kit.scroller.Rows { tops: [0.0] }, folders: [], many, found: 0u64 }
     let heights: Vec<f32> = []
+    let apart = s.git.task.several() && s.git.task.chosen() is .None
     if !many || wanted != "" {
         for i in 0..count {
             if wanted != "" && !vstack.domain.js_lower(d.doc.files[i].path).contains(wanted) || hides && d.viewed[i] { continue }
@@ -308,6 +340,7 @@ priv fn Listing.of(s: vstack.page.State, d: vstack.page.diff.State, sp: vstack.k
     let known: std.Map<str, u64> = std.Map.new()
     for i in 0..count {
         let (name, _) = parted(d.doc.files[i].path)
+        if apart { name = place_words(d.doc.files[i]) }
         let at = known.lookup(name) ?? out.folders.len()
         if at == out.folders.len() { known.insert("$name", at); out.folders.push(Folder { name, files: [], seen: 0u64, open: false }) }
         out.folders[at].files.push(i)
@@ -345,10 +378,12 @@ priv fn files(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shown,
     if ready { if at is .Some(nth) { list = .Some(Listing.of(s, s.pieces.diffs[nth].1, sp)) } }
     let many = if list is .Some(made) { made.many } else { false }
     let commit = if own is .Commit(_, sha) { "$sha" } else { "" }
-    let head = sp.group + side + sp.items + (if many { side + sp.items } else { 0.0 }) + (if ready { TEXT.line + sp.items } else { 0.0 }) + (if commit != "" { side + sp.items } else { 0.0 })
+    let lost = missing(s, own)
+    let head = sp.group + side + sp.items + missing_height(lost, room, sp) + (if many { side + sp.items } else { 0.0 }) + (if ready { TEXT.line + sp.items } else { 0.0 }) + (if commit != "" { side + sp.items } else { 0.0 })
     v.col("files", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
         v.col("head", ui.Box { w: .Fill, h: .Fixed(head), gap: sp.items, style: pad }) { mut v =>
             scope_button(mut v, s, t, room, side)
+            for i in 0..lost.len() { vstack.page.git_panes.failure(mut v, "missing$i", lost[i], room, t) }
             if commit != "" { vstack.kit.bars.button(mut v, "commit", "Open the commit in Git", "Open the commit in Git", vstack.kit.icon.GIT_COMMIT, room, side, .Plain, t, t.page, vstack.page.Msg.Git(.Task(.Full("$commit")))) }
             if many { finder(mut v, s, t, room, side) }
             if list is .Some(made) {
@@ -443,12 +478,18 @@ priv fn file(mut v: ui.View<vstack.page.Msg>, d: vstack.page.diff.State, i: u64,
     }
 }
 
+/// The folder of a file, with the name of its group.
+priv fn place_words(own: vstack.view.DiffFile) -> str {
+    let (folder, _) = parted(own.path)
+    if own.group == "" { folder } else if folder == "" { "${own.group}" } else { "${own.group} · $folder" }
+}
+
 priv fn file_words(mut v: ui.View<vstack.page.Msg>, own: vstack.view.DiffFile, change: vstack.view.ChangeSummary, seen: bool, whole: bool, t: vstack.kit.theme.Theme, w: f32) {
     let sp = t.space
     let (folder, name) = parted(own.path)
     let tail = if change.binary { vstack.kit.metrics.width("Binary", SMALL.size, REGULAR) } else if change.counted { vstack.page.diff.stat_width(change.additions, change.deletions, false, sp) } else { 0.0 }
     let room = w - MARK - 3.0 * sp.items - tail
-    let where = if own.group != "" { if folder == "" { "${own.group}" } else { "${own.group} · $folder" } } else { folder }
+    let where = place_words(own)
     vstack.kit.controls.glyph(mut v, "icon", vstack.page.diff.status_mark(own.diff.status), MARK, vstack.page.diff.status_ink(own.diff.status, t))
     vstack.kit.controls.gap_w(mut v, "gap", sp.items)
     v.col("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
@@ -478,6 +519,7 @@ pub fn file_bar(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack
         let files = s.pieces.diffs[at].1.doc.files
         if own > 0u64 { before = "${files[own - 1u64].path}" }
         if own + 1u64 < files.len() { after = "${files[own + 1u64].path}" }
+        if s.git.task.several() && s.git.task.chosen() is .None { folder = place_words(files[own]) }
         words = "${own + 1u64} of ${files.len()}${if folder == "" { "" } else { " · $folder" }}"
     }
     let ghost = vstack.kit.controls.Skin.ghost(t, t.page, t.shape.control_at(side))
@@ -542,7 +584,7 @@ pub fn refresh(mut s: vstack.page.State) {
     let at = s.pieces.diff(PANE) ?? return
     if s.pieces.diffs[at].1.doc.files.is_empty() { return }
     let own = s.pieces.diffs[at].1.doc.file_at(s.detail.file) ?? { s.detail.file = ""; return }
-    let .Some((_, source)) = vstack.page.changes.source_of(s.git.task) else { return }
+    let .Some(source) = vstack.page.changes.source_of(s.git.task) else { return }
     let file = s.pieces.diffs[at].1.doc.files[own]
     let one = source.only(file.group, file.diff.path())
     s.pieces.show_diff(FILE, move one)

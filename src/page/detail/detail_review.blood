@@ -176,7 +176,12 @@ priv fn warnings(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
     let brought = if s.trial.brings is .Some(own) && s.trial.owner == s.detail.task { own.warning() } else { "" }
     if brought != "" { list.push(("migrations", brought)) }
     if task.place is .Some(own) && own.elsewhere is .Some(_) { list.push(("elsewhere", "The work is in another repository, ${own.repo}.")) }
-    if s.git.task.branch is .Known(branch) && branch.uncommitted is .Some(count) && count > 0 { list.push(("uncommitted", if count == 1 { "1 file is not in any commit." } else { "$count files are not in any commit." })) }
+    for i in 0..s.git.task.parts.len() {
+        let own = s.git.task.parts[i]
+        let (key, of) = if own.repo == "" { ("", "") } else { ("-${own.repo}", " of ${own.repo}") }
+        if own.repo != "" && own.branch is .Failed(why) { list.push(("unread$key", "The changes$of could not be read: $why")) }
+        if own.branch is .Known(branch) && branch.uncommitted is .Some(count) && count > 0 { list.push(("uncommitted$key", if count == 1 { "1 file$of is not in any commit." } else { "$count files$of are not in any commit." })) }
+    }
     if task.handover is .Some(own) {
         if !own.unseen.is_empty() { list.push(("unseen", "It names what is not attached: ${std.text.join(own.unseen, "; ")}.")) }
         if own.gaps is .Some(gaps) { list.push(("gaps", "Not checked: $gaps")) }
@@ -282,31 +287,57 @@ fn state_text(s: vstack.page.State, item: vstack.contracts.AcceptanceItemView) -
     if item.attempt is .Some(own) { out.push(" on ${vstack.view.attempt_name(own)}") }
     if item.commit is .Some(own) {
         out.push(", commit ${vstack.view.short_hash(own)}")
-        if s.git.task.branch is .Known(branch) { if branch.head is .Some(head) && (head.starts_with(own) || own.starts_with(head)) { out.push(", the latest") } }
+        if s.git.task.parts.any({ part => part.branch is .Known(branch) && branch.head is .Some(head) && (head.starts_with(own) || own.starts_with(head)) }) { out.push(", the latest") }
     }
     if item.checkedAt is .Some(when) { out.push(", ${vstack.view.format_ago(when, s.now_ms)}") }
     move out
 }
 
-/// Where the work is, in one line that goes to its changes.
+/// Where the work is, in a line for each repository that goes to its changes.
 priv fn place(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
     let sp = t.space
     let .Some(own) = task.place else {
         if task.attempts.is_empty() { return 0.0 }
         return out.text("no-place", at, "Nobody recorded a branch or a commit.", SMALL, REGULAR, t.quiet) + sp.items
     }
+    let g = s.git.task
+    if task.places.len() < 2u64 { return place_line(mut out, "place", own, vstack.page.detail_changes.count(s), .Detail(.Tab(.Changes)), at, t, base) }
+    let y: f32 = 0.0
+    for i in 0..task.places.len() {
+        let own = task.places[i]
+        let part = g.parts.find_index({ part => part.root == (own.root ?? "") })
+        let files: Option<i64> = .None
+        let to: vstack.page.Msg = .Detail(.Tab(.Changes))
+        if part is .Some(nth) {
+            if g.parts[nth].changes is .Some(told) && told.all is .Some(totals) { files = .Some(totals.files) }
+            to = .All([.Git(.Task(.Choose(g.parts[nth].row(vstack.view.ALL_CHANGES)))), .Detail(.Tab(.Changes))])
+        }
+        y += place_line(mut out, "place$i", own, files, move to, at.down(y), t, base)
+    }
+    y
+}
+
+priv fn place_words(own: vstack.contracts.WorkPlaceView, count: Option<i64>, with_commit: bool) -> str {
     let parts: Vec<str> = [own.repo.clone()]
     if own.branch is .Some(branch) { parts.push(branch.clone()) }
-    if own.commit is .Some(commit) { parts.push(vstack.view.short_hash(commit)) }
-    if vstack.page.detail_changes.count(s) is .Some(files) { parts.push(if files == 1 { "1 file" } else { "$files files" }) }
-    let text = std.text.join(parts, " · ")
+    if with_commit && own.commit is .Some(commit) { parts.push(vstack.view.short_hash(commit)) }
+    if count is .Some(files) { parts.push(if files == 1 { "1 file" } else { "$files files" }) }
+    std.text.join(parts, " · ")
+}
+
+priv fn place_line(mut out: vstack.page.detail_sheet.Sheet, key: str, own: vstack.contracts.WorkPlaceView, count: Option<i64>, move to: vstack.page.Msg, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let sp = t.space
+    let text = place_words(own, count, true)
+    let room = at.w - 2.0 * (MARK + sp.items)
+    // Of several, how much changed in each says more than its commit.
+    if own.root is .Some(_) && vstack.kit.metrics.width(text, SMALL.size, MONO) > room { text = place_words(own, count, false) }
     let h = vstack.page.detail_sheet.fold_height(sp)
-    out.add("place", at.x - sp.item_pad_x, at.y, at.w + 2.0 * sp.item_pad_x, h, .Press(vstack.page.detail_sheet.Press {
-        name: "See the changes in $text", skin: vstack.kit.controls.Skin.ghost(t, base, t.shape.choice_at(h)), msg: .Detail(.Tab(.Changes)), tip: "${own.folder ?? ""}"
+    out.add(key, at.x - sp.item_pad_x, at.y, at.w + 2.0 * sp.item_pad_x, h, .Press(vstack.page.detail_sheet.Press {
+        name: "See the changes in $text", skin: vstack.kit.controls.Skin.ghost(t, base, t.shape.choice_at(h)), msg: move to, tip: "${own.folder ?? ""}"
     }))
-    out.glyph("place-mark", at.x, at.y + (h - MARK) / 2.0, vstack.kit.icon.GIT_BRANCH, MARK, t.quiet)
-    let _ = out.clipped("place-text", at.x + MARK + sp.items, at.y + (h - SMALL.line) / 2.0, text, SMALL, MONO, t.quiet, at.w - 2.0 * (MARK + sp.items))
-    out.glyph("place-go", at.x + at.w - MARK, at.y + (h - MARK) / 2.0, vstack.kit.icon.CHEVRON_RIGHT, MARK, t.quiet)
+    out.glyph("$key-mark", at.x, at.y + (h - MARK) / 2.0, vstack.kit.icon.GIT_BRANCH, MARK, t.quiet)
+    let _ = out.clipped("$key-text", at.x + MARK + sp.items, at.y + (h - SMALL.line) / 2.0, text, SMALL, MONO, t.quiet, room)
+    out.glyph("$key-go", at.x + at.w - MARK, at.y + (h - MARK) / 2.0, vstack.kit.icon.CHEVRON_RIGHT, MARK, t.quiet)
     h
 }
 

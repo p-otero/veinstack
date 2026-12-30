@@ -11,18 +11,30 @@ priv fn everything() -> str { "${vstack.view.ALL_CHANGES}" }
 
 priv fn reads() -> vstack.page.git_reads.State { vstack.page.git_reads.State { of_task: true } }
 
+/// The work of a task in one repository. The only one of a task has neither `repo` nor `root`.
+pub struct Part {
+    pub task: str = ""
+    /// What its project calls the repository, and where it is.
+    pub repo: str = ""
+    pub root: str = ""
+    pub branch: vstack.view.TaskBranchState = .Unavailable
+    /// What the branch changes, once there is a branch.
+    pub changes: Option<vstack.view.TaskChanges> = .None
+}
+
 pub struct State {
     /// The task in view, or none while no page of one is.
     pub task: str = ""
     /// Whether the diffs are in view, and the part of the branch that was asked for.
     pub open: bool = false
     pub asked: str = everything()
-    pub branch: vstack.view.TaskBranchState = .Unavailable
-    /// What the branch changes, once there is a branch.
-    pub changes: Option<vstack.view.TaskChanges> = .None
+    /// One for each repository the task worked in, and always one.
+    pub parts: Vec<Part> = [Part {}]
     pub reads: vstack.page.git_reads.State = reads()
     live: bool = false
-    /// The answer that the diff holds.
+    /// The task worked in several repositories that are not known yet, as the board has it in brief.
+    brief: bool = false
+    /// The answers that the diff holds.
     shown: str = ""
     turn: u64 = 0u64
 }
@@ -35,8 +47,8 @@ pub enum Act {
     Retry(str)
     /// The time to read again came.
     Poll(u64)
-    /// From the branch to its history.
-    History
+    /// From the branch of the repository there to its history.
+    History(str)
     /// From a commit to its own page.
     Full(str)
 }
@@ -45,7 +57,7 @@ pub enum Act {
 pub fn show(mut s: vstack.page.State, task: str, live: bool, mut cmds: ui.Cmds<vstack.page.Msg>) {
     if s.git.task.task == task && s.git.task.live == live { return }
     let turn = s.git.task.turn + 1u64
-    s.git.task = State { task: "$task", live, reads: std.mem.replace(mut s.git.task.reads, reads()), turn }
+    s.git.task = State { task: "$task", parts: [Part { task: "$task" }], live, reads: std.mem.replace(mut s.git.task.reads, reads()), turn }
     settle(mut s, true)
     if live { arm(turn, mut cmds) }
 }
@@ -63,46 +75,106 @@ priv fn arm(turn: u64, mut cmds: ui.Cmds<vstack.page.Msg>) {
     cmds.after(std.time.millis(vstack.view.task_git_reads().poll_ms), .Git(.Task(.Poll(turn))))
 }
 
-pub fn State.branch_href(g: State) -> str { vstack.view.task_branch_request(g.task).href }
+pub fn Part.branch_href(p: Part) -> str { vstack.view.task_branch_request(p.task, p.root).href }
 
-pub fn State.worktree_href(g: State) -> str { vstack.view.task_worktree_request(g.task).href }
+pub fn Part.worktree_href(p: Part) -> str { vstack.view.task_worktree_request(p.task, p.root).href }
 
-pub fn State.compare_href(g: State) -> str {
-    let .Known(branch) = g.branch else { return "" }
+pub fn Part.compare_href(p: Part) -> str {
+    let .Known(branch) = p.branch else { return "" }
     match vstack.view.task_compare_request(branch) { .Some(own) => own.href.clone(), .None => "" }
 }
 
-pub fn State.commit_href(g: State, sha: str) -> str {
-    let .Known(branch) = g.branch else { return "" }
+pub fn Part.commit_href(p: Part, sha: str) -> str {
+    let .Known(branch) = p.branch else { return "" }
     vstack.view.task_commit_request(branch, sha).href
 }
 
+/// The row of the list that shows one of the changes of this repository.
+pub fn Part.row(p: Part, item: str) -> str { if p.root == "" { "$item" } else { "${p.root}$OF$item" } }
+
+/// Between a repository and one of its changes, in the name of a row.
+priv const OF: str = "#"
+
+pub fn State.several(g: State) -> bool { g.parts.len() > 1u64 }
+
+/// Whether anything is known of what the task changes.
+pub fn State.is_known(g: State) -> bool { g.parts.any({ own => own.changes is .Some(_) }) }
+
+/// The repository that a row is of, and which of its changes; none for everything in all of them.
+pub fn State.chosen(g: State) -> Option<(u64, str)> {
+    if !g.several() { return .Some((0u64, "${g.asked}")) }
+    let cut = g.asked.rfind(OF) ?? return .None
+    let at = g.parts.find_index({ own => own.root == g.asked[0u64..cut] }) ?? return .None
+    .Some((at, "${g.asked[cut + OF.len..g.asked.len]}"))
+}
+
 /// The row of the list that shows beside it.
-pub fn State.selected(g: State) -> str { match g.changes { .Some(own) => own.selected(g.asked), .None => everything() } }
+pub fn State.selected(g: State) -> str {
+    let .Some((at, item)) = g.chosen() else { return everything() }
+    g.parts[at].row(match g.parts[at].changes { .Some(own) => own.selected(item), .None => everything() })
+}
+
+/// The repository of a file of the diff in view, which is under the name of `group`; nothing in a task of one.
+pub fn State.repo_of(g: State, group: str) -> str {
+    if !g.several() { return "" }
+    match g.chosen() { .Some((at, _)) => "${g.parts[at].repo}", .None => "$group" }
+}
+
+/// What has to be told of one repository when all of them show together: why, and the address to read again.
+pub struct Failure {
+    pub repo: str
+    pub why: str
+    pub href: str
+}
+
+/// What could not be read of everything in all the repositories.
+pub fn State.failures(g: State) -> Vec<Failure> {
+    let out: Vec<Failure> = []
+    if g.chosen() is .Some(_) { return move out }
+    for own in g.parts {
+        if own.branch is .Failed(_) { out.push(Failure { repo: "${own.repo}", why: own.branch.text(), href: own.branch_href() }) }
+        if own.changes is .Some(told) { if told.pane(everything()) is .Failed(why) { out.push(Failure { repo: "${own.repo}", why, href: own.compare_href() }) } }
+    }
+    move out
+}
+
+/// Whether one of the repositories of a task of several has not answered yet.
+pub fn State.is_waiting(g: State) -> bool {
+    g.brief || g.parts.any({ own => own.branch is .Loading || (own.changes is .Some(told) && told.all_loading) })
+}
 
 /// Works out again what the answers so far say.
-priv fn State.learn(mut g: State) {
-    let own = g.branch_href()
+priv fn State.learn(mut g: State) { for i in 0..g.parts.len() { g.parts[i] = g.learnt(g.parts[i]) } }
+
+priv fn State.learnt(g: State, was: Part) -> Part {
+    let out = Part { task: "${was.task}", repo: "${was.repo}", root: "${was.root}" }
+    let own = out.branch_href()
     let found: vstack.view.Fetched<Option<vstack.contracts.TaskBranch>> = vstack.view.Fetched { error: g.reads.failure(own) }
     if g.reads.find(own) is .Some(at) { if g.reads.reads[at].answer is .Some(.TaskBranch(branch)) { found.data = .Some(branch.clone()) } }
-    g.branch = vstack.view.TaskBranchState.of(g.live, found)
-    g.changes = .None
-    let .Known(branch) = g.branch else { return }
-    let (compare, worktree) = (g.compare_href(), g.worktree_href())
+    out.branch = vstack.view.TaskBranchState.of(g.live, found)
+    let .Known(branch) = out.branch else { return move out }
+    let (compare, worktree) = (out.compare_href(), out.worktree_href())
     let all: vstack.view.Fetched<vstack.contracts.GitCompare> = vstack.view.Fetched { error: g.reads.failure(compare) }
     if g.reads.compare(compare) is .Some(at) { if g.reads.reads[at].answer is .Some(.Compare(told)) { all.data = .Some(told.clone()) } }
     let left: vstack.view.Fetched<vstack.contracts.GitWorktree> = vstack.view.Fetched { error: g.reads.failure(worktree) }
     if g.reads.changes(worktree) is .Some(at) { if g.reads.reads[at].answer is .Some(.Changes(told)) { left.data = .Some(told.clone()) } }
-    g.changes = .Some(vstack.view.TaskChanges.of(branch, all, left))
+    out.changes = .Some(vstack.view.TaskChanges.of(branch, all, left))
+    move out
 }
 
 priv fn State.wanted(g: State) -> Vec<vstack.view.GitRequest> {
-    if g.task == "" || !g.live { return [] }
-    let out: Vec<vstack.view.GitRequest> = [vstack.view.task_branch_request(g.task)]
-    let .Known(branch) = g.branch else { return move out }
-    if vstack.view.task_compare_request(branch) is .Some(own) { out.push(own.clone()) }
-    if branch.worktree is .Some(_) { out.push(vstack.view.task_worktree_request(g.task)) }
-    if g.open { if g.changes is .Some(own) { if own.pane(g.asked) is .Commit(sha) { out.push(vstack.view.task_commit_request(branch, sha)) } } }
+    if g.task == "" || !g.live || g.brief { return [] }
+    let out: Vec<vstack.view.GitRequest> = []
+    for own in g.parts {
+        out.push(vstack.view.task_branch_request(own.task, own.root))
+        let .Known(branch) = own.branch else { continue }
+        if vstack.view.task_compare_request(branch) is .Some(asked) { out.push(asked.clone()) }
+        if branch.worktree is .Some(_) { out.push(vstack.view.task_worktree_request(own.task, own.root)) }
+    }
+    if g.open && g.chosen() is .Some((at, item)) {
+        let own = g.parts[at]
+        if own.changes is .Some(told) && told.pane(item) is .Commit(sha) && own.branch is .Known(branch) { out.push(vstack.view.task_commit_request(branch, sha)) }
+    }
     move out
 }
 
@@ -110,8 +182,34 @@ priv fn ask(mut s: vstack.page.State, paths: Vec<str>) {
     for path in paths { s.asks.push(.Call { key: "git:$KEY$path", method: "GET", path: path.clone(), body: "" }) }
 }
 
+/// Takes from the board which repositories the task worked in. Says whether they are others.
+priv fn place(mut s: vstack.page.State) -> bool {
+    let at = vstack.page.detail.index_of(s, s.git.task.task) ?? return false
+    let .Some(board) = s.board else { return false }
+    let task = board.tasks[at]
+    if vstack.page.model.is_brief(task) {
+        let brief = s.git.task.live && task.repositories.len() > 1u64 && !s.git.task.several()
+        let changed = brief != s.git.task.brief
+        s.git.task.brief = brief
+        return changed
+    }
+    let next: Vec<Part> = []
+    if task.places.len() > 1u64 { for own in task.places { next.push(Part { task: "${task.id}", repo: "${own.repo}", root: "${own.root ?? ""}" }) } }
+    if next.is_empty() { next.push(Part { task: "${task.id}" }) }
+    let was = s.git.task.brief
+    let now = [(own.repo.clone(), own.root.clone()) for own in next]
+    s.git.task.brief = false
+    if now == [(own.repo.clone(), own.root.clone()) for own in s.git.task.parts] { return was }
+    s.git.task.parts = move next
+    true
+}
+
+/// The board says something else of the task in view.
+pub fn placed(mut s: vstack.page.State) { if s.git.task.task != "" && place(mut s) { settle(mut s, true) } }
+
 /// Asks for what is needed with what is known, and hands the answers to the diff.
 priv fn settle(mut s: vstack.page.State, again: bool) {
+    let _ = place(mut s)
     s.git.task.learn()
     let wanted = s.git.task.wanted()
     let paths = s.git.task.reads.want(wanted, again, s.now_ms)
@@ -134,50 +232,72 @@ priv fn State.stamp(g: State, href: str) -> str {
     "$href#${g.reads.reads[at].turn}"
 }
 
-/// What the diff has to hold with what is known, and the answer that it comes from.
-pub fn source_of(g: State) -> Option<(str, vstack.page.diff.Source)> {
-    let .Some(own) = g.changes else { return .None }
-    match own.pane(g.asked) {
-        .Diff { label, .. } => {
-            let href = g.compare_href()
-            let at = g.reads.compare(href) ?? return .None
-            let .Some(.Compare(told)) = g.reads.reads[at].answer else { return .None }
-            .Some((g.stamp(href), vstack.page.git_panes.compare_source(told, "task ${g.task}", label, href)))
-        }
+/// What the diff has to hold with what is known.
+pub fn source_of(g: State) -> Option<vstack.page.diff.Source> {
+    let .Some((at, item)) = g.chosen() else { return g.together() }
+    let part = g.parts[at]
+    let .Some(own) = part.changes else { return .None }
+    match own.pane(item) {
+        .Diff { label, .. } => part.everything_of(g, label),
         .Worktree => {
-            let href = g.worktree_href()
-            let at = g.reads.changes(href) ?? return .None
-            let .Some(.Changes(told)) = g.reads.reads[at].answer else { return .None }
-            .Some((g.stamp(href), vstack.page.git_panes.worktree_source(told, href)))
+            let href = part.worktree_href()
+            let nth = g.reads.changes(href) ?? return .None
+            let .Some(.Changes(told)) = g.reads.reads[nth].answer else { return .None }
+            .Some(vstack.page.git_panes.worktree_source(told, href))
         }
         .Commit(sha) => {
-            let href = g.commit_href(sha)
-            let at = g.reads.commit(href) ?? return .None
-            let .Some(.Commit(told)) = g.reads.reads[at].answer else { return .None }
-            .Some((g.stamp(href), vstack.page.git_panes.commit_source(told, href)))
+            let href = part.commit_href(sha)
+            let nth = g.reads.commit(href) ?? return .None
+            let .Some(.Commit(told)) = g.reads.reads[nth].answer else { return .None }
+            .Some(vstack.page.git_panes.commit_source(told, href))
         }
         _ => .None,
     }
 }
 
-/// The address that the diff in view comes from.
-priv fn State.pane_href(g: State) -> str {
-    let .Some(own) = g.changes else { return "" }
-    match own.pane(g.asked) {
-        .Diff { .. } => g.compare_href(),
-        .Worktree => g.worktree_href(),
-        .Commit(sha) => g.commit_href(sha),
+priv fn Part.everything_of(p: Part, g: State, label: str) -> Option<vstack.page.diff.Source> {
+    let href = p.compare_href()
+    let nth = g.reads.compare(href) ?? return .None
+    let .Some(.Compare(told)) = g.reads.reads[nth].answer else { return .None }
+    .Some(vstack.page.git_panes.compare_source(told, if p.root == "" { "task ${p.task}" } else { "task ${p.task} ${p.root}" }, label, href))
+}
+
+/// Everything in all the repositories, each under its name.
+priv fn State.together(g: State) -> Option<vstack.page.diff.Source> {
+    if g.is_waiting() { return .None }
+    let out = vstack.page.diff.Source { key: "task ${g.task}", label: "All changes", groups: [], named: true }
+    for own in g.parts {
+        if own.changes is .None { continue }
+        let .Some(told) = own.everything_of(g, "") else { continue }
+        for group in told.groups { out.groups.push(vstack.view.DiffGroup { label: "${own.repo}", ..group.clone() }) }
+    }
+    if out.groups.is_empty() { .None } else { .Some(move out) }
+}
+
+/// The answers that the diff in view comes from.
+priv fn State.pane_stamp(g: State) -> str {
+    let .Some((at, item)) = g.chosen() else {
+        if g.is_waiting() { return "" }
+        let out = ""
+        for own in g.parts { if own.changes is .Some(told) && told.all is .Some(_) { out.push("${g.stamp(own.compare_href())}\n") } }
+        return move out
+    }
+    let .Some(own) = g.parts[at].changes else { return "" }
+    match own.pane(item) {
+        .Diff { .. } => g.stamp(g.parts[at].compare_href()),
+        .Worktree => g.stamp(g.parts[at].worktree_href()),
+        .Commit(sha) => g.stamp(g.parts[at].commit_href(sha)),
         _ => "",
     }
 }
 
 priv fn fill(mut s: vstack.page.State) {
     if !s.git.task.open { return }
-    let href = s.git.task.pane_href()
-    if href == "" || s.git.task.shown == s.git.task.stamp(href) { return }
-    let .Some((state, source)) = source_of(s.git.task) else { return }
+    let stamp = s.git.task.pane_stamp()
+    if stamp == "" || s.git.task.shown == stamp { return }
+    let .Some(source) = source_of(s.git.task) else { return }
     s.pieces.show_diff(PANE, source.clone())
-    s.git.task.shown = "$state"
+    s.git.task.shown = move stamp
     vstack.page.detail_changes.refresh(mut s)
 }
 
@@ -216,14 +336,20 @@ pub fn on(mut s: vstack.page.State, move act: Act, mut cmds: ui.Cmds<vstack.page
             if !s.hidden { read_again(mut s) }
             arm(turn, mut cmds)
         }
-        .History => visit(mut s, .None, mut cmds),
-        .Full(sha) => visit(mut s, .Some(move sha), mut cmds),
+        .History(root) => {
+            let at = s.git.task.parts.find_index({ own => own.root == root }) ?? return
+            visit(mut s, at, .None, mut cmds)
+        }
+        .Full(sha) => {
+            let .Some((at, _)) = s.git.task.chosen() else { return }
+            visit(mut s, at, .Some(move sha), mut cmds)
+        }
     }
 }
 
-/// Leaves the task for the branch in the Git screen, or for one of its commits.
-priv fn visit(mut s: vstack.page.State, commit: Option<str>, mut cmds: ui.Cmds<vstack.page.Msg>) {
-    let .Known(branch) = s.git.task.branch else { return }
+/// Leaves the task for the branch of a part in the Git screen, or for one of its commits.
+priv fn visit(mut s: vstack.page.State, at: u64, commit: Option<str>, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Known(branch) = s.git.task.parts[at].branch else { return }
     let project = vstack.view.project_of_task(branch.task) ?? return
     let worktree: Option<str> = if commit is .Some(_) { branch.worktree.clone() } else { .None }
     let to = vstack.view.GitLocation { repo: .Some(branch.repo.clone()), branch: .Some(branch.name.clone()), commit: commit.clone(), worktree }

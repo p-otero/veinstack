@@ -1,4 +1,5 @@
-/// The rows of a task's changes: everything, the uncommitted work, and the commits of the branch.
+/// The rows of a task's changes: everything, the uncommitted work, and the commits of the branch. In a task of several
+/// repositories, everything in all of them and then the same of each one.
 namespace vstack.page.changes_list
 
 priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
@@ -25,12 +26,71 @@ priv struct Row {
     h: f32
 }
 
+/// A title over the rows from `before` on: that of the commits, with how many there are, or the name of a repository.
+priv struct Head {
+    before: u64
+    text: str
+    count: Option<u64>
+}
+
 pub struct List {
     rows: Vec<Row>
-    /// Where the title of the commits is, and how many there are.
-    commits_y: f32
-    commits: u64
+    heads: Vec<Head>
     pub h: f32
+}
+
+/// The rows of one repository, whose name goes over them in a task of several.
+priv struct Section {
+    repo: str
+    items: Vec<vstack.view.ChangeItem>
+}
+
+priv fn sections(g: vstack.page.changes.State, now: i64) -> Vec<Section> {
+    if !g.several() {
+        let .Some(own) = g.parts[0].changes else { return [] }
+        return [Section { repo: "", items: own.items(now) }]
+    }
+    let out: Vec<Section> = [Section { repo: "", items: [everywhere(g)] }]
+    for own in g.parts {
+        let items: Vec<vstack.view.ChangeItem> = match own.changes { .Some(told) => told.items(now), .None => [unread(own)] }
+        for item in mut items { item.id = own.row(item.id) }
+        out.push(Section { repo: "${own.repo}", items: move items })
+    }
+    move out
+}
+
+/// Every row there is, in order.
+pub fn items(g: vstack.page.changes.State, now: i64) -> Vec<vstack.view.ChangeItem> {
+    let out: Vec<vstack.view.ChangeItem> = []
+    for own in sections(g, now) { for item in own.items { out.push(item.clone()) } }
+    move out
+}
+
+/// Everything in all the repositories.
+priv fn everywhere(g: vstack.page.changes.State) -> vstack.view.ChangeItem {
+    let out = vstack.view.ChangeItem { id: "${vstack.view.ALL_CHANGES}", title: "All changes", subtitle: "Reading…", additions: "", deletions: "", badges: [], when: "" }
+    let sum = vstack.view.PatchTotals { files: 0, additions: 0, deletions: 0 }
+    let known: u64 = 0u64
+    for own in g.parts {
+        if own.changes is .Some(told) && told.all is .Some(totals) {
+            known += 1u64
+            sum.files += totals.files
+            sum.additions += totals.additions
+            sum.deletions += totals.deletions
+        }
+    }
+    if known > 0u64 {
+        let (files, additions, deletions) = sum.text()
+        out.subtitle = "$files in ${if known == 1u64 { "1 repository" } else { "$known repositories" }}"
+        out.additions = additions
+        out.deletions = deletions
+    } else if !g.is_waiting() { out.subtitle = if g.failures().is_empty() { "No diff against the base." } else { "Couldn't read the diff" } }
+    move out
+}
+
+/// A repository whose branch is not known.
+priv fn unread(own: vstack.page.changes.Part) -> vstack.view.ChangeItem {
+    vstack.view.ChangeItem { id: "${vstack.view.ALL_CHANGES}", title: if own.branch is .Failed(_) { "Couldn't read this repository" } else { "All changes" }, subtitle: own.branch.text(), additions: "", deletions: "", badges: [], when: "" }
 }
 
 priv fn trailing_width(own: vstack.view.ChangeItem, sp: vstack.kit.theme.Space) -> f32 {
@@ -39,30 +99,46 @@ priv fn trailing_width(own: vstack.view.ChangeItem, sp: vstack.kit.theme.Space) 
     vstack.kit.metrics.width("${own.additions} ${own.deletions}", kind.size, REGULAR)
 }
 
-pub fn List.of(g: vstack.page.changes.State, changes: vstack.view.TaskChanges, now: i64, w: f32, sp: vstack.kit.theme.Space) -> List {
-    let out = List { rows: [], commits_y: 0.0, commits: changes.commits.len(), h: 0.0 }
+pub fn List.of(g: vstack.page.changes.State, now: i64, w: f32, sp: vstack.kit.theme.Space) -> List {
+    let out = List { rows: [], heads: [], h: 0.0 }
+    if g.several() {
+        let y: f32 = 0.0
+        for section in sections(g, now) {
+            if section.repo != "" { y = out.head(y, section.repo, .None, sp) }
+            for own in section.items { y = out.row(own, y, w, sp) }
+        }
+        out.h = y
+        return move out
+    }
+    let .Some(changes) = g.parts[0].changes else { return move out }
     let y: f32 = 0.0
     let first = if changes.shows_worktree() { 2u64 } else { 1u64 }
     for own in changes.items(now) {
-        if out.rows.len() == first { y = out.head(y, sp) }
-        let tail = trailing_width(own, sp)
-        let room = w - 2.0 * sp.item_pad_x - ICON - sp.items - (if tail > 0.0 { tail + sp.items } else { 0.0 })
-        let title = vstack.kit.metrics.lines(own.title, sp.body.size, MEDIUM, room)
-        let bits: Vec<vstack.page.changes_line.Bit> = [.Badge(badge.clone()) for badge in own.badges]
-        let badges = vstack.page.changes_line.Lines.of(move bits, g, MEDIUM, room, sp.inline, sp)
-        let under = badges.height(sp.inline)
-        let h = 2.0 * sp.item_pad_y + std.num.min(title.len(), MOST_LINES).to_f32() * sp.body.line + sp.inline + sp.dense().line + (if under > 0.0 { sp.inline + under } else { 0.0 })
-        out.rows.push(Row { own: own.clone(), title: move title, badges: move badges, room, y, h })
-        y += h
+        if out.rows.len() == first { y = out.head(y, "Commits", .Some(changes.commits.len()), sp) }
+        y = out.row(own, y, w, sp)
     }
-    if out.rows.len() == first { y = out.head(y, sp) }
+    if out.rows.len() == first { y = out.head(y, "Commits", .Some(changes.commits.len()), sp) }
     out.h = y
     move out
 }
 
-priv fn List.head(mut l: List, y: f32, sp: vstack.kit.theme.Space) -> f32 {
-    l.commits_y = y + sp.group
-    l.commits_y + vstack.kit.theme.META.line + sp.inline
+/// Adds a row at `y` and gives where it ends.
+priv fn List.row(mut out: List, own: vstack.view.ChangeItem, y: f32, w: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let tail = trailing_width(own, sp)
+    let room = w - 2.0 * sp.item_pad_x - ICON - sp.items - (if tail > 0.0 { tail + sp.items } else { 0.0 })
+    let title = vstack.kit.metrics.lines(own.title, sp.body.size, MEDIUM, room)
+    let bits: Vec<vstack.page.changes_line.Bit> = [.Badge(badge.clone()) for badge in own.badges]
+    let badges = vstack.page.changes_line.Lines.of(move bits, vstack.page.changes.Part {}, MEDIUM, room, sp.inline, sp)
+    let under = badges.height(sp.inline)
+    let h = 2.0 * sp.item_pad_y + std.num.min(title.len(), MOST_LINES).to_f32() * sp.body.line + sp.inline + sp.dense().line + (if under > 0.0 { sp.inline + under } else { 0.0 })
+    out.rows.push(Row { own: own.clone(), title: move title, badges: move badges, room, y, h })
+    y + h
+}
+
+/// Adds a title at `y` and gives where it ends.
+priv fn List.head(mut l: List, y: f32, text: str, count: Option<u64>, sp: vstack.kit.theme.Space) -> f32 {
+    l.heads.push(Head { before: l.rows.len(), text: "$text", count })
+    y + sp.group + vstack.kit.theme.META.line + sp.inline
 }
 
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, l: List, within: Within, t: vstack.kit.theme.Theme, base: ui.Color, w: f32) {
@@ -78,14 +154,33 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, l: List, with
     }
     v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(l.h) }) { mut v =>
         v.describe(0u8, "Changes")
-        let last = l.rows.len() - l.commits
-        for i in 0..last { row(mut v, l, walk, i, picked, t, base, w) }
-        vstack.kit.controls.gap_h(mut v, "above", sp.group)
-        title(mut v, "Commits", l.commits, t)
-        vstack.kit.controls.gap_h(mut v, "below", sp.inline)
-        for i in last..l.rows.len() { row(mut v, l, walk, i, picked, t, base, w) }
+        let next: u64 = 0u64
+        for i in 0..l.rows.len() + 1u64 {
+            if next < l.heads.len() && l.heads[next].before == i {
+                vstack.kit.controls.gap_h(mut v, "above$next", sp.group)
+                match l.heads[next].count {
+                    .Some(count) => title(mut v, l.heads[next].text, count, t),
+                    .None => repository(mut v, "repository$next", l.heads[next].text, t, w),
+                }
+                vstack.kit.controls.gap_h(mut v, "below$next", sp.inline)
+                next += 1u64
+            }
+            if i < l.rows.len() { row(mut v, l, walk, i, picked, t, base, w) }
+        }
     }
 }
+
+/// The name of a repository over its changes.
+priv fn repository(mut v: ui.View<vstack.page.Msg>, key: str, name: str, t: vstack.kit.theme.Theme, w: f32) {
+    let sp = t.space
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(vstack.kit.theme.META.line), align: .Center, gap: sp.inline }) { mut v =>
+        vstack.kit.controls.gap_w(mut v, "lead", sp.item_pad_x - sp.inline)
+        vstack.kit.controls.glyph(mut v, "icon", vstack.kit.icon.FOLDER_GIT, REPOSITORY, t.quiet)
+        vstack.kit.controls.clipped(mut v, "name", name, sp.caption.size, MEDIUM, t.quiet, sp.caption.line, w - 2.0 * sp.item_pad_x - REPOSITORY - sp.inline)
+    }
+}
+
+priv const REPOSITORY: f32 = 12.0
 
 /// Small capitals with room between them, read as the words they are.
 priv fn title(mut v: ui.View<vstack.page.Msg>, text: str, count: u64, t: vstack.kit.theme.Theme) {
@@ -106,8 +201,8 @@ priv fn title(mut v: ui.View<vstack.page.Msg>, text: str, count: u64, t: vstack.
 }
 
 priv fn mark(id: str, t: vstack.kit.theme.Theme) -> (str, ui.Color) {
-    if id == vstack.view.ALL_CHANGES { return (vstack.kit.icon.LAYERS, t.quiet) }
-    if id == vstack.view.WORKTREE_CHANGES { return (vstack.kit.icon.CIRCLE_DOT, t.tint(.Warning).solid) }
+    if id.ends_with(vstack.view.ALL_CHANGES) { return (vstack.kit.icon.LAYERS, t.quiet) }
+    if id.ends_with(vstack.view.WORKTREE_CHANGES) { return (vstack.kit.icon.CIRCLE_DOT, t.tint(.Warning).solid) }
     (vstack.kit.icon.GIT_COMMIT, t.quiet)
 }
 
