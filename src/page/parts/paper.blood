@@ -1,0 +1,535 @@
+/// A text laid out to be read: code with the number of each line, or the blocks of a Markdown text. It is laid
+/// once for a width, and then only what is in sight is drawn.
+namespace vstack.page.paper
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const SEMIBOLD: u8 = vstack.kit.metrics.SEMIBOLD
+priv const MONO: u8 = vstack.kit.metrics.MONO
+/// How far each letter of the shipped mono face moves the line, against its size.
+priv const ADVANCE: f32 = 0.6
+priv const TAB: u64 = 4
+/// The most a line of prose takes: longer ones are hard to follow.
+priv const PROSE: f32 = 760.0
+priv const BODY: vstack.kit.theme.Type = vstack.kit.theme.Type { size: 14.0, line: 22.0 }
+priv const QUOTE: f32 = 16.0
+priv const QUOTE_BAR: f32 = 3.0
+priv const LIST: f32 = 24.0
+priv const BLOCK_PAD: f32 = 12.0
+priv const CELL_X: f32 = 10.0
+priv const CELL_Y: f32 = 7.0
+priv const LEAST_COLUMN: f32 = 48.0
+priv const TICK: f32 = 15.0
+/// What the ground of some code in a line has on each side of its words.
+priv const CHIP: f32 = 3.0
+
+/// The colour of words, which the theme decides.
+@derive(Copy, Eq, Show)
+priv enum Ink { Plain, Quiet, Link }
+
+/// Words set in one way, from `x` on.
+@derive(Eq, Show)
+priv struct Piece {
+    x: f32
+    w: f32
+    text: str
+    size: f32
+    face: u8
+    ink: Ink
+    href: Option<str> = .None
+    chip: bool = false
+    gone: bool = false
+}
+
+/// The words at one height of a line: a row of a table has several.
+priv struct Band {
+    y: f32
+    h: f32
+    pieces: Vec<Piece>
+}
+
+/// What a line lies on. A block of code is one ground over many lines, and only its ends are round.
+@derive(Copy, Eq, Show)
+priv enum Ground {
+    None
+    Block { first: bool, last: bool }
+    Head
+    Row
+    Rule
+}
+
+priv enum Words {
+    Set(Vec<Band>)
+    /// Bytes `from` to `to` of a line of `Sheet.codes`.
+    Code { block: u64, line: u64, from: u64, to: u64, numbered: bool }
+}
+
+priv struct Line {
+    x: f32
+    w: f32
+    quotes: u64
+    ground: Ground
+    words: Words
+}
+
+priv struct Code {
+    lines: Vec<str>
+    colours: Vec<Vec<vstack.view.CodeSpan>>
+}
+
+pub struct Sheet {
+    w: f32 = 0.0
+    kind: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+    rows: vstack.kit.scroller.Rows = vstack.kit.scroller.Rows { tops: [0.0] }
+    lines: Vec<Line> = []
+    codes: Vec<Code> = []
+    /// What the numbers of the lines take on the left of a file of code.
+    gutter: f32 = 0.0
+    /// How many lines the text has, when they are numbered.
+    pub count: u64 = 0u64
+}
+
+/// Whether it was laid for this width and these sizes.
+pub fn Sheet.fits(own: Sheet, w: f32, sp: vstack.kit.theme.Space) -> bool { own.w == w && own.kind == sp.dense() }
+
+pub fn Sheet.height(own: Sheet) -> f32 { own.rows.height() }
+
+priv fn laid(mut out: Sheet, heights: Vec<f32>) { out.rows = vstack.kit.scroller.Rows.of(heights) }
+
+/// The lines of a text without what ends them, and with spaces for its tabs.
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        let plain = if line.ends_with("\r") { "${line[..line.len() - 1u64]}" } else { "$line" }
+        if !plain.contains("\t") { out.push(move plain); continue }
+        let wide = ""
+        let col: u64 = 0u64
+        for ch in plain.chars() {
+            if ch == '\t' {
+                let more = TAB - col % TAB
+                for _ in 0..more { wide.push(" ") }
+                col += more
+            } else {
+                wide.push_char(ch)
+                col += 1u64
+            }
+        }
+        out.push(move wide)
+    }
+    if out.len() > 1u64 && out[out.len() - 1u64] == "" { out.truncate(out.len() - 1u64) }
+    move out
+}
+
+priv fn read_code(text: str, ending: str) -> Code {
+    let lines = lines_of(text)
+    let colours = vstack.view.text_colours(lines, ending)
+    Code { lines: move lines, colours: move colours }
+}
+
+/// Where a line that does not fit ends: after its last space, unless that leaves less than half of it.
+priv fn after_word(text: str, from: u64, to: u64) -> u64 {
+    let at = to
+    while at > from + (to - from) / 2u64 {
+        if text.byte(at - 1u64) == ' ' { return at }
+        at -= 1u64
+    }
+    to
+}
+
+/// Puts the lines of a block, each cut where it does not fit in `room`.
+priv fn put_code(mut out: Sheet, mut heights: Vec<f32>, move own: Code, x: f32, w: f32, room: f32, quotes: u64, ground: Ground, numbered: bool) {
+    let most = std.num.max(((room / (out.kind.size * ADVANCE)).floor()).to_u64(), 8u64)
+    let block = out.codes.len()
+    for line in 0..own.lines.len() {
+        let text = own.lines[line]
+        let from: u64 = 0u64
+        loop {
+            let (to, count) = (from, 0u64)
+            while to < text.len() && count < most {
+                to += std.text.decode_char(text, to).len
+                count += 1u64
+            }
+            if to < text.len() { to = after_word(text, from, to) }
+            out.lines.push(Line { x, w, quotes, ground, words: .Code { block, line, from, to, numbered: numbered && from == 0u64 } })
+            heights.push(out.kind.line)
+            from = to
+            if from >= text.len() { break }
+        }
+    }
+    out.codes.push(move own)
+}
+
+/// A file of code, or of any text without a form of its own.
+pub fn code(text: str, ending: str, w: f32, sp: vstack.kit.theme.Space) -> Sheet {
+    let out = Sheet { w, kind: sp.dense() }
+    let own = read_code(text, ending)
+    out.count = own.lines.len()
+    out.gutter = ("${out.count}".len().to_f32() * out.kind.size * ADVANCE + 2.0 * sp.items).ceil()
+    let heights: Vec<f32> = []
+    gap(mut out, mut heights, sp.items, 0u64)
+    let room = w - out.gutter - 2.0 * sp.items
+    put_code(mut out, mut heights, move own, 0.0, w, room, 0u64, .None, true)
+    gap(mut out, mut heights, sp.items, 0u64)
+    laid(mut out, heights)
+    move out
+}
+
+priv fn gap(mut out: Sheet, mut heights: Vec<f32>, h: f32, quotes: u64, x: f32 = 0.0, w: f32 = 0.0, ground: Ground = .None) {
+    out.lines.push(Line { x, w, quotes, ground, words: .Set([]) })
+    heights.push(h)
+}
+
+priv fn measured(text: str, size: f32, face: u8, chip: bool) -> f32 { vstack.kit.metrics.width(text, size, face) + (if chip { 2.0 * CHIP } else { 0.0 }) }
+
+/// The look of some words, with a medium face for the slanted one that the page does not have: those of a paragraph in `kind`, or of a heading when `strong`.
+priv fn piece_of(own: vstack.view.MarkWords, text: str, kind: vstack.kit.theme.Type, strong: bool, quiet: bool) -> Piece {
+    let face = if own.code { MONO } else if strong || own.strong { SEMIBOLD } else if own.slanted { MEDIUM } else { REGULAR }
+    let size = if own.code { kind.size - 1.0 } else { kind.size }
+    let ink: Ink = if own.href is .Some(_) { .Link } else if quiet { .Quiet } else { .Plain }
+    Piece { x: 0.0, w: measured(text, size, face, own.code), text: "$text", size, face, ink, href: own.href.clone(), chip: own.code, gone: own.gone }
+}
+
+priv fn alike(a: Piece, b: Piece) -> bool { a.size == b.size && a.face == b.face && a.ink == b.ink && a.href == b.href && a.chip == b.chip && a.gone == b.gone }
+
+/// The lines that words make as they come, one word at a time.
+priv struct Flow {
+    room: f32
+    lines: Vec<Vec<Piece>> = []
+    line: Vec<Piece> = []
+    x: f32 = 0.0
+    /// The word being read, which may be set in several ways.
+    word: Vec<Piece> = []
+    word_w: f32 = 0.0
+    space: f32 = 0.0
+}
+
+priv fn Flow.turn(mut f: Flow) {
+    f.lines.push(std.mem.take(mut f.line))
+    f.x = 0.0
+    f.space = 0.0
+}
+
+/// Puts a piece at the end of the line, joined to the last one when both are set alike.
+priv fn Flow.put(mut f: Flow, own: Piece, space: f32) {
+    let top = f.line.len()
+    if top > 0u64 && alike(f.line[top - 1u64], own) {
+        let last = f.line[top - 1u64].clone()
+        let text = "${last.text}${if space > 0.0 { " " } else { "" }}${own.text}"
+        let w = measured(text, last.size, last.face, last.chip)
+        f.line[top - 1u64] = Piece { text: move text, w, ..last.clone() }
+        f.x = last.x + w
+        return
+    }
+    f.x += space
+    f.line.push(Piece { x: f.x, ..own.clone() })
+    f.x += own.w
+}
+
+priv fn Flow.end_word(mut f: Flow) {
+    if f.word.is_empty() { return }
+    if !f.line.is_empty() && f.x + f.space + f.word_w > f.room + 0.01 { f.turn() }
+    let word = f.word.clone()
+    let space = f.space
+    for own in word {
+        let rest = own.clone()
+        // A word longer than a line is cut where the line ends.
+        while f.x + space + rest.w > f.room + 0.01 && rest.text.len() > 1u64 {
+            let keep: u64 = 0u64
+            while keep < rest.text.len() {
+                let next = keep + std.text.decode_char(rest.text, keep).len
+                if f.x + space + measured(rest.text[..next], rest.size, rest.face, rest.chip) > f.room { break }
+                keep = next
+            }
+            if keep == 0u64 { if f.line.is_empty() { break } }
+            if keep > 0u64 {
+                let start = "${rest.text[..keep]}"
+                f.put(Piece { w: measured(start, rest.size, rest.face, rest.chip), text: move start, ..rest.clone() }, space)
+                let left = "${rest.text[keep..]}"
+                rest = Piece { w: measured(left, rest.size, rest.face, rest.chip), text: move left, ..rest.clone() }
+            }
+            f.turn()
+            space = 0.0
+        }
+        if rest.text != "" { f.put(rest, space) }
+        space = 0.0
+    }
+    f.word = []
+    f.word_w = 0.0
+    f.space = 0.0
+}
+
+/// The words in as many lines as `room` asks for.
+priv fn flowed(words: Vec<vstack.view.MarkWords>, room: f32, kind: vstack.kit.theme.Type, strong: bool, quiet: bool) -> Vec<Vec<Piece>> {
+    let f = Flow { room }
+    for own in words {
+        let text = own.text
+        let from: u64 = 0u64
+        for at in 0..text.len() + 1u64 {
+            let ends = at == text.len()
+            if !ends && text.byte(at) != ' ' && text.byte(at) != '\n' { continue }
+            if at > from {
+                let piece = piece_of(own, text[from..at], kind, strong, quiet)
+                f.word_w += piece.w
+                f.word.push(move piece)
+            }
+            from = at + 1u64
+            if ends { break }
+            f.end_word()
+            if text.byte(at) == '\n' { f.turn() } else if !f.line.is_empty() { f.space = vstack.kit.metrics.width(" ", if own.code { kind.size - 1.0 } else { kind.size }, if own.code { MONO } else { REGULAR }) }
+        }
+    }
+    f.end_word()
+    if !f.line.is_empty() || f.lines.is_empty() { f.turn() }
+    move f.lines
+}
+
+priv fn put_words(mut out: Sheet, mut heights: Vec<f32>, words: Vec<vstack.view.MarkWords>, x: f32, w: f32, quotes: u64, kind: vstack.kit.theme.Type, strong: bool, sign: str) {
+    let lines = flowed(words, w, kind, strong, quotes > 0u64)
+    for i in 0..lines.len() {
+        let pieces: Vec<Piece> = if i == 0u64 && sign != "" { [sign_of(sign, kind)] } else { [] }
+        for own in lines[i] { pieces.push(own.clone()) }
+        out.lines.push(Line { x, w, quotes, ground: .None, words: .Set([Band { y: 0.0, h: kind.line, pieces: move pieces }]) })
+        heights.push(kind.line)
+    }
+}
+
+/// The sign of a list item, before the words it opens.
+priv fn sign_of(sign: str, kind: vstack.kit.theme.Type) -> Piece {
+    if sign == vstack.view.MARK_DONE || sign == vstack.view.MARK_OPEN {
+        let mark = if sign == vstack.view.MARK_DONE { vstack.kit.icon.CIRCLE_CHECK } else { vstack.kit.icon.CIRCLE_DASHED }
+        return Piece { x: -TICK - 6.0, w: TICK, text: "$mark", size: TICK, face: vstack.kit.metrics.ICONS, ink: .Quiet }
+    }
+    let w = vstack.kit.metrics.width(sign, kind.size, REGULAR)
+    Piece { x: -w - 8.0, w, text: "$sign", size: kind.size, face: REGULAR, ink: .Quiet }
+}
+
+/// How wide each column is: what its longest cell asks for, and less for the widest when all do not fit.
+priv fn columns(natural: Vec<f32>, w: f32) -> Vec<f32> {
+    let out = natural.clone()
+    let all: f32 = 0.0
+    for own in natural { all += own }
+    if all <= w { return move out }
+    let open: Vec<bool> = [true for _ in natural]
+    let room = w
+    let count = natural.len()
+    // Those that ask for less than an even share keep it, and the rest share what is left.
+    loop {
+        let share = room / std.num.max(count, 1u64).to_f32()
+        let changed = false
+        for i in 0..natural.len() {
+            if !open[i] || natural[i] > share { continue }
+            open[i] = false
+            room -= natural[i]
+            count -= 1u64
+            changed = true
+        }
+        if !changed || count == 0u64 {
+            for i in 0..natural.len() { if open[i] { out[i] = share.max(LEAST_COLUMN) } }
+            return move out
+        }
+    }
+}
+
+priv fn put_row(mut out: Sheet, mut heights: Vec<f32>, cells: Vec<Vec<vstack.view.MarkWords>>, sides: Vec<vstack.view.MarkSide>, wide: Vec<f32>, x: f32, quotes: u64, head: bool) {
+    let bands: Vec<Band> = []
+    let left: f32 = 0.0
+    for i in 0..cells.len() {
+        let room = (wide[i] - 2.0 * CELL_X).max(1.0)
+        let lines = flowed(cells[i], room, BODY, head, false)
+        for n in 0..lines.len() {
+            if n >= bands.len() { bands.push(Band { y: CELL_Y + n.to_f32() * BODY.line, h: BODY.line, pieces: [] }) }
+            let own = lines[n].clone()
+            let taken = end_of(own)
+            let lead = match sides[i] { .Left => 0.0, .Center => ((room - taken) / 2.0).max(0.0), .Right => (room - taken).max(0.0) }
+            for piece in own { bands[n].pieces.push(Piece { x: left + CELL_X + lead + piece.x, ..piece.clone() }) }
+        }
+        left += wide[i]
+    }
+    let high = bands.len().to_f32() * BODY.line + 2.0 * CELL_Y
+    out.lines.push(Line { x, w: left, quotes, ground: if head { .Head } else { .Row }, words: .Set(move bands) })
+    heights.push(high)
+}
+
+priv fn end_of(line: Vec<Piece>) -> f32 { if line.is_empty() { 0.0 } else { line[line.len() - 1u64].x + line[line.len() - 1u64].w } }
+
+priv fn widen(mut all: Vec<f32>, cells: Vec<Vec<vstack.view.MarkWords>>, w: f32, head: bool) {
+    for i in 0..cells.len() { for line in flowed(cells[i], w, BODY, head, false) { all[i] = all[i].max((end_of(line) + 2.0 * CELL_X).ceil()) } }
+}
+
+priv fn put_table(mut out: Sheet, mut heights: Vec<f32>, heads: Vec<Vec<vstack.view.MarkWords>>, sides: Vec<vstack.view.MarkSide>, rows: Vec<Vec<Vec<vstack.view.MarkWords>>>, x: f32, w: f32, quotes: u64) {
+    let natural: Vec<f32> = [LEAST_COLUMN for _ in heads]
+    widen(mut natural, heads, w, true)
+    for row in rows { widen(mut natural, row, w, false) }
+    let wide = columns(natural, w)
+    put_row(mut out, mut heights, heads, sides, wide, x, quotes, true)
+    for row in rows { put_row(mut out, mut heights, row, sides, wide, x, quotes, false) }
+}
+
+priv const HEADINGS: [vstack.kit.theme.Type; 4] = [
+    vstack.kit.theme.Type { size: 22.0, line: 30.0 }, vstack.kit.theme.Type { size: 18.0, line: 26.0 }
+    vstack.kit.theme.Type { size: 16.0, line: 24.0 }, vstack.kit.theme.Type { size: 14.0, line: 22.0 }
+]
+
+/// A Markdown text, `pad` inside a box `w` wide.
+pub fn markdown(text: str, w: f32, pad: f32, sp: vstack.kit.theme.Space) -> Sheet {
+    let out = Sheet { w, kind: sp.dense() }
+    let heights: Vec<f32> = []
+    let room = (w - 2.0 * pad).min(PROSE)
+    let home = ((w - room) / 2.0).floor()
+    let parts = vstack.view.markdown(text)
+    gap(mut out, mut heights, pad, 0u64)
+    for i in 0..parts.len() {
+        let own = parts[i]
+        if i > 0u64 {
+            let air = if own.close { 4.0 } else if own.block is .Heading { level, .. } { if level < 3u64 { 28.0 } else { 20.0 } } else { 12.0 }
+            gap(mut out, mut heights, air, std.num.min(own.quotes, parts[i - 1u64].quotes), home)
+        }
+        let lead = own.quotes.to_f32() * QUOTE + own.lists.to_f32() * LIST
+        let (x, rest) = (home + lead, (room - lead).max(80.0))
+        match own.block {
+            .Heading { level, words } => put_words(mut out, mut heights, words, x, rest, own.quotes, HEADINGS[std.num.min(level, 4u64) - 1u64], true, own.sign),
+            .Para(words) => put_words(mut out, mut heights, words, x, rest, own.quotes, BODY, false, own.sign),
+            .Code { language, text: code } => {
+                gap(mut out, mut heights, BLOCK_PAD, own.quotes, x, rest, .Block { first: true, last: false })
+                put_code(mut out, mut heights, read_code(code, language), x, rest, rest - 2.0 * BLOCK_PAD, own.quotes, .Block { first: false, last: false }, false)
+                gap(mut out, mut heights, BLOCK_PAD, own.quotes, x, rest, .Block { first: false, last: true })
+            }
+            .Table { heads, sides, rows } => put_table(mut out, mut heights, heads, sides, rows, x, rest, own.quotes),
+            .Rule => gap(mut out, mut heights, 9.0, own.quotes, x, rest, .Rule),
+        }
+    }
+    gap(mut out, mut heights, pad, 0u64)
+    laid(mut out, heights)
+    move out
+}
+
+priv fn paint(mut v: ui.View<vstack.page.Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+/// The sheet in a box `w` by `h`, on `base`. `label` is what a screen reader calls it.
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, name: str, label: str, own: Sheet, h: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let area = vstack.kit.scroller.Area { name: "$name", label: "$label", w: own.w, h, inner_w: own.w, inner_h: own.height() }
+    vstack.kit.scroller.list(mut v, s, area, t, own.rows, { mut v, i => line(mut v, own, i, t, base) })
+}
+
+priv fn line(mut v: ui.View<vstack.page.Msg>, own: Sheet, i: u64, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let line = own.lines[i]
+    let h = own.rows.tops[i + 1u64] - own.rows.tops[i]
+    v.stack("line$i", ui.Box { w: .Fixed(own.w), h: .Fixed(h) }) { mut v =>
+        ground(mut v, line, h, t, base)
+        match line.words {
+            .Set(bands) => for n in 0..bands.len() { band(mut v, "band$n", bands[n], line, t, base) },
+            .Code { block, line: at, from, to, numbered } => code_line(mut v, own, own.codes[block], at, from, to, numbered, line, t),
+        }
+    }
+}
+
+priv fn ground(mut v: ui.View<vstack.page.Msg>, own: Line, h: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let edge = t.edge_on(base)
+    for n in 0..own.quotes { paint(mut v, own.x - (own.quotes - n).to_f32() * QUOTE, 0.0, QUOTE_BAR, h, t.edge_on(base)) }
+    match own.ground {
+        .None => {},
+        .Block { first, last } => {
+            // Painted, for what is painted lies under every node of its line.
+            if !first && !last { paint(mut v, own.x, 0.0, own.w, h, t.muted); return }
+            paint(mut v, own.x, 0.0, own.w, h, t.muted, t.shape.control_at(40.0).min(h / 2.0))
+            paint(mut v, own.x, if first { h / 2.0 } else { 0.0 }, own.w, h / 2.0, t.muted)
+        }
+        .Head => {
+            paint(mut v, own.x, 0.0, own.w, h, vstack.kit.theme.over(base, t.muted, 0.6))
+            paint(mut v, own.x, h - 1.0, own.w, 1.0, edge)
+        }
+        .Row => paint(mut v, own.x, h - 1.0, own.w, 1.0, edge),
+        .Rule => paint(mut v, own.x, (h / 2.0).floor(), own.w, 1.0, edge),
+    }
+}
+
+priv fn band(mut v: ui.View<vstack.page.Msg>, key: str, own: Band, line: Line, t: vstack.kit.theme.Theme, base: ui.Color) {
+    for piece in own.pieces {
+        if !piece.chip { continue }
+        let tall = piece.size + 6.0
+        paint(mut v, line.x + piece.x, own.y + (own.h - tall) / 2.0, piece.w, tall, t.muted, 4.0)
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        vstack.kit.controls.gap_h(mut v, "above", own.y)
+        v.row("words", ui.Box { w: .Fill, h: .Fixed(own.h), align: .Center }) { mut v =>
+            let at: f32 = 0.0
+            for n in 0..own.pieces.len() {
+                let piece = own.pieces[n]
+                let x = line.x + piece.x
+                vstack.kit.controls.gap_w(mut v, "gap$n", (x - at).max(0.0))
+                words(mut v, "piece$n", piece, own.h, t, base)
+                at = x + piece.w
+            }
+        }
+    }
+}
+
+priv fn words(mut v: ui.View<vstack.page.Msg>, key: str, own: Piece, h: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let ink = match own.ink { .Plain => t.ink, .Quiet => t.quiet, .Link => t.link }
+    if own.face == vstack.kit.metrics.ICONS { vstack.kit.controls.glyph(mut v, key, own.text, own.size, ink); return }
+    let .Some(href) = own.href else {
+        v.stack(key, ui.Box { w: .Fixed(own.w), h: .Fixed(h), pad: ui.Insets { left: if own.chip { CHIP } else { 0.0 }, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            vstack.kit.controls.line(mut v, "text", own.text, own.size, own.face, ink, h)
+            if own.gone { under(mut v, "through", own.w, h / 2.0, ink) }
+        }
+        return
+    }
+    let over = v.hover_within(v.scope_id().child(key))
+    let skin = vstack.kit.controls.Skin { fill: ui.Color.clear(), hover: ui.Color.clear(), radius: 4.0 }
+    vstack.kit.controls.pressable(mut v, key, "${own.text}, $href", own.w, h, skin, .Link("$href"), 0u8) { mut v =>
+        v.stack("words", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            vstack.kit.controls.line(mut v, "text", own.text, own.size, own.face, ink, h)
+            under(mut v, "under", own.w, h / 2.0 + own.size * 0.55, if over { ink } else { vstack.kit.theme.over(base, ink, 0.4) })
+        }
+    }
+}
+
+/// A thin line across the words, `y` from their top.
+priv fn under(mut v: ui.View<vstack.page.Msg>, key: str, w: f32, y: f32, fill: ui.Color) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        vstack.kit.controls.gap_h(mut v, "above", y.round())
+        v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(fill) }) })
+    }
+}
+
+priv fn write(mut v: ui.View<vstack.page.Msg>, text: str, x: f32, w: f32, kind: vstack.kit.theme.Type, ink: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, 0.0, w, kind.line), color: ink, font: ui.Font.sized(kind.size, MONO) })
+}
+
+priv fn letters(text: str) -> u64 {
+    let (at, count) = (0u64, 0u64)
+    while at < text.len() {
+        at += std.text.decode_char(text, at).len
+        count += 1u64
+    }
+    count
+}
+
+/// A line of code in its colours, and the same words once more for the pointer to select.
+priv fn code_line(mut v: ui.View<vstack.page.Msg>, own: Sheet, code: Code, at: u64, from: u64, to: u64, numbered: bool, line: Line, t: vstack.kit.theme.Theme) {
+    let ch = own.kind.size * ADVANCE
+    let text = code.lines[at]
+    let start = if own.gutter > 0.0 { own.gutter + t.space.items } else { line.x + BLOCK_PAD }
+    if numbered {
+        let digits = "${at + 1u64}"
+        let long = digits.len().to_f32() * ch
+        write(mut v, digits, own.gutter - t.space.items - long, long + 2.0, own.kind, t.quiet)
+    }
+    let col: u64 = 0u64
+    for piece in vstack.view.code_pieces(text, code.colours[at], []) {
+        let (first, last) = (std.num.max(piece.from, from), std.num.min(piece.to, to))
+        if first >= last { continue }
+        let part = text[first..last]
+        let count = letters(part)
+        write(mut v, part, start + col.to_f32() * ch, count.to_f32() * ch + 4.0, own.kind, if piece.tone is .Some(tone) { t.code(tone) } else { t.ink })
+        col += count
+    }
+    if from >= to { return }
+    v.row("words", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        vstack.kit.controls.gap_w(mut v, "lead", start)
+        v.text_box("code", text[from..to], .Fixed(col.to_f32() * ch + 4.0), .Fixed(own.kind.line), v.style(vstack.kit.controls.ink_style(own.kind.size, MONO, vstack.kit.controls.faint(t.ink))))
+    }
+}

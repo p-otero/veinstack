@@ -260,6 +260,122 @@ const CASES = {
     await until("the note to be written", () => control(page, "Save note"), 1500)
     await shot(page, "note-by-finger")
   },
+  "the caret of a note goes where the keys and the pointer take it": async (open, server, shot) => {
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    await inTask(page, "TDW-005")
+    await hit(page, "Annotate")
+    await press(page, "The map works with the keyboard")
+    await until("the note to be written", () => control(page, "Save note"), 1500)
+    // The field of an area is as narrow as its caret, and stands where the caret is drawn.
+    const caret = () => page.evaluate("(({ left, top }) => [left, top])(document.activeElement.getBoundingClientRect())")
+    const words = () => page.evaluate("document.activeElement.value")
+    const move = async (key, vk, modifiers = 0) => {
+      await page.key(key, { vk, modifiers })
+      await page.settle(80)
+      return (await caret())[0]
+    }
+    await say(page, "berths past noon")
+    const [end, line] = await caret()
+    await shot(page, "note-caret-end")
+    assert(await move("ArrowLeft", 37) < end, "Left moves it")
+    const back = await move("ArrowLeft", 37)
+    assert(await move("ArrowRight", 39) > back, "Right moves it")
+    const start = await move("Home", 36)
+    assert(end - start > 60, "Home takes it to the start", [start, end])
+    await shot(page, "note-caret-home")
+    assert(await move("ArrowRight", 39, 2) > start + 20, "a word at a time")
+    same(await move("End", 35), end, "End takes it to the end")
+    await page.click(start + 25, line + 10)
+    await page.settle(150)
+    const [there] = await caret()
+    assert(there > start && there < end, "a click takes it there", [start, there, end])
+    assert(await move("ArrowRight", 39) > there, "and the arrows go on from there")
+    await page.click(end + 60, line + 40)
+    await page.settle(150)
+    same((await caret())[0], end, "a click past the words takes it to their end")
+    for (const clickCount of [1, 2]) await page.click(start + 25, line + 10, { clickCount })
+    await page.settle(150)
+    same(await page.evaluate("document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)"), "berths", "two take a word")
+    await move("Home", 36)
+    await say(page, "All ")
+    same(await words(), "All berths past noon", "what is written goes where it is")
+  },
+  "a picture of a question takes a note from the Inbox": async (open, server, shot) => {
+    const [question] = server.board.inbox.questions.filter((own) => own.project === "TDW")
+    question.blocks = [{ id: "TDW-005", title: server.task("TDW-005").title }]
+    question.pictures = [{ id: "P1", name: "The map today", kind: "image", src: "/api/attachments/map", alt: "The map today", href: "/api/attachments/map" }]
+    server.files["/api/attachments/map"] = bands(900, 600)
+    const kept = []
+    server.rules["/api/tasks/TDW-005/notes"] = async (request) => {
+      let body = ""
+      for await (const chunk of request) body += chunk
+      const own = JSON.parse(body)
+      kept.push(own)
+      return [200, { notes: [{ id: "N1", colour: "red", ...own }] }]
+    }
+    const page = await open({ query: "?project=TDW&view=inbox" })
+    await hit(page, "Open The map today")
+    await hit(page, "Rectangle")
+    await page.drag([600, 380], [760, 470])
+    await until("the note to be written", () => control(page, "Save note"), 1500)
+    await say(page, "This band is wrong")
+    await shot(page, "note-from-inbox")
+    await hit(page, "Save note")
+    await until("the note to reach the server", () => kept.length === 1, 2000)
+    same([kept[0].text, JSON.stringify(kept[0].spot).includes("P1")], ["This band is wrong", true], "what was kept")
+    await until("its number over the picture", () => control(page, "Note 1"), 2000)
+  },
+  "the way to T3 is on every tab, with every thread of the task": async (open, server, shot) => {
+    const own = server.task("TDW-005")
+    own.attempts[0].thread.href = `${server.url}api/health?first`
+    own.attempts[1].thread.href = `${server.url}api/health?last`
+    const page = await open({ query: "?project=TDW&task=TDW-005", before: "window.__opened = []; window.open = (href) => { window.__opened.push(href); return {} }" })
+    await inTask(page, "TDW-005")
+    for (const [at, name] of ["Review", "Try it", "Changes", "Details"].entries()) {
+      await press(page, name)
+      await hit(page, "Open in T3, A2")
+      same((await page.evaluate("window.__opened")).length, at + 1, `from ${name}`)
+    }
+    same(await page.evaluate("[...new Set(window.__opened)]"), [own.attempts[1].thread.href], "the last thread")
+    await hit(page, "Choose among 2 threads")
+    await shot(page, "threads")
+    await hit(page, "A1 · Implementation")
+    same((await page.evaluate("window.__opened")).at(-1), own.attempts[0].thread.href, "the one that was chosen")
+    await until("the list to be gone", async () => !(await seen(page, "Threads of")), 1500)
+  },
+  "an attachment that is text is read beside its tree": async (open, server, shot) => {
+    const own = server.task("TDW-005"), attempt = own.attempts.at(-1).id
+    const file = (id, name, text, own) => ({ id, attempt, name, kind: "file", src: `/artifacts/${id}`, href: `/artifacts/${id}`, alt: name, text, file: own })
+    own.attachments = [file("M1", "Report", "md", "tide-report.md"), file("K1", "Every layer", "ts", "layers.ts"), file("P1", "The fix", "patch", "tide.patch")]
+    server.files["/artifacts/M1"] = "# Tide report\n\nThe **height** of [the map](https://example.com/map).\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+    server.files["/artifacts/K1"] = Array.from({ length: 5000 }, (_, i) => `export const tide${i} = ${i} // ñ`).join("\n")
+    server.files["/artifacts/P1"] = "diff --git a/tide.ts b/tide.ts\n--- a/tide.ts\n+++ b/tide.ts\n@@ -1 +1 @@\n-const tide = 1\n+const tide = 2\n"
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    await shows(page, "Tide report", 3000)
+    assert(await control(page, "Open layers.ts, Every layer"), "a file is called by its name")
+    assert(!(await seen(page, "# Tide")) && !(await seen(page, "**")), "Markdown without its signs")
+    await shot(page, "read-markdown")
+    await hit(page, "Open layers.ts")
+    await shows(page, "export const tide0 = 0 // ñ", 3000)
+    assert(await seen(page, "Harbour map"), "the page of the task stays")
+    await shot(page, "read-code")
+    await hit(page, "Copy text")
+    await until("the button to say so", () => control(page, "Copied"), 1500)
+    await hit(page, "Open large")
+    await until("the file over the page", () => control(page, "Close (Esc)"), 1500)
+    await page.key("End", { vk: 35 })
+    await shows(page, "export const tide4999 =", 2000)
+    assert(!(await seen(page, "export const tide100 ")), "only what is in sight is drawn")
+    await shot(page, "read-large")
+    await page.key("Escape", { vk: 27 })
+    await until("the page of the task", async () => (await holder(page)).startsWith("Open large"), 1500)
+    await hit(page, "Open tide.patch")
+    await shows(page, "tide.ts", 3000)
+    await shot(page, "read-patch")
+    await hit(page, "Files")
+    await until("the tree to be put away", async () => !(await control(page, "Open layers.ts")), 1500)
+    await shot(page, "read-alone")
+  },
   "a task has its address": async (open) => {
     const page = await open()
     await shows(page, "Hold a berth")
@@ -700,7 +816,7 @@ const CASES = {
   "copies without the clipboard of a secure page": async (open, server, shot) => {
     const page = await open({ query: "?project=TDW&task=TDW-006&tab=details", before: "Object.defineProperty(navigator, 'clipboard', { value: undefined })" })
     await until("the task", async () => VIEWS.details.test(await holder(page)), 3000)
-    const buttons = await page.evaluate("[...document.querySelectorAll('[aria-label*=\\'opy\\']')].map(node => { const { left, top, width, height } = node.getBoundingClientRect(); return { name: node.getAttribute('aria-label'), x: left + width / 2, y: top + height / 2 } })")
+    const buttons = await page.evaluate("[...document.querySelectorAll('[aria-label*=\\'opy\\'][aria-label*=\\' thread-\\']')].map(node => { const { left, top, width, height } = node.getBoundingClientRect(); return { name: node.getAttribute('aria-label'), x: left + width / 2, y: top + height / 2 } })")
     assert(buttons.length > 0, "a button that copies", buttons)
     await page.click(buttons[0].x, buttons[0].y)
     await page.settle(300)

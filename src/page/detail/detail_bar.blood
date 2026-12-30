@@ -32,8 +32,11 @@ pub fn approve_id(s: vstack.page.State, w: f32) -> ui.Id {
 }
 
 /// Whether the task in view waits for a yes or a no, and there is somebody to tell.
-pub fn decides(s: vstack.page.State) -> bool {
-    let .Some(at) = vstack.page.detail.index_of(s, s.detail.task) else { return false }
+pub fn decides(s: vstack.page.State) -> bool { can_decide(s, s.detail.task) }
+
+/// The same of any task.
+pub fn can_decide(s: vstack.page.State, task: str) -> bool {
+    let .Some(at) = vstack.page.detail.index_of(s, task) else { return false }
     let .Some(board) = s.board else { return false }
     s.detail.channel is .Some(_) && vstack.view.awaits_approval(board.tasks[at])
 }
@@ -94,13 +97,15 @@ priv fn notes(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.k
     vstack.kit.controls.gap_w(mut v, "after-notes", sp.items)
 }
 
-/// Where everything of a wide bar goes. What does not fit leaves in this order: the decision goes to the line of
-/// the tabs, the count shortens and then goes away.
+/// Where everything of a wide bar goes. What does not fit leaves in this order: the words of the count, the name
+/// of the way to T3 Code, the decision, which goes to the line of the tabs, and the rest of the count.
 pub struct Plan {
     pub decision: bool
     place: str
     title: f32
     switch: f32
+    /// Whether the way to T3 Code says its name.
+    named: bool
 }
 
 priv fn lead_width(sp: vstack.kit.theme.Space) -> f32 { 2.0 * sp.control + 2.0 * sp.items }
@@ -118,14 +123,15 @@ pub fn plan(s: vstack.page.State, w: f32, t: vstack.kit.theme.Theme) -> Plan {
     if decides { fixed += notes_width(s, sp, w >= NAMED, w >= NAMED) }
     let own = if decides { decision_width(sp) + 2.0 * sp.items } else { 0.0 }
     let (whole, brief) = (vstack.page.detail_queue.text(s, list, true), vstack.page.detail_queue.text(s, list, false))
-    for (decision, place) in [(true, whole.clone()), (true, brief.clone()), (false, whole), (false, brief), (false, "")] {
+    for (decision, place, named) in [(true, whole.clone(), true), (true, brief.clone(), true), (true, whole.clone(), false), (true, brief.clone(), false), (false, whole, false), (false, brief, false), (false, "", false)] {
+        if named && w < NAMED { continue }
         let words = if place == "" { 0.0 } else { vstack.kit.metrics.width(place, TEXT.size, REGULAR) + sp.items }
-        let room = w - fixed - words - (if decision { own } else { 0.0 })
+        let room = w - fixed - words - vstack.page.detail_threads.width(s, named, t) - (if decision { own } else { 0.0 })
         if room < wants && place != "" { continue }
         let shown = title.min(room.max(0.0))
-        return Plan { decision, place: "$place", title: shown, switch: around + shown }
+        return Plan { decision, place: "$place", title: shown, switch: around + shown, named }
     }
-    Plan { decision: false, place: "", title: 0.0, switch: around }
+    Plan { decision: false, place: "", title: 0.0, switch: around, named: false }
 }
 
 /// Where the list of tasks hangs from, across the window.
@@ -135,6 +141,16 @@ pub fn switch_x(s: vstack.page.State, t: vstack.kit.theme.Theme) -> f32 { vstack
 pub fn after_appearance(s: vstack.page.State, window: f32, t: vstack.kit.theme.Theme) -> f32 {
     if s.detail.task == "" || vstack.page.detail.compact_at(s, window) || !decides(s) || !plan(s, window - vstack.page.sidebar_width(s, t.space), t).decision { return 0.0 }
     decision_width(t.space) + t.space.items
+}
+
+/// How far from the right of the window the list of threads hangs, `wide` as it is: from the left of its button, or in a
+/// narrow bar from its right.
+pub fn threads_edge(s: vstack.page.State, window: f32, wide: f32, t: vstack.kit.theme.Theme) -> f32 {
+    let sp = t.space
+    if vstack.page.detail.compact_at(s, window) { return PAD + t.window_buttons + after_threads(s, window - 2.0 * PAD - t.window_buttons, t) }
+    let p = plan(s, window - vstack.page.sidebar_width(s, sp), t)
+    let place = if p.place == "" { 0.0 } else { sp.items + vstack.kit.metrics.width(p.place, TEXT.size, REGULAR) }
+    (window - switch_x(s, t) - p.switch - place - 2.0 * sp.items - 2.0 * sp.control - wide).max(sp.floating_offset)
 }
 
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32, compact: bool) {
@@ -169,6 +185,7 @@ priv fn wide(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.ki
     }
     vstack.kit.controls.gap_w(mut v, "gap-4", sp.items)
     arrows(mut v, s, t, sp.control)
+    vstack.page.detail_threads.way(mut v, s, p.named, t)
     v.spacer("rest", .Fill, .Fixed(1.0))
     if decides(s) { notes(mut v, s, t, w >= NAMED, w >= NAMED) }
     vstack.page.opener(mut v, s, t, "search", "Search", vstack.kit.icon.SEARCH, .Palette, vstack.page.palette_field())
@@ -233,6 +250,24 @@ priv fn arrows(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.
     vstack.kit.bars.turn(mut v, "after", "Next task waiting for you", vstack.kit.icon.CHEVRON_DOWN, side, after, t, t.page, vstack.page.Msg.Detail(.Beside(1)))
 }
 
+/// The least room for which task it is, beside its two marks.
+priv const LEAST_ID: f32 = 128.0
+
+/// Whether the ways to the task before and after fit in a narrow bar.
+priv fn steps(s: vstack.page.State, w: f32) -> bool { !decides(s) || w >= ROOMY }
+
+/// Whether the notes say their name there.
+priv fn names_notes(s: vstack.page.State, w: f32, t: vstack.kit.theme.Theme) -> bool {
+    let side = t.space.pressed(t.space.control)
+    w - 2.0 * side - notes_width(s, t.space, true, false) >= LEAST_ID
+}
+
+/// What a narrow bar has after the way to T3 Code.
+priv fn after_threads(s: vstack.page.State, w: f32, t: vstack.kit.theme.Theme) -> f32 {
+    let side = t.space.pressed(t.space.control)
+    (if steps(s, w) { 2.0 * side } else { 0.0 }) + (if decides(s) { notes_width(s, t.space, names_notes(s, w, t), false) } else { 0.0 })
+}
+
 /// A narrow bar has no title: the page starts with it. In one file it goes from file to file.
 priv fn narrow(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32) {
     let sp = t.space
@@ -241,14 +276,14 @@ priv fn narrow(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.
     let own = vstack.page.detail.sidebar_at(s, v.width())
     if own { vstack.kit.controls.icon_button(mut v, "side", if s.rail { "Expand sidebar" } else { "Collapse sidebar" }, vstack.kit.icon.PANEL_LEFT, side, t.ink, ghost(t, side), .Rail) }
     vstack.kit.controls.icon_button(mut v, "back", back_name(s), vstack.kit.icon.ARROW_LEFT, side, t.ink, ghost(t, side), .Detail(.Leave), 0u8, 20.0)
-    let noted = decides(s)
-    let steps = !noted || w >= ROOMY
-    let room = w - (if own { 2.0 } else { 1.0 }) * side - (if steps { 2.0 * side } else { 0.0 }) - (if noted { notes_width(s, sp, true, false) } else { 0.0 })
+    let threads = if vstack.page.detail_threads.any(s) { side } else { 0.0 }
+    let room = w - (if own { 2.0 } else { 1.0 }) * side - threads - after_threads(s, w, t)
     let list = vstack.page.detail_queue.waiting(s)
     let words = vstack.page.detail_queue.text(s, list, true)
     switch(mut v, s, t, room, side) { mut v => which(mut v, s, t, words, room) }
-    if noted { notes(mut v, s, t, true, false) }
-    if steps { arrows(mut v, s, t, side) }
+    vstack.page.detail_threads.short_way(mut v, s, side, t)
+    if decides(s) { notes(mut v, s, t, names_notes(s, w, t), false) }
+    if steps(s, w) { arrows(mut v, s, t, side) }
 }
 
 priv fn which(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, words: str, room: f32) {

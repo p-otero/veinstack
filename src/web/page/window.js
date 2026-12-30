@@ -74,7 +74,7 @@ const kept = () => {
 const keep = (key, value) => { try { localStorage.setItem(key, value) } catch {} }
 
 /** Lets a press become a selection: once text is being selected the app no longer has the pointer. */
-const selectByPointer = (surface, ownsDrag) => {
+const selectByPointer = (surface, ownsDrag, placesCaret) => {
   let press = null, touched = false
   const listen = (type, heard) => window.addEventListener(type, heard, { capture: true })
   listen('pointerdown', e => {
@@ -121,7 +121,7 @@ const selectByPointer = (surface, ownsDrag) => {
   surface.addEventListener('selectstart', e => { if (ownsDrag()) e.preventDefault() })
   surface.addEventListener('mousedown', e => {
     // After a tap it comes when the app has already moved the keyboard, and would take it to the words.
-    if (touched ? !isTyping(e.target) : e.detail > 1 && e.target.closest?.('.words [aria-hidden]')) e.preventDefault()
+    if (touched ? !isTyping(e.target) : placesCaret() || (e.detail > 1 && e.target.closest?.('.words [aria-hidden]'))) e.preventDefault()
   })
   surface.addEventListener('dragstart', e => e.preventDefault())
   return blockTouch
@@ -304,7 +304,7 @@ export async function openWindow(bytes, width, height, reduced) {
   onContrast(() => relay())
   onPaper(() => relay())
   touches(surface, words.controls)
-  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0)
+  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0)
   document.addEventListener('visibilitychange', () => {
     blood.see_page(handle, !document.hidden)
     settle()
