@@ -19,6 +19,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying, and the board on a phone. With an ffmpeg that has quirc it reads the QR code |
 | `node src/kit/qr/dev/qr.mjs` | The QR codes, read by ffmpeg's quirc |
 | `node src/web/check/coordinate.mjs EXE` | What a coordinator and its agents do, by command and by MCP, with an invented T3 Code: handing out, briefs, reviews, repairs, notes, starting clean, taking over, and one task in two repositories. It ends with how many bytes each of them reads |
+| `node --no-warnings src/web/check/link.mjs EXE` | The link of a task, with the web board and with a window that is this check itself. `--window` opens the real window for a few seconds |
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node --no-warnings src/web/check/environments.mjs EXE` | The environment of each worktree with an invented shop and a fake Tailscale. It installs Vite from npm |
 | `node --no-warnings src/web/check/repositories.mjs EXE` | One app with its API and its page in two repositories: what an agent proposes, the branch that a person picks, and two tasks at once. `--shots FOLDER` keeps the screens |
