@@ -54,6 +54,8 @@ Finished work waits for you with what its agent advises, what proves each check 
 
 - **Screenshots and videos** of what each agent built. **Annotate** draws and writes on them, on the diff or on the report,
   and your notes reach the agent that repairs it.
+- **`vstack shots`**: takes the screens of a list twice, as they are in the branch the task will be merged into and as the task
+  leaves them, and puts what changed in one sheet. For what opens in a browser.
 - **Try it**: starts the app of a task from its own copy of the code. A branch with database migrations asks first where they
   run: a copy, an empty database or the shared one.
 - **Changes**: the diff of the task, which loads as you read it. A task can change the back and the front in two
@@ -174,6 +176,7 @@ Every package lives in `src`. Dependencies go one way, from the bottom of this t
 | `contracts`, `domain` | Types and JSON shared by all, and rules without disk, database or processes |
 | `sqlite`, `store` | SQLite through the one Windows ships, migrations and all the SQL |
 | `diff`, `git`, `sources` | Diffs, git read in the process, T3 Code, Pi, prices and configuration |
+| `shots` | Pictures of the screens of a list in two versions, with the Chrome or Edge of the PC, and what changed |
 | `disk` | Where the space of a disk is: one pass, then only what changes |
 | `work`, `usage` | Attempts, review and delivery; consumption, statistics and policy |
 | `check` | The tests of the project over branches joined in a copy, in a process of its own |

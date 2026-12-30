@@ -687,6 +687,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | `vstack services …` | Los servicios del proyecto: ver «`vstack services`» |
 | `vstack env [<tarea>]` | Direcciones, claves y de dónde sale cada una, y las que faltan. Sin valores |
 | `vstack run -- <orden>` | Ejecuta con las variables y el puerto de ese worktree, y devuelve su código de salida |
+| `vstack shots <tarea> <lista>` | Las dos versiones de cada pantalla y qué cambió: ver [architecture.md](architecture.md) |
 | `vstack attempt report … --migrations "<nombres>"` | El agente dice qué migraciones trae su resultado, o `none` |
 | `vstack clean [--yes]` | Entre otras cosas, las bases de worktrees que ya no existen |
 

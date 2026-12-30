@@ -99,6 +99,29 @@ VeinStack: va en otro puerto y sin su token.
 VeinStack da a cada worktree su dirección y su `.env` sin que dos se pisen, y sin obligar a usar nf-ports (P). Cómo:
 [environments.md](environments.md).
 
+## Las capturas de una tarea
+
+`vstack shots <tarea> <lista>` arranca la rama y el commit del que salió, captura en las dos cada pantalla de la lista y las
+compara. El agente recibe un resumen y una hoja con lo que cambió, y no abre ningún navegador. `vstack help shots` dice cómo
+se escribe la lista.
+
+- **Dos worktrees propios** por repositorio, en `~/.veinstack/shots/<prefijo>`: `before` y `after`. Conservan lo que git ignora,
+  como los paquetes instalados. No salen en «Environments» ni en «Changes», y al ponerlos en un commit no corre ningún hook.
+- **Solo órdenes que la persona aceptó**, y nunca con la base común: cada versión hace la suya, vacía o copiada, y se borra al
+  acabar. Sin saber qué base usa el proyecto no arranca. `vstack shots accept` es de la persona, en una terminal.
+- **`vstack.shots` no sabe de tareas ni de git.** Recibe dos direcciones y una lista, y devuelve capturas y hojas. Maneja un
+  Chrome o Edge propio y sin ventana por su protocolo (DevTools) sobre `http.WsConn`: Blood no trae un cliente. Tampoco sabe
+  escribir texto en una imagen, así que la hoja es una página que captura el mismo navegador.
+- **Que dos capturas de lo mismo sean iguales:** el navegador para animaciones, cursor y reloj; captura hasta ver dos veces
+  lo mismo; y repite las parejas que salen distintas. La app recibe la fecha en `SOURCE_DATE_EPOCH`.
+- **Lo que sale como cambio sin serlo:** datos de prueba con la hora real, y una página que enseña su puerto o su carpeta. Los
+  submódulos no se traen.
+- **Con varios repositorios** compara el que cambia la tarea; los demás salen de su checkout principal o de la rama habitual de
+  la ficha, no de la que se eligió en «Try it». Si la tarea cambia más de uno, lo dice y no captura.
+- **La hoja cabe en 5.000 tokens.** Lo que no cabe va a otra, y el resumen lo dice.
+- **No queda nada en marcha.** Las apps se paran al acabar, y si `vstack` muere a medias las para su guardián.
+- **Un juego o un vídeo se capturan solos**, con su propia orden: la lista tiene sitio para ello (`Source`), sin hacer.
+
 ## La tarea
 
 Pulsar una tarjeta del tablero abre la tarea a pantalla completa, con la barra lateral a la vista; el diálogo desaparece
