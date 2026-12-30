@@ -1,0 +1,181 @@
+/// Plays the video of the viewer in the window: one decoder, one frame in memory and one texture, which
+/// every frame writes over.
+namespace vstack.desktop
+
+/// A window that was held up skips frames up to here, and goes on from where it is after that.
+priv const MOST_SKIPPED: u64 = 8u64
+/// Windows wakes who waits up to this much late.
+priv const LATE_MS: i64 = 16
+
+struct VideoHost {
+    source: str = ""
+    wanted: Option<vstack.words.feed.Request> = .None
+    handle: Option<vstack.video.DecoderHandle> = .None
+    fps: f32 = 0.0
+    duration_ms: i64 = 0
+    slot: vstack.video.FrameSlot = vstack.video.FrameSlot {}
+    texture: ui.ImageId = ui.ImageId.none()
+    seen_seek: u64 = 0u64
+    seen_step: u64 = 0u64
+    clock: Option<PlayClock> = .None
+}
+
+/// What came of opening the video that the page calls `source`.
+struct OpenFilm {
+    source: str
+    got: Result<(vstack.video.DecoderHandle, vstack.video.VideoInfo), vstack.video.VideoError>
+}
+
+/// Where the playing began. The frame that is due comes from it and not from the one before, or each
+/// one would add its delay.
+@derive(Copy, Eq, Show)
+struct PlayClock {
+    from_ms: i64
+    from_pts: i64
+    speed: f32
+}
+
+fn PlayClock.at(c: PlayClock, now_ms: i64) -> i64 { c.from_pts + ((now_ms - c.from_ms).to_f32() * c.speed).to_i64() }
+
+/// How long until the moment `pts` of the video.
+fn PlayClock.until(c: PlayClock, pts: i64, now_ms: i64) -> i64 { ((pts - c.at(now_ms)).to_f32() / c.speed).ceil().to_i64() }
+
+/// Puts the frame of now where the page left room for it.
+fn VideoHost.resolve<Msg>(vh: VideoHost, mut v: ui.View<Msg>) {
+    for i in 0u64..v.decl.images.len() {
+        if v.decl.images[i].image.raw == vstack.page.drawing.VIDEO_FRAME { v.decl.images[i].image = vh.texture }
+    }
+}
+
+fn VideoHost.release(mut vh: VideoHost, mut own: ui.Window) needs { vstack.video.VideoDecoder, ui.WindowHost } {
+    if vh.handle is .Some(handle) { vstack.video.VideoDecoder.close(handle) }
+    own.release_image(vh.texture)
+    vh = VideoHost {}
+}
+
+priv fn VideoHost.upload(mut vh: VideoHost, mut own: ui.Window) needs { ui.WindowHost } {
+    vh.texture = own.replace_image(vh.texture, vh.slot.rgba.view_of(), vh.slot.width.to_u64(), vh.slot.height.to_u64())
+}
+
+/// The file of a video of the board, or of the invented board in `folder`.
+fn video_file(source: str, folder: str) -> Option<str> needs { Board } {
+    if source.starts_with(KEPT) && Board.file_of(source[KEPT.len()..].clone()) is .Some(path) { return .Some(path) }
+    if source.starts_with("/") { .Some("$folder$source") } else { .Some("$folder/$source") }
+}
+
+/// Follows the viewer of the page: opens, seeks, steps, plays and closes. Returns what the page has to know.
+fn VideoHost.sync(mut vh: VideoHost, s: vstack.page.State, folder: str, now_ms: i64, mut own: ui.Window) -> Vec<vstack.page.Msg> needs { Board, vstack.video.VideoDecoder, ui.WindowHost } {
+    let .Some(want) = vstack.page.detail.active_video(s) else {
+        if vh.source != "" { vh.release(mut own) }
+        return []
+    }
+    if want.source != vh.source {
+        vh.release(mut own)
+        return vh.start(want, folder)
+    }
+    let .Some(handle) = vh.handle else { return [] }
+    let seeks = want.seek_seq != vh.seen_seek
+    let steps = want.step_seq != vh.seen_step
+    if seeks || steps {
+        // One frame on is the next one of the decoder; anything else goes back to a key frame.
+        let next = !seeks && want.step_dir > 0 && want.step_seq == vh.seen_step + 1u64
+        vh.seen_seek = want.seek_seq
+        vh.seen_step = want.step_seq
+        vh.clock = .None
+        let got = if next { vstack.video.VideoDecoder.read_next(handle, vh.fps, mut vh.slot) } else { vstack.video.VideoDecoder.seek_ms(handle, want.seek_target_ms, vh.fps, mut vh.slot) }
+        if got is .Err(error) { return [vh.failed("${error.message}")] }
+        if got is .Ok(.Some(_)) { vh.upload(mut own) }
+        return [vh.told(vh.slot.pts_ms, want.playing)]
+    }
+    if !want.playing {
+        vh.clock = .None
+        return []
+    }
+    vh.play(handle, want.speed(), now_ms, mut own)
+}
+
+priv fn VideoHost.told(vh: VideoHost, position_ms: i64, playing: bool) -> vstack.page.Msg {
+    .Detail(.VideoFrame { source: "${vh.source}", position_ms, playing })
+}
+
+priv fn VideoHost.failed(vh: VideoHost, move message: str) -> vstack.page.Msg { .Detail(.VideoError { source: "${vh.source}", message: move message }) }
+
+/// Asks for a video to be opened, which takes from tenths of a second to seconds in a busy computer.
+priv fn VideoHost.start(mut vh: VideoHost, want: vstack.page.detail.VideoState, folder: str) -> Vec<vstack.page.Msg> needs { Board } {
+    vh.source = "${want.source}"
+    vh.seen_seek = want.seek_seq
+    vh.seen_step = want.step_seq
+    let .Some(path) = video_file(want.source, folder) else { return [vh.failed("The file of this video is not here.")] }
+    vh.wanted = .Some(vstack.words.feed.Request { id: 0, method: OPEN_FILM.clone(), path: move path, body: "${want.source}" })
+    []
+}
+
+/// The video to open now, once.
+fn VideoHost.asks(mut vh: VideoHost) -> Option<vstack.words.feed.Request> {
+    let out = vh.wanted.clone()
+    vh.wanted = .None
+    move out
+}
+
+/// A video that somebody opened, if it is still the one in view.
+fn VideoHost.hear(mut vh: VideoHost, film: OpenFilm, s: vstack.page.State, mut own: ui.Window) -> Vec<vstack.page.Msg> needs { vstack.video.VideoDecoder, ui.WindowHost } {
+    let want = vstack.page.detail.active_video(s)
+    let here = want is .Some(it) && it.source == film.source && vh.source == film.source && vh.handle is .None
+    match film.got {
+        .Err(error) => if here { [vh.failed("${error.message}")] } else { [] },
+        .Ok((handle, info)) => {
+            if !here {
+                vstack.video.VideoDecoder.close(handle)
+                return []
+            }
+            vh.handle = .Some(handle)
+            vh.fps = info.fps
+            vh.duration_ms = info.duration_ms
+            vh.slot.prepare(info.width, info.height)
+            if vstack.video.VideoDecoder.read_next(handle, info.fps, mut vh.slot) is .Ok(.Some(_)) { vh.upload(mut own) }
+            let plays = want is .Some(it) && it.playing
+            [
+                .Detail(.VideoMeta { source: "${vh.source}", width: info.width, height: info.height, duration_ms: info.duration_ms, fps: info.fps }),
+                vh.told(vh.slot.pts_ms, plays),
+            ]
+        }
+    }
+}
+
+priv fn VideoHost.play(mut vh: VideoHost, handle: vstack.video.DecoderHandle, speed: f32, now_ms: i64, mut own: ui.Window) -> Vec<vstack.page.Msg> needs { vstack.video.VideoDecoder, ui.WindowHost } {
+    let fresh = PlayClock { from_ms: now_ms, from_pts: vh.slot.pts_ms, speed }
+    let clock = vh.clock ?? fresh
+    if clock.speed != speed { clock = fresh }
+    let read: u64 = 0u64
+    let ended = false
+    while !ended && read < MOST_SKIPPED && clock.until(vh.slot.pts_ms + vstack.video.frame_step_ms(vh.fps), now_ms) <= 0 {
+        match vstack.video.VideoDecoder.read_next(handle, vh.fps, mut vh.slot) {
+            .Ok(.Some(_)) => read += 1u64,
+            .Ok(.None) => ended = true,
+            .Err(error) => {
+                vh.clock = .None
+                return [vh.failed("${error.message}")]
+            }
+        }
+    }
+    vh.clock = if ended { .None } else if read == MOST_SKIPPED { .Some(PlayClock { from_ms: now_ms, from_pts: vh.slot.pts_ms, speed }) } else { .Some(clock) }
+    if read > 0u64 { vh.upload(mut own) }
+    if ended { return [vh.told(std.num.max(vh.duration_ms, vh.slot.pts_ms), false)] }
+    if read > 0u64 { [vh.told(vh.slot.pts_ms, true)] } else { [] }
+}
+
+/// How long the window may sleep until the next frame, while it plays.
+fn VideoHost.rest_ms(vh: VideoHost, now_ms: i64) -> Option<u64> {
+    let .Some(clock) = vh.clock else { return .None }
+    let due = clock.until(vh.slot.pts_ms + vstack.video.frame_step_ms(vh.fps), now_ms)
+    .Some(std.num.max<i64>(due - LATE_MS, 1).to_u64())
+}
+
+/// The first frame of a video, for the page to show before it plays.
+fn first_frame(path: str) -> Option<image.Image> needs { vstack.video.VideoDecoder } {
+    let .Ok((handle, info)) = vstack.video.VideoDecoder.open(path) else { return .None }
+    defer vstack.video.VideoDecoder.close(handle)
+    let slot = vstack.video.FrameSlot {}
+    slot.prepare(info.width, info.height)
+    if vstack.video.VideoDecoder.read_next(handle, info.fps, mut slot) is .Ok(.Some(_)) { .Some(image.Image { w: slot.width, h: slot.height, pixels: move slot.rgba }) } else { .None }
+}

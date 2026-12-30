@@ -101,8 +101,9 @@ const images = (frame, pictures) => {
     const drawn = shape(frame, flags & INDEXED_CLIP ? flags >>> 16 : NO_CLIP, flags, ink => {
       ink.globalAlpha = Math.min(1, Math.max(0, decodeHalf(d.getUint16(54, true))))
       ink.imageSmoothingQuality = 'high'
-      const at = picture.width === wide ? v => Math.round(v * scale) / scale : v => v
-      ink.drawImage(picture, u0 * picture.width, v0 * picture.height, (u1 - u0) * picture.width, (v1 - v0) * picture.height, at(x), at(y), w, h)
+      const pw = picture.videoWidth || picture.width, ph = picture.videoHeight || picture.height
+      const at = pw === wide ? v => Math.round(v * scale) / scale : v => v
+      ink.drawImage(picture, u0 * pw, v0 * ph, (u1 - u0) * pw, (v1 - v0) * ph, at(x), at(y), w, h)
     })
     if (!(flags & INDEXED_CLIP)) drawn.bounds = [cx, cy, cw, ch]
     out.push(drawn)

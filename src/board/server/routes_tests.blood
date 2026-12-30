@@ -359,3 +359,44 @@ test "versioned page files are immutable and prefer precompressed brotli" {
         assert stamped.contains("id=\"page-assets\"") && stamped.contains("\"ui.wgsl\":\"ui.wgsl?v=")
     }
 }
+
+test "video attachments serve 206 Partial Content for HTTP Range and whole when out of bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-range-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let artifacts = child_path(dir.path(), "artifacts")
+        std.sys.Fs.make_dir_all(artifacts)?
+        let clip = child_path(artifacts, "demo.mp4")
+        write_file(clip, "0123456789")?
+        let board = MemoryBoard {
+            attachments: [MemoryAttachment { id: "V1", file: AttachmentRef { path: clip, sha256: "vidhash" } }],
+        }
+        provide { BoardSource.Memory(board), Errands.Direct, PhoneAccess.Never, vstack.update.Updates.Never("0.9.0"), PrivateAccess.Off, Services.Idle, Trials.Idle } {
+            let full = respond(get("/artifacts/V1"), site(dir.path()))
+            assert full.status == 200
+            assert full.header("content-type") == .Some("video/mp4")
+            assert full.header("accept-ranges") == .Some("bytes")
+            assert std.text.from_utf8_lossy(full.body.view_of()) == "0123456789"
+
+            let head = respond(with(get("/artifacts/V1"), "range", "bytes=0-3"), site(dir.path()))
+            assert head.status == 206
+            assert head.header("content-range") == .Some("bytes 0-3/10")
+            assert head.header("content-type") == .Some("video/mp4")
+            assert std.text.from_utf8_lossy(head.body.view_of()) == "0123"
+
+            let tail = respond(with(get("/artifacts/V1"), "range", "bytes=6-"), site(dir.path()))
+            assert tail.status == 206
+            assert tail.header("content-range") == .Some("bytes 6-9/10")
+            assert std.text.from_utf8_lossy(tail.body.view_of()) == "6789"
+
+            let suffix = respond(with(get("/artifacts/V1"), "range", "bytes=-3"), site(dir.path()))
+            assert suffix.status == 206
+            assert suffix.header("content-range") == .Some("bytes 7-9/10")
+            assert std.text.from_utf8_lossy(suffix.body.view_of()) == "789"
+
+            let bad = respond(with(get("/artifacts/V1"), "range", "bytes=50-60"), site(dir.path()))
+            assert bad.status == 200
+            assert std.text.from_utf8_lossy(bad.body.view_of()) == "0123456789"
+        }
+    }
+}

@@ -1,0 +1,211 @@
+/// Decodes a video one frame at a time into a buffer of the caller, which every frame and seek writes over.
+/// `VideoDecoder` is all that the window knows: Media Foundation is its layer for Windows, and another system
+/// brings its own.
+namespace vstack.video
+
+@derive(Copy, Eq, Show)
+pub struct DecoderHandle {
+    pub raw: u64
+}
+
+@derive(Eq, Show)
+pub struct VideoInfo {
+    pub width: u32
+    pub height: u32
+    pub duration_ms: i64
+    pub fps: f32
+    pub hardware: bool
+    pub backend: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameMeta {
+    pub width: u32
+    pub height: u32
+    pub pts_ms: i64
+    pub frame_index: u64
+}
+
+@derive(Eq, Show)
+pub struct VideoError {
+    pub message: str
+}
+
+/// The only frame that is kept in memory.
+pub struct FrameSlot {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub pts_ms: i64 = 0
+    pub frame_index: u64 = 0u64
+    pub rgba: Vec<u8> = []
+}
+
+pub fn FrameSlot.prepare(mut slot: FrameSlot, width: u32, height: u32) {
+    let need = width.to_u64() * height.to_u64() * 4u64
+    if slot.rgba.len() != need {
+        slot.rgba = Vec.filled(need, 0u8)
+    }
+    slot.width = width
+    slot.height = height
+}
+
+pub fn FrameSlot.bytes(slot: FrameSlot) -> u64 { slot.rgba.len() }
+
+pub fn frame_index_at(pts_ms: i64, fps: f32) -> u64 {
+    if pts_ms <= 0 || fps <= 0.0 { return 0u64 }
+    ((pts_ms.to_f32() * fps) / 1000.0).round().max(0.0).to_u64()
+}
+
+pub fn frame_step_ms(fps: f32) -> i64 {
+    let rate = if fps > 0.1 { fps } else { 30.0 }
+    (1000.0 / rate).round().max(1.0).to_i64()
+}
+
+/// `fps` is 0 in a file that does not say it. `None` instead of a frame is the end.
+pub shareable service VideoDecoder {
+    fn open(path: str) -> Result<(DecoderHandle, VideoInfo), VideoError>
+    fn read_next(handle: DecoderHandle, fps: f32, mut slot: FrameSlot) -> Result<Option<FrameMeta>, VideoError>
+    fn seek_ms(handle: DecoderHandle, target_ms: i64, fps: f32, mut slot: FrameSlot) -> Result<Option<FrameMeta>, VideoError>
+    fn close(handle: DecoderHandle)
+}
+
+pub shareable extern service MediaFoundationNative {
+    priv fn open(
+        @ptr path: [u8], path_len: u64,
+        @ptr mut out_w: [u32], @ptr mut out_h: [u32],
+        @ptr mut out_duration_ms: [i64], @ptr mut out_fps: [f32], @ptr mut out_hw: [u32],
+    ) -> u64 = "vstack_mf_open";
+    priv fn read_frame(
+        handle: u64,
+        @ptr mut rgba_out: [u8], rgba_cap: u64,
+        @ptr mut out_w: [u32], @ptr mut out_h: [u32],
+        @ptr mut out_pts_ms: [i64], @ptr mut out_eof: [i32],
+    ) -> i32 = "vstack_mf_read_frame";
+    priv fn seek_ms(
+        handle: u64, target_ms: i64,
+        @ptr mut rgba_out: [u8], rgba_cap: u64,
+        @ptr mut out_w: [u32], @ptr mut out_h: [u32],
+        @ptr mut out_pts_ms: [i64], @ptr mut out_eof: [i32],
+    ) -> i32 = "vstack_mf_seek_ms";
+    priv fn close(handle: u64) = "vstack_mf_close";
+}
+
+/// `IMFSourceReader`, on the graphics card when its driver decodes the file and on the processor when not.
+pub layer VideoDecoder.MediaFoundation: VideoDecoder needs { MediaFoundationNative } {
+    fn open(path: str) -> Result<(DecoderHandle, VideoInfo), VideoError> {
+        let bytes: [u8] = path
+        let w: [u32; 1] = [0u32]
+        let h: [u32; 1] = [0u32]
+        let dur: [i64; 1] = [0]
+        let fps: [f32; 1] = [0.0]
+        let hw: [u32; 1] = [0u32]
+        let raw = MediaFoundationNative.open(bytes, bytes.len(), mut w, mut h, mut dur, mut fps, mut hw)
+        if raw == 0u64 { return .Err(VideoError { message: "This video cannot be played here." }) }
+        let backend = if hw[0] != 0u32 { "Media Foundation (DXVA)" } else { "Media Foundation" }
+        .Ok((DecoderHandle { raw }, VideoInfo {
+            width: w[0], height: h[0], duration_ms: dur[0], fps: fps[0],
+            hardware: hw[0] != 0u32, backend,
+        }))
+    }
+
+    fn read_next(handle: DecoderHandle, fps: f32, mut slot: FrameSlot) -> Result<Option<FrameMeta>, VideoError> {
+        if handle.raw == 0u64 { return .Err(VideoError { message: "Invalid video decoder handle" }) }
+        let w: [u32; 1] = [slot.width]
+        let h: [u32; 1] = [slot.height]
+        let pts: [i64; 1] = [0]
+        let eof: [i32; 1] = [0]
+        let cap = slot.rgba.len()
+        let ok = MediaFoundationNative.read_frame(handle.raw, mut slot.rgba, cap, mut w, mut h, mut pts, mut eof)
+        if ok == 0 { return .Err(VideoError { message: "The video stops here: its next frame cannot be read." }) }
+        if eof[0] != 0 { return .Ok(.None) }
+        slot.width = w[0]
+        slot.height = h[0]
+        slot.pts_ms = pts[0]
+        slot.frame_index = frame_index_at(pts[0], fps)
+        .Ok(.Some(FrameMeta { width: slot.width, height: slot.height, pts_ms: slot.pts_ms, frame_index: slot.frame_index }))
+    }
+
+    fn seek_ms(handle: DecoderHandle, target_ms: i64, fps: f32, mut slot: FrameSlot) -> Result<Option<FrameMeta>, VideoError> {
+        if handle.raw == 0u64 { return .Err(VideoError { message: "Invalid video decoder handle" }) }
+        let w: [u32; 1] = [slot.width]
+        let h: [u32; 1] = [slot.height]
+        let pts: [i64; 1] = [0]
+        let eof: [i32; 1] = [0]
+        let cap = slot.rgba.len()
+        let ok = MediaFoundationNative.seek_ms(handle.raw, target_ms, mut slot.rgba, cap, mut w, mut h, mut pts, mut eof)
+        if ok == 0 { return .Err(VideoError { message: "That moment of the video cannot be read." }) }
+        if eof[0] != 0 { return .Ok(.None) }
+        slot.width = w[0]
+        slot.height = h[0]
+        slot.pts_ms = pts[0]
+        slot.frame_index = frame_index_at(pts[0], fps)
+        .Ok(.Some(FrameMeta { width: slot.width, height: slot.height, pts_ms: slot.pts_ms, frame_index: slot.frame_index }))
+    }
+
+    fn close(handle: DecoderHandle) {
+        if handle.raw != 0u64 { MediaFoundationNative.close(handle.raw) }
+    }
+}
+
+/// An invented video, of one colour in each frame.
+pub struct MemoryClip {
+    pub path: str
+    pub width: u32
+    pub height: u32
+    pub fps: f32
+    pub frames: u64
+}
+
+/// Invented videos for tests, with no codec of the system.
+pub layer VideoDecoder.Memory(clips: Vec<MemoryClip>): VideoDecoder {
+    fn open(path: str) -> Result<(DecoderHandle, VideoInfo), VideoError> {
+        for i in 0u64..clips.len() {
+            if clips[i].path == path {
+                let c = clips[i]
+                let dur = (c.frames.to_f32() * 1000.0 / c.fps).round().to_i64()
+                return .Ok((DecoderHandle { raw: i + 1u64 }, VideoInfo {
+                    width: c.width, height: c.height, duration_ms: dur, fps: c.fps, hardware: false, backend: "Memory",
+                }))
+            }
+        }
+        .Err(VideoError { message: "No memory clip for '$path'" })
+    }
+
+    fn read_next(handle: DecoderHandle, fps: f32, mut slot: FrameSlot) -> Result<Option<FrameMeta>, VideoError> {
+        if handle.raw == 0u64 || handle.raw > clips.len() { return .Err(VideoError { message: "Invalid handle" }) }
+        let idx = handle.raw - 1u64
+        let c = clips[idx]
+        let next = if slot.pts_ms == 0 && slot.frame_index == 0u64 && slot.rgba.len() > 0u64 && slot.rgba[3] == 0u8 { 0u64 } else { slot.frame_index + 1u64 }
+        if next >= c.frames { return .Ok(.None) }
+        fill_synthetic(mut slot, c.width, c.height, next, fps)
+        .Ok(.Some(FrameMeta { width: slot.width, height: slot.height, pts_ms: slot.pts_ms, frame_index: slot.frame_index }))
+    }
+
+    fn seek_ms(handle: DecoderHandle, target_ms: i64, fps: f32, mut slot: FrameSlot) -> Result<Option<FrameMeta>, VideoError> {
+        if handle.raw == 0u64 || handle.raw > clips.len() { return .Err(VideoError { message: "Invalid handle" }) }
+        let idx = handle.raw - 1u64
+        let c = clips[idx]
+        if c.frames == 0u64 { return .Ok(.None) }
+        let f = std.num.min(frame_index_at(target_ms, fps), c.frames - 1u64)
+        fill_synthetic(mut slot, c.width, c.height, f, fps)
+        .Ok(.Some(FrameMeta { width: slot.width, height: slot.height, pts_ms: slot.pts_ms, frame_index: slot.frame_index }))
+    }
+
+    fn close(handle: DecoderHandle) { let _ = handle }
+}
+
+priv fn fill_synthetic(mut slot: FrameSlot, w: u32, h: u32, frame: u64, fps: f32) {
+    slot.prepare(w, h)
+    let r = ((frame * 17u64) % 256u64).to_u8()
+    let g = ((frame * 53u64) % 256u64).to_u8()
+    let b = ((frame * 97u64) % 256u64).to_u8()
+    let total = w.to_u64() * h.to_u64()
+    for p in 0u64..total {
+        slot.rgba[p * 4u64 + 0u64] = r
+        slot.rgba[p * 4u64 + 1u64] = g
+        slot.rgba[p * 4u64 + 2u64] = b
+        slot.rgba[p * 4u64 + 3u64] = 255u8
+    }
+    slot.pts_ms = (frame.to_f32() * 1000.0 / fps).round().to_i64()
+    slot.frame_index = frame
+}

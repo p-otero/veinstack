@@ -4,7 +4,7 @@ import { contrasted, onContrast } from './contrast.js'
 import { boardServer } from './server.js'
 import { copy, openChat, openLink } from './outside.js'
 import { glass } from './glass.js'
-import { firstFrame, isFilm, isPlaying, play } from './film.js'
+import { firstFrame, isFilm, viewerFilm } from './film.js'
 import { address } from './address.js'
 import { pictureShelf } from './pictures.js'
 import { onPaper } from './print.js'
@@ -56,8 +56,10 @@ const relayed = (e, takes) => {
 }
 
 /** A press on words focuses their area, and the app only moves the keyboard while the surface or a control has it. */
-const takeKeyboard = surface => {
+const takeKeyboard = (surface, pressed) => {
   const active = document.activeElement
+  // The browser moves the keyboard to the words under the pointer after the app gave it to the control.
+  if (pressed?.isConnected && !isTyping(active)) return pressed.focus({ preventScroll: true })
   if (!surface.contains(active) || active.classList.contains('area')) surface.focus({ preventScroll: true })
 }
 
@@ -93,6 +95,7 @@ const selectByPointer = (surface, ownsDrag) => {
     }
     if (press.selecting) e.stopImmediatePropagation()
   })
+  listen('focusin', e => { if (press && e.target.matches?.('button')) press.control ??= e.target })
   let blockingTouch = false
   const stopTouch = e => { if (e.cancelable && ownsDrag()) e.preventDefault() }
   const blockTouch = on => {
@@ -105,7 +108,7 @@ const selectByPointer = (surface, ownsDrag) => {
     if (press?.id !== e.pointerId) return
     blockTouch(false)
     if (press.selecting) e.stopImmediatePropagation()
-    else if (getSelection().isCollapsed) takeKeyboard(surface)
+    else if (getSelection().isCollapsed) takeKeyboard(surface, press.control)
     press = null
   })
   listen('pointercancel', e => {
@@ -137,7 +140,7 @@ export async function openWindow(bytes, width, height, reduced) {
   const dark = matchMedia('(prefers-color-scheme: dark)'), still = matchMedia('(prefers-reduced-motion: reduce)'), finger = matchMedia('(pointer: coarse)')
   const room = size => ({ ptr: blood.blood_alloc(size, 16) >>> 0, size })
   const server = boardServer()
-  let page = room(PAGE_BYTES), alarm = 0
+  let page = room(PAGE_BYTES), wish = room(1024), alarm = 0
 
   const relay = item => {
     if (item) {
@@ -181,6 +184,22 @@ export async function openWindow(bytes, width, height, reduced) {
     new Uint8Array(blood.memory.buffer, ptr, data.length).set(data)
     try { return call(ptr, data.length) } finally { blood.blood_free(ptr, size) }
   }
+  const film = viewerFilm({
+    meta: (source, w, h, ms, fps) => { if (!ui.dead) withText(source, (ptr, len) => blood.video_meta(handle, w, h, ms, fps, ptr, len)) },
+    frame: (source, ms, playing) => { if (!ui.dead) withText(source, (ptr, len) => blood.video_frame(handle, ms, playing, ptr, len)) },
+    error: (source, why) => { if (!ui.dead) withText(source, (ptr, len) => withText(why, (said, size) => blood.video_error(handle, ptr, len, said, size))) },
+  }, () => { if (!ui.dead) relay() })
+  pictures.setFilm(film.picture)
+  const followFilm = () => {
+    const take = () => blood.video_state(handle, wish.ptr, wish.size)
+    let length = take()
+    if (length > wish.size) {
+      blood.blood_free(wish.ptr, wish.size)
+      wish = room(length)
+      length = take()
+    }
+    film.follow(length > 0 ? JSON.parse(decoder.decode(new Uint8Array(blood.memory.buffer, wish.ptr, length))) : null)
+  }
   const answer = (id, { status, text, etag = '' }) => {
     if (ui.dead) return
     withText(etag, (tag, size) => withText(text, (ptr, len) => blood.answer_page(handle, id, status, Date.now(), tag, size, ptr, len)))
@@ -197,7 +216,6 @@ export async function openWindow(bytes, width, height, reduced) {
       if (/^t3code:\/\/threads\//.test(href)) openChat(href)
       else if (/^(https?:|\/artifacts\/)/.test(href)) openLink(href)
     },
-    Play: ({ href }) => play(href),
     StartAgain: () => location.reload(),
   }
   /** Carries out what the page asks for, now and when it says that it has more. */
@@ -218,6 +236,7 @@ export async function openWindow(bytes, width, height, reduced) {
     if (document.title !== title) document.title = title
     place.follow(named)
     pictures.look(JSON.parse(named).task ?? '')
+    followFilm()
     for (const line of asked) {
       const errand = JSON.parse(line)
       const [[name, value]] = typeof errand === 'string' ? [[errand]] : Object.entries(errand)
@@ -258,7 +277,7 @@ export async function openWindow(bytes, width, height, reduced) {
 
   window.addEventListener('pointerdown', () => words.finishScroll(), { capture: true })
   window.addEventListener('keydown', e => {
-    if (e.key === RELAY || e.isComposing || e.defaultPrevented || isPlaying()) return
+    if (e.key === RELAY || e.isComposing || e.defaultPrevented) return
     words.finishScroll()
     if (e.shiftKey && !getSelection().isCollapsed && !isTyping(e.target)) return
     const item = relayed(e, (code, mods) => blood.takes_key(handle, code, mods))

@@ -841,3 +841,99 @@ test "a non-ui review task shows Approve and Reject on desktop and phone" {
         assert d.s.overlay is .Approve
     }
 }
+
+priv fn video_attachment(attempt: str, id: str) -> str {
+    "{\"id\":\"$id\",\"attempt\":\"$attempt\",\"name\":\"$id.mp4\",\"kind\":\"video\",\"src\":\"/artifacts/$id\",\"href\":\"/artifacts/$id\",\"alt\":\"Walkthrough recording\"}"
+}
+
+test "video viewer supports Play/Pause, -1f/+1f step, speed 0.25x-2x, A-B loop, seek, and maximize" {
+    let att = attempt("TDW-030-A1", "succeeded", "")
+    let items = std.text.join([video_attachment("TDW-030-A1", "clip1"), picture("TDW-030-A1", "shot1")], ",")
+    let task_json = "{\"id\":\"TDW-030\",\"title\":\"Video review\",\"project\":\"Tidewater\",\"status\":\"review\",\"analysisMode\":\"autonomous\",\"dependsOn\":[],\"acceptance\":[],\"attempts\":[$att],\"attachments\":[$items],\"updatedAt\":\"$AT\"}"
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Load(board_of([task_json])))
+    d.send(.Task("TDW-030"))
+    // Open video in integrated viewer
+    d.send(.Detail(.View("TDW-030-A1", 0u64)))
+    assert d.s.overlay is .Viewer
+    let .Some(v0) = vstack.page.detail.active_video(d.s) else { assert false; return }
+    assert v0.source == "/artifacts/clip1" && !v0.playing
+
+    // Host reports metadata
+    d.send(.Detail(.VideoMeta { source: "/artifacts/clip1", width: 1280u32, height: 720u32, duration_ms: 10000, fps: 30.0 }))
+    let .Some(v1) = vstack.page.detail.active_video(d.s) else { assert false; return }
+    assert v1.ready && v1.width == 1280u32 && v1.duration_ms == 10000
+
+    // A keyboard's Space, with the keyboard on Play and on another control
+    d.key(.Space, ui.Mods {})
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
+    d.key(.Space, ui.Mods {})
+    assert !(vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
+
+    // Play/Pause via Space
+    d.key(.Char { ch: ' ' }, ui.Mods {})
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
+    d.key(.Char { ch: ' ' }, ui.Mods {})
+    assert !(vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
+
+    // Step +1f / -1f via '.' and ','
+    d.key(.Char { ch: '.' }, ui.Mods {})
+    let after_next = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert after_next.position_ms == 33 && after_next.frame_number() == 1u64
+    d.key(.Char { ch: ',' }, ui.Mods {})
+    let after_prev = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert after_prev.position_ms == 0 && after_prev.frame_number() == 0u64
+
+    // Speed cycle 1x -> 1.5x -> 2x -> 0.25x -> 0.5x -> 1x
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).speed_label() == "1x"
+    d.send(.Detail(.VideoSpeedCycle))
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).speed_label() == "1.5x"
+    d.send(.Detail(.VideoSpeedCycle))
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).speed_label() == "2x"
+    d.send(.Detail(.VideoSpeedCycle))
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).speed_label() == "0.25x"
+    d.send(.Detail(.VideoSpeedCycle))
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).speed_label() == "0.5x"
+    d.send(.Detail(.VideoSpeedCycle))
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).speed_label() == "1x"
+
+    // Seek + A-B loop cycle + wrap-around
+    d.send(.Detail(.VideoSeek(2000)))
+    assert vstack.page.detail.format_timecode(4120) == "00:04.12"
+    d.key(.Char { ch: 'l' }, ui.Mods {})
+    let loop_a = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert loop_a.loop_a == .Some(2000) && loop_a.loop_b is .None
+    d.send(.Detail(.VideoSeek(5000)))
+    d.key(.Char { ch: 'l' }, ui.Mods {})
+    let loop_ab = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert loop_ab.loop_a == .Some(2000) && loop_ab.loop_b == .Some(5000)
+
+    // Reaching B while playing wraps back to A
+    d.send(.Detail(.VideoFrame { source: "/artifacts/clip1", position_ms: 5050, playing: true }))
+    let wrapped = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert wrapped.position_ms == 2000 && wrapped.playing
+
+    // Clear A-B loop
+    d.key(.Char { ch: 'l' }, ui.Mods {})
+    let cleared = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert cleared.loop_a is .None && cleared.loop_b is .None
+
+    // Zoom + Maximize work on video viewer
+    d.key(.Char { ch: '+' }, ui.Mods {})
+    d.key(.Char { ch: 'm' }, ui.Mods {})
+    assert d.s.dialog_maximized
+
+    // The last frame is the last one also when the host says that it got to the end, and the step before it is another.
+    d.send(.Detail(.VideoFrame { source: "/artifacts/clip1", position_ms: 10000, playing: false }))
+    let end = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert end.frame_number() == 299u64 && end.frame_after(-1) == 9933
+
+    // Playing again from the end starts from the beginning
+    d.send(.Detail(.VideoToggle))
+    let again = vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}
+    assert again.playing && again.position_ms == 0
+
+    // Stepping right moves from video to the image attachment
+    d.key(.Right, ui.Mods {})
+    assert vstack.page.detail.active_video(d.s) is .None
+}

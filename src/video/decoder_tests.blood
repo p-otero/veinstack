@@ -1,0 +1,76 @@
+namespace vstack.video
+
+test "memory decoder reuses a single active RGBA frame buffer across reads and seeks" {
+    let clips: Vec<MemoryClip> = [MemoryClip { path: "demo.mp4", width: 8u32, height: 4u32, fps: 25.0, frames: 10u64 }]
+    provide { VideoDecoder.Memory(clips) } {
+        let .Ok((handle, info)) = VideoDecoder.open("demo.mp4") else { assert false; return }
+        assert info.width == 8u32 && info.height == 4u32
+        assert info.duration_ms == 400
+        let slot = FrameSlot {}
+        slot.prepare(info.width, info.height)
+        assert slot.bytes() == 128u64
+
+        let .Ok(.Some(f0)) = VideoDecoder.read_next(handle, info.fps, mut slot) else { assert false; return }
+        assert f0.frame_index == 0u64 && f0.pts_ms == 0
+        assert slot.rgba[0] == 0u8 && slot.rgba[3] == 255u8
+        assert slot.bytes() == 128u64
+
+        let .Ok(.Some(f1)) = VideoDecoder.read_next(handle, info.fps, mut slot) else { assert false; return }
+        assert f1.frame_index == 1u64 && f1.pts_ms == 40
+        assert slot.rgba[0] == 17u8 && slot.rgba[1] == 53u8 && slot.rgba[2] == 97u8 && slot.rgba[3] == 255u8
+        assert slot.bytes() == 128u64
+
+        let .Ok(.Some(f5)) = VideoDecoder.seek_ms(handle, 200, info.fps, mut slot) else { assert false; return }
+        assert f5.frame_index == 5u64 && f5.pts_ms == 200
+        assert slot.rgba[0] == 85u8 && slot.bytes() == 128u64
+
+        VideoDecoder.close(handle)
+    }
+}
+
+/// 50 frames of 390 x 844 at 25 a second with one key frame. Each is a grey lighter than the one before.
+priv const GREYS: str = "src/video/fixtures/greys.mp4"
+
+/// The frame that a buffer shows, by its grey: video keeps black in 16 and white in 235.
+priv fn grey_frame(slot: FrameSlot) -> i64 {
+    let middle = (slot.width.to_u64() * (slot.height.to_u64() / 2u64) + slot.width.to_u64() / 2u64) * 4u64
+    (slot.rgba[middle].to_f32() * 219.0 / 255.0 / 4.0).round().to_i64()
+}
+
+test "Media Foundation reads, seeks and steps to the exact frame, in one buffer" {
+    provide { MediaFoundationNative } {
+        provide { VideoDecoder.MediaFoundation } {
+            let .Ok((handle, info)) = VideoDecoder.open(GREYS) else { assert false; return }
+            defer VideoDecoder.close(handle)
+            assert info.width == 390u32 && info.height == 844u32
+            assert info.duration_ms == 2000 && info.fps == 25.0
+            let slot = FrameSlot {}
+            slot.prepare(info.width, info.height)
+            let size = slot.bytes()
+            for at in 0i64..3i64 {
+                let .Ok(.Some(own)) = VideoDecoder.read_next(handle, info.fps, mut slot) else { assert false; return }
+                assert own.pts_ms == at * 40
+                assert grey_frame(slot) == at
+            }
+            for (to, frame) in [(1000i64, 25i64), (40i64, 1i64), (1960i64, 49i64), (1500i64, 37i64)] {
+                let .Ok(.Some(own)) = VideoDecoder.seek_ms(handle, to, info.fps, mut slot) else { assert false; return }
+                assert "$to ms: ${own.frame_index}, ${grey_frame(slot)}" == "$to ms: $frame, $frame"
+            }
+            let .Ok(.Some(after)) = VideoDecoder.read_next(handle, info.fps, mut slot) else { assert false; return }
+            assert grey_frame(slot) == after.frame_index.to_i64()
+            // The last pixel is of the picture too, and not of the blocks around it.
+            assert slot.rgba[size - 4u64] == slot.rgba[0] && slot.rgba[size - 1u64] == 255u8
+            while VideoDecoder.read_next(handle, info.fps, mut slot) is .Ok(.Some(_)) {}
+            assert grey_frame(slot) == 49 && slot.bytes() == size
+        }
+    }
+}
+
+test "a file that is not a video says so" {
+    provide { MediaFoundationNative } {
+        provide { VideoDecoder.MediaFoundation } {
+            assert VideoDecoder.open("src/video/package.blood") is .Err(_)
+            assert VideoDecoder.open("src/video/fixtures/nothing.mp4") is .Err(_)
+        }
+    }
+}

@@ -99,6 +99,12 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 
 - «How it was sorted», en Details, enseña y cambia el tipo de trabajo, el tamaño y la revisión (`detail_sorting` habla con
   el servidor, `detail_sorted` lo dibuja). Se pide con la pestaña a la vista, porque el tablero no lo manda.
+- Un vídeo adjunto se ve en el mismo visor que las capturas (`detail_viewer`). Los mandos son los mismos en las dos caras;
+  cambia quién abre el fichero:
+  - En la ventana, `vstack.video`. `VideoDecoder` guarda un solo fotograma y hoy lo hace con Media Foundation, en la tarjeta
+    gráfica si puede. Otro sistema es otra implementación de ese servicio. Se abre fuera del hilo que pinta, y sin sonido.
+  - En la web, el `<video>` del navegador (`film.js`), que pide el fichero por partes con `Range`.
+  - Los fotogramas por segundo salen del fichero. Si no los dice, la página enseña «—» en lugar del número.
 
 ### Lo que el diseño pide y VeinStack no sabe
 
@@ -107,7 +113,6 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 | Resumen del agente en Review | Un texto del intento sobre lo que hizo |
 | Capturas y pruebas de cada criterio | La relación de un criterio con sus capturas y comprobaciones. Se enseñan las del intento que lo comprobó |
 | Antes y después | Capturas de la base, emparejadas con las de la rama |
-| Vídeo | Un tipo de adjunto de vídeo |
 | Por qué nadie lo ha probado | El motivo de un criterio sin comprobar |
 | «It works» en un criterio | El veredicto de la persona por criterio |
 | Comentarios en líneas y capturas | Comentarios guardados |

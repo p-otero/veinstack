@@ -1,5 +1,6 @@
 // node src/web/check/live.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : the built page against an invented server.
 import { spawnSync } from "node:child_process"
+import { readFileSync } from "node:fs"
 import { crc32, deflateSync } from "node:zlib"
 import { boardServer } from "./board-server.mjs"
 import { sleep, until } from "./browser.mjs"
@@ -47,6 +48,28 @@ const bands = (width, height) => {
   head.set([8, 2], 8)
   const row = Buffer.concat([Buffer.from([0]), ...Array.from({ length: width }, (_, x) => Buffer.from([0, 1, 2].map((band) => (band === Math.floor((3 * x) / width) ? 255 : 0))))])
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", deflateSync(Buffer.concat(Array(height).fill(row)))), chunk("IEND", Buffer.alloc(0))])
+}
+
+/** 50 frames of 390 x 844 at 25 a second, each a grey lighter than the one before, from 16 in steps of 4. */
+const GREYS = new URL("../../video/fixtures/greys.mp4", import.meta.url)
+/** The frame that the viewer paints, by its grey, and the one it says. */
+const frames = async (page) => {
+  const { x, y } = await page.evaluate("({ x: innerWidth / 2, y: innerHeight / 2 - 60 })"), png = (await page.shot()).toString("base64")
+  const [grey, said] = await page.evaluate(`(async () => {
+    const image = await createImageBitmap(await (await fetch('data:image/png;base64,${png}')).blob()), ink = new OffscreenCanvas(1, 1).getContext('2d')
+    ink.drawImage(image, -${x} * image.width / innerWidth, -${y} * image.width / innerWidth)
+    return [ink.getImageData(0, 0, 1, 1).data[0], wordsOf().map(own => /\\d\\d:\\d\\d\\.\\d\\d.* f(\\d+|—)$/.exec(own.textContent)?.[1]).find(Boolean)]
+  })()`)
+  return { painted: Math.round((grey * 219) / 255 / 4), said: Number(said) }
+}
+const onFrame = (page, wanted) => until(`frame ${wanted}`, async () => {
+  const { painted, said } = await frames(page)
+  return painted === wanted && said === wanted
+}, 4000).catch(async (error) => { throw Error(`${error.message}, it is ${JSON.stringify(await frames(page))}`) })
+const filmed = (server) => {
+  const own = server.task("TDW-005")
+  own.attachments = [{ id: "V1", attempt: "TDW-005-A2", name: "greys.mp4", kind: "video", src: "/artifacts/V1", href: "/artifacts/V1", alt: "The greys of the tide" }]
+  server.films["/artifacts/V1"] = readFileSync(GREYS)
 }
 
 /** The task's page: what has its name on it, by view. */
@@ -245,6 +268,80 @@ const CASES = {
     assert(VIEWS.review.test(await holder(straight)), "the keyboard is in the task", await holder(straight))
     await straight.key("Escape", { vk: 27 })
     await reaches(straight, "?project=TDW&view=table")
+  },
+  "a video plays in the viewer, to the exact frame": async (open, server, shot) => {
+    filmed(server)
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    await hit(page, "Play The greys", 9000)
+    await onFrame(page, 0)
+    assert(await seen(page, "390×844 · 25 fps"), "its size and its frames a second")
+    assert(server.heard.some((own) => own.path === "/artifacts/V1" && own.status === 206), "it came by parts")
+    for (const frame of [1, 2, 3]) {
+      await hit(page, "Step next")
+      await onFrame(page, frame)
+    }
+    await hit(page, "Step previous")
+    await onFrame(page, 2)
+    await hit(page, "Play (Space)")
+    await until("it to play", () => control(page, "Pause"), 1000)
+    await sleep(200)
+    const space = () => page.key(" ", { code: "Space", vk: 32, text: " " })
+    await space()
+    await until("it to stop", () => control(page, "Play (Space)"), 1000)
+    await page.settle(200)
+    const stopped = await frames(page)
+    assert(stopped.said > 6 && stopped.said < 40 && stopped.painted === stopped.said, "where it stopped", stopped)
+    const [from, to] = await page.evaluate("(() => { const play = document.querySelector('[aria-label^=\"Play (Space)\"]').getBoundingClientRect(), time = boxOf('00:'); return [[play.left, time.y], [time.left - 12, time.y]] })()")
+    await page.click(from[0] + (to[0] - from[0]) * 0.5, from[1])
+    await onFrame(page, 25)
+    await page.drag([from[0] + (to[0] - from[0]) * 0.5, from[1]], [from[0] + (to[0] - from[0]) * 0.8, from[1]])
+    await onFrame(page, 40)
+    await space()
+    await until("it to play after the bar", () => control(page, "Pause"), 1000)
+    await until("its end", () => control(page, "Play (Space)"), 3000)
+    await onFrame(page, 49)
+    await page.click(from[0] + (to[0] - from[0]) * 0.8, from[1])
+    await onFrame(page, 40)
+    await hit(page, "Set A-B loop start")
+    await page.click(from[0] + (to[0] - from[0]) * 0.9, from[1])
+    await onFrame(page, 45)
+    await hit(page, "Set A-B loop end")
+    await hit(page, "Speed 1x")
+    await until("another speed", () => control(page, "Speed 1.5x"), 1000)
+    await hit(page, "Play (Space)")
+    const passed = []
+    for (let i = 0; i < 12; i++) passed.push((await frames(page)).said)
+    assert(passed.every((own) => own >= 39 && own <= 46) && passed.some((own, i) => own < passed[i - 1]), "it goes round between A and B", passed)
+    await hit(page, "Clear A-B loop")
+    await until("its end", () => control(page, "Play (Space)"), 3000)
+    await onFrame(page, 49)
+    await hit(page, "Step previous")
+    await onFrame(page, 48)
+    await hit(page, "Maximize")
+    await onFrame(page, 48)
+    await shot(page, "film")
+    await hit(page, "Close (Esc)")
+    const asked = server.heard.length
+    await until("the viewer to close", async () => !(await control(page, "Step next")), 1000)
+    await sleep(300)
+    same(server.heard.slice(asked).filter((own) => own.path === "/artifacts/V1").length, 0, "nothing more is asked of the video")
+  },
+  "a phone plays a video, and one that is broken says so": async (open, server, shot) => {
+    filmed(server)
+    const page = await fromPhone(open, server, ANDROID, { query: "?project=TDW&task=TDW-005" })
+    await until("the video", () => control(page, "Play The greys"), 9000)
+    await tap(page, "Play The greys")
+    await onFrame(page, 0)
+    await fitsFingers(page)
+    await tap(page, "Step next")
+    await onFrame(page, 1)
+    await tap(page, "Play (Space)")
+    await until("its end", async () => (await frames(page)).painted === 49 && (await control(page, "Play (Space)")), 5000)
+    await shot(page, "film-phone")
+    server.films["/artifacts/V1"] = Buffer.from("this is not a video")
+    const other = await open({ query: "?project=TDW&task=TDW-005" })
+    await hit(other, "Play The greys", 9000)
+    await shows(other, "This browser cannot play the video.")
   },
   "the views of a task have theirs, and going back leaves them all at once": async (open, server, shot) => {
     branched(server, "TDW-006")

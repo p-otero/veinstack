@@ -22,11 +22,12 @@ const bodyOf = async (request) => {
 
 /**
  * A `vstack serve` with an invented board and the guards of the real one, on a port of its own. `rules` answers a path
- * before it does: a function that returns nothing, or `[status, body]`, and may wait. `files` holds the pictures of the attachments.
+ * before it does: a function that returns nothing, or `[status, body]`, and may wait. `files` holds the pictures of the attachments,
+ * and `films` their videos, which it gives by parts.
  */
 export const boardServer = async (folder, { port = 0, home = "invented" } = {}) => {
   const board = JSON.parse(readFileSync(FIXTURE, "utf8"))
-  const heard = [], rules = {}, files = {}, open = new Set()
+  const heard = [], rules = {}, files = {}, films = {}, open = new Set()
   let token = "", messages = 0, server
   const task = (id) => board.tasks.find((own) => own.id === id)
   const touch = (own) => { own.updatedAt = new Date(Date.parse(own.updatedAt) + 60_000).toISOString() }
@@ -119,6 +120,14 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
       const source = JSON.stringify({ kind: "live", api: "/api/board", actions: "/api/tasks", token })
       return say(200, "text/html", (folder ? readFileSync(join(folder, "index.html"), "utf8") : MARKER).replace(MARKER, `<script type="application/json" id="board-source">${source}</script>`))
     }
+    if (films[path]) {
+      const film = films[path], [, first, last] = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? "") ?? []
+      heard.push(call)
+      call.status = first ? 206 : 200
+      const part = first ? film.subarray(Number(first), last ? Number(last) + 1 : film.length) : film
+      response.writeHead(call.status, { "content-type": "video/mp4", "content-length": part.length, "accept-ranges": "bytes", ...(first && { "content-range": `bytes ${first}-${Number(first) + part.length - 1}/${film.length}` }) })
+      return response.end(part)
+    }
     if (files[path]) return say(200, "image/png", files[path])
     const bytes = folder && file(path)
     return bytes ? say(200, TYPES[extname(path)] ?? "application/octet-stream", bytes) : say(404, "application/json", JSON.stringify({ error: `'${path}' is not a vstack serve route` }))
@@ -140,5 +149,5 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
     await new Promise((done) => server.close(done))
   }
   await start()
-  return { board, task, touch, heard, rules, files, renew, start, stop, url: `http://127.0.0.1:${port}/`, port, count: (method, start) => heard.filter((own) => own.method === method && own.path.startsWith(start)).length }
+  return { board, task, touch, heard, rules, files, films, renew, start, stop, url: `http://127.0.0.1:${port}/`, port, count: (method, start) => heard.filter((own) => own.method === method && own.path.startsWith(start)).length }
 }

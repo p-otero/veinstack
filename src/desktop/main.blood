@@ -38,12 +38,28 @@ priv fn window(title: str, w: f32, h: f32, dark: bool, visible: bool, mut sh: ui
 }
 
 /// Loads the pictures the last frame asked for, and says how large they are.
-priv fn load_pictures(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame, folder: str, online: bool) -> Vec<vstack.page.Msg> needs { ui.WindowHost, std.sys.Fs } {
+priv fn load_pictures(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame, folder: str, online: bool) -> Vec<vstack.page.Msg> needs { Board, ui.WindowHost, std.sys.Fs } {
     let out: Vec<vstack.page.Msg> = []
     if !f.pictures.waiting { return out }
     let _ = r.with_window(Win {}) { mut own => for size in f.pictures.load(folder, online, mut own) { out.push(.Detail(.Picture(size.clone()))) } }
     r.invalidate(Win {})
     move out
+}
+
+/// Shows the frame that is due in the viewer, and tells the page where the video is.
+priv fn sync_video(mut r: ui.app.Runner<Win, vstack.page.Msg>, s: vstack.page.State, mut f: Frame, folder: str, now_ms: i64) -> Vec<vstack.page.Msg> needs { Board, vstack.video.VideoDecoder, ui.WindowHost } {
+    let out: Vec<vstack.page.Msg> = []
+    let _ = r.with_window(Win {}) { mut own => out = f.video.sync(s, folder, now_ms, mut own) }
+    if !out.is_empty() { r.invalidate(Win {}) }
+    move out
+}
+
+/// Shows a video that is open at last.
+priv fn hear_film(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.State, mut f: Frame, film: OpenFilm) needs { vstack.video.VideoDecoder, ui.WindowHost } {
+    let out: Vec<vstack.page.Msg> = []
+    let _ = r.with_window(Win {}) { mut own => out = f.video.hear(film, s, mut own) }
+    for msg in out { let _ = r.send(mut s, Win {}, msg.clone(), vstack.page.on) }
+    r.invalidate(Win {})
 }
 
 /// Paints a picture that came from the server, and says how large it is.
@@ -148,7 +164,7 @@ priv const LAST_WAIT_NS: u64 = 2_000_000_000u64
 
 /// Opens the window until it is closed, and ends the process with it: what still waits for an answer is
 /// not waited for.
-pub fn open(live: bool, project: Option<str>) needs { Board, Screen, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn open(live: bool, project: Option<str>) needs { Board, Screen, vstack.video.VideoDecoder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let line = Line.open()
     scope {
         let first = fork { line.carry() }
@@ -166,7 +182,7 @@ pub fn open(live: bool, project: Option<str>) needs { Board, Screen, std.sys.Clo
     line.release()
 }
 
-priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen, vstack.video.VideoDecoder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let theme_key = option("--theme-key") ?? PERSONALIZE
     let pictures = option("--pictures") ?? "."
     let browser = option("--browser")
@@ -222,6 +238,7 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
             feed.see(!minimized(own_handle))
         }
         for msg in load_pictures(mut r, mut f, pictures, live) { let _ = r.send(mut state, Win {}, msg.clone(), vstack.page.on) }
+        for msg in sync_video(mut r, state, mut f, pictures, (r.now_ns() / 1_000_000u64).to_i64()) { let _ = r.send(mut state, Win {}, msg.clone(), vstack.page.on) }
         let task = state.task_in_view()
         if f.pictures.left(task) { let _ = r.with_window(Win {}) { mut own => f.pictures.release(task, mut own) } }
         for request in f.pictures.wanted {
@@ -229,9 +246,16 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
             pictures_out += 1u64
         }
         f.pictures.wanted.clear()
+        if f.video.asks() is .Some(request) {
+            let _ = line.asks.try_send(request.clone())
+            pictures_out += 1u64
+        }
         let now_ms = wall_ms()
         while line.told.try_recv() is .Ok(own) {
-            if own.id < 0 {
+            if own.film is .Some(film) {
+                pictures_out -= 1u64
+                hear_film(mut r, mut state, mut f, film)
+            } else if own.id < 0 {
                 pictures_out -= 1u64
                 hear_picture(mut r, mut state, mut f, own.id, own.picture)
             } else { feed.answer(own.id, own.answer.status, own.answer.body, now_ms, own.answer.etag) }
@@ -244,7 +268,7 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
                 .Say { text } => { let _ = r.with_window(Win {}) { mut own => let _ = own.a11y_announce(text, true) } }
                 .StartAgain => { if Board.start_again(state.project) { leaving = true } }
                 .Keep { key, value } => choices.keep(key, value, now_ms),
-                .Link { href } | .Play { href } => follow_link(mut r, mut state, mut f, href, browser),
+                .Link { href } => follow_link(mut r, mut state, mut f, href, browser),
                 _ => {},
             }
         }
@@ -252,8 +276,10 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
         if feed.stirs() { r.invalidate(Win {}) }
         if leaving { break }
         if choices.rest_ms(now_ms) is .Some(0) { let _ = choices.write() }
-        r.set_idle_wait_ms(if pictures_out > 0u64 { ANSWER_WAIT_MS } else { idle_ms(feed, choices, now_ms, look_ms.to_i64()) })
+        let rest = if pictures_out > 0u64 { ANSWER_WAIT_MS } else { idle_ms(feed, choices, now_ms, look_ms.to_i64()) }
+        r.set_idle_wait_ms(std.num.min(rest, f.video.rest_ms((r.now_ns() / 1_000_000u64).to_i64()) ?? rest))
     }
+    let _ = r.with_window(Win {}) { mut own => f.video.release(mut own) }
     let _ = choices.write()
     let until = std.sys.Clock.now() + LAST_WAIT_NS
     while feed.writes() && std.sys.Clock.now() < until {
@@ -266,9 +292,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let picture = option("--board") ?? "src/page/fixtures/board.json"
     if option("--shots") is .Some(list) {
         let good = false
-        provide { Chrome, ui.WindowHost } { good = shots(list, picture, fonts_folder()) }
+        provide { vstack.video.MediaFoundationNative } {
+            provide { Chrome, ui.WindowHost, Board.Picture(picture), vstack.video.VideoDecoder.MediaFoundation } { good = shots(list, picture, fonts_folder()) }
+        }
         return if good { 0u8 } else { 1u8 }
     }
-    provide { std.tasks.PoolTasks, Board.Picture(picture), ui.WindowHost, Chrome, Icons, Links, Registry, Windows, Zones } { open(false, option("--project")) }
+    provide { vstack.video.MediaFoundationNative } {
+        provide { std.tasks.PoolTasks, Board.Picture(picture), vstack.video.VideoDecoder.MediaFoundation, ui.WindowHost, Chrome, Icons, Links, Registry, Windows, Zones } { open(false, option("--project")) }
+    }
     0u8
 }
