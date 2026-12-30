@@ -1,0 +1,101 @@
+namespace vstack.board
+
+priv const DAY: i64 = 1_900_000_000_000
+
+priv fn pictures_code(bench: TrialBench, app: TrialApp, choice: DatabaseChoice) -> str needs { WindowsProcesses, DatabaseServers } {
+    provide { Keepers.Test } { outcome_code(try start_for_pictures(bench.caller, one_app(bench, app), choice, DAY)) }
+}
+
+test "pictures run only accepted commands, never with the shared database and only of a page" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-pictures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 9770)?
+        let home = bench.caller.home.clone()
+        let app = TrialApp { prepare: [PrepareStep { command: "npm run seed" }], ..web_only("npm run dev") }
+        assert pictures_code(bench, app, .Empty) == "command_not_accepted"
+        assert [one.command.clone() for one in commands_to_accept(home, one_app(bench, app))] == ["npm run seed", "npm run dev"]
+        // Accepted at different times, and never together.
+        accept(home, "TT", web_only("npm run dev"))?
+        assert [one.command.clone() for one in commands_to_accept(home, one_app(bench, app))] == ["npm run seed"]
+        assert pictures_code(bench, app, .Empty) == "command_not_accepted"
+        accept(home, "TT", TrialApp { prepare: [PrepareStep { command: "npm run seed" }], ..web_only("npm start") })?
+        assert start_code(bench, one_app(bench, app), StartAsk {}) == "command_not_accepted"
+        assert pictures_code(bench, TrialApp { unsaid_database: true, ..app.clone() }, .Empty) == "database_unknown"
+        assert pictures_code(bench, with_plan(app, DatabasePlan { connection: by_url() }), .Empty) == "database_shared"
+        assert pictures_code(bench, app, .Shared) == "usage" && pictures_code(bench, app, .Unmigrated) == "usage"
+        assert pictures_code(bench, TrialApp { name: "Desk", parts: [Part { name: "desk", kind: .Desktop, command: "npm run dev" }] }, .Empty) == "not_a_page"
+        assert trial_run(home, "TT-1") is .None
+        // Nothing that an app left in its own folder is in the next pictures.
+        let left = child_path(empty_home(bench.caller.env, "TT-1"), "old.db")
+        std.sys.Fs.make_dir_all(empty_home(bench.caller.env, "TT-1"))?
+        write_file(left, "")?
+        assert pictures_code(bench, app, .Empty) == "ok"
+        assert !exists(left)
+        assert trial_runs(home).is_empty() && trial_run(home, "TT-1") is .Some(_)
+        assert (pictures_address(home, "TT-1") ?? "").starts_with("http://localhost:")
+    }
+}
+
+test "the app of the pictures has the date it is told and goes when nobody waits for it" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-pictures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 9780)?
+        let home = bench.caller.home.clone()
+        write_file(child_path(bench.worktree, "serve.ps1"), SERVER)?
+        let app = TrialApp { prepare: [PrepareStep { command: "echo seeded at %SOURCE_DATE_EPOCH%" }], ..web_only("echo served at %SOURCE_DATE_EPOCH%& ${run_script("serve.ps1")}") }
+        accept_commands(home, one_app(bench, app))?
+        assert pictures_code(bench, app, .Empty) == "ok"
+        let launch = read_launch(home, "TT-1") ?? { assert false; return }
+        assert launch.owner == born_now(own_pid())
+        // Another vstack, which is gone while the app runs.
+        let asking = waiting([])?
+        launch.owner = born_now(asking.pid().to_i64())
+        let wrote = try write_launch(home, "TT-1", launch)
+        let seen: TrialState = .Stopped
+        scope {
+            let kept = fork { keep_app(bench.caller, "TT-1") }
+            seen = await_state(home, .Ready, 40_000)
+            asking.abort()
+            let _ = std.tasks.Task.join(move kept)
+        }
+        assert wrote is .Ok(_) && seen == .Ready
+        assert (trial_run(home, "TT-1") ?? { assert false; return }).state == .Stopped
+        let lines = trial_log(home, "TT-1", 0).lines
+        for wanted in ["seeded at ${DAY / 1000}", "served at ${DAY / 1000}"] { assert lines.any({ line => line.text == wanted }) }
+        assert is_open_port(9780)
+    }
+}
+
+test "the pictures have a database of their own, which goes with them" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-pictures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 9790)?
+        let home = bench.caller.home.clone()
+        let shared = child_path(dir.path(), "dev.db")
+        provide { vstack.sqlite.Open(shared, vstack.sqlite.Options {}) } { sql.exec_script("CREATE TABLE berth (n INTEGER); INSERT INTO berth VALUES (1)")? }
+        write_file(child_path(dir.path(), ".env"), "DATABASE_URL=file:./dev.db\n")?
+        write_file(child_path(bench.worktree, "tool.cmd"), MIGRATE_SCRIPT)?
+        write_file(child_path(bench.worktree, "server.ps1"), SERVER)?
+        let app = with_plan(database_app([]), DatabasePlan { said: AgentWord { marked: .Some(true) }, ..plan_of_app(database_app([])) })
+        accept_commands(home, one_app(bench, app))?
+        assert pictures_code(bench, app, .Copy) == "copy_not_accepted"
+        for turn in 1i64..3 {
+            assert pictures_code(bench, app, .Empty) == "ok"
+            assert with_keeper(bench, .Ready, false).state == .Ready
+            forget_run(home)?
+            let said = moves(bench)
+            assert said.len().to_i64() == turn * 2
+            for line in said { assert line.contains("dev_tt_1.db") && !line.contains("dev.db") }
+            let made = made_for(read_notes(home)?, environment_id(bench.worktree)) ?? { assert false; return }
+            end_pictures(bench.caller, one_app(bench, app))?
+            assert made_for(read_notes(home)?, environment_id(bench.worktree)) is .None && !exists(made.name)
+        }
+        assert rows_in(shared)? == 1
+    }
+}

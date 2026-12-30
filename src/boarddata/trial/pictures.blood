@@ -1,0 +1,109 @@
+/// The two versions of a task's branch that vstack takes the pictures of, each in a worktree that is vstack's own: the
+/// one of whoever works there, its `.env` files and its database are never touched.
+namespace vstack.boarddata
+
+pub struct PictureSides {
+    pub task: str,
+    pub project: str,
+    /// The commits of both.
+    pub base: str,
+    pub head: str,
+    /// Files of the worktree that are in no commit, and so in no picture.
+    pub uncommitted: i64,
+    pub before: vstack.board.TrialPlan,
+    pub after: vstack.board.TrialPlan,
+}
+
+pub fn PictureSides.both(sides: PictureSides) -> Vec<vstack.board.TrialPlan> { [sides.before.clone(), sides.after.clone()] }
+
+pub fn pictures_root(home: str) -> str { vstack.board.child_path(home, "shots") }
+
+/// Two worktrees for each repository of a project, which its tasks take in turns, and a folder of pictures for each task.
+pub fn pictures_dir(home: str, project: str) -> str { vstack.board.child_path(pictures_root(home), project) }
+
+priv fn is_for_pictures(home: str, path: str) -> bool needs { std.sys.Fs } { vstack.sources.is_within(pictures_root(home), path) }
+
+priv fn git_failed(what: str, why: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "git_failed", message: "$what: ${vstack.domain.js_trim(why)}" } }
+
+/// A git command that writes, and says why when it cannot.
+priv fn git_does(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { vstack.contracts.VstackError } {
+    let command = std.sys.command("git")
+    command.args = [word.clone() for word in NO_HOOKS]
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = cwd.clone()
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(command)
+    match ran {
+        .Err(e) => fail git_failed("git ${args[0]} could not run", "$e"),
+        .Ok(output) => if !(output.status is .Code(0)) { fail git_failed("git ${args[0]} failed in $cwd", output.stderr) },
+    }
+}
+
+/// Leaves the worktree at that commit. What git ignores stays, so packages are installed once.
+priv fn settle_side(main: str, path: str, sha: str) needs { std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    if vstack.sources.path_exists(vstack.board.child_path(path, ".git")) {
+        git_does(path, ["checkout", "--quiet", "--detach", "--force", sha.clone()])?
+        return git_does(path, ["clean", "-fdq"])?
+    }
+    // One whose folder somebody deleted is still noted by git.
+    git_does(main, ["worktree", "add", "--quiet", "--force", "--detach", path.clone(), sha.clone()])?
+}
+
+priv fn no_side(code: str, message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: code.clone(), message: message.clone() } }
+
+/// Where the branch began, and not where the main one is now: the changes of other tasks are not of this one.
+priv fn base_of(worktree: str, landing: Option<str>, head: str, from: Option<str>) -> str needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
+    if from is .Some(name) { return vstack.sources.commit_of(worktree, name) ?? fail no_side("no_commit", "there is no commit '$name' in $worktree") }
+    let onto = vstack.sources.default_branch(worktree, landing) ?? fail no_side("no_base", "vstack does not know the main branch of $worktree; say the commit to compare with in --from")
+    let base = vstack.sources.Git.text_or_none(worktree, ["merge-base", onto.sha.clone(), head.clone()]) ?? fail no_side("no_base", "this branch and ${onto.name} have no commit in common; say the one to compare with in --from")
+    if base == head { fail no_side("nothing_new", "the branch has no commit that ${onto.name} does not have, so there is nothing to compare: commit your work first, or say another commit in --from") }
+    base
+}
+
+/// The checkout at `path` stands for the one where the task works; the other repositories are as in Try it.
+priv fn side_plan(home: str, asked: PictureTask, path: str) -> vstack.board.TrialPlan needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let settings = app_settings(home, .Some(asked.project.clone()))?
+    let site = site_of(home, asked.known, settings, [Touched { root: asked.root.clone(), worktree: path.clone() }], .None, .Follow)?
+    let plan = vstack.board.TrialPlan { task: vstack.board.environment_id(path), project: asked.project.clone(), worktree: .Some(path.clone()) }
+    // Told that it changes the database, the app gets one of its own whatever the branch brings.
+    with_place(plan, workplace_with(home, .Some(asked.project.clone()), settings, site, vstack.board.AgentWord { marked: .Some(true) })?)
+}
+
+/// What there is to compare of a task, before anything is made. `from` is a commit to compare with instead of where the
+/// branch began.
+pub struct PictureTask {
+    pub task: str,
+    pub project: str,
+    pub base: str,
+    pub head: str,
+    pub uncommitted: i64,
+    /// The main checkout of the repository that the task changes, and its name when it is not the main one.
+    priv root: str,
+    priv repository: Option<str>,
+    priv known: Known,
+}
+
+pub fn picture_task(home: str, key: str, from: Option<str>) -> PictureTask needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let TaskPlace { task, known, touched, problem, .. } = place_of_task(home, key)?
+    if touched.is_empty() { fail no_side("no_worktree", problem ?? "$key has no worktree on this machine") }
+    if touched.len() > 1 { fail no_side("several_repositories", "${task.key} changes ${touched.len()} repositories, and vstack takes pictures only of a task that changes one for now") }
+    let (root, path) = (touched[0].root.clone(), touched[0].worktree.clone())
+    let project = known.project.prefix.clone()
+    let own = known.every.find({ one => vstack.sources.path_key(one.path) == vstack.sources.path_key(root) })
+    let repository: Option<str> = if own is .Some(one) && !(one.place is .Main) { .Some(one.name.clone()) } else { .None }
+    let landing: Option<str> = if repository is .None { landing_branch(home, .Some(project.clone()))? } else { .None }
+    let head = vstack.sources.commit_of(path, "HEAD") ?? fail no_side("no_commit", "there is no commit in $path yet")
+    PictureTask { task: task.key.clone(), project, base: base_of(path, landing, head, from)?, head, uncommitted: vstack.sources.read_status(path)?.uncommitted, root, repository, known }
+}
+
+/// Puts each version in its worktree. Only one at a time may do it in a project.
+pub fn picture_sides(home: str, asked: PictureTask) -> PictureSides needs { vstack.sources.Git, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    let dir = pictures_dir(home, asked.project)
+    let own = if asked.repository is .Some(name) { "-${vstack.board.dns_label(name)}" } else { "" }
+    let (before, after) = (vstack.board.child_path(dir, "before$own"), vstack.board.child_path(dir, "after$own"))
+    settle_side(asked.root, before, asked.base)?
+    settle_side(asked.root, after, asked.head)?
+    PictureSides {
+        task: asked.task.clone(), project: asked.project.clone(), base: asked.base.clone(), head: asked.head.clone(), uncommitted: asked.uncommitted,
+        before: side_plan(home, asked, before)?, after: side_plan(home, asked, after)?,
+    }
+}

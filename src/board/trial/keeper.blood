@@ -18,6 +18,7 @@ priv const LEFTOVER_MS: i64 = 30_000
 priv const GONE_MS: i64 = 5_000
 priv const DRAIN_OUTPUT_MS: i64 = 1_000
 priv const TAKE_DOWN_MS: i64 = 5_000
+priv const OWNER_LOOK_NS: u64 = 500_000_000
 priv const TAILNET_LOOK_NS: u64 = 3_000_000_000
 /// How Vite learns the names it may answer to, besides `localhost`.
 priv const VITE_HOSTS: str = "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"
@@ -991,6 +992,16 @@ priv fn rest_own_server(mut docker: Vec<DockerLine>, home: str, environment: str
     }
 }
 
+/// Stops the app when whoever it was started for is gone.
+priv fn leave_with_owner(home: str, task: str, owner: Option<Born>, over: std.sync.Channel<bool>) needs { WindowsProcesses, std.sys.Fs } {
+    let .Some(who) = owner else { return }
+    while !(over.recv_timeout(OWNER_LOOK_NS) is .Err(.Closed)) {
+        if still_lives(who) { continue }
+        let _: Result<(), vstack.contracts.VstackError> = try write_file(trial_file(home, task, .Stop), "")
+        return
+    }
+}
+
 /// The whole life of a keeper: it answers when the app is over and nothing of it is left.
 pub fn keep_app(caller: Caller, task: str) needs { WindowsProcesses, DatabaseServers, std.tasks.Tasks } {
     let home = caller.home.clone()
@@ -1006,7 +1017,15 @@ pub fn keep_app(caller: Caller, task: str) needs { WindowsProcesses, DatabaseSer
     match move docker_of(home, launch, caller.env) { .Ok(line) => docker.push(move line), .Err(e) => record.docker_problem = e.message.clone() }
     let job = enter_own_job(job_name(launch.run))
     if job == 0 { record.finish(failed("cannot_start", "Windows did not let vstack group the app's processes, so vstack could not promise to stop them all")) } else {
-        let end = run_app(mut record, launch, move values, caller, mut docker, job)
+        let end: TrialEnd = .Ended
+        let over: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        scope {
+            let watching = fork { leave_with_owner(home, task, launch.owner, over) }
+            end = run_app(mut record, launch, move values, caller, mut docker, job)
+            over.close()
+            let _ = std.tasks.Task.join(move watching)
+        }
+        std.sync.Channel.release(move over)
         record.kept.sharedHost = .None
         record.finish(end)
         let _ = unshare_ports(home, task, caller.env)

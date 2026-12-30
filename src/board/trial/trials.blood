@@ -155,6 +155,8 @@ pub struct StartAsk {
     pub database: Option<DatabaseAsk> = .None,
     /// An agent asks, and there are things only the person does.
     pub by_agent: bool = false,
+    /// It is only to take its pictures: the app goes with whoever started it, and its commands are given this date.
+    pub pictures: Option<i64> = .None,
 }
 
 priv fn job_name(run: str) -> str { "Local\\vstack-try-$run" }
@@ -253,11 +255,11 @@ pub fn trial_run(home: str, task: str) -> Option<TrialRun> needs { WindowsProces
     .Some(run_of(home, task, seen))
 }
 
-/// The last run of every task that had one.
+/// The last run of every task that had one, without those that only had their pictures taken.
 pub fn trial_runs(home: str) -> Vec<TrialRun> needs { WindowsProcesses, std.sys.Clock, std.sys.Fs } {
     let out: Vec<TrialRun> = []
     for task in tried_tasks(home) {
-        if trial_run(home, task) is .Some(run) { out.push(run.clone()) }
+        if seen_now(home, task) is .Some(seen) && seen.launch.owner is .None { out.push(run_of(home, task, seen)) }
     }
     out
 }
@@ -400,6 +402,7 @@ priv fn admit(home: str, plan: TrialPlan, app: TrialApp, ask: StartAsk) needs { 
     let print = fingerprint(app)
     let list = read_accepted(home, plan.project)
     if is_accepted(list, print) { return }
+    if ask.pictures is .Some(_) && unread_commands(list, app).is_empty() { return }
     if ask.seat is .Phone { fail no("accept_on_computer", "the commands of '${app.name}' have not been accepted; read them and accept them on the computer first") }
     if ask.accept == .Some(print) { return accept(home, plan.project, app)? }
     let before = if accepted_before(list) is .Some(old) { "; what you accepted was: ${commands_text(old)}" } else { "" }
@@ -454,7 +457,7 @@ priv struct Prepared {
     values: LaunchValues,
 }
 
-priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSetup, phone: Option<str>) -> Prepared needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { vstack.contracts.VstackError } {
+priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSetup, phone: Option<str>, pictures: Option<i64>) -> Prepared needs { WindowsProcesses, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { vstack.contracts.VstackError } {
     let names = port_names(setup.parts)
     let environment = reserve_environment(home, setup.place, names)?
     let busy = busy_parts(environment, [part.clone() for part in setup.parts if part.has_address()])?
@@ -494,6 +497,7 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
     connect_part(mut values, settled, app)?
     let services = launch_services(home, setup, environment, database)?
     if services is .Some(_) && app.database is .Some(card) && found_shared(setup, settled, card) is .Ok(found) { values.shared = .Some(found.text.clone()) }
+    if pictures is .Some(date) { give_date(mut values, date) }
     let at = now_ms()
     let launch = Launch {
         run: "${plan.task}-$at-${new_token()?[0..6]}",
@@ -512,6 +516,7 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
         parts,
         database,
         services,
+        owner: if pictures is .Some(_) { born_now(own_pid()) } else { .None },
     }
     Prepared { launch, values }
 }
@@ -617,7 +622,7 @@ priv fn settle_database_port(home: str, setup: EnvSetup) needs { std.sys.Clock, 
 }
 
 /// With the task's lock held: two starts at once make one run.
-priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSetup, phone: Option<str>, decision: Option<DatabaseDecision>) needs { Keepers, WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSetup, phone: Option<str>, decision: Option<DatabaseDecision>, pictures: Option<i64>) needs { Keepers, WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
     let home = caller.home.clone()
     if seen_now(home, plan.task) is .Some(seen) {
         if is_running(seen.kept.state) {
@@ -630,7 +635,7 @@ priv fn launch_app(caller: Caller, plan: TrialPlan, app: TrialApp, setup: EnvSet
     check_worktree(home, plan)?
     if decision is .Some(found) { apply_decision(home, found, caller.env)? }
     settle_database_port(home, setup)?
-    let Prepared { launch, values } = prepared_launch(home, plan, app, setup, phone)?
+    let Prepared { launch, values } = prepared_launch(home, plan, app, setup, phone, pictures)?
     for old in [TrialFile.Stop, TrialFile.Share, TrialFile.State] { remove_file(trial_file(home, plan.task, old))? }
     clear_log(trial_dir(home, plan.task))
     replace_file(trial_file(home, plan.task, .Values), vstack.contracts.encode(values))?
@@ -663,7 +668,7 @@ pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepe
     try {
         std.sys.Fs.make_dir_all(trial_dir(caller.home, plan.task))?
         let own = own_lock(caller.home, setup.place.id())?
-        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => std.sys.Fs.with_lock(own, .Exclusive, { => launch_app(caller, plan, app, setup, phone, decision)? })? })?
+        std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => std.sys.Fs.with_lock(own, .Exclusive, { => launch_app(caller, plan, app, setup, phone, decision, ask.pictures)? })? })?
     } catch {
         vstack.contracts.VstackError { code, message } => fail no(code, message),
         e => fail io_failed(e),

@@ -1,0 +1,66 @@
+/// A version of an app that runs only while its pictures are taken: with a database of its own, made again each time,
+/// and nothing of it left afterwards.
+namespace vstack.board
+
+/// Programs that make something the same each time take the date of today from here.
+priv const DATE_VARIABLE: str = "SOURCE_DATE_EPOCH"
+
+priv fn give_date(mut values: LaunchValues, date_ms: i64) {
+    let seconds = "${date_ms / 1000}"
+    put_pair(mut values.prepare, DATE_VARIABLE, seconds)
+    put_pair(mut values.database, DATE_VARIABLE, seconds)
+    for part in mut values.parts { put_pair(mut part, DATE_VARIABLE, seconds) }
+}
+
+/// What the person has to read before this version runs. Unlike in Try it, a version may join commands that were
+/// accepted at different times.
+pub fn commands_to_accept(home: str, plan: TrialPlan) -> Vec<AcceptedCommand> needs { std.sys.Fs } { if plan.app is .Some(app) { unread_commands(read_accepted(home, plan.project), app) } else { [] } }
+
+/// The person has just read them.
+pub fn accept_commands(home: str, plan: TrialPlan) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(app) = plan.app else { return }
+    if !is_readable(app) { fail no("unreadable_command", "a command of this app, or a script it runs, has characters that hide part of it; vstack does not run it") }
+    accept(home, plan.project, app)?
+}
+
+/// What a branch of this program kept there would be in the next pictures.
+priv fn clear_app_home(caller: Caller, task: str) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let home = empty_home(caller.env, task)
+    if exists(home) { try { std.sys.Fs.remove_tree(home)? } catch { e => fail io_failed(e) } }
+}
+
+/// Starts it apart from the database everybody shares, and answers without waiting for it.
+pub fn start_for_pictures(caller: Caller, plan: TrialPlan, choice: DatabaseChoice, date_ms: i64) needs { Keepers, WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let .Some(app) = plan.app else { fail no("no_app", plan.problem ?? "vstack found no app to start in ${plan.project}; describe its parts under 'try' in the project's vstack configuration") }
+    if app.main_part() is .Some(part) && !(part.kind is .Web) { fail no("not_a_page", "'${part.name}' is not a page: vstack takes pictures only of what a browser opens for now") }
+    if app.unsaid_database { fail no("database_unknown", "the project's settings do not say which database this app has, and one that migrates by itself would change the shared one. Propose it with vstack try setup --propose, or 'database: none' if it has none") }
+    if !choice.is_own() { fail no("usage", "pictures are taken with an empty database or a copy, never with the shared one") }
+    let database: Option<DatabaseAsk> = if app.database is .Some(there) {
+        // Only what has something to choose gets a database of its own.
+        if !there.asks() { fail no("database_shared", "vstack does not start this app for its pictures: it would use the shared database") }
+        .Some(DatabaseAsk { choice, seen: there.seen(), fresh: true })
+    } else { .None }
+    stop_trial(caller, plan.task)?
+    clear_app_home(caller, plan.task)?
+    start_trial(caller, plan, StartAsk { database, by_agent: true, pictures: .Some(date_ms) })?
+}
+
+/// Where its page is, without the path. The name of the worktree in the address would be another in each version, and a
+/// program may answer only to `localhost`; it stays when the app was given it.
+pub fn pictures_address(home: str, task: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(launch) = read_launch(home, task) else { return .None }
+    let .Some(part) = main_launch_part(launch) else { return .None }
+    address_at(if launch.usesAddresses { launch.host.clone() } else { "localhost" }, part.port, "")
+}
+
+/// Ends it and takes away its database; answers once no process of it is alive.
+pub fn end_pictures(caller: Caller, plan: TrialPlan) needs { WindowsProcesses, DatabaseServers } fails { vstack.contracts.VstackError } {
+    let home = caller.home.clone()
+    stop_trial(caller, plan.task)?
+    if seen_now(home, plan.task) is .Some(seen) { await_leaving(seen.kept.keeper, LEAVE_WAIT_MS) }
+    clear_app_home(caller, plan.task)?
+    let .Some(setup) = plan.setup else { return }
+    let id = setup.place.id()
+    if made_for(read_notes(home)?, id) is .None { return }
+    tend_database(caller, setup, if plan.app is .Some(app) { app.database.clone() } else { .None }, .Delete, DatabaseAsker { by_agent: true, inside: .Some(id) })?
+}
