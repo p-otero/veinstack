@@ -171,6 +171,38 @@ test "two parts start and stop together, each with its port, and leave no proces
     }
 }
 
+test "each part runs in its repository, and says which one it is" {
+    if !is_windows() { return }
+    provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-try")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = port_bench(dir.path(), 9770)?
+        let front = child_path(dir.path(), "front")
+        for folder in [bench.worktree.clone(), front.clone()] { std.sys.Fs.make_dir_all(folder)?; write_file(child_path(folder, "serve.ps1"), SERVER)? }
+        write_file(child_path(front, "whose.txt"), "page of the front")?
+        write_file(child_path(bench.worktree, "whose.txt"), "server of the back")?
+        let web = Part { name: "web", kind: .Web, folder: "front: .", command: "type whose.txt & echo.& ${run_script("serve.ps1")}" }
+        let api = Part { name: "api", kind: .Api, folder: ".", command: "type whose.txt & echo.& ${run_script("serve.ps1")}" }
+        let plan = one_app(bench, TrialApp { name: "Shop", parts: [api, web], prepare: [PrepareStep { command: "echo first > made.txt", folder: "front: ." }] })
+        let .Some(setup) = plan.setup.clone() else { assert false; return }
+        setup.place.others = [RepositoryPlace { name: "front", worktree: front.clone(), main: front.clone(), branch: .Some("main") }]
+        plan.setup = .Some(setup)
+        plan.repositories = [
+            TrialRepository { name: "back", main: true, worktree: bench.worktree.clone(), from: .Task, branch: .Some("feat/x") },
+            TrialRepository { name: "front", main: false, worktree: front.clone(), from: .Main, branch: .Some("main"), mayPick: true },
+        ]
+        let .Some(app) = plan.app.clone() else { assert false; return }
+        assert start_code(bench, plan, accepting(app)) == "ok"
+        let seen = with_keeper(bench, .Ready, false)
+        assert seen.state == .Ready
+        let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
+        assert [part.repository.clone() for part in run.parts] == [.Some("back"), .Some("front")]
+        assert exists(child_path(front, "made.txt")) && !exists(child_path(bench.worktree, "made.txt"))
+        let lines = trial_log(bench.caller.home, "TT-1", 0).lines
+        for (name, wanted) in [("api", "server of the back"), ("web", "page of the front")] { assert lines.any({ line => line.app == .Some(name.clone()) && line.text.contains(wanted) }) }
+    }
+}
+
 test "the phone gets every port of the app while it runs, and they are withdrawn when it stops" {
     if !is_windows() { return }
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {

@@ -56,12 +56,21 @@ priv struct Migrating {
     problem: Option<str> = .None,
 }
 
-priv fn step_of(worktree: str, folder: str, command: Option<str>) -> Option<vstack.board.PrepareStep> needs { std.sys.Fs } {
+/// `folder` is of the repository `name`.
+priv fn step_of(worktree: str, name: Option<str>, folder: str, command: Option<str>) -> Option<vstack.board.PrepareStep> needs { std.sys.Fs } {
     let .Some(line) = command else { return .None }
-    .Some(vstack.board.PrepareStep { command: line.clone(), folder: folder.clone(), scripts: vstack.board.reached_scripts(folder_path(worktree, folder), line) })
+    .Some(vstack.board.PrepareStep { command: line.clone(), folder: vstack.contracts.in_repository(name, folder), scripts: vstack.board.reached_scripts(folder_path(worktree, folder), line) })
 }
 
-priv fn database_of(worktree: str, landing: Option<str>, parts: Vec<vstack.board.Part>, prepare: Vec<vstack.board.PrepareStep>, settings: vstack.contracts.TrySettings, said: vstack.board.AgentWord) -> Migrating needs { vstack.sources.Git, std.sys.Fs } {
+/// The repository that migrates: the one the settings say, else that of the part that does it when it starts, else the
+/// main one. `parts` are those of the app.
+priv fn migrating_repository(card: vstack.contracts.TryDatabase, parts: Vec<vstack.board.Part>) -> Option<str> {
+    if card.repository is .Some(name) { return .Some(name.clone()) }
+    if card.migratesOnStart is .Some(name) { for part in parts { if part.name == name || part.aliases.contains(name) { return vstack.contracts.inside(part.folder).repository } } }
+    .None
+}
+
+priv fn database_of(shelves: Vec<Shelf>, landing: Option<str>, parts: Vec<vstack.board.Part>, prepare: Vec<vstack.board.PrepareStep>, settings: vstack.contracts.TrySettings, said: vstack.board.AgentWord) -> Migrating needs { vstack.sources.Git, std.sys.Fs } {
     let untouched = Migrating { database: .None, prepare: prepare.clone() }
     if settings.database is .None && said.marked != .Some(true) || (settings.database ?? vstack.contracts.TryDatabase {}).is_none() { return untouched }
     let card = settings.database ?? vstack.contracts.TryDatabase {}
@@ -70,27 +79,32 @@ priv fn database_of(worktree: str, landing: Option<str>, parts: Vec<vstack.board
         // A project that already names one for each worktree needs nobody to choose.
         for variable in own.variables() { if (settings.env ?? Map.new()).lookup(variable) is .Some(value) && (value.contains("{task}") || value.contains("{branch}")) { return untouched } }
     }
+    let name = migrating_repository(card, parts)
+    let worktree = shelf_of(shelves, name).worktree
+    // The settings say where the main repository lands.
+    let landing: Option<str> = if name is .None { landing.clone() } else { .None }
     let on_start = card.migratesOnStart.clone()
     let problem: Option<str> = .None
     let folder = "."
-    if card.migratesOnStart is .Some(name) {
-        problem = .Some("try.database.migratesOnStart of the project's settings is '$name', and the app has no part with that name")
+    if card.migratesOnStart is .Some(wanted) {
+        problem = .Some("try.database.migratesOnStart of the project's settings is '$wanted', and the app has no part with that name")
         for part in parts {
-            if part.name != name && !part.aliases.contains(name) { continue }
+            if part.name != wanted && !part.aliases.contains(wanted) { continue }
             on_start = .Some(part.name.clone())
-            folder = part.folder.clone()
+            let own = vstack.contracts.inside(part.folder)
+            if own.repository == name { folder = own.path.clone() }
             problem = .None
         }
     }
     if card.folder is .Some(told) { folder = clean_folder(told) }
-    let migrate = step_of(worktree, folder, card.migrate)
+    let migrate = step_of(worktree, name, folder, card.migrate)
     let places = migration_places(settings)
     let there: Vec<str> = [place.clone() for place in places if is_there(worktree, place)]
     let files = if there.is_empty() { [] } else { git_names(worktree, ["ls-files", "-s"], there) }
     let brought = if places.is_empty() { [] } else { brought_migrations(worktree, landing, places) }
     let whole = if places.is_empty() { "" } else { "${vstack.board.sha256_hex("${std.text.join(files, "\n")}\n${std.text.join([one.mark() for one in brought], "\n")}")[0..24]}" }
     let plan = vstack.board.DatabasePlan {
-        connection, folder: folder.clone(), file_folder: if card.fileFolder is .Some(told) { clean_folder(told) } else { folder.clone() }, migrate: migrate.clone(), seed: step_of(worktree, folder, card.seed),
+        connection, folder: vstack.contracts.in_repository(name, folder), file_folder: vstack.contracts.in_repository(name, if card.fileFolder is .Some(told) { clean_folder(told) } else { folder.clone() }), migrate: migrate.clone(), seed: step_of(worktree, name, folder, card.seed),
         on_start, without: pairs(card.withoutMigrating ?? Map.new()), brought, whole, said: said.clone(), image: image_of(card),
     }
     Migrating { database: .Some(plan), prepare: [step.clone() for step in prepare if !is_same_step(step, migrate)], problem }

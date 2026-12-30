@@ -452,7 +452,7 @@ priv fn Afterwards.begin(own: Afterwards, mut record: Record, mut log: LogWriter
     let voice = Voice { part: .Some(DATABASE_NAME) }
     log.take(mut voice, "> ${step.command}\n", false, now_ms())
     record.doing(.Seed)
-    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, child_path(launch.worktree, step.folder), own.env, own.passed)
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, launch_path(launch, step.folder), own.env, own.passed)
     match move started {
         .Err(e) => return .Some(seed_failed(record, launch, .Unstarted { why: "$e" }, step.command)),
         .Ok(child) => running.push(Running { part: LaunchPart { name: DATABASE_NAME, kind: .Api, folder: step.folder.clone(), command: step.command.clone(), port: .None, path: "/", ready: .None, vite: false }, child: move child, voice: move voice, is_seed: true }),
@@ -577,14 +577,17 @@ priv fn read_installed(home: str, task: str) -> Vec<InstalledPrint> needs { std.
 /// What the packages of a folder come from, none for a step that has to run every time.
 priv fn lock_print(launch: Launch, step: LaunchStep) -> Option<str> needs { std.sys.Fs } {
     let .Some(file) = step.lockFile else { return .None }
-    .Some("${sha256_hex(read_file(child_path(launch.worktree, file)) ?? "")}")
+    .Some("${sha256_hex(read_file(launch_path(launch, file)) ?? "")}")
 }
+
+/// What its packages are noted by. A repository may start from another checkout the next time, which has its own.
+priv fn installed_in(launch: Launch, step: LaunchStep) -> str { if launch.repositories.is_empty() { step.folder.clone() } else { launch_path(launch, step.folder) } }
 
 /// Whether the packages of the folder are there and nobody has asked for others since vstack last looked.
 priv fn is_installed(list: Vec<InstalledPrint>, launch: Launch, step: LaunchStep, print: str) -> bool needs { std.sys.Fs } {
-    if !exists(child_path(child_path(launch.worktree, step.folder), "node_modules")) { return false }
+    if !exists(child_path(launch_path(launch, step.folder), "node_modules")) { return false }
     for one in list {
-        if one.folder == step.folder { return one.print == print }
+        if one.folder == installed_in(launch, step) { return one.print == print }
     }
     true
 }
@@ -599,7 +602,7 @@ priv fn note_installed(home: str, task: str, folder: str, print: str) needs { st
 priv fn run_step(record: Record, mut log: LogWriter, launch: Launch, step: LaunchStep, name: str, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> StepEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let voice = Voice { part: .Some(name.clone()) }
     log.take(mut voice, "> ${step.command}\n", false, now_ms())
-    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, child_path(launch.worktree, step.folder), env, passed)
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(step.command, launch_path(launch, step.folder), env, passed)
     let code: i64 = 0
     match move started {
         .Err(e) => return .Unstarted { why: "$e" },
@@ -626,19 +629,20 @@ priv enum StepEnd {
 }
 
 /// Runs what the project asks for before its app; none when all went well.
-priv fn prepare_app(record: Record, mut log: LogWriter, launch: Launch, env: Vec<EnvEntry>, passed: Vec<EnvEntry>) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn prepare_app(record: Record, mut log: LogWriter, launch: Launch, env: Vec<EnvEntry>, values: LaunchValues) -> Option<TrialEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     for step in launch.prepare {
         let print = lock_print(launch, step)
         if print is .Some(found) && is_installed(read_installed(record.home, record.task), launch, step, found) {
-            note_installed(record.home, record.task, step.folder, found)
+            note_installed(record.home, record.task, installed_in(launch, step), found)
             continue
         }
-        match run_step(record, mut log, launch, step, PREPARE_NAME, env, passed) {
+        let name = if vstack.contracts.inside(step.folder).repository is .Some(own) { "$PREPARE_NAME $own" } else { PREPARE_NAME.clone() }
+        match run_step(record, mut log, launch, step, name, env, app_environment(env, record.task, values_for_step(values, step.folder))) {
             .Stopped => return .Some(.Stopped),
             .Unstarted { why } => return .Some(failed("prepare_failed", "'${step.command}' could not be started: $why")),
             .Code { code } => if code != 0 { return .Some(failed("prepare_failed", "'${step.command}', which prepares the app, ended with code $code; its log says why")) },
         }
-        if print is .Some(found) { note_installed(record.home, record.task, step.folder, found) }
+        if print is .Some(found) { note_installed(record.home, record.task, installed_in(launch, step), found) }
     }
     .None
 }
@@ -887,7 +891,7 @@ priv fn note_seeded(home: str, environment: str) needs { std.sys.Clock, std.sys.
 priv fn start_parts(launch: Launch, values: LaunchValues, task: str, env: Vec<EnvEntry>, mut running: Vec<Running>) -> Option<TrialEnd> needs { std.sys.Fs, std.sys.Process } {
     for i in 0..launch.parts.len() {
         let part = launch.parts[i].clone()
-        let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(part.command, child_path(launch.worktree, part.folder), env, app_environment(env, task, values.parts[i]))
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try start_command_line(part.command, launch_path(launch, part.folder), env, app_environment(env, task, values.parts[i]))
         match move started {
             .Err(e) => return .Some(part_failed(part, "cannot_start", "the command of '${part.name}' could not be started: $e")),
             .Ok(child) => {
@@ -921,7 +925,7 @@ priv fn run_app(mut record: Record, launch: Launch, move values: LaunchValues, c
     let early: Option<TrialEnd> = if launch.services is .Some(wanted) && wanted.counts() { prepare_services(mut record, mut log, wanted, values.shared, caller, mut docker) } else { .None }
     if early is .None {
         if !launch.prepare.is_empty() { record.doing(.Ready) }
-        early = prepare_app(record, mut log, launch, env, app_environment(env, task, values.prepare))
+        early = prepare_app(record, mut log, launch, env, values)
     }
     if early is .None && launch.database is .Some(wanted) { early = prepare_database(mut record, mut log, launch, wanted, values, caller, mut docker) }
     if early is .Some(end) {

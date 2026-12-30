@@ -118,7 +118,7 @@ pub fn EnvironmentView.for_phone(move view: EnvironmentView) -> EnvironmentView 
 pub fn environment_view(home: str, setup: EnvSetup, environment: Environment, settled: SettledEnv) -> EnvironmentView needs { std.sys.Fs } {
     let files: Vec<EnvFileView> = []
     for file in settled.files {
-        if file.values.is_empty() && !file.is_there || file.values.is_empty() && file.state is .Written && !exists(child_path(setup.place.worktree, file.path)) { continue }
+        if file.values.is_empty() && !file.is_there || file.values.is_empty() && file.state is .Written && !exists(setup.place.path(file.path)) { continue }
         files.push(EnvFileView {
             path: file.path.clone(),
             state: file.state,
@@ -132,8 +132,8 @@ pub fn environment_view(home: str, setup: EnvSetup, environment: Environment, se
         name: environment.name.clone(),
         project: environment.project.clone(),
         task: environment.task.clone(),
-        branch: setup.place.branch.clone(),
-        worktree: setup.place.worktree.clone(),
+        branch: setup.place.anchor().branch.clone(),
+        worktree: setup.place.anchor().worktree.clone(),
         main: setup.is_main(),
         addresses: part_addresses(environment, setup.parts, .None),
         files,
@@ -172,13 +172,13 @@ priv fn file_at(files: Vec<SettledFile>, path: str) -> Option<SettledFile> {
 /// out unless `all` asks for it: a command of the terminal may read no file at all.
 pub fn process_values(setup: EnvSetup, environment: Environment, settled: SettledEnv, folder: str, phone: Option<str>, all: bool) -> Vec<EnvPair> fails { vstack.contracts.VstackError } {
     let out: Vec<EnvPair> = []
-    let places: Vec<str> = ["."]
-    if folder != "." { places.push(folder.clone()) }
+    let places: Vec<str> = [root_folder(folder)]
+    if folder != places[0] { places.push(folder.clone()) }
     for place in places {
         for name in READ_FILES {
-            if file_at(settled.files, if place == "." { name.clone() } else { "$place/$name" }) is .Some(file) {
+            if file_at(settled.files, file_in(place, name)) is .Some(file) {
                 for one in file.values {
-                    if all || !file.is_there || one.source is .Vstack || file.state is .NotIgnored && one.source is .Common { put_pair(mut out, one.key, one.value) } else { out = [pair.clone() for pair in out if pair.key != one.key] }
+                    if all || !file.is_there || one.source is .Vstack || file.state is .NotIgnored && one.source is .Common || file.state is .Main && one.source is .Worktree { put_pair(mut out, one.key, one.value) } else { out = [pair.clone() for pair in out if pair.key != one.key] }
                 }
             }
         }
@@ -328,12 +328,13 @@ priv fn is_asked(setup: EnvSetup, folder: str, key: str) -> bool {
 }
 
 /// Refuses what cannot be done before anything is written.
-priv fn check_change(setup: EnvSetup, shared: SharedPlace, change: EnvChange) fails { vstack.contracts.VstackError } {
+priv fn check_change(setup: EnvSetup, shared: SharedPlace, change: EnvChange) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
     if !is_env_key(change.key) { fail no("invalid_key", "a variable is named with letters, digits and _") }
     let .Some(plan) = plan_of(setup, change.file) else { fail no("unknown_file", "vstack does not manage that file in this worktree") }
     if plan.tracked { fail no("tracked_file", "${change.file} is in git, so its values change in the branch; to give this worktree another value use the .env.local beside it") }
     if !plan.ignored { fail no("not_ignored", "git does not ignore ${change.file}, so vstack does not write it; add it to .gitignore first") }
     if change.scope is .All && !shared.writable.contains(change.file) { fail no("not_ignored", "in the main checkout git does not ignore ${change.file}, so vstack does not write it") }
+    if change.action is .Remove && change.scope is .Worktree && !setup.is_main() && setup.place.is_common(change.file) { fail no("common_file", "${change.file} is the one of the main checkout, which this environment uses as it is; give ${change.key} an empty value here instead") }
     if change.action is .Set {
         if has_template(change.value ?? "") { fail no("template_only_shared", "what vstack fills in, like {url:api}, is written once for the whole project") }
         let .Some(value) = change.value else { fail no("no_value", "say the value of ${change.key}") }
@@ -344,7 +345,7 @@ priv fn check_change(setup: EnvSetup, shared: SharedPlace, change: EnvChange) fa
 }
 
 priv fn settled_or_named(home: str, setup: EnvSetup, list: Vec<Environment>, mut behind: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    let .Some(environment) = find_environment(list, environment_id(setup.place.worktree)) else { return }
+    let .Some(environment) = find_environment(list, setup.place.id()) else { return }
     let done: Result<SettledEnv, vstack.contracts.VstackError> = try settle_locked(home, setup, environment)
     if done is .Err(_) && !behind.contains(environment.name) { behind.push(environment.name.clone()) }
 }
@@ -356,7 +357,7 @@ priv fn real_file(path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn change_common(setup: EnvSetup, change: EnvChange) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let path = child_path(setup.place.main, change.file)
+    let path = setup.place.main_path(change.file)
     let before = read_file(path)
     if before is .None && exists(path) { fail no("io", "${change.file} of the main checkout cannot be read") }
     let text = before.clone() ?? ""
@@ -372,7 +373,10 @@ priv fn change_locked(home: str, setup: EnvSetup, environment: Environment, shar
     let is_main = setup.is_main()
     let common = shared.refilled
     for change in changes { if change.scope is .All || is_main { common = true } }
-    if !is_main { let _ = settle_locked(home, setup, environment)? }
+    let writes = setup.place.has_own_files()
+    let unwritten = false
+    for change in changes { if setup.place.is_common(change.file) { unwritten = true } }
+    if writes { let _ = settle_locked(home, setup, environment)? }
     if common { for other in shared.others { settled_or_named(home, other, list, mut behind) } }
     let record = read_env_record(home, environment.id)?
     for change in changes {
@@ -390,9 +394,11 @@ priv fn change_locked(home: str, setup: EnvSetup, environment: Environment, shar
         keep_file(mut record, file)
     }
     if !is_main {
+        // A file that is not written says nothing of the change by itself.
+        if unwritten { record.changedAt = now_ms() }
         write_env_record(home, environment.id, record)?
-        let _ = settle_locked(home, setup, environment)?
     }
+    if writes { let _ = settle_locked(home, setup, environment)? }
     if common { for other in shared.others { settled_or_named(home, other, list, mut behind) } }
     EnvSaved { behind }
 }

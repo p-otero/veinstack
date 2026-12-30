@@ -30,7 +30,7 @@ priv fn asked_task(cli: Cli, a: Args) -> str needs { Work } fails { vstack.contr
 priv fn commands_text(commands: Vec<vstack.board.AcceptedCommand>) -> str {
     let out = ""
     for one in commands {
-        let place = if one.folder == "." { "" } else { "  (in ${one.folder})" }
+        let place = if one.folder == "." { "" } else { "  (in ${vstack.contracts.told_folder(one.folder, "")})" }
         out.push("  ${one.part ?? "first"}: ${one.command}$place\n")
         for script in one.scripts { out.push("      ${script.name}: ${script.text}\n") }
     }
@@ -159,13 +159,15 @@ priv fn step_text(step: vstack.board.DatabaseStep) -> str {
 }
 
 priv fn run_text(run: vstack.board.TrialRun) -> str {
+    let many = run.parts.any({ part => part.repository is .Some(_) })
     let out = "${run.task} ${run.app}: ${run.state.text()}"
     if run.databaseStep is .Some(step) { out.push(", ${step_text(step)}") }
     if is_on(run.state) && run.url is .Some(url) { out.push(" at $url") }
     if run.sharedUrl is .Some(url) { out.push(", on your phone at $url") }
     if run.reason is .Some(reason) { out.push("\n  ${reason.message}") }
-    if run.parts.len() > 1 { for part in run.parts { out.push("\n  ${part.name}: ${part.state.text()}${if part.url is .Some(url) { " at $url" } else { "" }}") } }
-    if run.outdated { out.push("\n  its variables have changed since it started${if run.changedKeys.is_empty() { "" } else { " (${std.text.join(run.changedKeys, ", ")})" }}; vstack try ${run.task} --restart gives it the new ones") }
+    if run.parts.len() > 1 || many { for part in run.parts { out.push("\n  ${part.name}${if part.repository is .Some(name) { " (${name})" } else { "" }}: ${part.state.text()}${if part.url is .Some(url) { " at $url" } else { "" }}") } }
+    if !run.moved.is_empty() { out.push("\n  ${std.text.join(run.moved, " and ")} would start from somewhere else now; vstack try ${run.task} --restart does it") }
+    if run.outdated && (run.moved.is_empty() || !run.changedKeys.is_empty()) { out.push("\n  its variables have changed since it started${if run.changedKeys.is_empty() { "" } else { " (${std.text.join(run.changedKeys, ", ")})" }}; vstack try ${run.task} --restart gives it the new ones") }
     for line in run.tail { out.push("\n  | ${line_text(line, false)}") }
     out
 }
@@ -180,8 +182,29 @@ priv fn await_run(home: str, task: str) -> vstack.board.TrialRun needs { System 
     }
 }
 
-priv fn try_app(cli: Cli, a: Args) needs { Work } fails { ExitStatus, vstack.contracts.VstackError } {
+/// Keeps from where each repository of `--from` starts.
+priv fn pick_branches(cli: Cli, a: Args, task: str) needs { Work } fails { vstack.contracts.VstackError } {
+    for said in a.texts("from") {
+        let at = said.find("=") ?? said.len()
+        let wish: vstack.board.PickWish = if at == said.len() { .Usual } else if at + 1 == said.len() { .Main } else { .Branch("${said[at + 1..]}") }
+        vstack.boarddata.pick_branch(cli.home, task, "${said[0..at]}", wish)?
+    }
+}
+
+/// The plan of the app that starts now: what runs already stays as it is unless it starts again.
+priv fn plan_to_start(cli: Cli, a: Args) -> vstack.board.TrialPlan needs { Work } fails { vstack.contracts.VstackError } {
     let plan = asked_plan(cli, a)?
+    if !a.texts("from").is_empty() {
+        pick_branches(cli, a, plan.task)?
+        plan = vstack.boarddata.trial_plan(cli.home, plan.task)?
+    }
+    if !plan.repositories.any({ own => own.from is .Branch }) { return plan }
+    let runs = vstack.board.trial_run(cli.home, plan.task) is .Some(run) && is_on(run.state)
+    if runs && !a.flag("restart") { plan } else { vstack.boarddata.start_plan(cli.home, plan.task)? }
+}
+
+priv fn try_app(cli: Cli, a: Args) needs { Work } fails { ExitStatus, vstack.contracts.VstackError } {
+    let plan = plan_to_start(cli, a)?
     let caller = board_caller(cli, .None)
     let database: Option<vstack.board.DatabaseChoice> = .None
     if a.text("database") is .Some(said) {
@@ -204,15 +227,24 @@ priv fn try_app(cli: Cli, a: Args) needs { Work } fails { ExitStatus, vstack.con
 priv fn view_text(view: vstack.board.TrialView) -> str {
     let out = if view.run is .Some(run) { run_text(run) } else { "${view.task}: never tried" }
     if view.problem is .Some(problem) { out.push("\n  $problem") }
+    for own in view.repositories { out.push("\n  ${repository_text(own)}") }
     if view.app is .Some(app) {
         out.push("\n  ${app.name}${if app.accepted { "" } else { "  [not accepted yet]" }}")
-        for step in app.prepare { out.push("\n    first: ${step.command}${if step.folder == "." { "" } else { "  (in ${step.folder})" }}") }
-        for part in app.parts { out.push("\n    ${part.name} (${part.kind.text()}, ${part.folder}): ${part.command}${if part.url is .Some(url) { "  $url" } else { "" }}") }
+        for step in app.prepare { out.push("\n    first: ${step.command}${if step.folder == "." { "" } else { "  (in ${vstack.contracts.told_folder(step.folder, "")})" }}") }
+        for part in app.parts { out.push("\n    ${part.name} (${part.kind.text()}, ${vstack.contracts.told_folder(part.folder, "")}): ${part.command}${if part.url is .Some(url) { "  $url" } else { "" }}") }
         out.push(missing_text(app.missing))
         if app.database is .Some(database) { out.push("\n  ${database_text(database)}") }
         if app.databaseNote is .Some(said) { out.push("\n  $said") }
         if app.servicesNote is .Some(said) { out.push("\n  $said") }
     }
+    out
+}
+
+/// From where a repository of the app starts.
+priv fn repository_text(own: vstack.board.TrialRepository) -> str {
+    let branch = own.branch ?? "a commit by itself"
+    let out = match own.from { .Task => "${own.name}: the work of the task, on $branch", .Main => "${own.name}: its main checkout, on $branch", .Branch => "${own.name}: $branch, in a copy" }
+    if own.problem is .Some(why) { out.push("\n    $why") }
     out
 }
 

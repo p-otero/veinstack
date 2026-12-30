@@ -1,0 +1,283 @@
+namespace vstack.boarddata
+
+priv const FRONT: str = r##"{"name":"shop-web","scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"##
+priv const BACK: str = r##"{"name":"shop-api","scripts":{"dev":"node --watch src/index.js"}}"##
+priv const LISTENS: str = "server.listen(process.env.PORT || 3001)"
+
+/// A project with the API in its main repository, `shop`, and the page in another beside it, `front`, which has the
+/// branch `develop` too.
+priv struct Several { home: str, back: str, front: str, project: str }
+
+priv fn several(dir: str) -> Several needs { vstack.sources.Git, vstack.store.Store, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError, std.sys.IoError, std.sys.Nonzero } {
+    let (back, front) = (at_path(dir, "shop"), at_path(dir, "front"))
+    for root in [back.clone(), front.clone()] {
+        std.sys.Fs.make_dir_all(root)?
+        say(root, ["init", "-q", "-b", "main"])?
+    }
+    committed(back, [[".gitignore", ".env\n"], ["package.json", BACK], ["src/index.js", LISTENS], ["db/0001_first/up.sql", "one"]])?
+    committed(front, [[".gitignore", ".env\n"], ["package.json", FRONT]])?
+    say(front, ["checkout", "-q", "-b", "develop"])?
+    committed(front, [["newer.txt", "x"]])?
+    say(front, ["checkout", "-q", "main"])?
+    write_all(back, [[".env", "KEY=back\nPORT=3001\n"]])?
+    write_all(front, [[".env", "KEY=front\nVITE_API=http://localhost:3001\n"]])?
+    let project = new_project(back)?
+    let _ = vstack.store.add_repository(project, vstack.store.AddRepositoryInput { path: front.clone(), name: "front" })?
+    Several { home: at_path(dir, "home"), back, front, project }
+}
+
+/// A task that works in a worktree of `back`, and in one of `front` too when it says so.
+priv fn working(own: Several, name: str, both: bool) -> str needs { vstack.store.Store, std.sys.Process } fails { vstack.contracts.VstackError, std.sys.IoError, std.sys.Nonzero } {
+    let task = new_task(own.project, "A task", false)?
+    let tree = at_path(own.home, "../$name-back")
+    let _ = git(own.back, ["worktree", "add", "-q", "-b", "feat/$name", tree.clone()])?
+    let others: Vec<vstack.store.RepositoryPatch> = []
+    if both {
+        let page = at_path(own.home, "../$name-front")
+        let _ = git(own.front, ["worktree", "add", "-q", "-b", "feat/$name", page.clone()])?
+        others.push(vstack.store.RepositoryPatch { repository: own.front.clone(), worktree: .Some(page), branch: .Some("feat/$name") })
+    }
+    let attempt = vstack.store.start_attempt(own.project, task, vstack.store.StartAttemptInput { kind: "implementation", mechanism: "direct", provider: .Some("codex"), model: .Some("model-x"), reason: .Some("test"), worktree: .Some(tree), other_repositories: others })?
+    let _ = vstack.store.update_attempt(own.project, attempt.key, vstack.store.AttemptPatch { branch: .Some(.Some("feat/$name")) })?
+    task
+}
+
+priv fn from_text(from: vstack.board.RepositoryFrom) -> str { match from { .Task => "task", .Main => "main", .Branch => "branch" } }
+
+priv fn shown_text(own: vstack.board.TrialRepository) -> str { "${own.name} ${from_text(own.from)} ${own.branch ?? "-"}${if own.picked { " picked" } else { "" }}${if own.mayPick { " free" } else { "" }}" }
+
+priv fn part_text(part: vstack.board.Part) -> str { "${part.name} ${part.kind.text()} ${part.folder}" }
+
+priv fn parts_of(plan: vstack.board.TrialPlan) -> Vec<str> { if plan.app.clone() is .Some(app) { [part_text(part) for part in app.parts] } else { [(plan.problem ?? "no app").clone()] } }
+
+priv fn code_of<T>(done: Result<T, vstack.contracts.VstackError>) -> str { if done is .Err(e) { e.code.clone() } else { "done" } }
+
+/// What a repository of a plan has checked out.
+priv fn head_of(plan: vstack.board.TrialPlan, name: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let .Some(own) = plan.repositories.find({ one => one.name == name }) else { return "-" }
+    git(own.worktree, ["rev-parse", "HEAD"])?
+}
+
+test "the parts of every repository are one app, each from where the task worked or from its main checkout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-several")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let own = several(dir.path())?
+                let both = working(own, "both", true)?
+                let plan = trial_plan(own.home, both)?
+                assert parts_of(plan) == ["api api .", "web web front: ."]
+                assert [shown_text(one) for one in plan.repositories] == ["shop task feat/both", "front task feat/both"]
+                let .Some(setup) = plan.setup else { assert false; return }
+                assert [file.path.clone() for file in setup.files if file.path.ends_with(".env")] == [".env", "front: .env"]
+
+                // Only the back is changed: the front starts from its main checkout.
+                let half = working(own, "half", false)?
+                let alone = trial_plan(own.home, half)?
+                assert parts_of(alone) == parts_of(plan)
+                assert [shown_text(one) for one in alone.repositories] == ["shop task feat/half", "front main main free"]
+                assert vstack.board.environment_id(alone.repositories[1].worktree) == vstack.board.environment_id(own.front)
+
+                // Whoever works in the worktree of the front is in the same environment.
+                let there = workplace_at(own.home, at_path(own.home, "../both-front"))?
+                assert there.setup.place.id() == setup.place.id() && there.setup.place.task == .Some(both.clone())
+                assert folder_inside(there.setup.place, at_path(own.home, "../both-front")) == "front: ."
+
+                // And the project has one place for each, not one for each checkout.
+                let places = place_plans(own.home, "T")?
+                assert std.text.join([(place.place.task ?? "-").clone() for place in places], " ") == "- $both $half" && places.all({ place => place.parts.len() == 2 })
+            }
+        }
+    }
+}
+
+test "a repository that the task did not touch starts from the branch somebody picks, in a copy that takes nobody's branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-branch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let own = several(dir.path())?
+                let task = working(own, "half", false)?
+                let develop = git(own.front, ["rev-parse", "develop"])?
+                assert branches_for(own.home, task, "front")?.contains("develop") && branches_for(own.home, task, "FRONT")?.len() == 2
+                pick_branch(own.home, task, "front", .Branch("develop"))?
+                let plan = start_plan(own.home, task)?
+                assert shown_text(plan.repositories[1]) == "front branch develop picked free" && head_of(plan, "front")? == develop
+                assert git(own.front, ["rev-parse", "--abbrev-ref", "HEAD"])? == "main"
+                assert git(plan.repositories[1].worktree, ["rev-parse", "--abbrev-ref", "HEAD"])? == "HEAD"
+                assert vstack.sources.is_within(at_path(own.home, "worktrees/try"), plan.repositories[1].worktree)
+
+                // A new commit is only brought when the app starts again.
+                say(own.front, ["checkout", "-q", "develop"])?
+                committed(own.front, [["later.txt", "y"]])?
+                say(own.front, ["checkout", "-q", "main"])?
+                let later = git(own.front, ["rev-parse", "develop"])?
+                assert head_of(trial_plan(own.home, task)?, "front")? == develop
+                let brought = start_plan(own.home, task)?
+                assert brought.repositories[1].problem is .None && head_of(brought, "front")? == later
+            }
+        }
+    }
+}
+
+test "only a repository that the task did not touch is picked, and only a branch that it has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-branch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let own = several(dir.path())?
+                let task = working(own, "half", false)?
+                assert code_of(try pick_branch(own.home, task, "front", .Branch("gone"))) == "no_branch"
+                assert code_of(try pick_branch(own.home, task, "front", .Branch("--detach"))) == "no_branch"
+                assert code_of(try pick_branch(own.home, task, "shop", .Main)) == "branch_fixed"
+                assert code_of(try pick_branch(own.home, task, "nobody", .Main)) == "no_repository"
+            }
+        }
+    }
+}
+
+test "the branch of the project's settings is the usual one, and somebody's pick goes before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-branch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let own = several(dir.path())?
+                let task = working(own, "half", false)?
+                write_all(own.home, [["projects/T.yaml", "try:\n  repositories:\n    Front: {branch: develop}\n"]])?
+                assert shown_text(trial_plan(own.home, task)?.repositories[1]) == "front branch develop free"
+                pick_branch(own.home, task, "front", .Main)?
+                assert shown_text(trial_plan(own.home, task)?.repositories[1]) == "front main main picked free"
+                pick_branch(own.home, task, "front", .Usual)?
+                assert shown_text(trial_plan(own.home, task)?.repositories[1]) == "front branch develop free"
+            }
+        }
+    }
+}
+
+test "a branch that is gone is said, and its copy goes with the worktree of the task" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-branch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let own = several(dir.path())?
+                let task = working(own, "half", false)?
+                // A branch that is gone is said, and nothing else starts in its place.
+                pick_branch(own.home, task, "front", .Branch("develop"))?
+                let copy = trial_plan(own.home, task)?.repositories[1].worktree.clone()
+                say(own.front, ["branch", "-D", "develop"])?
+                let lost = trial_plan(own.home, task)?
+                assert (lost.repositories[1].problem ?? "").contains("no branch 'develop' any more") && (lost.problem ?? "").contains("no branch 'develop' any more")
+
+                // The copy goes with the worktree of the task, unless it has changes that nobody saved.
+                let .Some(setup) = lost.setup else { assert false; return }
+                let _ = vstack.board.reserve_environment(own.home, setup.place, ["api"])?
+                write_all(copy, [["package.json", "{}"]])?
+                say(own.back, ["worktree", "remove", "--force", at_path(own.home, "../half-back")])?
+                tidy_copies(own.home, false)
+                assert vstack.sources.path_exists(copy)
+                say(copy, ["checkout", "-q", "package.json"])?
+                tidy_copies(own.home, false)
+                assert !vstack.sources.path_exists(copy) && !git(own.front, ["worktree", "list"])?.contains("worktrees")
+            }
+        }
+    }
+}
+
+test "the settings say the repository of each thing, and a name that the project does not have is said" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-told")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let own = several(dir.path())?
+                let task = working(own, "both", true)?
+                let told = vstack.sources.parse_proposal("try:\n  prepare: [{command: npm run gen, repository: front}]\n  parts:\n  - {name: web, repository: front, command: npx vite, env: {API: '{url:api}'}}\n  - {name: api, repository: shop, command: node src/index.js}\n  order: [web, api]\n  database: {repository: shop, variable: DB, migrate: make migrate, migrations: [db]}\n  repositories: {front: {branch: develop}}\n", "p")?
+                let setup = propose_app(own.home, "T", told, .Some("Codex"))?
+                let .Some(first) = setup.proposal.clone() else { assert false; return }
+                assert ["${part.name} ${part.folder}" for part in first.parts] == ["web front: .", "api ."]
+                assert [shown_text(one) for one in first.repositories] == ["shop main main", "front branch develop free"]
+                settle_proposal(own.home, "T", first.seen, .Accept)?
+                let plan = trial_plan(own.home, task)?
+                assert parts_of(plan) == ["web web front: .", "api api ."]
+                let .Some(app) = plan.app else { assert false; return }
+                assert app.prepare.any({ step => step.command == "npm run gen" && step.folder == "front: ." })
+                assert (app.database ?? vstack.board.DatabasePlan {}).folder == "."
+
+                let wrong = told.clone()
+                wrong.repositories = .None
+                wrong.parts = .Some([vstack.contracts.TryPart { name: "web", repository: .Some("shp"), command: .Some("vite") }])
+                let refused: Result<vstack.board.AppSetup, vstack.contracts.VstackError> = try propose_app(own.home, "T", wrong, .None)
+                assert refused is .Err(e) && e.code == "invalid_try_proposal" && e.message.contains("names the repository 'shp', and the project has shop, front")
+            }
+        }
+    }
+}
+
+test "two repositories with parts of the same name keep both, and one inside the main one has its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-inside")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let root = at_path(dir.path(), "shop")
+                let front = at_path(root, "front")
+                for folder in [root.clone(), front.clone()] {
+                    std.sys.Fs.make_dir_all(folder)?
+                    say(folder, ["init", "-q", "-b", "main"])?
+                }
+                committed(root, [[".gitignore", "/front/\n"], ["package.json", FRONT]])?
+                committed(front, [["package.json", FRONT]])?
+                let home = at_path(dir.path(), "home")
+                let _ = new_project(root)?
+                let .Some(app) = main_workplace(home, "T")?.app else { assert false; return }
+                assert app.parts.len() == 2 && app.parts[0].name != app.parts[1].name
+                assert [part.folder.clone() for part in app.parts] == [".", "front: ."]
+                // As it was written before a project could say which repository.
+                vstack.sources.save_try_settings(home, "T", vstack.contracts.TrySettings { parts: .Some([vstack.contracts.TryPart { name: "page", kind: .Some(.Web), folder: .Some("front"), command: .Some("npx vite") }]) })?
+                let .Some(older) = main_workplace(home, "T")?.app else { assert false; return }
+                assert older.parts.any({ part => part.name == "page" && part.folder == "front: ." })
+            }
+        }
+    }
+}
+
+/// The migrations that a task brings with the database in `repository`: when it changes both, and when only the back.
+priv fn brought_from(dir: str, repository: str) -> str needs { vstack.sources.Git, vstack.store.Store, sql.Db, vstack.sqlite.Info, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError, std.sys.IoError, std.sys.Nonzero } {
+    let own = several(dir)?
+    committed(own.front, [["db/0001_first/up.sql", "one"]])?
+    let (both, half) = (working(own, "both", true)?, working(own, "half", false)?)
+    committed(at_path(own.home, "../both-back"), [["db/0002_back/up.sql", "x"]])?
+    committed(at_path(own.home, "../both-front"), [["db/0002_front/up.sql", "x"]])?
+    committed(at_path(own.home, "../half-back"), [["db/0002_back/up.sql", "x"]])?
+    vstack.sources.save_try_settings(own.home, "T", vstack.sources.parse_proposal("try:\n  database: {repository: $repository, variable: DB, migrate: make migrate, migrations: [db]}\n", "p")?)?
+    let plan = trial_plan(own.home, both)?
+    let database = if plan.app is .Some(app) { app.database ?? vstack.board.DatabasePlan {} } else { vstack.board.DatabasePlan {} }
+    let out: Vec<str> = []
+    for list in [[one.name.clone() for one in database.brought], [one.name.clone() for one in task_migrations(own.home, both)?.migrations], [one.name.clone() for one in task_migrations(own.home, half)?.migrations]] { out.push(std.text.join(list, " ")) }
+    std.text.join(out, "|")
+}
+
+test "the migrations are those of the main repository when the database is of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-migrates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } { assert brought_from(dir.path(), "shop")? == "0002_back|0002_back|0002_back" }
+        }
+    }
+}
+
+test "the migrations are those of another repository when the database is of that one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-migrates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } { assert brought_from(dir.path(), "front")? == "0002_front|0002_front|" }
+        }
+    }
+}

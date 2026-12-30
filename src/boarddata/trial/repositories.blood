@@ -1,0 +1,382 @@
+/// The repositories of a project as an environment uses them: where the task worked, that checkout; where it did
+/// not, the main checkout or the branch somebody picked.
+namespace vstack.boarddata
+
+/// A repository inside the folder of the main one, which has files of its own.
+priv struct Nested {
+    /// `front`, from the root of the main one.
+    folder: str,
+    name: str,
+}
+
+/// What is inside one of them, told as of it: `front/apps/web` is `front: apps/web`.
+priv fn nested_in(nested: Vec<Nested>, path: str) -> Option<str> {
+    for own in nested {
+        if path == own.folder { return .Some(vstack.contracts.in_repository(.Some(own.name.clone()), ".")) }
+        if path.starts_with("${own.folder}/") { return .Some(vstack.contracts.in_repository(.Some(own.name.clone()), path[own.folder.len() + 1..].clone())) }
+    }
+    .None
+}
+
+/// The checkouts of an environment.
+priv struct Site {
+    place: vstack.board.Place,
+    /// How the project calls the main one; empty for a project with only one.
+    name: str = "",
+    nested: Vec<Nested> = [],
+    shown: Vec<vstack.board.TrialRepository> = [],
+}
+
+/// Only one checkout, of a project with one repository or of none.
+priv fn lone_site(worktree: str, main: str, project: str, task: Option<str>) -> Site needs { vstack.sources.Git } {
+    Site { place: vstack.board.Place { worktree: worktree.clone(), main: main.clone(), project: project.clone(), task: task.clone(), branch: branch_at(worktree) } }
+}
+
+priv fn branch_at(worktree: str) -> Option<str> needs { vstack.sources.Git } { vstack.sources.Git.plain(worktree, ["symbolic-ref", "--short", "-q", "HEAD"]) }
+
+/// A name of the settings as the engine has it: none for the main repository.
+priv fn named_in(site: Site, name: str) -> Option<Option<str>> {
+    let wanted = vstack.domain.js_lower(vstack.domain.js_trim(name))
+    if vstack.domain.js_lower(site.name) == wanted && !site.name.is_empty() { return .Some(.None) }
+    for own in site.place.others { if vstack.domain.js_lower(own.name) == wanted { return .Some(.Some(own.name.clone())) } }
+    .None
+}
+
+/// The settings with each thing in its repository, and why one is in none. A folder of another repository that is
+/// inside the main one is of that one, as it was written before a project could say which.
+priv fn told_in(site: Site, settings: vstack.contracts.TrySettings) -> (vstack.contracts.TrySettings, Option<str>) {
+    let out = settings.clone()
+    let problem: Option<str> = .None
+    let parts = out.parts.clone() ?? []
+    for part in mut parts {
+        if part.repository is .Some(name) {
+            let found = named_in(site, name)
+            if found is .Some(own) { part.repository = own } else if part.skip == .Some(true) { part.repository = .None } else { problem = .Some(no_repository(site, "try.parts", name)) }
+        } else if part.folder is .Some(folder) && nested_in(site.nested, clean_folder(folder)) is .Some(id) {
+            let own = vstack.contracts.inside(id)
+            part.repository = own.repository.clone()
+            part.folder = .Some(own.path.clone())
+        }
+    }
+    if out.parts is .Some(_) { out.parts = .Some(parts) }
+    let steps = out.prepare.clone() ?? []
+    for step in mut steps {
+        if step.repository is .Some(name) {
+            if named_in(site, name) is .Some(own) { step.repository = own } else { problem = .Some(no_repository(site, "try.prepare", name)) }
+        } else if step.folder is .Some(folder) && nested_in(site.nested, clean_folder(folder)) is .Some(id) {
+            let own = vstack.contracts.inside(id)
+            step.repository = own.repository.clone()
+            step.folder = .Some(own.path.clone())
+        }
+    }
+    if out.prepare is .Some(_) { out.prepare = .Some(steps) }
+    if out.database is .Some(card) { out.database = .Some(told_database(site, card, mut problem)) }
+    for (name, _) in (out.repositories ?? Map.new()).entries() { if named_in(site, name) is .None { problem = .Some(no_repository(site, "try.repositories", name)) } }
+    (out, problem)
+}
+
+priv fn told_database(site: Site, card: vstack.contracts.TryDatabase, mut problem: Option<str>) -> vstack.contracts.TryDatabase {
+    let out = card.clone()
+    if card.repository is .Some(name) {
+        if named_in(site, name) is .Some(own) { out.repository = own } else { problem = .Some(no_repository(site, "try.database", name)) }
+        return out
+    }
+    let places = [clean_folder(path) for path in card.migrations ?? []]
+    let first = card.folder ?? if places.is_empty() { "." } else { places[0].clone() }
+    let .Some(id) = nested_in(site.nested, clean_folder(first)) else { return out }
+    let own = vstack.contracts.inside(id).repository
+    out.repository = own.clone()
+    if card.folder is .Some(folder) { out.folder = inner_path(site, own, folder) }
+    if card.fileFolder is .Some(folder) { out.fileFolder = inner_path(site, own, folder) }
+    if card.migrations is .Some(_) { out.migrations = .Some([inner_path(site, own, path) ?? path.clone() for path in places]) }
+    out
+}
+
+/// The path inside that repository of a folder told from the root of the main one.
+priv fn inner_path(site: Site, repository: Option<str>, path: str) -> Option<str> {
+    let clean = clean_folder(path)
+    if nested_in(site.nested, clean) is .Some(id) && vstack.contracts.inside(id).repository == repository { return .Some(vstack.contracts.inside(id).path.clone()) }
+    .Some(clean)
+}
+
+priv fn no_repository(site: Site, where: str, name: str) -> str {
+    if site.name.is_empty() { return "$where names the repository '$name', and the project has only one; add the other with 'vstack project repo add <folder>'" }
+    let names: Vec<str> = [site.name.clone()]
+    for own in site.place.others { names.push(own.name.clone()) }
+    "$where names the repository '$name', and the project has ${std.text.join(names, ", ")}"
+}
+
+/// A checkout where somebody works, of the repository at `root`.
+@derive(Eq, Show)
+priv struct Touched { root: str, worktree: str }
+
+/// What may be done with the copy that vstack makes of a branch.
+@derive(Copy, Eq)
+priv enum Copies {
+    /// It is read if it is there. Without it, the main checkout stands for it.
+    Look,
+    /// It is made when it is not there, and left at its commit when it is: an app may be running from it.
+    Make,
+    /// It is brought to the last commit of its branch.
+    Follow,
+}
+
+/// The project that has the repository at `main`: registered there, named, or around it.
+priv fn project_of(main: str) -> Option<vstack.contracts.Project> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if vstack.store.find_project_by_path(main)? is .Some(project) { return .Some(project.clone()) }
+    let key = vstack.sources.path_key(main)
+    for own in vstack.store.named_repositories()? { if vstack.sources.path_key(own.path) == key { return .Some(vstack.store.get_project(own.project_id)?) } }
+    let found: Option<vstack.contracts.Project> = .None
+    for project in vstack.store.list_projects()? {
+        // The innermost one, when a project is inside another.
+        if found is .Some(other) && other.root_path.len() >= project.root_path.len() || !vstack.sources.is_within(project.root_path, main) { continue }
+        if vstack.work.repositories_of(project)?.known(main) is .Some(_) { found = .Some(project.clone()) }
+    }
+    found
+}
+
+priv fn is_same_checkout(one: str, other: str) -> bool needs { std.sys.Fs } { vstack.board.environment_id(one) == vstack.board.environment_id(other) }
+
+/// Which checkout names the environment, by its place in `touched`: one that has it already, else the first worktree, else
+/// the first main checkout. `touched` has the main repository first.
+priv fn anchor_of(touched: Vec<Touched>, known: Vec<vstack.board.Environment>) -> Option<u64> needs { std.sys.Fs } {
+    let trees: Vec<u64> = []
+    for i in 0..touched.len() { if !is_same_checkout(touched[i].worktree, touched[i].root) { trees.push(i) } }
+    for i in trees { if vstack.board.find_environment(known, vstack.board.environment_id(touched[i].worktree)) is .Some(_) { return .Some(i) } }
+    if !trees.is_empty() { .Some(trees[0]) } else if touched.is_empty() { .None } else { .Some(0) }
+}
+
+/// What is the same for every environment of a project.
+priv struct Known {
+    project: vstack.contracts.Project,
+    all: vstack.work.Repositories,
+    every: Vec<vstack.work.Repository>,
+    environments: Vec<vstack.board.Environment>,
+    picks: Vec<vstack.board.BranchPick>,
+    /// The branch of each checkout already asked for, by its id.
+    branches: Map<str, Option<str>>,
+}
+
+priv fn known_project(home: str, project: vstack.contracts.Project) -> Known needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = vstack.work.repositories_of(project)?
+    let every = all.all()
+    Known { project: project.clone(), all, every, environments: vstack.board.read_environments(home)?, picks: vstack.board.read_picks(home)?, branches: Map.new() }
+}
+
+/// Where the attempts of a task work now, by repository, the main one first; and where some worked and nothing is left.
+priv struct Work {
+    touched: Vec<Touched>,
+    lost: Vec<str>,
+}
+
+priv fn work_of(all: vstack.work.Repositories, attempts: Vec<vstack.contracts.Attempt>) -> Work needs { std.sys.Fs } {
+    let out = Work { touched: [], lost: [] }
+    for work in vstack.work.work_by_repository(all, attempts) {
+        let .Some(found) = latest_code(work.attempts) else { continue }
+        let .Some(path) = found.worktree else { continue }
+        if vstack.sources.path_exists(path) { out.touched.push(Touched { root: work.root.clone(), worktree: path.clone() }) } else { out.lost.push(path.clone()) }
+    }
+    out
+}
+
+priv fn known_branch(known: Known, worktree: str) -> Option<str> needs { vstack.sources.Git, std.sys.Fs } {
+    if known.branches.is_empty() { return branch_at(worktree) }
+    known.branches.lookup(vstack.board.environment_id(worktree)) ?? branch_at(worktree)
+}
+
+/// The checkouts of an environment of the project: `touched` are those where the work is.
+priv fn site_of(home: str, known: Known, settings: vstack.contracts.TrySettings, touched: Vec<Touched>, task: Option<str>, copies: Copies) -> Site needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let (project, every, picks) = (known.project.clone(), known.every.clone(), known.picks.clone())
+    let root = project.root_path.clone()
+    let ordered: Vec<Touched> = []
+    for own in every { for one in touched { if vstack.sources.path_key(one.root) == vstack.sources.path_key(own.path) { ordered.push(one.clone()) } } }
+    if every.len() < 2 { return lone_site(if ordered.is_empty() { root.clone() } else { ordered[0].worktree.clone() }, root, project.prefix, task) }
+    let anchor = anchor_of(ordered, known.environments)
+    let id = vstack.board.environment_id(if anchor is .Some(i) { ordered[i].worktree.clone() } else { root.clone() })
+    let out = Site { place: vstack.board.Place { worktree: root.clone(), main: root.clone(), project: project.prefix.clone(), task: task.clone() }, name: every[0].name.clone() }
+    for i in 0..every.len() {
+        let own = every[i].clone()
+        let main = own.place is .Main
+        let shown = vstack.board.TrialRepository { name: own.name.clone(), main, worktree: own.path.clone(), from: .Main, branch: .None }
+        let work = ordered.find({ one => vstack.sources.path_key(one.root) == vstack.sources.path_key(own.path) })
+        if own.missing == .Some(true) { shown.problem = .Some("the repository ${own.name} is no longer at ${own.path}; if it moved, run 'vstack project repo add <its new folder>'") } else if work is .Some(there) {
+            shown.from = .Task
+            shown.worktree = there.worktree.clone()
+            shown.branch = known_branch(known, there.worktree)
+        } else {
+            // The environment of the project itself is its main checkout.
+            shown.mayPick = !(main && anchor is .None)
+            if shown.mayPick { choose_branch(home, id, mut shown, vstack.board.pick_of(picks, id, own.name), settings, copies)? }
+            if shown.from is .Main { shown.branch = known_branch(known, own.path) }
+        }
+        if main {
+            out.place.worktree = shown.worktree.clone()
+            out.place.branch = shown.branch.clone()
+        } else {
+            out.place.others.push(vstack.board.RepositoryPlace { name: own.name.clone(), worktree: shown.worktree.clone(), main: own.path.clone(), branch: shown.branch.clone() })
+            if anchor is .Some(at) && vstack.sources.path_key(ordered[at].root) == vstack.sources.path_key(own.path) { out.place.anchored = .Some(own.name.clone()) }
+            if own.place is .Inside { out.nested.push(Nested { folder: relative_folder(root, own.path), name: own.name.clone() }) }
+        }
+        out.shown.push(shown)
+    }
+    out
+}
+
+/// The environment of the project itself.
+priv fn main_site(home: str, prefix: str, settings: vstack.contracts.TrySettings, copies: Copies) -> Site needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } { site_of(home, known_project(home, project_named(prefix)?)?, settings, [], .None, copies)? }
+
+/// The folders of everything that the app runs or reaches.
+priv fn used_folders(app: vstack.board.TrialApp) -> Vec<str> {
+    let out: Vec<str> = [part.folder.clone() for part in app.parts]
+    for step in app.prepare { out.push(step.folder.clone()) }
+    if app.database is .Some(plan) { out.push(plan.folder.clone()) }
+    out
+}
+
+/// The same without the repositories that have nothing to do with it: those where nothing of the app is and nobody
+/// works. What is left of a project whose app is only in its main one is as with one repository.
+priv fn only_used(site: Site, folders: Vec<str>) -> Site {
+    let out = site.clone()
+    let used: Vec<Option<str>> = [vstack.contracts.inside(folder).repository.clone() for folder in folders]
+    out.shown = [own.clone() for own in site.shown if !(own.from is .Main) || own.picked || own.problem is .Some(_) || used.contains(if own.main { .None } else { .Some(own.name.clone()) })]
+    out.place.others = [own.clone() for own in site.place.others if out.shown.any({ one => one.name == own.name })]
+    if out.place.others.is_empty() { out.shown = [] }
+    out
+}
+
+priv fn relative_folder(root: str, path: str) -> str needs { std.sys.Fs } {
+    let (base, inner) = (vstack.sources.normalize_path(root).replace("\\", "/"), vstack.sources.normalize_path(path).replace("\\", "/"))
+    if inner.len() > base.len() { inner[base.len() + 1..].clone() } else { "." }
+}
+
+/// The settings of a repository, whatever the case of its name.
+priv fn usual_branch(settings: vstack.contracts.TrySettings, name: str) -> Option<str> {
+    for (own, said) in (settings.repositories ?? Map.new()).entries() { if vstack.domain.js_lower(own) == vstack.domain.js_lower(name) { return said.branch.clone() } }
+    .None
+}
+
+/// Where a repository that the task did not touch starts from.
+priv fn choose_branch(home: str, environment: str, mut own: vstack.board.TrialRepository, pick: Option<vstack.board.BranchPick>, settings: vstack.contracts.TrySettings, copies: Copies) needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    own.usual = usual_branch(settings, own.name)
+    own.picked = pick is .Some(_)
+    let wanted = if pick is .Some(made) { made.branch.clone() } else { own.usual.clone() }
+    let .Some(branch) = wanted else { return }
+    own.from = .Branch
+    own.branch = .Some(branch.clone())
+    let root = own.worktree.clone()
+    let folder = copy_folder(home, environment, own.name)
+    let .Some(sha) = branch_commit(root, branch) else {
+        own.problem = .Some("${own.name} has no branch '$branch' any more; pick another one for it")
+        return
+    }
+    if copies is .Look {
+        if is_copy_of(folder, root) { own.worktree = folder }
+        return
+    }
+    let done: Result<(), vstack.contracts.VstackError> = try with_copy(home, folder, root, sha, copies is .Follow)
+    if done is .Err(e) { own.problem = .Some("${own.name} cannot start from '$branch': ${e.message}") } else { own.worktree = folder }
+}
+
+/// The last commit of a branch of the repository, or of the copy of one of its remote.
+pub fn branch_commit(root: str, branch: str) -> Option<str> needs { vstack.sources.Git } {
+    if !vstack.sources.is_branch_name(branch) { return .None }
+    for place in ["refs/heads/$branch", "refs/remotes/$branch", "refs/remotes/origin/$branch"] { if vstack.sources.commit_of(root, place) is .Some(sha) { return .Some(sha.clone()) } }
+    .None
+}
+
+/// Short, as a branch has long paths of its own.
+priv fn copies_folder(home: str) -> str { vstack.board.child_path(vstack.board.child_path(home, "worktrees"), "try") }
+
+priv fn copy_folder(home: str, environment: str, name: str) -> str {
+    vstack.board.child_path(vstack.board.child_path(copies_folder(home), environment), vstack.board.dns_label(name))
+}
+
+/// Whether the folder is one that vstack made, and not work of somebody.
+priv fn is_in_copies(home: str, folder: str) -> bool needs { std.sys.Fs } { vstack.sources.is_within(copies_folder(home), folder) }
+
+priv fn is_copy_of(folder: str, root: str) -> bool needs { std.sys.Fs } { vstack.sources.repository_of_checkout(folder) is .Some(own) && is_same_checkout(own, root) }
+
+/// Says from where an environment starts a repository that its task did not touch, from now on. `key` is its task, or its
+/// id.
+pub fn pick_branch(home: str, key: str, repository: str, wish: vstack.board.PickWish) needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let site = whole_site(home, key)?
+    let own = shown_in(site, repository)?
+    if !own.mayPick { fail vstack.contracts.VstackError { code: "branch_fixed", message: if own.from is .Task { "$key changes ${own.name}, so it starts from its work there" } else { "${own.name} starts from its main checkout here" } } }
+    if wish is .Branch(name) {
+        if branch_commit(root_of_shown(site, own), name) is .None { fail vstack.contracts.VstackError { code: "no_branch", message: "${own.name} has no branch '$name'" } }
+    }
+    vstack.board.save_pick(home, site.place.id(), own.name, wish)?
+}
+
+/// The branches that a repository of an environment has on this machine, the last one changed first.
+pub fn branches_for(home: str, key: str, repository: str) -> Vec<str> needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let site = whole_site(home, key)?
+    let own = shown_in(site, repository)?
+    let listed = vstack.sources.Git.plain(root_of_shown(site, own), ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"]) ?? ""
+    [name.clone() for name in listed.replace("\r", "").split("\n") if !name.is_empty()]
+}
+
+priv fn shown_in(site: Site, repository: str) -> vstack.board.TrialRepository fails { vstack.contracts.VstackError } {
+    let wanted = vstack.domain.js_lower(vstack.domain.js_trim(repository))
+    if site.shown.find({ one => vstack.domain.js_lower(one.name) == wanted }) is .Some(own) { return own }
+    let names = if site.shown.is_empty() { "only one repository" } else { std.text.join([one.name.clone() for one in site.shown], ", ") }
+    fail vstack.contracts.VstackError { code: "no_repository", message: "the project has no repository '$repository': it has $names" }
+}
+
+/// Its main checkout.
+priv fn root_of_shown(site: Site, own: vstack.board.TrialRepository) -> str { site.place.main_path(vstack.contracts.in_repository(if own.main { .None } else { .Some(own.name.clone()) }, ".")) }
+
+/// Deletes the copies of the environments whose worktree is gone. One with changes of its own stays, as git does not
+/// delete it. `unnamed`: also those of an environment that vstack no longer has. It may be one that is starting now and
+/// has no name yet, so only the board asks for it, when it opens.
+priv fn tidy_copies(home: str, unnamed: bool) needs { vstack.sources.Git, std.sys.Fs } {
+    let folder = copies_folder(home)
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let read: Result<Vec<vstack.board.Environment>, vstack.contracts.VstackError> = try vstack.board.read_environments(home)
+    let .Ok(known) = read else { return }
+    for entry in listed ?? [] {
+        if !(entry.kind is .Dir) || !vstack.board.is_environment_id(entry.name) { continue }
+        if vstack.board.find_environment(known, entry.name) is .Some(own) { if vstack.sources.path_exists(own.worktree) { continue } } else if !unnamed { continue }
+        let place = vstack.board.child_path(folder, entry.name)
+        let copies: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(place)
+        for one in copies ?? [] {
+            let copy = vstack.board.child_path(place, one.name)
+            if vstack.sources.repository_of_checkout(copy) is .Some(root) { let _ = quiet_git(root, ["worktree", "remove", copy.clone()]) }
+        }
+        let _ = try std.sys.Fs.remove(place)
+    }
+}
+
+priv fn with_copy(home: str, folder: str, root: str, sha: str, follow: bool) needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try {
+        std.sys.Fs.make_dir_all(copies_folder(home))?
+        std.sys.Fs.with_lock(vstack.board.child_path(copies_folder(home), "lock"), .Exclusive, { =>
+            tidy_copies(home, false)
+            bring_copy(folder, root, sha, follow)?
+        })?
+    } catch {
+        vstack.contracts.VstackError { code, message } => fail vstack.contracts.VstackError { code, message },
+        e => fail vstack.contracts.VstackError { code: "io", message: "$e" },
+    }
+}
+
+/// The hooks of a repository are programs that nobody has accepted.
+priv const NO_HOOKS: [str; 4] = ["-c", "core.hooksPath=/dev/null", "-c", "core.longpaths=true"]
+
+priv fn quiet_git(root: str, words: Vec<str>) -> bool needs { vstack.sources.Git } {
+    let all: Vec<str> = [word.clone() for word in NO_HOOKS]
+    for word in words { all.push(word.clone()) }
+    vstack.sources.Git.plain(root, all) is .Some(_)
+}
+
+/// With the lock held: leaves in `folder` a copy at that commit, by itself in no branch, so that nobody's branch is taken.
+priv fn bring_copy(folder: str, root: str, sha: str, follow: bool) needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if !vstack.sources.path_exists(folder) {
+        // With force, since one whose folder was deleted by hand is still in the list of git.
+        if !quiet_git(root, ["worktree", "add", "--force", "--detach", folder.clone(), sha.clone()]) { fail vstack.contracts.VstackError { code: "no_copy", message: "git could not make a copy of it at $folder" } }
+        return
+    }
+    if !is_copy_of(folder, root) { fail vstack.contracts.VstackError { code: "no_copy", message: "$folder is there and is no copy of that repository" } }
+    if !follow || vstack.sources.commit_of(folder, "HEAD") == .Some(sha.clone()) { return }
+    if !quiet_git(folder, ["checkout", "--detach", sha.clone()]) { fail vstack.contracts.VstackError { code: "no_copy", message: "the copy at $folder has changes of its own that git does not overwrite" } }
+}

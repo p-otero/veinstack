@@ -34,6 +34,8 @@ pub struct Workplace {
     pub setup: vstack.board.EnvSetup,
     pub app: Option<vstack.board.TrialApp>,
     pub problem: Option<str>,
+    /// Those that the app uses, for a project with several.
+    pub repositories: Vec<vstack.board.TrialRepository> = [],
 }
 
 priv fn place_name(path: str) -> str {
@@ -50,106 +52,153 @@ priv fn landing_branch(home: str, prefix: Option<str>) -> Option<str> needs { st
     if prefix is .Some(known) { vstack.sources.load_project_config(home, known)?.default_branch } else { .None }
 }
 
-/// Looks at a worktree of the project. `task` is the one that works in it, when that is known, and `said` what
-/// its agent has told of the database.
-priv fn read_workplace(home: str, prefix: Option<str>, worktree: str, main: str, task: Option<str>, said: vstack.board.AgentWord) -> Workplace needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    workplace_with(home, prefix, app_settings(home, prefix)?, worktree, main, task, said)?
-}
-
-/// The same with settings that may not be the project's yet.
-priv fn workplace_with(home: str, prefix: Option<str>, settings: vstack.contracts.TrySettings, worktree: str, main: str, task: Option<str>, said: vstack.board.AgentWord) -> Workplace needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let project = prefix.clone() ?? place_name(main)
-    let Found { app, keep, problem } = find_app(worktree, main, project, settings, landing_branch(home, prefix)?, said)
-    let folders: Vec<str> = ["."]
+/// Looks at the checkouts of an environment, with settings that may not be the project's yet. `said` is what the agent
+/// of its task has told of the database.
+priv fn workplace_with(home: str, prefix: Option<str>, settings: vstack.contracts.TrySettings, whole: Site, said: vstack.board.AgentWord) -> Workplace needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let Found { app, keep, problem } = find_app(whole, settings, landing_branch(home, prefix)?, said)
     let parts: Vec<vstack.board.Part> = if app is .Some(found) { found.parts.clone() } else { [] }
-    for part in parts { if !folders.contains(part.folder) { folders.push(part.folder.clone()) } }
-    let branch = vstack.sources.Git.plain(worktree, ["symbolic-ref", "--short", "-q", "HEAD"])
+    let site = only_used(whole, if app is .Some(found) { used_folders(found) } else { [] })
     let database = if app is .Some(found) { found.database ?? vstack.board.DatabasePlan {} } else { vstack.board.DatabasePlan {} }
     let asks = database.asks()
+    let (files, examples) = site_files(site, parts)
     let setup = vstack.board.EnvSetup {
-        place: vstack.board.Place { worktree: worktree.clone(), main: main.clone(), project, task: task.clone(), branch },
-        files: env_plans(worktree, main, folders),
-        examples: env_files(worktree, .Example),
+        place: site.place.clone(),
+        files,
+        examples,
         parts,
         env: if app is .Some(found) { found.env.clone() } else { pairs(settings.env ?? Map.new()) },
         keep,
         wanted: if asks { wanted_keys(database) } else { [] },
         without: if asks { database.without.clone() } else { [] },
-        services: if prefix is .Some(known) { .Some(planned_services(known, main, settings, may_start_from_phone(home)?)) } else { .None },
+        services: if prefix is .Some(known) { .Some(planned_services(known, whole, settings, may_start_from_phone(home)?)) } else { .None },
     }
-    Workplace { setup, app, problem }
+    Workplace { setup, app, problem, repositories: site.shown.clone() }
+}
+
+/// The `.env` files of every repository of an environment and their examples, each told as of its own.
+priv fn site_files(site: Site, parts: Vec<vstack.board.Part>) -> (Vec<vstack.board.EnvFilePlan>, Vec<str>) needs { vstack.sources.Git, std.sys.Fs } {
+    let (plans, examples): (Vec<vstack.board.EnvFilePlan>, Vec<str>) = ([], [])
+    for own in site.place.checkouts() {
+        let name: Option<str> = if own.name.is_empty() { .None } else { .Some(own.name.clone()) }
+        let folders: Vec<str> = ["."]
+        for part in parts {
+            let place = vstack.contracts.inside(part.folder)
+            if place.repository == name && !folders.contains(place.path) { folders.push(place.path.clone()) }
+        }
+        for plan in env_plans(own.worktree, own.main, folders) { if name is .Some(_) || nested_in(site.nested, plan.path) is .None { plans.push(vstack.board.EnvFilePlan { path: vstack.contracts.in_repository(name, plan.path), ..plan.clone() }) } }
+        for file in env_files(own.worktree, .Example) { if name is .Some(_) || nested_in(site.nested, file) is .None { examples.push(vstack.contracts.in_repository(name, file)) } }
+    }
+    (plans, examples)
 }
 
 priv struct TaskPlace {
     task: vstack.contracts.Task,
-    project: vstack.contracts.Project,
-    worktree: Option<str>,
+    known: Known,
+    attempts: Vec<vstack.contracts.Attempt>,
+    /// Where it works now; empty when `problem` says why.
+    touched: Vec<Touched>,
     problem: Option<str>,
 }
 
-/// The worktree a task has on this machine, or why it has none.
-priv fn place_of_task(key: str) -> TaskPlace needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// The checkouts a task has on this machine, or why it has none.
+priv fn place_of_task(home: str, key: str) -> TaskPlace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let task = task_by_key(key)?
-    let project = vstack.store.get_project(task.project_id)?
-    let recorded: Option<str> = .None
-    let attempts = vstack.store.list_attempts(project.id, task.key)?
-    let own = work_in_main(project, attempts)?
-    if latest_code(own ?? []) is .Some(found) { recorded = found.worktree.clone() }
+    let known = known_project(home, vstack.store.get_project(task.project_id)?)?
+    let attempts = vstack.store.list_attempts(task.project_id, task.key)?
+    let Work { touched, lost } = work_of(known.all, attempts)
     let problem: Option<str> = .None
-    // The recipe of the project starts its main repository: anywhere else it would start another app.
-    if own is .None {
-        let all = vstack.work.repositories_of(project)?
-        let names = [all.name_of(work.root) for work in vstack.work.work_by_repository(all, attempts)]
-        return TaskPlace { task: task.clone(), project, worktree: .None, problem: .Some("${task.key} changes ${std.text.join(names, " and ")}, and nobody has said yet how that is started: Try it only starts ${all.name_of(project.root_path)}") }
-    }
-    if recorded is .Some(path) {
-        if !vstack.sources.path_exists(path) {
-            problem = .Some("the worktree of ${task.key} is not on this machine; it was at $path")
-            recorded = .None
-        }
-    } else {
-        problem = .Some("${task.key} has no worktree recorded yet")
-    }
-    TaskPlace { task, project, worktree: recorded, problem }
+    if touched.is_empty() { problem = .Some(if lost.is_empty() { "${task.key} has no worktree recorded yet" } else { "the worktree of ${task.key} is not on this machine; it was at ${lost[0]}" }) }
+    TaskPlace { task, known, attempts, touched, problem }
 }
 
 /// Reads the plan of a task, or of a worktree by its id, from the store, its files and the project's
 /// configuration.
-pub fn trial_plan(home: str, key: str) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    if vstack.board.is_environment_id(key) { return worktree_plan(home, key)? }
-    let TaskPlace { task, project, worktree, problem } = place_of_task(key)?
-    let plan = vstack.board.TrialPlan { task: task.key.clone(), project: project.prefix.clone(), worktree: worktree.clone(), problem, from_phone: may_start_from_phone(home)? }
-    let .Some(path) = worktree else { return plan }
-    let said = agent_word(project.id, vstack.store.list_attempts(project.id, task.key)?)?
-    let place = read_workplace(home, .Some(project.prefix.clone()), path, main_checkout(path) ?? path.clone(), .Some(task.key.clone()), said)?
-    with_place(plan, place)
+pub fn trial_plan(home: str, key: str) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } { plan_for(home, key, .Make)? }
+
+/// The same for whoever starts it now: the copies of the branches that somebody picked are brought to their last commit.
+pub fn start_plan(home: str, key: str) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } { plan_for(home, key, .Follow)? }
+
+priv fn plan_for(home: str, key: str, copies: Copies) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if vstack.board.is_environment_id(key) { return worktree_plan(home, key, copies)? }
+    let own = place_of_task(home, key)?
+    let prefix = own.known.project.prefix.clone()
+    let plan = vstack.board.TrialPlan { task: own.task.key.clone(), project: prefix, worktree: .None, problem: own.problem.clone(), from_phone: may_start_from_phone(home)? }
+    if own.touched.is_empty() { return plan }
+    with_place(plan, workplace_of(own, home, copies)?)
+}
+
+priv fn workplace_of(own: TaskPlace, home: str, copies: Copies) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let project = own.known.project.clone()
+    let settings = app_settings(home, .Some(project.prefix.clone()))?
+    let site = site_of(home, own.known, settings, own.touched, .Some(own.task.key.clone()), copies)?
+    workplace_with(home, .Some(project.prefix.clone()), settings, site, agent_word(project.id, own.attempts)?)?
+}
+
+/// All the repositories of an environment, those that its app does not use too.
+priv fn whole_site(home: str, key: str) -> Site needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if !vstack.board.is_environment_id(key) {
+        let own = place_of_task(home, key)?
+        if own.touched.is_empty() { fail vstack.contracts.VstackError { code: "no_worktree", message: own.problem ?? "" } }
+        return site_of(home, own.known, app_settings(home, .Some(own.known.project.prefix.clone()))?, own.touched, .Some(own.task.key.clone()), .Look)?
+    }
+    let found = environment_at(home, key)?
+    let .Some(project) = project_of(found.main)? else { return lone_site(found.worktree, found.main, found.project, found.task) }
+    let settings = app_settings(home, .Some(project.prefix.clone()))?
+    let known = known_project(home, project)?
+    site_of(home, known, settings, touched_with(known, found.worktree, found.main, found.task)?, found.task, .Look)?
+}
+
+priv fn environment_at(home: str, id: str) -> vstack.board.Environment needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(found) = vstack.board.find_environment(vstack.board.read_environments(home)?, id) else { fail vstack.contracts.VstackError { code: "not_found", message: "vstack knows no worktree '$id'" } }
+    if !vstack.sources.path_exists(found.worktree) { fail vstack.contracts.VstackError { code: "no_worktree", message: "that worktree is no longer at ${found.worktree}" } }
+    found.clone()
 }
 
 priv fn may_start_from_phone(home: str) -> bool needs { std.sys.Fs } fails { vstack.contracts.VstackError } { vstack.sources.load_machine_config(home)?.try_from_phone }
 
-priv fn with_place(plan: vstack.board.TrialPlan, place: Workplace) -> vstack.board.TrialPlan { vstack.board.TrialPlan { task: plan.task.clone(), project: plan.project.clone(), worktree: plan.worktree.clone(), problem: place.problem.clone(), app: place.app.clone(), setup: .Some(place.setup.clone()), from_phone: plan.from_phone } }
+priv fn with_place(plan: vstack.board.TrialPlan, place: Workplace) -> vstack.board.TrialPlan { vstack.board.TrialPlan { task: plan.task.clone(), project: plan.project.clone(), worktree: .Some(place.setup.place.anchor().worktree.clone()), problem: place.problem.clone(), app: place.app.clone(), setup: .Some(place.setup.clone()), from_phone: plan.from_phone, repositories: place.repositories.clone() } }
 
 /// A worktree vstack has already seen, by its id. The app of one with a task is asked by its task.
-priv fn worktree_plan(home: str, id: str) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let .Some(found) = vstack.board.find_environment(vstack.board.read_environments(home)?, id) else { fail vstack.contracts.VstackError { code: "not_found", message: "vstack knows no worktree '$id'" } }
-    if !vstack.sources.path_exists(found.worktree) { fail vstack.contracts.VstackError { code: "no_worktree", message: "that worktree is no longer at ${found.worktree}" } }
-    let prefix = prefix_at(found.main)?
-    let plan = vstack.board.TrialPlan { task: found.task.clone() ?? id, project: prefix.clone() ?? found.project, worktree: .Some(found.worktree.clone()), from_phone: may_start_from_phone(home)? }
-    with_place(plan, read_workplace(home, prefix, found.worktree, found.main, found.task, word_at(found.main, found.worktree, found.task)?)?)
+priv fn worktree_plan(home: str, id: str, copies: Copies) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let found = environment_at(home, id)?
+    let project = project_of(found.main)?
+    let plan = vstack.board.TrialPlan { task: found.task.clone() ?? id, project: if project is .Some(own) { own.prefix.clone() } else { found.project.clone() }, worktree: .None, from_phone: may_start_from_phone(home)? }
+    with_place(plan, workplace_in(home, project, found.worktree, found.main, found.task, copies)?)
 }
 
-/// The project whose main checkout is that one.
-priv fn prefix_at(main: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    if vstack.store.find_project_by_path(main)? is .Some(project) { .Some(project.prefix.clone()) } else { .None }
+/// The environment that a checkout is of, its main checkout at `main`. `task` is the one that works in it, when that is
+/// known: its other repositories are part of it.
+priv fn workplace_in(home: str, project: Option<vstack.contracts.Project>, worktree: str, main: str, task: Option<str>, copies: Copies) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(own) = project else {
+        let alone = vstack.board.AgentWord { open: !is_same_checkout(worktree, main) }
+        return workplace_with(home, .None, app_settings(home, .None)?, lone_site(worktree, main, place_name(main), task), alone)?
+    }
+    let prefix = own.prefix.clone()
+    let settings = app_settings(home, .Some(prefix.clone()))?
+    let known = known_project(home, own)?
+    let site = site_of(home, known, settings, touched_with(known, worktree, main, task)?, task, copies)?
+    workplace_with(home, .Some(prefix), settings, site, word_at(own, worktree, main, task)?)?
 }
 
-/// The task a worktree already has its name from, or else the one whose latest attempt works in it.
-priv fn known_task(home: str, main: str, worktree: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+/// Where the work is for whoever is in that checkout: all of its task, with this one in the place of any other of its
+/// repository. A main checkout is by itself no work.
+priv fn touched_with(known: Known, worktree: str, main: str, task: Option<str>) -> Vec<Touched> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let root = known.all.known(main) ?? main.clone()
+    let out: Vec<Touched> = []
+    if task is .Some(key) && known.every.len() > 1 { out = [one.clone() for one in work_of(known.all, vstack.store.list_attempts(known.project.id, key)?).touched if vstack.sources.path_key(one.root) != vstack.sources.path_key(root)] }
+    if known.every.len() < 2 || task is .Some(_) || !is_same_checkout(worktree, main) { out.push(Touched { root, worktree: worktree.clone() }) }
+    out
+}
+
+/// The task a worktree already has its name from, or else the one whose latest attempt works in it. The main checkout of
+/// another repository is where one task after another works, so there only one that is not over counts.
+priv fn known_task(home: str, project: Option<vstack.contracts.Project>, main: str, worktree: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let id = vstack.board.environment_id(worktree)
-    if vstack.board.find_environment(vstack.board.read_environments(home)?, id) is .Some(found) && found.task is .Some(task) { return .Some(task.clone()) }
-    let .Some(project) = vstack.store.find_project_by_path(main)? else { return .None }
+    let shared = is_same_checkout(worktree, main) && project is .Some(own) && !is_same_checkout(own.root_path, main)
+    if !shared && vstack.board.find_environment(vstack.board.read_environments(home)?, id) is .Some(found) && found.task is .Some(task) { return .Some(task.clone()) }
+    let .Some(known) = project else { return .None }
     let task: Option<str> = .None
-    for one in vstack.store.list_worktree_tasks(project.id)? { if vstack.board.environment_id(one.worktree) == id { task = .Some(one.key.clone()) } }
+    for one in vstack.store.list_worktree_tasks(known.id)? { if vstack.board.environment_id(one.worktree) == id && !(shared && vstack.domain.is_closed_status(task_by_key(one.key)?.status)) { task = .Some(one.key.clone()) } }
     task
 }
 
@@ -157,42 +206,52 @@ priv fn known_task(home: str, main: str, worktree: str) -> Option<str> needs { s
 pub fn workplace_at(home: str, folder: str) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let .Some(top) = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) else { fail vstack.contracts.VstackError { code: "no_worktree", message: "$folder is in no git repository" } }
     let main = main_checkout(top) ?? top.clone()
-    let task = known_task(home, main, top)?
-    read_workplace(home, prefix_at(main)?, top, main, task, word_at(main, top, task)?)?
+    let project = project_of(main)?
+    workplace_in(home, project, top, main, known_task(home, project, main, top)?, .Make)?
 }
 
-/// Where a folder is inside its worktree, with `/`; `.` for the worktree itself.
-pub fn folder_inside(folder: str) -> str needs { vstack.sources.Git } {
+/// Where a folder is inside its environment, with `/`; `.` for the root of the main repository and `front: .` for that
+/// of another.
+pub fn folder_inside(place: vstack.board.Place, folder: str) -> str needs { vstack.sources.Git, std.sys.Fs } {
     let said = vstack.sources.Git.plain(folder, ["rev-parse", "--show-prefix"]) ?? ""
     if said.ends_with("/") { said = "${said[0..said.len() - 1]}" }
-    if said.is_empty() { "." } else { said }
+    if said.is_empty() { said = "." }
+    if place.others.is_empty() { return said }
+    let top = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) ?? folder.clone()
+    for own in place.others { if is_same_checkout(own.worktree, top) { return vstack.contracts.in_repository(.Some(own.name.clone()), said) } }
+    said
 }
 
 /// The plan of the worktree a folder is in, which vstack gives a name and ports if it had none.
 pub fn trial_plan_at(home: str, folder: str) -> vstack.board.TrialPlan needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { vstack.contracts.VstackError } {
     let place = workplace_at(home, folder)?
     let known = vstack.board.reserve_environment(home, place.setup.place, vstack.board.port_names(place.setup.parts))?
-    with_place(vstack.board.TrialPlan { task: place.setup.place.task.clone() ?? known.id, project: place.setup.place.project.clone(), worktree: .Some(place.setup.place.worktree.clone()), from_phone: may_start_from_phone(home)? }, place)
+    with_place(vstack.board.TrialPlan { task: place.setup.place.task.clone() ?? known.id, project: place.setup.place.project.clone(), worktree: .None, from_phone: may_start_from_phone(home)? }, place)
 }
 
 /// The variables and the app of the worktree of a task.
 pub fn workplace_of_task(home: str, key: str) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let TaskPlace { task, project, worktree, problem } = place_of_task(key)?
-    let .Some(path) = worktree else { fail vstack.contracts.VstackError { code: "no_worktree", message: problem ?? "" } }
-    let said = agent_word(project.id, vstack.store.list_attempts(project.id, task.key)?)?
-    read_workplace(home, .Some(project.prefix.clone()), path, main_checkout(path) ?? path.clone(), .Some(task.key.clone()), said)?
+    let own = place_of_task(home, key)?
+    if own.touched.is_empty() { fail vstack.contracts.VstackError { code: "no_worktree", message: own.problem ?? "" } }
+    workplace_of(own, home, .Make)?
 }
 
 /// What a change of the common values needs to reach the other worktrees of the project.
 pub fn shared_place(home: str, setup: vstack.board.EnvSetup) -> vstack.board.SharedPlace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let main = vstack.board.environment_id(setup.place.main)
-    let own = vstack.board.environment_id(setup.place.worktree)
-    let project = prefix_at(setup.place.main)?
+    let own = setup.place.id()
+    let project = project_of(setup.place.main)?
     let others: Vec<vstack.board.EnvSetup> = []
     for one in vstack.board.read_environments(home)? {
-        if one.id == own || vstack.board.environment_id(one.main) != main || !vstack.sources.path_exists(one.worktree) { continue }
-        let Workplace { setup: other, .. } = read_workplace(home, project, one.worktree, one.main, one.task, vstack.board.AgentWord {})?
-        others.push(other)
+        if one.id == own || !setup.place.is_beside(one) || !vstack.sources.path_exists(one.worktree) { continue }
+        let Workplace { setup: other, .. } = workplace_in(home, project, one.worktree, one.main, one.task, .Look)?
+        // One more checkout of an environment that is already here has nothing of its own.
+        if other.place.id() == one.id { others.push(other) }
     }
-    vstack.board.SharedPlace { others, writable: common_files(setup.place.main, setup.files) }
+    let writable: Vec<str> = []
+    for place in setup.place.checkouts() {
+        let name: Option<str> = if place.name.is_empty() { .None } else { .Some(place.name.clone()) }
+        let files = [vstack.board.EnvFilePlan { path: vstack.contracts.inside(plan.path).path.clone(), ..plan.clone() } for plan in setup.files if vstack.contracts.inside(plan.path).repository == name]
+        for file in common_files(place.main, files) { writable.push(vstack.contracts.in_repository(name, file)) }
+    }
+    vstack.board.SharedPlace { others, writable }
 }

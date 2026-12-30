@@ -1,0 +1,102 @@
+namespace vstack.board
+
+/// The shop with its page in a repository of its own, `front`.
+priv struct Pair {
+    home: str,
+    back: str,
+    front: str,
+}
+
+priv fn open_pair(dir: str) -> Pair needs { std.sys.Fs } fails { vstack.contracts.VstackError, std.sys.IoError } {
+    let pair = Pair { home: child_path(dir, "home"), back: child_path(dir, "back"), front: child_path(dir, "front") }
+    for root in [pair.back.clone(), pair.front.clone()] { std.sys.Fs.make_dir_all(root)? }
+    write_file(child_path(pair.back, ".env"), "KEY=back-key\nCORS_ORIGIN=http://localhost:5173\nPORT=3001\n")?
+    write_file(child_path(pair.front, ".env"), "KEY=front-key\nVITE_API=http://localhost:3001/v1\n")?
+    pair
+}
+
+/// Two worktrees with the same name, one of each repository.
+priv fn Pair.setup(pair: Pair, name: str) -> EnvSetup needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (back, front) = ("${pair.back}/../$name-back", "${pair.front}/../$name-front")
+    std.sys.Fs.make_dir_all(back)?
+    std.sys.Fs.make_dir_all(front)?
+    EnvSetup {
+        place: Place { worktree: back, main: pair.back.clone(), project: "SHOP", task: .Some(std.text.ascii_upper_str(name)), branch: .Some(name.clone()), others: [RepositoryPlace { name: "front", worktree: front, main: pair.front.clone(), branch: .Some(name.clone()) }] },
+        files: [EnvFilePlan { path: path.clone(), tracked: false, ignored: true } for path in [".env", "front: .env"]],
+        parts: [
+            Part { name: "api", kind: .Api, folder: ".", command: "node server.js", usual_port: .Some(3001) },
+            Part { name: "web", kind: .Web, folder: "front: .", command: "vite", usual_port: .Some(5173), env: [EnvPair { key: "API_ORIGIN", value: "{url:api}" }] },
+        ],
+    }
+}
+
+test "a folder of another repository has its name before, and is read without it" {
+    assert root_folder("front: apps/web") == "front: ." && root_folder("apps/api") == "."
+    assert file_in("front: apps/web", ".env") == "front: apps/web/.env" && file_in("front: .", ".env") == "front: .env" && file_in(".", ".env") == ".env"
+    let place = Place { worktree: "w", main: "m", project: "T", others: [RepositoryPlace { name: "front", worktree: "fw", main: "fm" }] }
+    assert place.path("front: .") == "fw" && place.main_path("front: apps/web") == child_path("fm", "apps/web") && place.path("apps") == child_path("w", "apps")
+    assert place.anchor().worktree == "w" && Place { anchored: .Some("front"), ..place.clone() }.anchor().worktree == "fw"
+    assert vstack.contracts.told_folder("front: .", "back") == "front" && vstack.contracts.told_folder(".", "back") == "back" && vstack.contracts.told_folder("apps/api", "back") == "back: apps/api" && vstack.contracts.told_folder("apps/api", "") == "apps/api"
+}
+
+test "each repository has its own common values, and the addresses go from one to the other" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-pair")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pair = open_pair(dir.path())?
+        let setup = pair.setup("shop-1")?
+        let own = reserve_environment(pair.home, setup.place, ["api", "web"])?
+        let _ = settle_environment(pair.home, setup, own)?
+        let (api, web) = (own.port_of("api") ?? 0, own.port_of("web") ?? 0)
+        assert own.name == "shop-1" && web == api + 1
+        let (back, front) = (setup.place.worktree.clone(), setup.place.others[0].worktree.clone())
+        assert value_in(back, ".env", "KEY") == "back-key" && value_in(front, ".env", "KEY") == "front-key"
+        assert value_in(back, ".env", "CORS_ORIGIN") == "http://shop-1.localhost:$web"
+        assert value_in(front, ".env", "VITE_API") == "http://shop-1.localhost:$api/v1"
+        assert value_in(back, ".env", "VITE_API") == "-" && value_in(front, ".env", "CORS_ORIGIN") == "-"
+        let start = worktree_command(pair.home, setup, "front: .", ["vite"])?
+        assert pair_value(start.env, "API_ORIGIN") == .Some("http://shop-1.localhost:$api") && pair_value(start.env, "KEY") == .Some("front-key") && pair_value(start.env, "PORT") == .Some("$web")
+        // Another task has another name and other ports, and the same common values.
+        let other = pair.setup("shop-2")?
+        let second = reserve_environment(pair.home, other.place, ["api", "web"])?
+        let _ = settle_environment(pair.home, other, second)?
+        assert second.port_of("api") != own.port_of("api") && value_in(other.place.others[0].worktree, ".env", "VITE_API") == "http://shop-2.localhost:${second.port_of("api") ?? 0}/v1"
+    }
+}
+
+test "a repository that starts from its main checkout keeps its files as they are" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-pair")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pair = open_pair(dir.path())?
+        let setup = pair.setup("shop-1")?
+        setup.place.others = [RepositoryPlace { name: "front", worktree: pair.front.clone(), main: pair.front.clone(), branch: .Some("main") }]
+        let before = read_file(child_path(pair.front, ".env"))
+        let own = reserve_environment(pair.home, setup.place, ["api", "web"])?
+        let _ = settle_environment(pair.home, setup, own)?
+        assert setup.place.is_common("front: .env") && !setup.place.is_common(".env")
+        assert read_file(child_path(pair.front, ".env")) == before
+        // Its program gets the address all the same.
+        let start = worktree_command(pair.home, setup, "front: .", ["vite"])?
+        assert pair_value(start.env, "VITE_API") == .Some("http://shop-1.localhost:${own.port_of("api") ?? 0}/v1")
+    }
+}
+
+test "where a repository starts from is kept by environment, and a damaged list is said" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-picks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        assert read_picks(home)?.is_empty()
+        save_pick(home, "a1", "front", .Branch("feat/x"))?
+        save_pick(home, "b2", "front", .Main)?
+        save_pick(home, "a1", "front", .Branch("feat/y"))?
+        assert pick_of(read_picks(home)?, "a1", "front") == .Some(BranchPick { environment: "a1", repository: "front", branch: .Some("feat/y") })
+        assert pick_of(read_picks(home)?, "b2", "front") == .Some(BranchPick { environment: "b2", repository: "front", branch: .None })
+        save_pick(home, "a1", "front", .Usual)?
+        assert pick_of(read_picks(home)?, "a1", "front") is .None && read_picks(home)?.len() == 1
+        write_file(child_path(environments_dir(home), "branches.json"), "{")?
+        let broken: Result<Vec<BranchPick>, vstack.contracts.VstackError> = try read_picks(home)
+        assert broken is .Err(e) && e.code == "environments_unreadable"
+    }
+}

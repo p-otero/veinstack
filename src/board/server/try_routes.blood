@@ -4,9 +4,9 @@ namespace vstack.board
 priv const TRY_API: str = "/api/try"
 
 @derive(Copy, Eq, Show)
-priv enum TryAction { Start, Stop, Open }
+priv enum TryAction { Start, Stop, Open, Branch }
 
-priv fn try_action(name: str) -> Option<TryAction> { match name { "start" => .Some(.Start), "stop" => .Some(.Stop), "open" => .Some(.Open), _ => .None } }
+priv fn try_action(name: str) -> Option<TryAction> { match name { "start" => .Some(.Start), "stop" => .Some(.Stop), "open" => .Some(.Open), "branch" => .Some(.Branch), _ => .None } }
 
 /// A request for this machine's own address comes from it; the other one is the owner's, already checked.
 priv fn seat_of(ask: Ask, site: Site) -> Seat needs { PrivateAccess } { if judge_head(ask, site.port) is .Owner { .. } { .Phone } else { .Here } }
@@ -49,11 +49,35 @@ priv fn start_shape() -> vstack.contracts.Shape {
 priv fn start_reply(ask: Ask, site: Site, task: str, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Trials } fails { SourceError, vstack.contracts.VstackError } {
     let .Some(body) = decode_text<StartBody>(start_shape(), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with accept, restart and database") }
     if body.accept is .Some(_) { by_the_person(site)? }
-    let plan = BoardSource.trial_plan(task)?
+    let plan = plan_to_start(task, body.restart ?? false, seat)?
     let database: Option<DatabaseAsk> = .None
     if body.database is .Some(asked) { database = .Some(DatabaseAsk { choice: asked.choice, seen: asked.seen.clone(), fresh: asked.fresh ?? false, far: asked.far.clone() }) }
     Trials.start(plan, StartAsk { accept: body.accept.clone(), restart: body.restart ?? false, seat, database, by_agent: PrivateAccess.agent(site.port) })?
     reply_json(ask, 200, Trials.view(plan, seat))
+}
+
+/// What runs from a branch stays at its commit until the app starts again.
+priv fn plan_to_start(task: str, restart: bool, seat: Seat) -> TrialPlan needs { BoardSource, Trials } fails { SourceError } {
+    let plan = BoardSource.trial_plan(task)?
+    if !plan.repositories.any({ own => own.from is .Branch }) { return plan }
+    let state = Trials.view(plan, seat).state
+    if !restart && (state is .Preparing || state is .Starting || state is .Ready) { plan } else { BoardSource.start_plan(task)? }
+}
+
+@derive(std.Json)
+priv struct BranchBody {
+    repository: str,
+    /// None for the main checkout.
+    branch: Option<str> = .None,
+    /// As the project's settings say, whatever `branch` is.
+    usual: Option<bool> = .None,
+}
+
+priv fn branch_reply(ask: Ask, task: str, seat: Seat) -> Reply needs { BoardSource, Trials } fails { SourceError } {
+    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("repository", .Text), vstack.contracts.optional("branch", or_null(.Text)), vstack.contracts.optional("usual", or_null(.Flag))])
+    let .Some(body) = decode_text<BranchBody>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with repository, branch and usual") }
+    BoardSource.pick_branch(task, body.repository, if body.usual == .Some(true) { .Usual } else if body.branch is .Some(name) { .Branch(name.clone()) } else { .Main })?
+    try_view_reply(ask, task, seat)?
 }
 
 priv fn try_write_reply(ask: Ask, site: Site, task: str, action: TryAction, seat: Seat) -> Reply needs { BoardSource, PrivateAccess, Trials } {
@@ -64,6 +88,7 @@ priv fn try_write_reply(ask: Ask, site: Site, task: str, action: TryAction, seat
                 Trials.stop(task)?
                 try_view_reply(ask, task, seat)?
             }
+            .Branch => branch_reply(ask, task, seat)?,
             .Open => reply_json(ask, 200, Trials.open(task, seat)?),
         }
     } catch {
@@ -99,7 +124,12 @@ priv struct RunsReport {
     runs: Vec<TrialRun>,
 }
 
-/// `/api/try`, `/api/tasks/<KEY>/try` and its log, and `/api/tasks/<KEY>/migrations`; none for any other path.
+@derive(std.Json)
+priv struct BranchesReport {
+    branches: Vec<str>,
+}
+
+/// `/api/try`, `/api/tasks/<KEY>/try`, its log and its branches, and `/api/tasks/<KEY>/migrations`; none for any other path.
 priv fn try_read_reply(ask: Ask, site: Site, target: Target) -> Option<Reply> needs { BoardSource, PrivateAccess, Trials } {
     if target.path == TRY_API { return .Some(reply_json(ask, 200, RunsReport { runs: Trials.runs() })) }
     let parts: Vec<str> = [part.clone() for part in target.path.split("/")]
@@ -115,6 +145,10 @@ priv fn try_read_reply(ask: Ask, site: Site, target: Target) -> Option<Reply> ne
             .Ok(reply) => move reply,
             .Err(e) => source_failure(ask, e),
         })
+    }
+    if parts.len() == 6 && parts[5] == "branches" {
+        let found: Result<Vec<str>, SourceError> = try BoardSource.branches(task, target.param("repository") ?? "")
+        return .Some(match found { .Ok(branches) => reply_json(ask, 200, BranchesReport { branches: branches.clone() }), .Err(e) => source_failure(ask, e) })
     }
     if parts.len() != 6 || parts[5] != "log" { return .None }
     let from: Option<u64> = try std.num.parse_u64(target.param("from") ?? "0")

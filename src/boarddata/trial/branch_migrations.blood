@@ -35,10 +35,8 @@ priv fn agent_word(project_id: str, attempts: Vec<vstack.contracts.Attempt>) -> 
 
 /// The same for a worktree, by the task that works in it. One without a task has nobody who answers for it,
 /// and the main checkout is the project itself.
-priv fn word_at(main: str, worktree: str, task: Option<str>) -> vstack.board.AgentWord needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let alone = vstack.board.AgentWord { open: vstack.board.environment_id(worktree) != vstack.board.environment_id(main) }
-    let .Some(key) = task else { return alone }
-    let .Some(project) = vstack.store.find_project_by_path(main)? else { return alone }
+priv fn word_at(project: vstack.contracts.Project, worktree: str, main: str, task: Option<str>) -> vstack.board.AgentWord needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(key) = task else { return vstack.board.AgentWord { open: !is_same_checkout(worktree, main) } }
     agent_word(project.id, vstack.store.list_attempts(project.id, key)?)?
 }
 
@@ -56,11 +54,32 @@ priv fn task_range(root: str, attempts: Vec<vstack.contracts.Attempt>) -> Option
 
 priv fn names_of(brought: Vec<vstack.board.BranchMigration>) -> Vec<vstack.board.MigrationView> { [vstack.board.MigrationView { name: one.name.clone(), changed: one.changed } for one in brought] }
 
-/// The attempts of a task as the main repository sees them; none when all its work is in others.
-priv fn work_in_main(project: vstack.contracts.Project, attempts: Vec<vstack.contracts.Attempt>) -> Option<Vec<vstack.contracts.Attempt>> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let all = vstack.work.repositories_of(project)?
-    for work in vstack.work.work_by_repository(all, attempts) { if all.is_main(work.root) { return .Some(work.attempts.clone()) } }
+/// The attempts of a task as that repository sees them; none when all its work is in others.
+priv fn work_in(all: vstack.work.Repositories, root: str, attempts: Vec<vstack.contracts.Attempt>) -> Option<Vec<vstack.contracts.Attempt>> needs { std.sys.Fs } {
+    for work in vstack.work.work_by_repository(all, attempts) { if vstack.sources.path_key(work.root) == vstack.sources.path_key(root) { return .Some(work.attempts.clone()) } }
     .None
+}
+
+/// Where the settings say that the migrations are.
+priv struct MigrationHome {
+    root: str,
+    /// Inside that repository.
+    places: Vec<str>,
+    /// The branch that its merges land on, when the settings say it: they do so of the main one.
+    landing: Option<str>,
+}
+
+priv fn migration_home(home: str, known: Known, settings: vstack.contracts.TrySettings) -> MigrationHome needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out = MigrationHome { root: known.project.root_path.clone(), places: migration_places(settings), landing: landing_branch(home, .Some(known.project.prefix.clone()))? }
+    if known.every.len() < 2 || out.places.is_empty() { return out }
+    let site = site_of(home, known, settings, [], .None, .Look)?
+    let Programs { parts, settings: told, .. } = find_programs(site, settings)
+    out.places = migration_places(told)
+    if migrating_repository(told.database ?? vstack.contracts.TryDatabase {}, parts) is .Some(name) {
+        out.root = site.place.main_path(vstack.contracts.in_repository(.Some(name), "."))
+        out.landing = .None
+    }
+    out
 }
 
 pub fn task_migrations(home: str, key: str) -> vstack.board.TaskMigrations needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
@@ -70,31 +89,34 @@ pub fn task_migrations(home: str, key: str) -> vstack.board.TaskMigrations needs
     let settings = app_settings(home, .Some(project.prefix.clone()))?
     let said = agent_word(project.id, attempts)?
     let out = vstack.board.TaskMigrations { migrations: vstack.board.DatabasePlan { said: said.clone() }.names(), marked: said.marked, delivered: said.delivered }
-    let places = migration_places(settings)
-    if places.is_empty() { return out }
-    // What the settings say of the database is of the main repository.
-    let .Some(own) = work_in_main(project, attempts)? else { return out }
+    if migration_places(settings).is_empty() { return out }
+    let known = known_project(home, project)?
+    let MigrationHome { root, places, landing } = migration_home(home, known, settings)?
+    let .Some(own) = work_in(known.all, root, attempts) else { return out }
     let worktree: Option<str> = .None
     if latest_code(own) is .Some(found) && found.worktree is .Some(path) && vstack.sources.path_exists(path) { worktree = .Some(path.clone()) }
     // Once merged, its worktree no longer differs from the main branch, and its commits still do.
     if worktree is .Some(path) && !vstack.domain.is_closed_status(task.status) {
-        let found = names_of(brought_migrations(path, landing_branch(home, .Some(project.prefix.clone()))?, places))
+        let found = names_of(brought_migrations(path, landing, places))
         if !found.is_empty() { out.migrations = found }
         return out
     }
-    let .Some(range) = task_range(project.root_path, own) else { return out }
-    let found: Vec<vstack.board.MigrationView> = [vstack.board.MigrationView { name: one.name.clone(), changed: !one.added } for one in grouped(touched_between(project.root_path, range, places), places)]
+    let .Some(range) = task_range(root, own) else { return out }
+    let found: Vec<vstack.board.MigrationView> = [vstack.board.MigrationView { name: one.name.clone(), changed: !one.added } for one in grouped(touched_between(root, range, places), places)]
     if !found.is_empty() { out.migrations = found }
     out
 }
 
 /// The names of the migrations that the branch of a folder brings, for the agent that works there; none for a
 /// project whose settings say nothing of a database.
-pub fn migrations_at(home: str, prefix: str, folder: str) -> Option<Vec<str>> needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+pub fn migrations_at(home: str, prefix: str, folder: str) -> Option<Vec<str>> needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let settings = app_settings(home, .Some(prefix.clone()))?
     if settings.database is .None { return .None }
-    let places = migration_places(settings)
     let .Some(top) = vstack.sources.Git.plain(folder, ["rev-parse", "--show-toplevel"]) else { return .Some([]) }
-    if places.is_empty() { return .Some([]) }
-    .Some([one.name.clone() for one in brought_migrations(top, landing_branch(home, .Some(prefix.clone()))?, places)])
+    if migration_places(settings).is_empty() { return .Some([]) }
+    let known = known_project(home, project_named(prefix)?)?
+    let MigrationHome { root, places, landing } = migration_home(home, known, settings)?
+    // In a repository that has none of them, those paths are something else.
+    if known.every.len() > 1 && !is_same_checkout(main_checkout(top) ?? top.clone(), root) { return .Some([]) }
+    .Some([one.name.clone() for one in brought_migrations(top, landing, places)])
 }
