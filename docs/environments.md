@@ -147,6 +147,41 @@ mientras se usan las dos rompe la segunda.
 está en git no cuenta: lo acaba de crear la propia instalación. Las demás órdenes las escribe la persona y corren en
 cada arranque.
 
+### Varios repositorios
+
+Una tarea de un proyecto con varios repositorios (`vstack project repo`) es **un solo entorno**: un nombre, un bloque de
+puertos y un arranque, así que la cookie de sesión llega al back y al front (P). No hay una ficha por repositorio: el
+bloque `try` del proyecto dice de cuál es cada cosa.
+
+```yaml
+try:
+  prepare: [{ command: npm run codegen, repository: front }]
+  parts:
+    - { name: api, repository: back, command: ./gradlew bootRun }
+    - { name: web, repository: front, folder: apps/web, env: { VITE_API_URL: "{url:api}" } }
+  database: { repository: back, variable: DATABASE_URL, migratesOnStart: api }
+  repositories:
+    front: { branch: develop }    # de dónde sale si la tarea no lo toca
+```
+
+- **Detección:** VeinStack mira cada repositorio en su worktree y junta las partes, la API antes que la web. Dos con el
+  mismo nombre llevan el de su repositorio. Lo que no dice `repository` es del principal, y las rutas cuentan desde la raíz
+  del suyo. Un repositorio sin nada de la app no aparece.
+- **De dónde sale cada uno:** el que la tarea toca, de su worktree. El que no, de su checkout principal o de la rama que
+  diga `repositories`; en Try it, la persona elige otra para esa tarea (P). La elección va en
+  `~/.veinstack/environments/branches.json` y manda sobre la ficha.
+- **Una rama elegida** corre en una copia de VeinStack, en `~/.veinstack/worktrees/try/<id>/<repositorio>`, sin rama puesta: no
+  quita la suya a nadie. Se pone en el último commit de la rama solo al arrancar, sin ejecutar los hooks. Si tiene
+  cambios propios, no los pisa: lo dice. Se borra cuando ya no existe el worktree de la tarea.
+- **`.env`:** cada repositorio tiene sus capas, con los comunes de su propio checkout principal. En un checkout principal no
+  se escribe nada: su programa recibe las direcciones como variables. `{url:api}` y las direcciones fijas se cambian
+  entre repositorios.
+- **Rutas:** las del principal, como siempre; las de otro llevan su nombre delante: `front: apps/web`, `front: .env`.
+- **Cambiar de rama con la app en marcha** no reinicia nada: la pantalla dice que corre desde otro sitio y lo ofrece.
+- **Los servicios** de Compose son los del repositorio principal.
+
+Con un solo repositorio nada de esto se ve ni cambia.
+
 ## La base de datos y las migraciones
 
 Hay una base común para todas las tareas: la que nombran los `.env` comunes. Puede estar en tres sitios:
@@ -624,6 +659,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | Ver estado y registros, abrir y parar | Sí | Sí |
 | Arrancar órdenes ya aceptadas | Sí | Sí; `try.fromPhone: false` en `~/.veinstack/config.yaml` lo apaga, junto con arrancar y parar servicios |
 | Servicios y bases de tareas: ver, arrancar, parar y leer registros | Sí | Sí, con lo ya aceptado |
+| Elegir la rama de un repositorio en Try it | Sí | Sí; en «How it starts», no |
 | «Start Docker» | Sí | Sí, si `try.fromPhone` no es `false` |
 | Migrar un servidor remoto, borrar la base de una tarea, aceptar o editar el fichero de Compose | Sí | No |
 | App de escritorio | Sí | No |
@@ -634,6 +670,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
 | Orden | Qué hace |
 |---|---|
 | `vstack try [<tarea>] [--restart] [--no-open]` | Arranca la app y espera a que esté lista. Sin tarea, la del worktree en que se está |
+| `vstack try [<tarea>] --from <repositorio>=<rama>` | De qué rama sale un repositorio que la tarea no toca; `<repositorio>=`, de su checkout principal, y `<repositorio>` solo, como diga el proyecto. Se repite, y se recuerda |
 | `vstack try --database copy\|empty\|shared\|none [--fresh]` | Dónde corren las migraciones de la rama. Sin la opción, en una terminal lo pregunta. `--fresh` hace de nuevo la base propia |
 | `vstack try setup [--propose <fichero>\|-]` | Cómo arranca el proyecto y qué hay propuesto. Con la opción, un agente propone la ficha |
 | `vstack try status`, `vstack try stop`, `vstack try logs [--from <cursor>]` | Estado, parar y registros |
@@ -657,7 +694,7 @@ Se prueba desde la PWA igual que en el PC (P): se arranca la tarea, se ven sus r
   nada de esto.
 - **Shared .env**: las claves del checkout principal, y qué worktrees tienen la suya.
 - **How it starts**: la preparación, las partes, la base y qué fichero de Compose y qué servicios hacen falta, con de
-  dónde salen, y lo que propone un agente. «Edit it» cambia el nombre del fichero y qué servicios necesita la app. Si no encuentra la app o la base, hay un botón que copia el encargo para un
+  dónde salen, y lo que propone un agente. Con varios repositorios, también de qué rama sale cada uno. «Edit it» cambia el nombre del fichero y qué servicios necesita la app. Si no encuentra la app o la base, hay un botón que copia el encargo para un
   agente. Al guardar solo se escribe lo que cambia respecto de lo detectado, así que lo demás sigue a la rama.
 
 Desde el móvil solo se ven nombres, y nada de la configuración se cambia. En una pantalla estrecha las pestañas se llaman
@@ -671,9 +708,11 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | Petición | Respuesta |
 |---|---|
 | `GET /api/try` | Las apps arrancadas. Es la barata para refrescar: no mira git |
-| `GET …/try` | `{task, state, worktree, name, problem, app, run, mayStart, mayAccept}` |
+| `GET …/try` | `{task, state, worktree, name, problem, app, run, mayStart, mayAccept}`, y `repositories` si el proyecto tiene varios: `name`, `main`, `worktree`, `from` (`task`, `main` o `branch`), `branch`, `picked`, `usual`, `mayPick`, `problem` |
 | `GET …/try/log?from=<cursor>` | Líneas y el cursor siguiente |
 | `POST …/try/start` `{accept?, restart?, database?}` | La vista. `accept` es la `fingerprint` que se enseñó. `database` es `{choice, seen, fresh?, far?}`: `choice` es `copy`, `empty`, `shared` o `none`; `seen`, el de `app.database`; `far`, el nombre del servidor remoto que se va a migrar |
+| `POST …/try/branch` `{repository, branch, usual?}` | La vista. De dónde sale un repositorio que la tarea no toca: `branch: null`, de su checkout principal; `usual: true`, como diga el proyecto |
+| `GET …/try/branches?repository=` | `{branches}`, la última cambiada primero |
 | `GET /api/tasks/<TAREA>/migrations` | `{migrations: [{name, changed}], marked, delivered}` para quien revisa. `marked`: lo que dijo el agente; `null` si no ha dicho nada. `delivered`: si ya ha entregado |
 | `POST …/try/stop`, `…/try/open` | La vista; al abrir, `{kind, url, shown}` |
 | `GET …/env` | `{id, name, addresses, files, missing, …}` |
@@ -702,7 +741,7 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
   `image`, `size`, `waits`, `at`: el Docker de las bases de tareas), `own`, `ownReady`, `options` (`choice` y `problem`,
   que dice por qué no se puede), `users` (`name`, `task`, `running`), `chosen` (`choice`, `at`, `migratedAt`,
   `failure`), `migrate`, `seed` y `problem`. Quien pide aceptar tiene que enseñar todas las órdenes.
-- **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated` y `changedKeys` (falta reiniciar),
+- **`run`**: `state`, `url`, `sharedUrl`, `shareProblem`, `forPhone`, `outdated`, `changedKeys` y `moved` (los repositorios que ahora saldrían de otro sitio; falta reiniciar),
   `startedAt`, `readyAt`, `endedAt`, `reason`, `tail`, `parts`, `services` (los que ha tenido que arrancar), `steps`
   (todos los de este arranque, en orden) y `databaseStep` (el que está en curso). Los pasos son `services`, `ready`, `download`,
   `copy`, `create`, `open`, `migrate` y `seed`.
@@ -725,6 +764,7 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `service_in_use`, `service_loses_data`, `service_failed`, `services_elsewhere`, `unknown_service` | Lo usa una app en marcha, perdería datos, no arrancó, es de otra carpeta o no existe |
 | `database_not_connected`, `app_running` | La variable no llevaría a la base propia, así que no se migra; o la app está en marcha y hay que reiniciarla para cambiar de base |
 | `port_in_use`, `no_port`, `worktree_busy` | Otro programa tiene el puerto fijo, no quedan libres, o ya corre otra app en ese worktree |
+| `no_repository`, `no_branch`, `branch_fixed` | El proyecto no tiene ese repositorio, él no tiene esa rama, o la tarea trabaja en él y no se elige |
 | `no_worktree`, `no_app`, `no_environment`, `no_project`, `no_part`, `unknown_part` | Falta lo que se pide o no existe |
 | `not_ready`, `no_window`, `cannot_start`, `unsupported` | No se puede abrir o arrancar |
 | `restart_for_phone`, `not_shared`, `still_shared`, `tailscale_*` | Hay que reiniciar para el móvil, o Tailscale no publicó o no retiró |
@@ -742,6 +782,9 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 `node --no-warnings src/web/check/environments.mjs <vstack.exe>` lo recorre entero con una tienda inventada (Vite y
 Node), Chrome y un Tailscale falso; también pulsa la página: aceptar, arrancar, cambiar un valor, reiniciar, abrir y
 parar. Instala Vite desde npm en una carpeta temporal.
+
+`node --no-warnings src/web/check/repositories.mjs <vstack.exe>` hace lo mismo con el back y el front en dos repositorios: la propuesta
+de un agente, la sesión en los dos, elegir una rama en la página y dos tareas a la vez. Con `--shots <carpeta>` guarda las pantallas.
 
 `node --no-warnings src/web/check/databases.mjs <vstack.exe> [--docker]` recorre las migraciones: marcadas y sin marcar,
 copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con SQLite, con un

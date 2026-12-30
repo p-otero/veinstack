@@ -41,7 +41,8 @@ pub struct WantedKey {
     pub filled: bool = true,
 }
 
-pub fn EnvSetup.is_main(setup: EnvSetup) -> bool needs { std.sys.Fs } { environment_id(setup.place.worktree) == environment_id(setup.place.main) }
+/// Whether it is the environment of the project itself, whose files are the common ones.
+pub fn EnvSetup.is_main(setup: EnvSetup) -> bool needs { std.sys.Fs } { setup.place.anchored is .None && is_same_place(setup.place.worktree, setup.place.main) }
 
 /// Where the value a program will see comes from.
 @derive(std.Json, Eq, Hash, Copy, Show)
@@ -261,12 +262,16 @@ priv fn read_layers(setup: EnvSetup, mut record: EnvRecord) -> Vec<SettledFile> 
     let main = setup.is_main()
     let out: Vec<SettledFile> = []
     for plan in setup.files {
-        let own = read_file(child_path(setup.place.worktree, plan.path))
-        if plan.tracked || main {
-            out.push(SettledFile { path: plan.path.clone(), state: if plan.tracked { .Git } else { .Main }, is_there: own is .Some(_), values: valued(pairs_of(own.clone() ?? ""), if plan.tracked { .Git } else { .Common }) })
+        let own = read_file(setup.place.path(plan.path))
+        if plan.tracked {
+            out.push(SettledFile { path: plan.path.clone(), state: .Git, is_there: own is .Some(_), values: valued(pairs_of(own.clone() ?? ""), .Git) })
             continue
         }
-        let common = pairs_of(read_file(child_path(setup.place.main, plan.path)) ?? "")
+        let common = pairs_of(read_file(setup.place.main_path(plan.path)) ?? "")
+        if setup.place.is_common(plan.path) {
+            out.push(SettledFile { path: plan.path.clone(), state: .Main, is_there: own is .Some(_), values: if main { valued(common, .Common) } else { layered(file_record(record, plan.path), common) } })
+            continue
+        }
         if !plan.ignored {
             out.push(SettledFile { path: plan.path.clone(), state: .NotIgnored, is_there: own is .Some(_), values: if own is .Some(text) { valued(pairs_of(text), .Worktree) } else { valued(common, .Common) } })
             continue
@@ -370,7 +375,7 @@ priv fn add_own_layer(mut files: Vec<SettledFile>, setup: EnvSetup, addresses: A
 priv fn says_key(files: Vec<SettledFile>, folder: str, key: str) -> bool {
     for file in files {
         let there = folder_of(file.path)
-        if folder != "." && there != folder && there != "." { continue }
+        if root_folder(there) != root_folder(folder) || folder != root_folder(folder) && there != folder && there != root_folder(there) { continue }
         for one in file.values { if one.key == key { return true } }
     }
     false
@@ -380,7 +385,7 @@ priv fn missing_keys(setup: EnvSetup, files: Vec<SettledFile>, asked: Vec<Asked>
     let out: Vec<MissingKey> = []
     for example in setup.examples {
         let folder = folder_of(example)
-        let text = read_file(child_path(setup.place.worktree, example)) ?? ""
+        let text = read_file(setup.place.path(example)) ?? ""
         for pair in pairs_of(text) {
             if says_key(files, folder, pair.key) { continue }
             let given = false
@@ -403,7 +408,7 @@ priv fn missing_keys(setup: EnvSetup, files: Vec<SettledFile>, asked: Vec<Asked>
 }
 
 /// Where the value of a key that is nowhere would be written.
-priv fn file_for(files: Vec<SettledFile>, folder: str, key: str) -> str { if target_of(files, folder, key) is .Some(i) { files[i].path.clone() } else if folder == "." { ".env" } else { "$folder/.env" } }
+priv fn file_for(files: Vec<SettledFile>, folder: str, key: str) -> str { if target_of(files, folder, key) is .Some(i) { files[i].path.clone() } else { file_in(folder, ".env") } }
 
 /// The comment right over a key, without its marks.
 priv fn comment_over(text: str, key: str) -> str {
@@ -432,11 +437,12 @@ priv struct Computed {
 }
 
 priv fn template_words(setup: EnvSetup, environment: Environment, phone: Option<str>) -> TemplateWords {
-    TemplateWords { parts: setup.parts.clone(), addresses: addresses_of(environment, setup.parts, phone), task: task_word(environment), branch: setup.place.branch.clone() ?? "" }
+    TemplateWords { parts: setup.parts.clone(), addresses: addresses_of(environment, setup.parts, phone), task: task_word(environment), branch: setup.place.anchor().branch.clone() ?? "" }
 }
 
 priv fn compute(home: str, setup: EnvSetup, environment: Environment, phone: Option<str>) -> Computed needs { std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
     let record = read_env_record(home, environment.id)?
+    take_in(home, setup.place, environment.id, mut record)?
     let files = read_layers(setup, mut record)
     let words = template_words(setup, environment, phone)
     let asked = asked_values(setup, words)?
@@ -452,6 +458,30 @@ priv fn compute(home: str, setup: EnvSetup, environment: Environment, phone: Opt
 pub fn look_at_env(home: str, setup: EnvSetup, environment: Environment, phone: Option<str>) -> SettledEnv needs { std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
     let Computed { settled, .. } = compute(home, setup, environment, phone)?
     settled
+}
+
+/// A checkout may have had an environment of its own before it was one more of this one: what vstack wrote in its
+/// files goes on being vstack's, and not a change of somebody.
+priv fn take_in(home: str, place: Place, id: str, mut record: EnvRecord) needs { std.sys.Fs, std.sys.Random } fails { vstack.contracts.VstackError } {
+    if place.others.is_empty() { return }
+    for own in place.checkouts() {
+        let other = environment_id(own.worktree)
+        if other == id || is_same_place(own.worktree, own.main) || !exists(record_file(home, other)) { continue }
+        let before = read_env_record(home, other)?
+        for file in before.files {
+            let path = vstack.contracts.in_repository(if own.name.is_empty() { .None } else { .Some(own.name.clone()) }, file.path)
+            if vstack.contracts.inside(file.path).repository is .Some(_) || record.files.any({ one => one.path == path }) { continue }
+            let there = pairs_of(read_file(child_path(own.worktree, file.path)) ?? "")
+            let taken = file.clone()
+            taken.path = path
+            if file.written is .Some(written) { taken.written = .Some([print_again(one, there, before.salt, record.salt) for one in written]) }
+            record.files.push(taken)
+        }
+    }
+}
+
+priv fn print_again(one: KeyPrint, there: Vec<EnvPair>, before: str, salt: str) -> KeyPrint {
+    if pair_value(there, one.key) is .Some(value) && print_of(before, one.key, value) == one.print { KeyPrint { key: one.key.clone(), print: print_of(salt, one.key, value) } } else { one.clone() }
 }
 
 /// The text of the file with those values and nothing else changed.
@@ -475,10 +505,10 @@ priv fn settle_locked(home: str, setup: EnvSetup, environment: Environment) -> S
     let changed = false
     for file in settled.files {
         if !(file.state is .Written) { continue }
-        let path = child_path(setup.place.worktree, file.path)
+        let path = setup.place.path(file.path)
         let own = read_file(path)
-        if own is .None && (file.values.is_empty() || !exists(child_path(setup.place.worktree, folder_of(file.path)))) { continue }
-        let text = text_with(own.clone() ?? read_file(child_path(setup.place.main, file.path)) ?? "", file.values)?
+        if own is .None && (file.values.is_empty() || !exists(setup.place.path(folder_of(file.path)))) { continue }
+        let text = text_with(own.clone() ?? read_file(setup.place.main_path(file.path)) ?? "", file.values)?
         let kept = file_record(record, file.path)
         let before = kept.written.clone()
         kept.written = .Some([KeyPrint { key: one.key.clone(), print: print_of(record.salt, one.key, one.value) } for one in file.values])

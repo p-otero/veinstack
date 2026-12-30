@@ -58,7 +58,8 @@ not use the installer, run `vstack setup --undo`, which stops the board and unli
 - **Coordinate**: one chat splits the work and hands it to other agents and models. Each one reads its brief from VeinStack
   over MCP, and you say when another model reviews what they did.
 - **Try it**: starts the app of a task from its worktree, with an address and a `.env` of its own, and shows its log. A
-  branch with database migrations asks first where they run: a copy, an empty database or the shared one.
+  branch with database migrations asks first where they run: a copy, an empty database or the shared one. With the back
+  and the front in two repositories, both start together, and you pick the branch of the one the task did not change.
 - **Environments**: every worktree of a project with its app, the `.env` keys they share and how the app starts.
 - **Changes**: branches, commits and worktrees, with fast diffs that load as you read them.
 - **Inbox**: questions and deliveries of the agents, answered from one place.

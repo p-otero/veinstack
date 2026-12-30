@@ -38,7 +38,10 @@ pub layer Keepers.Processes(caller: Caller): Keepers needs { std.sys.Fs, std.sys
 pub struct TrialPartView {
     pub name: str,
     pub kind: vstack.contracts.PartKind,
+    /// `front: apps/web` in a repository that is not the main one.
     pub folder: str,
+    /// The name of its repository, for a project with several.
+    @std.Json(omit_empty: true) pub repository: Option<str>,
     pub command: str,
     /// What the command runs from `package.json`.
     pub scripts: Vec<ScriptText>,
@@ -81,6 +84,8 @@ pub struct TrialPartRun {
     pub name: str,
     pub kind: vstack.contracts.PartKind,
     pub state: TrialState,
+    /// As in `TrialPartView`.
+    @std.Json(omit_empty: true) pub repository: Option<str>,
     pub command: str,
     pub port: Option<i64>,
     pub url: Option<str>,
@@ -106,6 +111,8 @@ pub struct TrialRun {
     pub outdated: bool,
     /// Which ones, when somebody looks at this app alone.
     pub changedKeys: Vec<str>,
+    /// The repositories that would now start from somewhere else, when somebody looks at this app alone.
+    @std.Json(omit_empty: true) pub moved: Vec<str>,
     pub startedAt: i64,
     pub readyAt: Option<i64>,
     pub endedAt: Option<i64>,
@@ -131,6 +138,8 @@ pub struct TrialView {
     pub problem: Option<str>,
     pub app: Option<TrialAppView>,
     pub run: Option<TrialRun>,
+    /// Those that the app uses, the main one first; empty for a project with only one.
+    @std.Json(omit_empty: true) pub repositories: Vec<TrialRepository>,
     /// Whether whoever asks may start an app already accepted, and accept new commands.
     pub mayStart: bool,
     pub mayAccept: bool,
@@ -234,6 +243,7 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         forPhone: launch.phoneHost is .Some(_),
         outdated: is_running(kept.state) && environment_changed_at(home, launch.environment) > launch.at,
         changedKeys: [],
+        moved: [],
         startedAt: launch.at,
         readyAt: kept.readyAt,
         endedAt: kept.endedAt,
@@ -242,7 +252,7 @@ priv fn run_of(home: str, task: str, seen: Seen) -> TrialRun needs { std.sys.Fs 
         steps: kept.steps.clone(),
         services: kept.services.clone(),
         tail: if kept.state is .Failed { last_lines(trial_dir(home, task), TAIL_LINES) } else { [] },
-        parts: [TrialPartRun { name: part.name.clone(), kind: part.kind, state: part_state(kept, part.name), command: part.command.clone(), port: part.port, url: address_at(host, part.port, part.path) } for part in launch.parts],
+        parts: [TrialPartRun { name: part.name.clone(), kind: part.kind, state: part_state(kept, part.name), repository: repository_in(launch, part.folder), command: part.command.clone(), port: part.port, url: address_at(host, part.port, part.path) } for part in launch.parts],
     }
 }
 
@@ -296,6 +306,7 @@ priv fn app_view(caller: Caller, plan: TrialPlan, app: TrialApp, around: Option<
             name: part.name.clone(),
             kind: part.kind,
             folder: part.folder.clone(),
+            repository: repository_name(plan.repositories, part.folder),
             command: part.whole_command(),
             scripts: part.scripts.clone(),
             port,
@@ -324,13 +335,15 @@ priv fn app_view(caller: Caller, plan: TrialPlan, app: TrialApp, around: Option<
 }
 
 /// The run with the variables that changed since it started, one by one.
-priv fn compared_run(home: str, run: TrialRun, around: Surroundings) -> TrialRun needs { std.sys.Fs, std.sys.Random } {
+priv fn compared_run(home: str, run: TrialRun, around: Surroundings, repositories: Vec<TrialRepository>) -> TrialRun needs { std.sys.Fs, std.sys.Random } {
     let out = run.clone()
     let launch = read_launch(home, run.task)
     let now: Option<Vec<KeyMark>> = try key_marks(home, around.environment.id, around.settled)
     if !is_running(run.state) || launch is .None || now is .None { return out }
-    out.changedKeys = changed_keys((launch ?? { return out }).marks, now ?? [])
-    out.outdated = !out.changedKeys.is_empty()
+    let own = launch ?? { return out }
+    out.changedKeys = changed_keys(own.marks, now ?? [])
+    out.moved = moved_from(own, repositories)
+    out.outdated = !out.changedKeys.is_empty() || !out.moved.is_empty()
     out
 }
 
@@ -345,6 +358,7 @@ pub fn trial_view(caller: Caller, plan: TrialPlan, seat: Seat) -> TrialView need
         problem: plan.problem.clone(),
         app: .None,
         run,
+        repositories: plan.repositories.clone(),
         mayStart: seat is .Here || plan.from_phone,
         mayAccept: seat is .Here,
     }
@@ -354,7 +368,7 @@ pub fn trial_view(caller: Caller, plan: TrialPlan, seat: Seat) -> TrialView need
         match move found {
             .Ok(there) => {
                 view.name = .Some(there.environment.name.clone())
-                if view.run is .Some(last) { view.run = .Some(compared_run(home, last, there)) }
+                if view.run is .Some(last) { view.run = .Some(compared_run(home, last, there, plan.repositories)) }
                 around = .Some(there)
             }
             .Err(e) => if view.problem is .None { view.problem = .Some(e.message.clone()) },
@@ -460,6 +474,11 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
     let words = template_words(setup, environment, phone)
     let parts: Vec<LaunchPart> = []
     let values = LaunchValues { prepare: process_values(setup, environment, settled, ".", phone, false)?, parts: [], secrets: secret_values(settled) }
+    for step in app.prepare {
+        let root = root_folder(step.folder)
+        if root == "." || values.elsewhere.any({ one => one.root == root }) { continue }
+        values.elsewhere.push(RootValues { root, values: process_values(setup, environment, settled, root, phone, false)? })
+    }
     for part in app.parts {
         let port = words.addresses.port(part.name)
         let given = process_values(setup, environment, settled, part.folder, phone, false)?
@@ -490,7 +509,8 @@ priv fn prepared_launch(home: str, plan: TrialPlan, app: TrialApp, setup: EnvSet
         at,
         project: plan.project.clone(),
         app: app.name.clone(),
-        worktree: setup.place.worktree.clone(),
+        worktree: setup.place.anchor().worktree.clone(),
+        repositories: [LaunchRepository { name: if own.main { "" } else { own.name.clone() }, title: own.name.clone(), worktree: own.worktree.clone(), branch: if own.from is .Branch { own.branch.clone() } else { .None } } for own in plan.repositories],
         environment: environment.id.clone(),
         host: local_host(environment, app.parts),
         phoneHost: phone.clone(),
@@ -594,7 +614,7 @@ priv const PORT_LEAVES_MS: i64 = 3_000
 
 /// The port of the worktree's own database, another one when some other program has taken it.
 priv fn settle_database_port(home: str, setup: EnvSetup) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { vstack.contracts.VstackError } {
-    let .Some(made) = made_for(read_notes(home)?, environment_id(setup.place.worktree)) else { return }
+    let .Some(made) = made_for(read_notes(home)?, setup.place.id()) else { return }
     let .Some(server) = made.server else { return }
     if made.on { return }
     let environment = reserve_environment(home, setup.place, with_database_port(setup))?
@@ -651,7 +671,7 @@ pub fn start_trial(caller: Caller, plan: TrialPlan, ask: StartAsk) needs { Keepe
     }
     try {
         std.sys.Fs.make_dir_all(trial_dir(caller.home, plan.task))?
-        let own = own_lock(caller.home, environment_id(setup.place.worktree))?
+        let own = own_lock(caller.home, setup.place.id())?
         std.sys.Fs.with_lock(trial_file(caller.home, plan.task, .Lock), .Exclusive, { => std.sys.Fs.with_lock(own, .Exclusive, { => launch_app(caller, plan, app, setup, phone, decision)? })? })?
     } catch {
         vstack.contracts.VstackError { code, message } => fail no(code, message),
@@ -767,7 +787,7 @@ pub layer Trials.Live(caller: Caller): Trials needs { WindowsProcesses, Database
         let .Some(setup) = plan.setup else { fail no("no_worktree", plan.problem ?? "${plan.task} has no worktree on this machine") }
         tend_database(caller, setup, if plan.app is .Some(app) { app.database.clone() } else { .None }, deed, DatabaseAsker { by_agent: false, inside: .None })?
     }
-    fn seen(setup: EnvSetup) fails { vstack.contracts.VstackError } { forget_found(caller.home, environment_id(setup.place.worktree))? }
+    fn seen(setup: EnvSetup) fails { vstack.contracts.VstackError } { forget_found(caller.home, setup.place.id())? }
     fn reveal(setup: EnvSetup, file: str, key: str, shared: bool) -> str fails { vstack.contracts.VstackError } {
         if shared { return reveal_shared(setup, file, key)? }
         let environment = reserve_environment(caller.home, setup.place, port_names(setup.parts))?
@@ -788,7 +808,7 @@ pub fn tidy_shares(home: str, env: Vec<EnvEntry>) needs { WindowsProcesses, std.
 
 /// No app was ever tried and none can be, for tests of everything else.
 pub layer Trials.Idle: Trials {
-    fn view(plan: TrialPlan, _seat: Seat) -> TrialView { TrialView { task: plan.task.clone(), state: .Idle, worktree: .None, name: .None, problem: .None, app: .None, run: .None, mayStart: false, mayAccept: false } }
+    fn view(plan: TrialPlan, _seat: Seat) -> TrialView { TrialView { task: plan.task.clone(), state: .Idle, worktree: .None, name: .None, problem: .None, app: .None, run: .None, repositories: [], mayStart: false, mayAccept: false } }
     fn runs() -> Vec<TrialRun> { [] }
     fn start(_plan: TrialPlan, _ask: StartAsk) fails { vstack.contracts.VstackError } { fail no("unsupported", "no app can be tried here") }
     fn stop(_task: str) fails { vstack.contracts.VstackError } { () }

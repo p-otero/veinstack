@@ -163,11 +163,15 @@ priv fn found_parts(worktree: str, main: str, packages: Vec<Package>, manager: M
     parts
 }
 
-priv fn index_of(parts: Vec<vstack.board.Part>, name: str, folder: str) -> Option<u64> {
-    for i in 0..parts.len() { if parts[i].name == name { return .Some(i) } }
-    for i in 0..parts.len() { if parts[i].aliases.contains(name) || !folder.is_empty() && parts[i].folder == folder { return .Some(i) } }
+/// The part that the settings correct. `of` is the root of its repository, none when they name neither one nor a folder:
+/// then it may be in any.
+priv fn index_of(parts: Vec<vstack.board.Part>, name: str, folder: str, of: Option<str>) -> Option<u64> {
+    for i in 0..parts.len() { if parts[i].name == name && is_of(parts[i], of) { return .Some(i) } }
+    for i in 0..parts.len() { if is_of(parts[i], of) && (parts[i].aliases.contains(name) || !folder.is_empty() && parts[i].folder == folder) { return .Some(i) } }
     .None
 }
+
+priv fn is_of(part: vstack.board.Part, root: Option<str>) -> bool { root is .None || root == .Some(vstack.board.root_folder(part.folder)) }
 
 priv fn pairs(env: Map<str, str>) -> Vec<vstack.board.EnvPair> { [vstack.board.EnvPair { key: key.clone(), value: value.clone() } for (key, value) in env.entries()] }
 
@@ -211,9 +215,9 @@ priv fn apply_nfp(worktree: str, packages: Vec<Package>, mut parts: Vec<vstack.b
 }
 
 /// One part as the project's configuration has it, over the one found in the branch.
-priv fn apply_part(worktree: str, packages: Vec<Package>, mut parts: Vec<vstack.board.Part>, wanted: vstack.contracts.TryPart) -> Option<str> needs { std.sys.Fs } {
-    let folder = if wanted.folder is .Some(place) { clean_folder(place) } else { "" }
-    let at = index_of(parts, wanted.name, folder)
+priv fn apply_part(shelves: Vec<Shelf>, mut parts: Vec<vstack.board.Part>, wanted: vstack.contracts.TryPart) -> Option<str> needs { std.sys.Fs } {
+    let folder = if wanted.folder is .Some(place) { vstack.contracts.in_repository(wanted.repository, clean_folder(place)) } else { "" }
+    let at = index_of(parts, wanted.name, folder, if wanted.repository is .None && wanted.folder is .None { .None } else { .Some(vstack.contracts.in_repository(wanted.repository, ".")) })
     if wanted.skip == .Some(true) {
         if at is .Some(n) { let _ = try parts.remove(n) }
         return .None
@@ -222,8 +226,11 @@ priv fn apply_part(worktree: str, packages: Vec<Package>, mut parts: Vec<vstack.
     if at is .Some(n) { part = .Some(parts[n].clone()) }
     if wanted.command is .Some(command) {
         let kind = wanted.kind ?? if part is .Some(old) { old.kind } else { .Web }
-        let place = if !folder.is_empty() { folder.clone() } else if part is .Some(old) { old.folder.clone() } else { "." }
-        let made = made_part(worktree, packages, wanted.name, kind, place, command)
+        let place = if !folder.is_empty() { folder.clone() } else if part is .Some(old) { old.folder.clone() } else { vstack.contracts.in_repository(wanted.repository, ".") }
+        let own = vstack.contracts.inside(place)
+        let shelf = shelf_of(shelves, own.repository)
+        let made = made_part(shelf.worktree, shelf.packages, wanted.name, kind, own.path, command)
+        made.folder = place
         if part is .Some(old) {
             made = vstack.board.Part { port_variable: old.port_variable.clone(), usual_port: old.usual_port, path: old.path.clone(), env: old.env.clone(), aliases: old.aliases.clone(), phone_note: old.phone_note.clone(), found_in: old.found_in.clone(), ..made }
         }
@@ -267,33 +274,50 @@ priv fn has_part(parts: Vec<vstack.board.Part>, name: str) -> bool {
     false
 }
 
-/// What runs first: the packages of the root and of each part with its own, then what the project says.
+/// The packages of the root of a repository and those of each part with its own.
+priv fn install_steps(shelf: Shelf, parts: Vec<vstack.board.Part>) -> Vec<vstack.board.PrepareStep> needs { vstack.sources.Git, std.sys.Fs } {
+    let out: Vec<vstack.board.PrepareStep> = []
+    let (worktree, packages) = (shelf.worktree.clone(), shelf.packages.clone())
+    let has_root = !packages.is_empty() && packages[0].folder == "."
+    let there: Vec<str> = []
+    for package in packages {
+        for one in [Manager.Npm, .Pnpm, .Yarn, .Bun] {
+            for file in lock_files(one) { if has_file(worktree, package.folder, file) { there.push(in_folder(package.folder, file)) } }
+        }
+    }
+    let locks: Vec<str> = if there.is_empty() { [] } else { git_names(worktree, ["ls-files"], there) }
+    for package in packages {
+        let used = package.folder == "."
+        for part in parts { if part.folder == vstack.contracts.in_repository(shelf.name, package.folder) { used = true } }
+        if !used { continue }
+        let own = if package.folder == "." { shelf.manager } else { manager_of(worktree, package.folder, package.manager) }
+        let has_lock = false
+        for file in lock_files(own) { if locks.contains(in_folder(package.folder, file)) { has_lock = true } }
+        if package.folder != "." && has_root && !has_lock { continue }
+        if install_step(worktree, package, own, locks) is .Some(step) {
+            step.folder = vstack.contracts.in_repository(shelf.name, step.folder)
+            if step.lock_file is .Some(file) { step.lock_file = .Some(vstack.contracts.in_repository(shelf.name, file)) }
+            out.push(step)
+        }
+    }
+    out
+}
+
+/// What runs first: the packages of each repository with something to start, then what the project says.
 /// vstack looks for nothing else; what migrates the database waits for the person to say where.
-priv fn prepare_steps(worktree: str, packages: Vec<Package>, manager: Manager, parts: Vec<vstack.board.Part>, settings: vstack.contracts.TrySettings) -> Vec<vstack.board.PrepareStep> needs { vstack.sources.Git, std.sys.Fs } {
+priv fn prepare_steps(shelves: Vec<Shelf>, parts: Vec<vstack.board.Part>, settings: vstack.contracts.TrySettings) -> Vec<vstack.board.PrepareStep> needs { vstack.sources.Git, std.sys.Fs } {
     let out: Vec<vstack.board.PrepareStep> = []
     if settings.install != .Some(false) {
-        let has_root = !packages.is_empty() && packages[0].folder == "."
-        let there: Vec<str> = []
-        for package in packages {
-            for one in [Manager.Npm, .Pnpm, .Yarn, .Bun] {
-                for file in lock_files(one) { if has_file(worktree, package.folder, file) { there.push(in_folder(package.folder, file)) } }
-            }
-        }
-        let locks: Vec<str> = if there.is_empty() { [] } else { git_names(worktree, ["ls-files"], there) }
-        for package in packages {
-            let used = package.folder == "."
-            for part in parts { if part.folder == package.folder { used = true } }
-            if !used { continue }
-            let own = if package.folder == "." { manager } else { manager_of(worktree, package.folder, package.manager) }
-            let has_lock = false
-            for file in lock_files(own) { if locks.contains(in_folder(package.folder, file)) { has_lock = true } }
-            if package.folder != "." && has_root && !has_lock { continue }
-            if install_step(worktree, package, own, locks) is .Some(step) { out.push(step.clone()) }
+        for shelf in shelves {
+            let starts = shelves.len() == 1
+            for part in parts { if vstack.contracts.inside(part.folder).repository == shelf.name { starts = true } }
+            if starts { for step in install_steps(shelf, parts) { out.push(step.clone()) } }
         }
     }
     for wanted in settings.prepare ?? [] {
-        let folder = clean_folder(wanted.folder ?? ".")
-        let step = vstack.board.PrepareStep { command: wanted.command.clone(), folder: folder.clone(), scripts: vstack.board.reached_scripts(folder_path(worktree, folder), wanted.command) }
+        let inner = clean_folder(wanted.folder ?? ".")
+        let folder = vstack.contracts.in_repository(wanted.repository, inner)
+        let step = vstack.board.PrepareStep { command: wanted.command.clone(), folder: folder.clone(), scripts: vstack.board.reached_scripts(folder_path(shelf_of(shelves, wanted.repository).worktree, inner), wanted.command) }
         let rest: Vec<vstack.board.PrepareStep> = []
         // Naming the step vstack already has moves it here.
         for old in out { if old.command == step.command && old.folder == folder { step = old.clone() } else { rest.push(old.clone()) } }
@@ -303,33 +327,92 @@ priv fn prepare_steps(worktree: str, packages: Vec<Package>, manager: Manager, p
     out
 }
 
-/// The programs of a branch, before anything is asked of git.
-priv struct Programs {
+/// A repository of the environment with its packages.
+priv struct Shelf {
+    /// None for the main one.
+    name: Option<str>,
+    worktree: str,
     packages: Vec<Package>,
     manager: Manager,
-    parts: Vec<vstack.board.Part>,
-    problem: Option<str>,
 }
 
-priv fn find_programs(worktree: str, main: str, settings: vstack.contracts.TrySettings) -> Programs needs { std.sys.Fs } {
-    let packages = find_packages(worktree)
+priv fn shelf_of(shelves: Vec<Shelf>, name: Option<str>) -> Shelf {
+    for shelf in shelves { if shelf.name == name { return shelf.clone() } }
+    shelves[0].clone()
+}
+
+/// The programs of a branch, before anything is asked of git.
+priv struct Programs {
+    shelves: Vec<Shelf>,
+    parts: Vec<vstack.board.Part>,
+    problem: Option<str>,
+    /// Something is in no repository that there is, or a repository is not where it should: what started then would be another app.
+    stops: bool = false,
+    /// The project's, with each thing told of the repository where it is.
+    settings: vstack.contracts.TrySettings,
+}
+
+/// What one repository has by itself, with its folders told as of it.
+priv fn programs_of(name: Option<str>, worktree: str, main: str, nested: Vec<Nested>) -> Programs needs { std.sys.Fs } {
+    let packages = [package.clone() for package in find_packages(worktree) if name is .Some(_) || nested_in(nested, package.folder) is .None]
     let manager = manager_of(worktree, ".", if !packages.is_empty() && packages[0].folder == "." { packages[0].manager.clone() } else { Option<str>.None })
     let parts = found_parts(worktree, main, packages, manager)
     let problem = apply_nfp(worktree, packages, mut parts)
-    for wanted in settings.parts ?? [] {
-        if apply_part(worktree, packages, mut parts, wanted) is .Some(said) && problem is .None { problem = .Some(said.clone()) }
+    if name is .Some(own) {
+        for part in mut parts {
+            part.folder = vstack.contracts.in_repository(name, part.folder)
+            if part.found_in is .Some(file) { part.found_in = .Some(vstack.contracts.in_repository(name, file)) }
+        }
+        if problem is .Some(why) { problem = .Some("$own: $why") }
     }
-    parts = start_order(parts, settings.order ?? [])
-    Programs { packages, manager, parts, problem }
+    Programs { shelves: [Shelf { name: name.clone(), worktree: worktree.clone(), packages, manager }], parts, problem, settings: vstack.contracts.TrySettings {} }
+}
+
+/// Puts the parts of another repository after those that there are. A name that is taken gives way to that of the
+/// repository, which the settings and `{url:…}` can always use.
+priv fn add_parts(mut parts: Vec<vstack.board.Part>, name: str, more: Vec<vstack.board.Part>) {
+    let label = vstack.board.dns_label(name)
+    for part in more {
+        let own = part.clone()
+        if has_part(parts, own.name) {
+            own.aliases.push(own.name.clone())
+            own.name = if has_part(parts, label) || more.any({ one => one.name == label }) { vstack.board.dns_label(own.folder) } else { label.clone() }
+        }
+        for word in [name.clone(), label.clone()] { if own.name != word && !own.aliases.contains(word) && !has_part(parts, word) { own.aliases.push(word.clone()) } }
+        parts.push(own)
+    }
+}
+
+priv fn find_programs(site: Site, settings: vstack.contracts.TrySettings) -> Programs needs { std.sys.Fs } {
+    let out = programs_of(.None, site.place.worktree, site.place.main, site.nested)
+    for own in site.place.others {
+        let there = programs_of(.Some(own.name.clone()), own.worktree, own.main, [])
+        add_parts(mut out.parts, own.name, there.parts)
+        for shelf in there.shelves { out.shelves.push(shelf.clone()) }
+        if out.problem is .None { out.problem = there.problem.clone() }
+    }
+    let (told, unknown) = told_in(site, settings)
+    let gone = unknown
+    for own in site.shown { if gone is .None { gone = own.problem.clone() } }
+    if gone is .Some(_) {
+        out.problem = gone
+        out.stops = true
+    }
+    for wanted in told.parts ?? [] {
+        if apply_part(out.shelves, mut out.parts, wanted) is .Some(said) && out.problem is .None { out.problem = .Some(said.clone()) }
+    }
+    out.parts = start_order(out.parts, told.order ?? [])
+    out.settings = told
+    out
 }
 
 /// The app of a worktree, or why there is none.
-priv fn find_app(worktree: str, main: str, project: str, settings: vstack.contracts.TrySettings, landing: Option<str>, said: vstack.board.AgentWord) -> Found needs { vstack.sources.Git, std.sys.Fs } {
-    let Programs { packages, manager, parts, problem } = find_programs(worktree, main, settings)
-    let keep = settings.keep.clone() ?? []
-    if parts.is_empty() { return Found { app: .None, keep, problem } }
-    let env = pairs(settings.env ?? Map.new())
-    let Migrating { database, prepare, problem: unknown } = database_of(worktree, landing, parts, prepare_steps(worktree, packages, manager, parts, settings), settings, said)
+priv fn find_app(site: Site, settings: vstack.contracts.TrySettings, landing: Option<str>, said: vstack.board.AgentWord) -> Found needs { vstack.sources.Git, std.sys.Fs } {
+    let Programs { shelves, parts, problem, stops, settings: told } = find_programs(site, settings)
+    let keep = told.keep.clone() ?? []
+    if parts.is_empty() || stops { return Found { app: .None, keep, problem } }
+    let env = pairs(told.env ?? Map.new())
+    let Migrating { database, prepare, problem: unknown } = database_of(shelves, landing, parts, prepare_steps(shelves, parts, told), told, said)
     if problem is .None { problem = unknown }
-    Found { app: .Some(vstack.board.TrialApp { name: settings.name.clone() ?? project.clone(), parts, prepare, env, database, unsaid_database: settings.database is .None }), keep, problem }
+    Found { app: .Some(vstack.board.TrialApp { name: told.name.clone() ?? site.place.project.clone(), parts, prepare, env, database, unsaid_database: told.database is .None }), keep, problem }
 }

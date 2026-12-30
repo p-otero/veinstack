@@ -13,21 +13,47 @@ pub fn place_plans(home: str, prefix: str) -> Vec<vstack.board.PlacePlan> needs 
     let settings = app_settings(home, .Some(prefix.clone()))?
     let tasks: Map<str, vstack.store.WorktreeTask> = Map.new()
     for one in vstack.store.list_worktree_tasks(project.id)? { tasks.insert(vstack.board.environment_id(one.worktree), vstack.store.WorktreeTask { worktree: "", key: one.key.clone(), title: one.title.clone() }) }
-    let main = project.root_path.clone()
+    let known = known_project(home, project)?
+    let found = checkouts_of(home, known)?
+    for one in found { known.branches.insert(vstack.board.environment_id(one.worktree), one.branch.clone()) }
     let out: Vec<vstack.board.PlacePlan> = []
-    for entry in vstack.sources.list_worktrees(main)? {
-        if !vstack.sources.path_exists(entry.path) { continue }
-        let path = if entry.main { main.clone() } else { entry.path.clone() }
-        let Programs { parts, .. } = find_programs(path, main, settings)
-        let task = tasks.lookup(vstack.board.environment_id(path))
-        out.push(vstack.board.PlacePlan {
-            place: vstack.board.Place { worktree: path, main: main.clone(), project: prefix.clone(), task: if task is .Some(known) { .Some(known.key.clone()) } else { .None }, branch: entry.branch.clone() },
-            parts,
-            title: if task is .Some(known) { .Some(known.title.clone()) } else { .None },
-        })
+    let seen: Set<str> = Set.new()
+    for one in found {
+        let task: Option<str> = .None
+        let title: Option<str> = .None
+        if tasks.lookup(vstack.board.environment_id(one.worktree)) is .Some(own) {
+            task = .Some(own.key.clone())
+            title = .Some(own.title.clone())
+        }
+        // The main checkout of another repository is part of the environment of the project, unless somebody works in it.
+        if is_same_checkout(one.worktree, one.main) && !known.all.is_main(one.main) {
+            task = known_task(home, .Some(known.project.clone()), one.main, one.worktree)?
+            if task is .None { continue }
+        }
+        let site = site_of(home, known, settings, touched_with(known, one.worktree, one.main, task)?, task, .Look)?
+        let Programs { parts, .. } = find_programs(site, settings)
+        let place = only_used(site, [part.folder.clone() for part in parts]).place.clone()
+        if seen.insert(place.id()) { out.push(vstack.board.PlacePlan { place, parts, title }) }
     }
     out
 }
+
+/// Every checkout of the repositories of a project that is on this machine, its own first, without the copies that vstack
+/// makes.
+priv fn checkouts_of(home: str, known: Known) -> Vec<vstack.board.RepositoryPlace> needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out: Vec<vstack.board.RepositoryPlace> = []
+    for own in known.every {
+        if own.missing == .Some(true) && !(own.place is .Main) { continue }
+        for entry in vstack.sources.list_worktrees(own.path)? {
+            if !vstack.sources.path_exists(entry.path) || !(own.place is .Main) && is_in_copies(home, entry.path) { continue }
+            out.push(vstack.board.RepositoryPlace { name: own.name.clone(), worktree: if entry.main { own.path.clone() } else { entry.path.clone() }, main: own.path.clone(), branch: entry.branch.clone() })
+        }
+    }
+    out
+}
+
+/// The name that the project of a main checkout is known by.
+priv fn prefix_at(main: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } { if project_of(main)? is .Some(project) { .Some(project.prefix.clone()) } else { .None } }
 
 /// Where the main checkout of a project is.
 priv fn main_of(prefix: str) -> str needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
@@ -38,8 +64,8 @@ priv fn main_of(prefix: str) -> str needs { sql.Db, vstack.sqlite.Info, std.sys.
 
 /// The main checkout of a project, whose `.env` files are the common ones.
 pub fn main_workplace(home: str, prefix: str) -> Workplace needs { vstack.sources.Git, sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let main = main_of(prefix)?
-    read_workplace(home, .Some(prefix.clone()), main, main, .None, vstack.board.AgentWord {})?
+    let _ = main_of(prefix)?
+    place_with(home, prefix, app_settings(home, .Some(prefix.clone()))?)?
 }
 
 /// The variables of a folder in the project's settings, which are those of its part or, at the root,

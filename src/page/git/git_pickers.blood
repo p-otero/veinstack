@@ -11,9 +11,33 @@ priv const TALL: f32 = 420.0
 priv const LEAST_NAME: f32 = 18.0
 priv const OPTIONS: str = "git-options"
 
+/// Who keeps whether the list of a picker is open.
+@derive(Eq, Show)
+priv enum Owner {
+    Git(vstack.page.git.Menu)
+    /// Where a repository of an app starts from: in «Try it», or in how the project starts.
+    Trial(str)
+    Start(str)
+}
+
+/// The name that the list of one of those has among those of the page.
+pub fn list_of(repository: str) -> str { "origin-$repository" }
+
+priv fn Owner.is_open(own: Owner, s: vstack.page.State) -> bool {
+    match own { .Git(menu) => s.overlay is .Menu && s.git.menu == menu && s.pieces.list == "", .Trial(name) | .Start(name) => vstack.page.picks.is_open(s, list_of(name)) }
+}
+
+priv fn Owner.turn(own: Owner, opener: ui.Id, landing: ui.Id) -> vstack.page.Msg {
+    match own {
+        .Git(menu) => .Git(.Menu(menu, opener, landing)),
+        .Trial(name) => .Trial(.Turn(name.clone(), opener, landing)),
+        .Start(name) => .Environments(.TurnBranches(name.clone(), opener, landing)),
+    }
+}
+
 /// One picker: what it is called, what it has picked and what it offers.
 pub struct Picker {
-    menu: vstack.page.git.Menu
+    menu: Owner
     name: str
     value: str
     mark: Option<str>
@@ -31,15 +55,15 @@ priv struct Choice {
     disabled: bool
     /// The name of the part of the list that begins in it.
     part: str
-    msg: vstack.page.git.Msg
+    msg: vstack.page.Msg
 }
 
 priv fn plain(name: str, msg: vstack.page.git.Msg) -> Choice {
-    Choice { name: "$name", title: "$name", branch: .None, beside: "", path: "", badges: [], disabled: false, part: "", msg: msg.clone() }
+    Choice { name: "$name", title: "$name", branch: .None, beside: "", path: "", badges: [], disabled: false, part: "", msg: .Git(msg.clone()) }
 }
 
 pub fn repositories(list: Vec<vstack.contracts.GitRepo>, picked: str) -> Picker {
-    let out = Picker { menu: .Repository, name: "Repository", value: "", mark: .None, options: [], picked: 0u64 }
+    let out = Picker { menu: .Git(.Repository), name: "Repository", value: "", mark: .None, options: [], picked: 0u64 }
     let apart = list.any({ repo => repo.outside is .Some(true) })
     let last = ""
     for repo in list {
@@ -62,7 +86,7 @@ pub fn repositories(list: Vec<vstack.contracts.GitRepo>, picked: str) -> Picker 
 }
 
 pub fn worktrees(list: Vec<vstack.contracts.GitWorktreeEntry>, picked: str) -> Picker {
-    let out = Picker { menu: .Worktree, name: "Worktree", value: "", mark: .Some(vstack.kit.icon.FOLDER_GIT), options: [], picked: 0u64 }
+    let out = Picker { menu: .Git(.Worktree), name: "Worktree", value: "", mark: .Some(vstack.kit.icon.FOLDER_GIT), options: [], picked: 0u64 }
     for entry in list {
         let own = vstack.view.WorktreeOption.of(entry)
         if own.value == picked {
@@ -81,13 +105,38 @@ pub fn worktrees(list: Vec<vstack.contracts.GitWorktreeEntry>, picked: str) -> P
 }
 
 pub fn branches(list: Vec<str>, picked: str) -> Picker {
-    let out = Picker { menu: .Branch, name: "Branch", value: "$picked", mark: .Some(vstack.kit.icon.GIT_BRANCH), options: [], picked: 0u64 }
+    let out = Picker { menu: .Git(.Branch), name: "Branch", value: "$picked", mark: .Some(vstack.kit.icon.GIT_BRANCH), options: [], picked: 0u64 }
     for name in list {
         if name == picked { out.picked = out.options.len() }
         out.options.push(plain(name, .Branch("$name")))
     }
     move out
 }
+
+pub const MAIN_CHECKOUT: str = "Its main checkout"
+
+/// Where the repository `name` starts from: its main checkout, or a branch of `list`. `start` is for every task.
+pub fn origins(name: str, list: Vec<str>, picked: Option<str>, start: bool) -> Picker {
+    let out = Picker { menu: if start { .Start("$name") } else { .Trial("$name") }, name: "$name starts from", value: picked.clone() ?? MAIN_CHECKOUT, mark: if picked is .Some(_) { .Some(vstack.kit.icon.GIT_BRANCH) } else { .None }, options: [], picked: 0u64 }
+    let names = [own.clone() for own in list]
+    // Its list may not have come yet.
+    if picked is .Some(own) && !names.contains(own) { let _ = try names.insert(0u64, own.clone()) }
+    let first = plain(MAIN_CHECKOUT, .Branch(""))
+    first.msg = origin_msg(name, "", start)
+    out.options.push(move first)
+    for one in names {
+        if picked == .Some(one.clone()) { out.picked = out.options.len() }
+        let row = plain(one, .Branch(""))
+        row.msg = origin_msg(name, one, start)
+        out.options.push(move row)
+    }
+    move out
+}
+
+priv fn origin_msg(name: str, branch: str, start: bool) -> vstack.page.Msg { if start { .Environments(.StartFrom("$name", "$branch")) } else { .Trial(.From("$name", "$branch")) } }
+
+/// How far under the top of the pickers the list of an open one reaches.
+pub fn reach(own: Picker, sp: vstack.kit.theme.Space) -> f32 { sp.control_small + DROP + own.area(own.rows(sp), WIDE, sp).h + 2.0 * sp.inline + 2.0 }
 
 priv fn Picker.name_width(own: Picker) -> f32 { vstack.kit.metrics.width(own.value, vstack.kit.theme.TEXT.size, MEDIUM) }
 
@@ -130,7 +179,7 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, list: Vec<Pic
         }
         let x: f32 = 0.0
         for i in 0..list.len() {
-            if s.overlay is .Menu && s.git.menu == list[i].menu { drop(mut v, s, list[i], x, beyond, names[i] + list[i].around(sp), t) }
+            if list[i].menu.is_open(s) { drop(mut v, s, list[i], x, beyond, names[i] + list[i].around(sp), t) }
             x += names[i] + list[i].around(sp) + sp.inline
         }
     }
@@ -138,11 +187,11 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, list: Vec<Pic
 
 priv fn trigger(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Picker, room: f32, t: vstack.kit.theme.Theme, base: ui.Color, menu: ui.Id) {
     let sp = t.space
-    let open = s.overlay is .Menu && s.git.menu == own.menu
+    let open = own.menu.is_open(s)
     let hit = v.scope_id().child(own.name).child("hit")
     let landing = menu.child(OPTIONS).child("across").child("rows").child("item${own.picked}").child("hit")
     let start = own.start(sp)
-    let msg: vstack.page.Msg = .All([.Piece(.Scroll("$OPTIONS", start)), .Git(.Menu(own.menu, hit, landing))])
+    let msg: vstack.page.Msg = .All([.Piece(.Scroll("$OPTIONS", start)), own.menu.turn(hit, landing)])
     let skin = vstack.kit.controls.Skin.ghost(t, base, t.shape.control_at(sp.control_small))
     let w = room + own.around(sp)
     let flags = if open { ui.EXPANDED } else { 0u8 }
@@ -299,7 +348,7 @@ priv fn option(mut v: ui.View<vstack.page.Msg>, own: Picker, walk: vstack.page.r
     let names = [one.name.clone() for one in own.options if !one.disabled]
     v.stack("item$i", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
         let name = row.spoken()
-        v.button_box("hit", name, .Fill, .Fill, v.style(skin.style()), if row.disabled { .All([]) } else { .Git(row.msg.clone()) })
+        v.button_box("hit", name, .Fill, .Fill, v.style(skin.style()), if row.disabled { .All([]) } else { row.msg.clone() })
         v.describe(ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }) | (if row.disabled { ui.DISABLED } else { 0u8 }), "")
         if at is .Some(n) { v.on_input { move event => answer(walk, names, typed, n, event) } }
         v.row("face", ui.Box { w: .Fill, h: .Fill, align: if row.simple() { .Center } else { .Start } }) { mut v =>

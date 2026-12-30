@@ -36,7 +36,7 @@ pub struct Notice {
 
 /// The list of a dialog that is open.
 @derive(Copy, Eq, Show)
-pub enum Pick { Kind, Way, Database(vstack.page.project_database_form.Pick) }
+pub enum Pick { Kind, Way, Repository, Database(vstack.page.project_database_form.Pick) }
 
 priv fn unread<T>() -> vstack.view.Fetched<T> { vstack.view.Fetched { data: .None, error: .None } }
 
@@ -60,6 +60,8 @@ pub struct State {
     pub step: vstack.page.project_data.StepDraft = vstack.page.project_data.StepDraft {}
     pub database: vstack.page.project_database_form.Draft = vstack.page.project_database_form.Draft {}
     pub draft_services: vstack.page.project_compose.Draft = vstack.page.project_compose.Draft {}
+    /// The branches of each repository, once somebody looks for one.
+    pub branches: Vec<(str, Vec<str>)> = []
     pub open: Option<Pick> = .None
     /// The dialog waits for its answer.
     pub waits: bool = false
@@ -102,6 +104,12 @@ pub enum Msg {
     Write(vstack.page.project_data.Field, str)
     Kind(vstack.contracts.PartKind)
     Way(vstack.page.project_data.Way)
+    /// The repository of what is being written; empty for the main one.
+    Repository(str)
+    /// Opens the branches that a repository can start from, or closes them.
+    TurnBranches(str, ui.Id, ui.Id)
+    /// Where a repository starts from for a task that does not change it: a branch, or nothing for its main checkout.
+    StartFrom(str, str)
     Pick(Option<Pick>)
     /// Does what the dialog asks.
     Confirm
@@ -293,6 +301,7 @@ priv fn ask_accept(mut s: vstack.page.State, id: str, body: str, mut cmds: ui.Cm
     if !(s.overlay is .None) || !(s.screen is .Environments) { return }
     let .Some(told) = (try std.json.decode<vstack.page.project_accept.Trial>(body)).ok() else { return }
     let .Some(app) = told.app else { return }
+    for own in told.repositories { if own.main { app.main = own.name.clone() } }
     open(mut s, .Accept { tree: "$id", app: app.clone() }, vstack.page.dialog.button_id(vstack.page.project_port.CANCEL), vstack.page.project_trees.start_id(s, id), mut cmds)
 }
 
@@ -400,6 +409,10 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
     if vstack.page.project_orders.answered(mut s, what, status, body, mut cmds) { return }
     let at = what.find("/") ?? 0u64
     if at > 0u64 { told_of(mut s, what[0u64..at], what[at + 1u64..what.len], status, body, mut cmds); return }
+    if what.starts_with(BRANCHES) {
+        if status == 200 { vstack.page.trial.keep_branches(mut s.environments.branches, what[BRANCHES.len..what.len], body) }
+        return
+    }
     match what {
         "trees" => {
             s.environments.trees = fetched(s.environments.trees.data.clone(), status, body)
@@ -427,6 +440,14 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         "accept" | "discard" => settled(mut s, what == "accept", status, body, mut cmds),
         _ => {},
     }
+}
+
+priv const BRANCHES: str = "branches="
+
+/// The branches of a repository, asked as of the main checkout of the project.
+priv fn look_for_branches(mut s: vstack.page.State, name: str) {
+    let .Some(all) = s.environments.trees.data else { return }
+    for tree in all.worktrees { if tree.main { call(mut s, "$BRANCHES$name", "/api/worktrees/${tree.id}/try/branches?repository=${vstack.domain.encode_uri_component(name)}"); return } }
 }
 
 /// The shared files changed: the list has to say it.
@@ -559,14 +580,12 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .EditPart(at, opener) => {
             let .Some(setup) = s.environments.setup.data.clone() else { return }
-            s.environments.part = if at is .Some(i) { vstack.page.project_data.PartDraft.of(setup, setup.parts[i]) } else { vstack.page.project_data.PartDraft {} }
+            s.environments.part = if at is .Some(i) { vstack.page.project_data.PartDraft.of(setup, setup.parts[i]) } else { vstack.page.project_data.PartDraft { several: setup.repositories.len() > 1u64 } }
             open(mut s, .Part, vstack.page.project_part.field_id(s.environments.part, s.width, .Name), opener, mut cmds)
         }
         .EditStep(at, opener) => {
             let .Some(setup) = s.environments.setup.data.clone() else { return }
-            s.environments.step = if at is .Some(i) {
-                vstack.page.project_data.StepDraft { at, command: setup.prepare[i].command.clone(), folder: if setup.prepare[i].folder == "." { "" } else { setup.prepare[i].folder.clone() } }
-            } else { vstack.page.project_data.StepDraft {} }
+            s.environments.step = vstack.page.project_data.StepDraft.of(setup, at)
             open(mut s, .Step, vstack.page.project_part.step_field_id(.Command), opener, mut cmds)
         }
         .Write(field, text) => {
@@ -582,6 +601,23 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .Kind(kind) => { s.environments.wrong = ""; s.environments.part.kind = kind }
         .Way(way) => { s.environments.wrong = ""; s.environments.part.way = way }
+        .Repository(name) => {
+            s.environments.wrong = ""
+            if s.environments.dialog is .Step { s.environments.step.repository = move name } else { s.environments.part.repository = move name }
+        }
+        .TurnBranches(name, opener, landing) => {
+            vstack.page.picks.turn_to(mut s, vstack.page.git_pickers.list_of(name), opener, landing, mut cmds)
+            if s.overlay is .Menu { look_for_branches(mut s, name) }
+        }
+        .StartFrom(name, branch) => {
+            vstack.page.picks.shut(mut s, mut cmds)
+            let .Some(setup) = s.environments.setup.data.clone() else { return }
+            let next: Option<str> = if branch == "" { .None } else { .Some(move branch) }
+            for own in mut setup.repositories { if own.name == name { if own.usual == next { return }; own.usual = next.clone() } }
+            setup.settings = vstack.page.project_data.starting_from(setup, name, next)
+            s.environments.setup.data = .Some(setup.clone())
+            save(mut s, setup.settings.clone())
+        }
         .Pick(what) => s.environments.open = what,
         .Confirm => confirm(mut s, mut cmds),
         .Undo => undo(mut s),

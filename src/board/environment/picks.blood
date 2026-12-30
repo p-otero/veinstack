@@ -1,0 +1,56 @@
+/// `<home>/environments/branches.json`: from which branch an environment starts the repositories that its task did not
+/// touch, where somebody picked one.
+namespace vstack.board
+
+@derive(std.Json, Eq, Show)
+pub struct BranchPick {
+    pub environment: str,
+    pub repository: str,
+    /// None for its main checkout, whatever the project's settings say.
+    pub branch: Option<str>,
+}
+
+@derive(std.Json)
+priv struct BranchPicks { picks: Vec<BranchPick> }
+
+/// Where a repository starts from now on.
+@derive(Eq, Show)
+pub enum PickWish {
+    /// As the project's settings say.
+    Usual
+    Main
+    Branch(str)
+}
+
+priv fn picks_file(home: str) -> str { child_path(environments_dir(home), "branches.json") }
+
+pub fn read_picks(home: str) -> Vec<BranchPick> needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let file = picks_file(home)
+    let .Some(text) = read_file(file) else {
+        if exists(file) { fail no("environments_unreadable", "$file cannot be read; try again") }
+        return []
+    }
+    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("picks", .List([.Fields([vstack.contracts.required("environment", .Text), vstack.contracts.required("repository", .Text), vstack.contracts.required("branch", or_null(.Text))])]))])
+    let .Some(found) = decode_text<BranchPicks>(shape, text) else { fail no("environments_unreadable", "$file is damaged; delete it to start every repository from its main checkout again") }
+    found.picks.clone()
+}
+
+/// The pick of an environment for a repository; none while nobody made one.
+pub fn pick_of(picks: Vec<BranchPick>, environment: str, repository: str) -> Option<BranchPick> { picks.find({ own => own.environment == environment && own.repository == repository }) }
+
+pub fn save_pick(home: str, environment: str, repository: str, wish: PickWish) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try { std.sys.Fs.with_lock(environments_lock(home)?, .Exclusive, { => pick_locked(home, environment, repository, wish)? })? } catch {
+        vstack.contracts.VstackError { code, message } => fail no(code, message),
+        e => fail io_failed(e),
+    }
+}
+
+priv fn pick_locked(home: str, environment: str, repository: str, wish: PickWish) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out: Vec<BranchPick> = [own.clone() for own in read_picks(home)? if !(own.environment == environment && own.repository == repository)]
+    match wish {
+        .Usual => (),
+        .Main => out.push(BranchPick { environment: environment.clone(), repository: repository.clone(), branch: .None }),
+        .Branch(name) => out.push(BranchPick { environment: environment.clone(), repository: repository.clone(), branch: .Some(name.clone()) }),
+    }
+    replace_file(picks_file(home), vstack.contracts.encode(BranchPicks { picks: out }))?
+}
