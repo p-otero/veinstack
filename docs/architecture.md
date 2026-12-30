@@ -246,8 +246,8 @@ con `vstack project repo add`. Un repositorio es de un solo proyecto, y uno regi
   main» y la base de una reparación se preguntan en cada uno. Si la carpeta ya no está, se dice y no se lee otra.
 - T3 Code solo sabe copiar el repositorio de su proyecto. En los demás el agente trabaja en la copia principal o, si otro escribe ahí, en
   `~/.veinstack/worktrees/<repositorio>/<INTENTO>`, que hace él con la orden de su encargo.
-- Lo que dice `projects/<PREFIJO>.yaml` (rama, etapas, base de datos, cómo arranca) es del principal. «Try it» de una tarea que no lo toca
-  dice que no está preparado; `TaskView.places` ya lleva dónde está cada parte, para arrancarlas juntas.
+- Lo que dice `projects/<PREFIJO>.yaml` (rama, etapas) es del principal. Su bloque `try` vale para todos: «Try it» arranca juntas las
+  partes de cada uno, como cuenta [Varios repositorios](environments.md#varios-repositorios). `vstack.board.Place` lleva sus checkouts.
 - `GET /api/tasks/<KEY>/branch?repo=` da la rama en cada repositorio, y `repos` los que tocó. Uno de fuera solo se lee si el proyecto lo
   nombró o un intento suyo trabajó en él.
 - En la página, nada de esto se ve con un solo repositorio. Con varios, `TaskView.repositories` lleva los nombres para tarjetas, tabla,
