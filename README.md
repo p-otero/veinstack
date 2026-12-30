@@ -105,9 +105,9 @@ vstack app
   subscription is left. You say when another model reviews the work: only if you ask, after each task, once at
   the end, or when the coordinator sees the need.
 - **Inbox**: the questions of the agents, with their options and the one they recommend. Answer there and the chat goes on.
-- **Memory**: your decisions and limits stay in VeinStack, not only in the chat. When the coordinator's chat gets long, it can
-  **start clean**: VeinStack first goes over what you said since the last time, so that it gets noted; then the context is
-  emptied and the same chat goes on from its notes and a handover. You still see the whole conversation.
+- **Memory**: your decisions and limits stay in VeinStack, not only in the chat. When the coordinator's chat gets long, it
+  notes what is missing and **its context is emptied by itself, in the same chat**: it goes on from its notes and a handover,
+  the agents at work still report to it, and you still see the whole conversation. You can also leave it for when you ask.
 
 **The review**
 
@@ -118,8 +118,8 @@ vstack app
 - **Changes and Git**: branches, commits and worktrees, with fast diffs that load as you read them.
 - **Several repositories**: a task can change the back and the front, each in its own. The review groups the changes by
   repository, and Try it starts both together.
-- **`vstack check`**: joins the finished branches in a copy and runs your tests over the result, without touching any branch.
-  The coordinator gets one line: passed, or what failed.
+- **`vstack check`**: joins the finished branches in a copy and runs your tests over the result, outside the chat and without
+  touching any branch. The coordinator gets one line: passed, or what failed.
 
 **Your PC**
 
