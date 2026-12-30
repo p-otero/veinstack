@@ -291,6 +291,15 @@ repetirla. Las órdenes se aceptan con las demás de la app.
    corrige o la descarta. También puede escribir la ficha a mano.
 4. Aceptar la ficha no acepta sus órdenes: el primer arranque las enseña, como siempre.
 
+**Pedírsela al coordinador.** «How it starts» tiene el botón «Ask the coordinator to update it», con un comentario opcional.
+VeinStack manda un mensaje al chat de T3 Code que coordina el proyecto: que siga `vstack guide setup` y lo proponga con
+`vstack try setup --propose -`, y que nunca lo acepte. También se puede pedir desde el móvil, porque solo pide.
+
+- El mensaje sale como las respuestas de la bandeja: si T3 Code está cerrado, VeinStack lo vuelve a intentar solo. La
+  pantalla dice cuándo llegó, o por qué no ha llegado. Mientras sigue en camino no se pide otra vez.
+- Lo último que se pidió se recuerda en `~/.veinstack/projects/<PREFIJO>.request.json`, que solo lleva el identificador del mensaje.
+- Si ningún chat coordina el proyecto, lo dice, explica que hay que escribir `/vstack` en uno, y deja copiar la petición.
+
 **Solo la persona, en el PC.** El servidor rechaza aceptar, corregir, descartar y guardar la ficha si lo pide el móvil
 (`env_on_computer`) o un agente (`only_the_person`), y tampoco un agente acepta las órdenes de un arranque. Reconoce al agente por las variables que Claude Code, Codex y T3 Code
 dejan en sus programas: mira qué programa está al otro lado de la conexión. La ventana de VeinStack nunca cuenta como
@@ -724,6 +733,8 @@ Todo lo de una tarea vale también para un worktree sin ella: `/api/worktrees/<i
 | `GET /api/environments/app?project=` | Cómo arranca: lo detectado, lo corregido, `settings`, `accepted` (las partes que vienen de una propuesta), `compose` (qué hace su fichero de Compose; `there` dice si ya existe) y `proposal` (`by`, `seen`, `settings`, `prepare`, `parts`, `problem`, `database`, `compose`) o `null` |
 | `POST /api/environments/app/save?project=` `{settings}` | Guarda el bloque `try` entero |
 | `POST /api/environments/proposal/accept?project=`, `…/discard`, `…/correct` `{seen, settings?}` | Lo mismo que `app`. `seen` es el de `proposal`: si ha cambiado, `proposal_changed` |
+| `GET /api/environments/request?project=` | `{coordinator: {thread, title}, last: {id, chat, state, at, reason, waits}}`: quién coordina y lo último que se le pidió, o `null`. `state`: `pending`, `sent` o `failed`; `waits`: VeinStack lo sigue intentando. Se reintenta a mano con `POST /api/messages/<ID>/retry` |
+| `POST /api/environments/request/send?project=` `{comment?}` | Lo pide, y contesta lo mismo |
 | `GET /api/environments/services?project=` | `{docker, file, accepted, services, databases, change, found, problem, hints, deleted, mayStart, mayAccept}`. `docker`: `running`, `off` o `missing`. Cada servicio: `name`, `key` (con qué se pide la base de una tarea), `image`, `state`, `address`, `memory`, `needed`, `users`, `older`, `loses` y `loose` (se arrancó sin Compose). `change` y `found` llevan `seen`, y `change` también `values`, solo con nombres. No enciende nada |
 | `GET /api/environments/services/log?project=&name=&from=` | Líneas y el cursor siguiente, en microsegundos; `name` es un servicio o la tarea de una base |
 | `POST /api/environments/services/do?project=` `{action, names, confirmed?, losing?}` | Los servicios. `action`: `start`, `stop`, `restart` o `update`. Sin `confirmed`, uno en uso responde `service_in_use`; sin `losing`, uno que perdería datos responde `service_loses_data`. Los dos dicen `users` y `loses` |
@@ -771,6 +782,7 @@ Un rechazo lleva `code` y un mensaje que se puede enseñar. Son 409 salvo que se
 | `invalid_key`, `invalid_change`, `no_value`, `unknown_file`, `unknown_key`, `unwritable_value` | El cambio no vale |
 | `tracked_file`, `not_ignored`, `set_by_vstack`, `template_only_shared` | Ahí no se escribe, o la clave la decide la configuración del proyecto |
 | `no_proposal`, `proposal_changed` | No hay propuesta, o es otra que la que se miró |
+| `no_coordinator`, `already_asked` | Ningún chat coordina el proyecto, o lo último que se le pidió sigue en camino |
 | `invalid_try_proposal` | La propuesta de `vstack try setup --propose` no vale: dice en qué |
 | `project_config_not_edited`, `invalid_project_config` | VeinStack no pudo cambiar el fichero del proyecto sin romperlo |
 | `not_from_phone`, `accept_on_computer`, `desktop_from_phone`, `env_on_computer` (403) | Desde el móvil no |
@@ -785,6 +797,9 @@ parar. Instala Vite desde npm en una carpeta temporal.
 
 `node --no-warnings src/web/check/repositories.mjs <vstack.exe>` hace lo mismo con el back y el front en dos repositorios: la propuesta
 de un agente, la sesión en los dos, elegir una rama en la página y dos tareas a la vez. Con `--shots <carpeta>` guarda las pantallas.
+
+`node --no-warnings src/web/check/ask-coordinator.mjs <vstack.exe>` pide la ficha al coordinador en un T3 Code inventado: sin
+coordinador, con comentario, con T3 Code cerrado y de vuelta, y lo que luego propone. Con `--shots <carpeta>` guarda las pantallas.
 
 `node --no-warnings src/web/check/databases.mjs <vstack.exe> [--docker]` recorre las migraciones: marcadas y sin marcar,
 copia con alguien dentro, vacía, común, dos tareas a la vez, una que falla y el borrado. Siempre con SQLite, con un
