@@ -99,3 +99,67 @@ test "a non-ui review is accepted and rejected from the board without screenshot
         }
     }
 }
+
+priv fn shot_of(project: str, attempt: str, name: str, path: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.add_attachment(project, attempt, vstack.store.AddAttachmentInput { kind: if path.ends_with(".mp4") { "recording" } else { "screenshot" }, theme: .Some("dark"), name: name.clone(), path: path.clone(), bytes: 3, sha256: "a".repeat(64) })?.id.clone()
+}
+
+priv fn pinned(project: str, task: str, place: str, at: Option<i64>, text: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let mark = vstack.contracts.NoteMark { tool: .Pin, x: 0.5, y: 0.5, x2: 0.5, y2: 0.5 }
+    let spot = vstack.contracts.NoteSpot { target: .Media, place: place.clone(), name: "home", positionMs: at, mark: .Some(mark) }
+    vstack.store.add_review_note(project, task, vstack.store.NewReviewNote { spot, text: text.clone() })?.id.clone()
+}
+
+test "a decision takes the notes it names, with their marks drawn on one picture for each capture and moment" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-notes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let clip = vstack.video.MemoryClip { path: "$home/flow.mp4", width: 64, height: 48, fps: 30.0, frames: 60 }
+        provide { vstack.video.VideoDecoder.Memory([clip]), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: home.clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let task = reviewed_task(project, false)?
+                std.sys.Fs.write("$home/home.png", image.png_encode(striped(120, 90))?)?
+                let shot = shot_of(project, "$task-A1", "home", "$home/home.png")?
+                let film = shot_of(project, "$task-A1", "flow", "$home/flow.mp4")?
+                let lost = shot_of(project, "$task-A1", "lost", "$home/lost.png")?
+                let ids = [pinned(project, task, shot, .None, "one")?, pinned(project, task, shot, .None, "two")?, pinned(project, task, film, .Some(500), "three")?, pinned(project, task, lost, .None, "four")?]
+                let stays = pinned(project, task, shot, .None, "not yet")?
+                let notes = [note.clone() for note in vstack.store.list_review_notes(project, task)? if note.id != stays]
+                let pictures = annotate(home, project, task, notes)?
+                assert pictures.len() == 3 && pictures.lookup(ids[0]) == pictures.lookup(ids[1]) && pictures.lookup(ids[0]) != pictures.lookup(ids[2]) && pictures.lookup(ids[3]) is .None
+                let film_path = pictures.lookup(ids[2]) ?? ""
+                let frame = image.decode(std.sys.Fs.read(film_path)?.view_of(), image.Caps {})?
+                assert frame.w == 64 && frame.h == 48 && film_path.contains("artifacts") && film_path.contains("$task-A1")
+                let words = [vstack.contracts.NoteWords { id: id.clone(), text: "say $id" } for id in ids]
+                let done = reject_review_on_board(project, task, " ", .None, BoardNotes { words, pictures })?
+                assert done.task.decision_needed == .Some("4 notes on the review")
+                assert done.notice.text.starts_with("$task rejected on the board: 4 notes on the review\n\nNotes on the review:\n1. home, red pin at 50% across, 50% down, drawn on ")
+                assert done.notice.text.contains("\n3. home, at 0.50 s") && done.notice.text.contains("drawn on $film_path: say ${ids[2]}")
+                assert [note.id.clone() for note in vstack.store.list_review_notes(project, task)?] == [stays.clone()]
+                let sent = vstack.store.notes_of_decision(done.notice.task_event_id)?
+                assert sent.len() == 4 && sent[2].picture == .Some(film_path.clone()) && sent[3].picture is .None
+            }
+        }
+    }
+}
+
+test "an approval says its notes too, and one that is gone stops the decision" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = new_project("C:/work/demo")?
+                let task = reviewed_task(project, false)?
+                let spot = vstack.contracts.NoteSpot { target: .Review, place: "it works", name: "Checked · it works" }
+                let id = vstack.store.add_review_note(project, task, vstack.store.NewReviewNote { spot, text: "Next time, in both themes" })?.id.clone()
+                let gone = BoardNotes { words: [vstack.contracts.NoteWords { id: "gone", text: "x" }] }
+                assert said(try accept_task_on_board(project, task, BoardAccept { approved_by_user: true }, .None, gone)).starts_with("not_found")
+                assert vstack.store.get_task(project, task)?.status is .Review
+                let own = BoardNotes { words: [vstack.contracts.NoteWords { id, text: "Next time, in both themes" }] }
+                let done = accept_task_on_board(project, task, BoardAccept { approved_by_user: true }, .None, own)?
+                assert done.task.status is .Done && done.notice.text == "$task approved on the board.\n\nNotes on the review:\n1. Checked · it works (it works): Next time, in both themes"
+            }
+        }
+    }
+}

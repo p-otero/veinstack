@@ -170,25 +170,49 @@ priv fn read_task(board: LiveBoard, key: str) -> Option<vstack.board.TaskRef> ne
     .Some(vstack.board.TaskRef { project_id: task.project_id.clone(), key: task.key.clone() })
 }
 
-priv fn accept_with_config(home: str, ref_: vstack.board.TaskRef, reason: Option<str>, shown: vstack.board.Shown) -> BoardDecision needs { vstack.store.Store, std.sys.Fs, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+priv fn accept_with_config(home: str, ref_: vstack.board.TaskRef, reason: Option<str>, shown: vstack.board.Shown, notes: BoardNotes) -> BoardDecision needs { vstack.store.Store, std.sys.Fs, vstack.sources.Git } fails { vstack.contracts.VstackError } {
     let project = vstack.store.get_project(ref_.project_id)?
     let config = vstack.sources.load_project_config(home, project.prefix)?
     let ui_change: Option<vstack.domain.UiChange> = .None
     if vstack.store.get_task(ref_.project_id, ref_.key)?.ui {
         ui_change = vstack.work.ui_change_of(project.root_path, vstack.store.list_attempts(ref_.project_id, ref_.key)?, config.ui_review, vstack.store.list_events(ref_.project_id, ref_.key)?)
     }
-    accept_task_on_board(ref_.project_id, ref_.key, BoardAccept { reason: reason.clone(), approved_by_user: true, themes: .Some(config.themes.clone()), ui_change }, .Some(shown.clone()))?
+    accept_task_on_board(ref_.project_id, ref_.key, BoardAccept { reason: reason.clone(), approved_by_user: true, themes: .Some(config.themes.clone()), ui_change }, .Some(shown.clone()), notes)?
 }
 
-priv fn record_decision(board: LiveBoard, task: vstack.board.TaskRef, decision: vstack.board.Decision, shown: vstack.board.Shown) -> vstack.board.Decided needs { SharedStore, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+/// The notes of a decision with their marks drawn. It takes as long as decoding the pictures does, so nothing is locked.
+priv fn drawn_notes(home: str, task: vstack.board.TaskRef, words: Vec<vstack.contracts.NoteWords>, shown: vstack.board.Shown) -> BoardNotes needs { vstack.store.Store, std.sys.Fs, vstack.video.VideoDecoder } fails { vstack.contracts.VstackError } {
+    if words.is_empty() { return BoardNotes {} }
+    require_shown(task.project_id, task.key, .Some(shown.clone()))?
+    let sent = [note.clone() for note in vstack.store.list_review_notes(task.project_id, task.key)? if words.any(|own: vstack.contracts.NoteWords| own.id == note.id)]
+    if sent.len() != words.len() { fail vstack.contracts.VstackError { code: TASK_CHANGED, message: "the notes of ${task.key} changed after the board showed them; nothing was recorded, look at them again" } }
+    BoardNotes { words: words.clone(), pictures: annotate(home, task.project_id, task.key, sent)? }
+}
+
+priv fn record_decision(board: LiveBoard, task: vstack.board.TaskRef, decision: vstack.board.Decision, shown: vstack.board.Shown) -> vstack.board.Decided needs { SharedStore, vstack.sources.Git, vstack.video.VideoDecoder } fails { vstack.contracts.VstackError } {
     board.open()?
+    let home = board.options.store.home.clone()
     let done = provide { vstack.sqlite.Through } {
         match decision {
-            .Accept { reason } => accept_with_config(board.options.store.home, task, reason, shown)?,
-            .Reject { comment } => reject_review_on_board(task.project_id, task.key, comment, .Some(shown.clone()))?,
+            .Accept { reason, notes } => accept_with_config(home, task, reason, shown, drawn_notes(home, task, notes, shown)?)?,
+            .Reject { comment, notes } => reject_review_on_board(task.project_id, task.key, comment, .Some(shown.clone()), drawn_notes(home, task, notes, shown)?)?,
         }
     }
     vstack.board.Decided { key: done.task.key.clone(), status: done.task.status, notice: done.notice.clone() }
+}
+
+priv fn write_notes(board: LiveBoard, task: vstack.board.TaskRef, change: vstack.board.ReviewNoteChange) -> Vec<vstack.contracts.ReviewNote> needs { SharedStore } fails { vstack.contracts.VstackError } {
+    board.open()?
+    provide { vstack.sqlite.Through } {
+        match change {
+            .Add(own) => {
+                let _ = vstack.store.add_review_note(task.project_id, task.key, vstack.store.NewReviewNote { spot: own.spot.clone(), colour: own.colour, text: own.text.clone(), attempt: own.attempt.clone() })?
+            }
+            .Rewrite { id, text } => vstack.store.change_review_note(task.project_id, task.key, id, text)?,
+            .Remove { id } => vstack.store.remove_review_note(task.project_id, task.key, id)?,
+        }
+        vstack.store.list_review_notes(task.project_id, task.key)?
+    }
 }
 
 priv fn read_notice(board: LiveBoard, id: str) -> Option<vstack.contracts.CoordinatorNotice> needs { SharedStore } fails { vstack.contracts.VstackError } {
@@ -377,7 +401,7 @@ priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool
 
 /// The board's data from the store of this machine, its repositories, T3 and GitHub.
 pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.board.BoardSource needs {
-    SharedStore, vstack.store.Connection, vstack.sources.Git, Gh, Located, Icu, vstack.work.T3Sender, vstack.usage.SyncWork, std.sys.Process, std.tasks.Tasks
+    SharedStore, vstack.store.Connection, vstack.sources.Git, Gh, Located, Icu, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.video.VideoDecoder, std.sys.Process, std.tasks.Tasks
 } {
     fn projects() -> Vec<vstack.board.ProjectRef> fails { vstack.board.SourceError } { answered(try read_projects(board))? }
     fn board(query: vstack.board.BoardQuery) -> vstack.board.BoardAnswer fails { vstack.board.SourceError } { answered(try read_board(board, query))? }
@@ -387,6 +411,7 @@ pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.b
     fn thumbnail(file: [u8]) -> Option<vstack.board.Thumbnail> { strip_copy(file) }
     fn task(key: str) -> Option<vstack.board.TaskRef> fails { vstack.board.SourceError } { answered(try read_task(board, key))? }
     fn decide(task: vstack.board.TaskRef, decision: vstack.board.Decision, shown: vstack.board.Shown) -> vstack.board.Decided fails { vstack.board.SourceError } { answered(try record_decision(board, task, decision, shown))? }
+    fn change_notes(task: vstack.board.TaskRef, change: vstack.board.ReviewNoteChange) -> Vec<vstack.contracts.ReviewNote> fails { vstack.board.SourceError } { answered(try write_notes(board, task, change))? }
     fn notice(id: str) -> Option<vstack.contracts.CoordinatorNotice> fails { vstack.board.SourceError } { answered(try read_notice(board, id))? }
     fn requeue_notice(id: str) -> vstack.contracts.CoordinatorNotice fails { vstack.board.SourceError } { answered(try queue_notice_again(board, id))? }
     fn send_notice(notice: vstack.contracts.CoordinatorNotice) fails { vstack.board.SourceError } { answered(try try_notice(board, notice))? }

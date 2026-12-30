@@ -9,6 +9,13 @@ pub struct BoardAccept {
     pub ui_change: Option<vstack.domain.UiChange> = .None,
 }
 
+/// The notes that go with a decision, with their last words.
+pub struct BoardNotes {
+    pub words: Vec<vstack.contracts.NoteWords> = [],
+    /// Where the picture with the mark of a note is, by the note's id.
+    pub pictures: Map<str, str> = Map.new(),
+}
+
 /// A decision and the notice that wakes the project's coordinator, not yet sent.
 pub struct BoardDecision {
     pub task: vstack.contracts.Task,
@@ -32,6 +39,24 @@ priv fn require_shown(project_id: str, ref_text: str, shown: Option<vstack.board
     }
 }
 
+/// Gives its notes to a decision, with their pictures.
+priv fn notes_sent(project_id: str, ref_text: str, decision: vstack.store.TaskDecision, notes: BoardNotes) -> Vec<vstack.contracts.ReviewNote> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    if notes.words.is_empty() { return [] }
+    let sent = vstack.store.send_review_notes(project_id, ref_text, decision.event_id, notes.words)?
+    for i in 0..sent.len() {
+        let .Some(path) = notes.pictures.lookup(sent[i].id) else { continue }
+        vstack.store.set_note_picture(sent[i].id, path)?
+        sent[i].picture = .Some(path.clone())
+    }
+    sent
+}
+
+/// What a coordinator reads of a decision: one sentence, and its notes under it.
+priv fn notice_text(sentence: str, notes: Vec<vstack.contracts.ReviewNote>) -> str {
+    if notes.is_empty() { return sentence.clone() }
+    "$sentence\n\nNotes on the review:\n${std.text.join(vstack.domain.note_lines(notes), "\n")}"
+}
+
 priv fn with_notice(project_id: str, ref_text: str, decision: vstack.store.TaskDecision, text: str) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     let notice = vstack.store.enqueue_notice(project_id, ref_text, vstack.store.EnqueueNoticeInput {
         task_event_id: decision.event_id.clone(),
@@ -41,7 +66,7 @@ priv fn with_notice(project_id: str, ref_text: str, decision: vstack.store.TaskD
     BoardDecision { task: decision.task.clone(), notice }
 }
 
-priv fn accept_shown(project_id: str, ref_text: str, opts: BoardAccept, shown: Option<vstack.board.Shown>) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+priv fn accept_shown(project_id: str, ref_text: str, opts: BoardAccept, shown: Option<vstack.board.Shown>, notes: BoardNotes) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     require_shown(project_id, ref_text, shown)?
     let comment = vstack.domain.opt_text(opts.reason)
     let decision = vstack.store.accept_task(project_id, ref_text, vstack.store.AcceptOptions {
@@ -52,23 +77,27 @@ priv fn accept_shown(project_id: str, ref_text: str, opts: BoardAccept, shown: O
         ui_change: opts.ui_change.clone(),
     })?
     let key = decision.task.key.clone()
-    with_notice(project_id, ref_text, decision, if comment is .Some(text) { "$key approved on the board: $text" } else { "$key approved on the board." })?
+    let sent = notes_sent(project_id, ref_text, decision, notes)?
+    with_notice(project_id, ref_text, decision, notice_text(if comment is .Some(text) { "$key approved on the board: $text" } else { "$key approved on the board." }, sent))?
 }
 
 /// Approves a task from the board: the acceptance and the notice commit in one transaction.
 /// `vstack task accept` keeps the path that sends nothing.
-pub fn accept_task_on_board(project_id: str, ref_text: str, opts: BoardAccept, shown: Option<vstack.board.Shown>) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
-    vstack.store.transaction { tx => provide { sql.InTx(tx) } { accept_shown(project_id, ref_text, opts, shown)? } }?
+pub fn accept_task_on_board(project_id: str, ref_text: str, opts: BoardAccept, shown: Option<vstack.board.Shown>, notes: BoardNotes = BoardNotes {}) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { accept_shown(project_id, ref_text, opts, shown, notes)? } }?
 }
 
-priv fn reject_shown(project_id: str, ref_text: str, comment: str, shown: Option<vstack.board.Shown>) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+priv fn reject_shown(project_id: str, ref_text: str, comment: str, shown: Option<vstack.board.Shown>, notes: BoardNotes) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     require_shown(project_id, ref_text, shown)?
-    let note = vstack.domain.text("rejection comment", .Some(comment.clone()))?
+    let said = vstack.domain.opt_text(.Some(comment.clone()))
+    if said is .None && !notes.words.is_empty() { said = .Some("${vstack.domain.notes_count(notes.words.len())} on the review") }
+    let note = vstack.domain.text("rejection comment", said)?
     let decision = vstack.store.reject_review(project_id, ref_text, note, .User)?
-    with_notice(project_id, ref_text, decision, "${decision.task.key} rejected on the board: $note")?
+    let sent = notes_sent(project_id, ref_text, decision, notes)?
+    with_notice(project_id, ref_text, decision, notice_text("${decision.task.key} rejected on the board: $note", sent))?
 }
 
-/// Rejects a review from the board, with its comment, and queues the coordinator's notice.
-pub fn reject_review_on_board(project_id: str, ref_text: str, comment: str, shown: Option<vstack.board.Shown>) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
-    vstack.store.transaction { tx => provide { sql.InTx(tx) } { reject_shown(project_id, ref_text, comment, shown)? } }?
+/// Rejects a review from the board, with its comment or its notes, and queues the coordinator's notice.
+pub fn reject_review_on_board(project_id: str, ref_text: str, comment: str, shown: Option<vstack.board.Shown>, notes: BoardNotes = BoardNotes {}) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { reject_shown(project_id, ref_text, comment, shown, notes)? } }?
 }

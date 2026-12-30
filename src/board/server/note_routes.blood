@@ -1,0 +1,65 @@
+/// The notes that a person leaves on a review before deciding: `/api/tasks/<KEY>/notes…`. The board brings them back with
+/// their task.
+namespace vstack.board
+
+@derive(Eq, Show)
+priv enum NoteCall { Add, Rewrite { id: str }, Remove { id: str } }
+
+@derive(std.Json)
+priv struct NoteText { text: str }
+
+@derive(std.Json)
+priv struct NotesReport { notes: Vec<vstack.contracts.ReviewNote> }
+
+/// `parts` is the path cut at its slashes.
+priv fn note_call(parts: Vec<str>) -> Option<NoteCall> {
+    if parts.len() < 5 || !parts[0].is_empty() || parts[1] != "api" || parts[2] != "tasks" || parts[4] != "notes" || !is_task_key(parts[3]) { return .None }
+    if parts.len() == 5 { return .Some(.Add) }
+    if !is_word(parts[5]) { return .None }
+    if parts.len() == 6 { return .Some(.Rewrite { id: parts[5].clone() }) }
+    if parts.len() == 7 && parts[6] == "remove" { return .Some(.Remove { id: parts[5].clone() }) }
+    .None
+}
+
+priv fn written_note_shape() -> vstack.contracts.Shape {
+    let mark = vstack.contracts.Shape.Fields([
+        vstack.contracts.required("tool", vstack.contracts.literals<vstack.contracts.NoteTool>()),
+        vstack.contracts.required("x", .Number), vstack.contracts.required("y", .Number), vstack.contracts.required("x2", .Number), vstack.contracts.required("y2", .Number),
+    ])
+    .Fields([
+        vstack.contracts.required("spot", .Fields([
+            vstack.contracts.required("target", vstack.contracts.literals<vstack.contracts.NoteTarget>()),
+            vstack.contracts.required("place", .Text),
+            vstack.contracts.required("name", .Text),
+            vstack.contracts.optional("line", .Int),
+            vstack.contracts.optional("side", vstack.contracts.literals<vstack.contracts.NoteSide>()),
+            vstack.contracts.optional("code", .Text),
+            vstack.contracts.optional("positionMs", .Int),
+            vstack.contracts.optional("frame", .Int),
+            vstack.contracts.optional("mark", mark),
+        ])),
+        vstack.contracts.required("colour", vstack.contracts.literals<vstack.contracts.NoteColour>()),
+        vstack.contracts.required("text", .Text),
+        vstack.contracts.optional("attempt", text_or_null()),
+    ])
+}
+
+/// What a request asks of the notes, or none when its body is not that.
+priv fn note_change(ask: Ask, call: NoteCall) -> Option<ReviewNoteChange> {
+    match call {
+        .Add => {
+            let .Some(body) = decode_text<WrittenNote>(written_note_shape(), body_text(ask)) else { return .None }
+            .Some(.Add(body))
+        }
+        .Rewrite { id } => {
+            let .Some(body) = decode_text<NoteText>(.Fields([vstack.contracts.required("text", .Text)]), body_text(ask)) else { return .None }
+            .Some(.Rewrite { id: id.clone(), text: body.text.clone() })
+        }
+        .Remove { id } => .Some(.Remove { id: id.clone() }),
+    }
+}
+
+priv fn note_write_reply(ask: Ask, task: str, call: NoteCall) -> Reply needs { BoardSource } {
+    let .Some(change) = note_change(ask, call) else { return reply_error(ask, 400, "expected a JSON object with ${if call is .Add { "spot, colour and text" } else { "text" }}") }
+    try { reply_json(ask, 200, NotesReport { notes: BoardSource.change_notes(way_task(task)?, change)? }) } catch { e => action_failure(ask, e) }
+}

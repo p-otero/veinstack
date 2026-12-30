@@ -45,6 +45,8 @@ priv enum Write {
     Project(ProjectCall),
     /// The services beside its app, and Docker.
     Service(ServiceCall),
+    /// The notes of a review, before its decision.
+    Note { task: str, call: NoteCall },
     /// How the agents work: reviews, quota and how a task is sorted.
     Way(WayCall),
 }
@@ -102,6 +104,7 @@ priv fn route_of(path: str) -> Route {
             return .Write(.Decide { task: "${parts[3]}", accept: parts[4] == "accept" })
         }
     }
+    if note_call(parts) is .Some(call) { return .Write(.Note { task: "${parts[3]}", call }) }
     if parts.len() == 5 && path.starts_with("/api/messages/") && is_word(parts[3]) && parts[4] == "retry" {
         return .Write(.RetryMessage { id: "${parts[3]}" })
     }
@@ -122,14 +125,16 @@ priv fn write_name(write: Write) -> str {
         .Env { .. } => "the variables of a worktree",
         .Project(_) => "the settings of an app",
         .Service(_) => "the orders to a service",
+        .Note { .. } => "the notes of a review",
         .Way(_) => "the settings of the agents",
     }
 }
 
 priv fn body_limit(write: Write) -> u64 {
     match write {
-        .Decide { .. } | .RetryNotice { .. } | .Try { .. } | .Database { .. } | .Way(_) => MAX_ACTION_BODY_BYTES,
-        .Answer | .RetryMessage { .. } | .Env { .. } | .Project(_) | .Service(_) => MAX_ANSWERS_BODY_BYTES,
+        .RetryNotice { .. } | .Try { .. } | .Database { .. } | .Note { .. } | .Way(_) => MAX_ACTION_BODY_BYTES,
+        // A decision carries every note of its review.
+        .Decide { .. } | .Answer | .RetryMessage { .. } | .Env { .. } | .Project(_) | .Service(_) => MAX_ANSWERS_BODY_BYTES,
     }
 }
 
@@ -265,6 +270,7 @@ priv fn write_reply(ask: Ask, site: Site, target: Target, write: Write) -> Reply
         .Env { key, call } => env_write_reply(ask, key, call, seat_of(ask, site)),
         .Project(call) => project_write_reply(ask, site, target, call, seat_of(ask, site)),
         .Service(call) => service_write_reply(ask, site, target, call),
+        .Note { task, call } => note_write_reply(ask, task, call),
         .Way(call) => way_write_reply(ask, call),
     }
 }
@@ -274,6 +280,8 @@ priv fn body_text(ask: Ask) -> str { std.text.from_utf8_lossy(ask.body.view_of()
 @derive(std.Json)
 priv struct ActionBody {
     comment: Option<str> = .None,
+    /// The notes that go with it; any other stays open.
+    notes: Vec<vstack.contracts.NoteWords> = [],
     shown: Shown,
 }
 
@@ -282,6 +290,7 @@ priv fn text_or_null() -> vstack.contracts.Shape { .OneOf([.Text, .Null]) }
 priv fn action_body_shape() -> vstack.contracts.Shape {
     .Fields([
         vstack.contracts.optional("comment", .Text),
+        vstack.contracts.optional("notes", .List([.Fields([vstack.contracts.required("id", .Text), vstack.contracts.required("text", .Text)])])),
         vstack.contracts.required("shown", .Fields([
             vstack.contracts.required("attempt", text_or_null()),
             vstack.contracts.required("commit", text_or_null()),
@@ -327,10 +336,10 @@ priv fn sent_notice(notice: vstack.contracts.CoordinatorNotice) -> vstack.contra
 /// Accept or reject one review task on the board, then try once to wake its coordinator.
 priv fn decide_reply(ask: Ask, key: str, accept: bool) -> Reply needs { BoardSource, Errands } fails { SourceError } {
     let .Some(body) = decode_text<ActionBody>(action_body_shape(), body_text(ask)) else {
-        return reply_error(ask, 400, r##"the body must be JSON like {"shown": {"attempt", "commit", "updatedAt"}, "comment": "..."}"##)
+        return reply_error(ask, 400, r##"the body must be JSON like {"shown": {"attempt", "commit", "updatedAt"}, "comment": "...", "notes": [{"id", "text"}]}"##)
     }
     let .Some(task) = BoardSource.task(key)? else { return reply_error(ask, 404, "task '$key' is not recorded") }
-    let decision: Decision = if accept { .Accept { reason: body.comment.clone() } } else { .Reject { comment: body.comment ?? "" } }
+    let decision: Decision = if accept { .Accept { reason: body.comment.clone(), notes: body.notes.clone() } } else { .Reject { comment: body.comment ?? "", notes: body.notes.clone() } }
     try {
         let decided = BoardSource.decide(task, decision, body.shown)?
         let notice = sent_notice(decided.notice)?
