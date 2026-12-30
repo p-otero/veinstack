@@ -1,0 +1,57 @@
+/// The person asks the coordinator of a project, in T3 Code, to look at how its app starts and propose what changes.
+namespace vstack.boarddata
+
+/// The coordinator only proposes: accepting is the person's, whatever they wrote here.
+priv fn setup_request_text(prefix: str, comment: str) -> str {
+    let said = vstack.domain.js_trim(comment)
+    let theirs = if said.is_empty() { "" } else { "\n\nWhat they say of it:\n$said" }
+    "The person asks from VeinStack, in Environments, How it starts of $prefix: look at how the app of this project starts and propose what has to change.$theirs\n\n1. Run `vstack guide setup` with the run tool of the vstack MCP server, and follow it in a checkout of $prefix.\n2. Propose it with `vstack try setup --propose -`.\n\nOnly propose. Never accept it, start the app or change its settings: the person reads the proposal and accepts it in VeinStack. Do it in this chat, or give it to another agent with these same limits. At the end tell the person in one line that it waits for them, or that nothing has to change."
+}
+
+/// The last request, while its message is still kept.
+priv fn last_setup_request(home: str, prefix: str) -> Option<vstack.contracts.CoordinatorMessage> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(id) = vstack.sources.load_setup_request(home, prefix) else { return .None }
+    vstack.store.find_message(id)?
+}
+
+priv fn is_on_its_way(message: vstack.contracts.CoordinatorMessage) -> bool { !(message.state is .Sent) && vstack.work.message_due_at(message) is .Some(_) }
+
+priv fn setup_chat(t3_state: str, thread: str) -> vstack.board.SetupChat needs { vstack.work.T3State } {
+    let read: Option<Option<vstack.sources.T3Chat>> = try vstack.sources.read_chat(t3_state, thread)
+    vstack.board.SetupChat { thread: thread.clone(), title: if (read ?? .None) is .Some(chat) { chat.title.clone() } else { .None } }
+}
+
+priv fn asked_setup(message: vstack.contracts.CoordinatorMessage, chat: vstack.board.SetupChat) -> vstack.board.SetupAsked {
+    vstack.board.SetupAsked {
+        id: message.id.clone(), chat: chat.clone(), state: if message.state is .Sending { .Pending } else { message.state }
+        at: if message.state is .Sent { message.updated_at.clone() } else { message.created_at.clone() }
+        reason: if message.state is .Failed { message.reason.clone() } else { .None }, waits: is_on_its_way(message)
+    }
+}
+
+pub fn setup_request(home: str, t3_state: str, project: vstack.board.ProjectRef) -> vstack.board.SetupRequest needs { sql.Db, vstack.sqlite.Info, vstack.work.T3State } fails { vstack.contracts.VstackError } {
+    let coordinator: Option<vstack.board.SetupChat> = if vstack.store.project_coordinator(project.id)? is .Some(thread) { .Some(setup_chat(t3_state, thread)) } else { .None }
+    let last: Option<vstack.board.SetupAsked> = .None
+    if last_setup_request(home, project.prefix)? is .Some(message) {
+        let same = coordinator is .Some(now) && now.thread == message.thread_id
+        last = .Some(asked_setup(message, if same { coordinator.clone() ?? setup_chat(t3_state, message.thread_id) } else { setup_chat(t3_state, message.thread_id) }))
+    }
+    vstack.board.SetupRequest { coordinator, last }
+}
+
+/// Queues the request for the chat that coordinates the project. One that is still on its way to it is not asked twice.
+pub fn ask_setup(home: str, project: vstack.board.ProjectRef, comment: str) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { queue_setup_request(home, project, comment)? } }?
+}
+
+priv fn queue_setup_request(home: str, project: vstack.board.ProjectRef, comment: str) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let .Some(thread) = vstack.store.project_coordinator(project.id)? else {
+        fail vstack.contracts.VstackError { code: "no_coordinator", message: "no chat coordinates ${project.prefix} yet; write /vstack in one of its chats in T3 Code" }
+    }
+    if last_setup_request(home, project.prefix)? is .Some(last) && last.thread_id == thread && is_on_its_way(last) {
+        fail vstack.contracts.VstackError { code: "already_asked", message: "the last request is still on its way to the coordinator; vstack sends it again by itself" }
+    }
+    let message = vstack.store.insert_message(vstack.store.InsertMessageInput { project_id: project.id.clone(), machine_id: vstack.store.Records.machine(), thread_id: thread.clone(), text: setup_request_text(project.prefix, comment) })?
+    vstack.sources.save_setup_request(home, project.prefix, message.id)?
+    message
+}

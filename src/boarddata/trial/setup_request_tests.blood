@@ -1,0 +1,94 @@
+namespace vstack.boarddata
+
+/// A T3 Code that answers every send with `answer` and keeps what it got.
+priv struct ToldT3 { answer: vstack.store.NoticeResult, sent: Vec<(str, str)> }
+
+priv layer ToldSender(fake: std.sync.Shared<std.sync.Mutex<ToldT3>>): vstack.work.T3Sender {
+    fn send(thread: str, text: str) -> vstack.store.NoticeResult {
+        fake.with_mutex(|mut t3: ToldT3| -> vstack.store.NoticeResult {
+            t3.sent.push((thread.clone(), text.clone()))
+            t3.answer.clone()
+        })
+    }
+}
+
+priv fn told_so_far(fake: std.sync.Shared<std.sync.Mutex<ToldT3>>) -> Vec<(str, str)> { fake.with_mutex(|mut t3: ToldT3| -> Vec<(str, str)> { t3.sent.clone() }) }
+
+/// The state of a T3 Code with the chat `harbour`.
+priv fn harbour_state(home: str) -> str needs { vstack.sqlite.Sys } fails { sql.Error } {
+    let file = at_path(home, "statev2.sqlite")
+    provide { vstack.sqlite.Open(file, journal_wal: false) } {
+        let _ = sql"CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, payload_json TEXT, deleted_at TEXT, archived_at TEXT)".exec()?
+        let _ = sql"INSERT INTO orchestration_v2_projection_threads (thread_id, title) VALUES ('harbour', 'Harbour works')".exec()?
+    }
+    file
+}
+
+test "the coordinator is asked once for how the app starts, only to propose, and the failure of T3 is kept" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-ask")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let state = harbour_state(home)?
+        let fake: std.sync.Shared<std.sync.Mutex<ToldT3>> = std.sync.Shared.new_mutex(ToldT3 { answer: .Failed { error_kind: "server_not_running", reason: .Some("No running T3 Code server uses C:/t3") }, sent: [] })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), ToldSender(fake) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = vstack.board.ProjectRef { id: new_project("C:/work/demo")?, prefix: "T" }
+                assert setup_request(home, state, project)? == vstack.board.SetupRequest { coordinator: .None, last: .None }
+                assert said(try ask_setup(home, project, "")) == "no_coordinator: no chat coordinates T yet; write /vstack in one of its chats in T3 Code"
+                let _ = vstack.store.take_seat(project.id, "harbour")?
+                let chat = vstack.board.SetupChat { thread: "harbour", title: .Some("Harbour works") }
+                assert setup_request(home, state, project)? == vstack.board.SetupRequest { coordinator: .Some(chat.clone()), last: .None }
+
+                let first = ask_setup(home, project, "  It no longer needs Redis.\nAnd `web` is on Vite 9.  ")?
+                assert said(try ask_setup(home, project, "")).starts_with("already_asked: ")
+                let _ = vstack.work.deliver_message(state, first)?
+                let failed = setup_request(home, state, project)?.last ?? { assert false; return }
+                assert failed.state is .Failed && failed.waits && failed.chat == chat && failed.reason == .Some("No running T3 Code server uses C:/t3") && failed.at == first.created_at
+                assert said(try ask_setup(home, project, "")).starts_with("already_asked: ")
+                // It is not an answer, so the Inbox does not count it as one that waits for the person.
+                assert vstack.store.list_answer_messages(.None, "2000")?.is_empty()
+
+                fake.with_mutex(|mut t3: ToldT3| { t3.answer = .Sent { delivery: "started", message_id: "m", run_id: .None } })
+                let _ = vstack.work.deliver_message(state, vstack.store.requeue_message(first.id, "m")?)?
+                let sent = setup_request(home, state, project)?.last ?? { assert false; return }
+                assert sent.state is .Sent && !sent.waits && sent.reason is .None && sent.id == first.id
+                let got = told_so_far(fake)
+                assert got.len() == 2 && got[1].0 == "harbour"
+                assert got[1].1.contains("How it starts of T") && got[1].1.contains("\n\nWhat they say of it:\nIt no longer needs Redis.\nAnd `web` is on Vite 9.\n\n1. Run `vstack guide setup`")
+                assert got[1].1.contains("`vstack try setup --propose -`") && got[1].1.contains("Never accept it")
+
+                // Once it arrived it can be asked again, and it goes to whoever coordinates now.
+                let _ = vstack.store.take_seat(project.id, "lighthouse")?
+                let again = ask_setup(home, project, " ")?
+                assert again.thread_id == "lighthouse" && !again.text.contains("What they say") && again.id != first.id
+                let last = setup_request(home, state, project)?.last ?? { assert false; return }
+                assert last.id == again.id && last.state is .Pending && last.waits && last.chat == vstack.board.SetupChat { thread: "lighthouse", title: .None }
+                std.sys.write_text(at_path(at_path(home, "projects"), "T.request.json"), "nothing of ours")?
+                assert setup_request(home, state, project)?.last is .None
+            }
+        }
+    }
+}
+
+test "a request that T3 refuses waits for the person, who may ask again" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-ask")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let fake: std.sync.Shared<std.sync.Mutex<ToldT3>> = std.sync.Shared.new_mutex(ToldT3 { answer: .Failed { error_kind: "thread_not_found", reason: .Some("Thread harbour is deleted") }, sent: [] })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), ToldSender(fake) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = vstack.board.ProjectRef { id: new_project("C:/work/demo")?, prefix: "T" }
+                // The last chat that did, when none has the seat.
+                let _ = vstack.store.register_coordinator_thread(project.id, "harbour")?
+                let _ = vstack.work.deliver_message("none.sqlite", ask_setup(home, project, "")?)?
+                let last = setup_request(home, "none.sqlite", project)?.last ?? { assert false; return }
+                assert last.state is .Failed && !last.waits
+                assert ask_setup(home, project, "")?.id != last.id
+            }
+        }
+    }
+}
