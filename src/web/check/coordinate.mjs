@@ -494,7 +494,8 @@ const stories = {
     const text = (await asked).text
     await new Promise((done) => { late.server.on("exit", done); late.server.stdin.end() })
     has(text, "TD-025-A1: you do this yourself.", "RESULT: READY | CHOICE | DROP | BLOCKED - ", "\n  SHOW: ", "\n  GAPS: ", "your last message is the report")
-    lacks(text, "attempt report", "MIGRATIONS")
+    has(text, "At most 900 characters", "vstack attempt report TD-025-A1 --kind result, with the report as its input")
+    lacks(text, "--check", "MIGRATIONS")
     read.worker = text.length
     has(did(MAIN, ["attempt", "show", "TD-025-A1"]), "TD-025-A1  active", `thread: ${quay}`)
     const head = commit("blue")
@@ -596,6 +597,9 @@ const stories = {
     } finally { await stopAll() }
     did(MAIN, ["attempt", "finish", `${blocked.key}-A1`, "--status", "cancelled"])
   },
+  "branches are joined and checked apart, and one line wakes the chat that asked"() {
+    return checked()
+  },
   "a project of several repositories: one task in two of them, from the hand-out to its review"() {
     const yard = join(dir, "yard"), api = join(yard, "api"), web = join(yard, "tools", "web"), site = join(dir, "site")
     const run = (folder, ...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", ...args], { cwd: folder, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
@@ -682,6 +686,62 @@ const stories = {
   },
 }
 
+// The checks of an invented project run by the real program, with an invented T3 Code that keeps what it is sent.
+const checked = async () => {
+  const quay = join(dir, "quay"), log = join(dir, "sent.txt"), config = (text) => put("home/projects/QY.yaml", text)
+  const run = (...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", ...args], { cwd: quay, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+  put("quay/lamp.txt", "off\n")
+  put("quay/suite.mjs", `import { existsSync, readFileSync } from "node:fs"
+const again = process.argv[2] === "again", has = existsSync, tests = [["lamp lights", !has("dark.txt")], ["bell rings", again || !has("slow.txt")], ["pier holds", has("pier.txt")]]
+const run = again ? tests.slice(0, has("dark.txt") ? 1 : 2).filter(([name]) => name !== "bell rings" || has("slow.txt")) : tests, bad = run.filter(([, good]) => !good)
+for (const [name] of bad) console.log(name + " (depth 1, Direct) native\\n  timeout cases=1: late")
+console.log("listed=0 picked=" + run.length + " executed=" + run.length + " passed=" + (run.length - bad.length) + " failed=" + bad.length + " skipped=0 refused=0")
+process.exit(bad.length ? 1 : 0)
+`)
+  run("init", "-q", "-b", "main"); run("add", "-A"); run("commit", "-qm", "quay")
+  const branch = (name, file, text) => { run("checkout", "-qb", name, "main"); put(`quay/${file}`, text); run("add", "-A"); run("commit", "-qm", name); run("checkout", "-q", "main") }
+  branch("feat/pier", "pier.txt", "a pier\n"); branch("feat/slow", "slow.txt", "slow\n"); branch("feat/dark", "dark.txt", "dark\n"); branch("feat/red", "lamp.txt", "red\n"); branch("feat/blue", "lamp.txt", "blue\n")
+  put("t3.cmd", `@echo off\r\necho to %4>>"${log}"\r\nfindstr "^">>"${log}"\r\necho {"threadId":"x","messageId":"m1","delivery":"started"}\r\n`)
+  const own = { ...env, VSTACK_T3_CLI: join(dir, "t3.cmd"), T3CODE_THREAD_ID: MAIN }
+  const ask = (...args) => spawnSync(exe, args, { cwd: quay, encoding: "utf8", input: "", env: own })
+  const ok = (...args) => { const made = ask(...args); assert(made.status === 0, `vstack ${args.join(" ")}`, made.stderr + made.stdout); return made.stdout }
+  const told = () => existsSync(log) ? readFileSync(log, "utf8").replaceAll("\r", "") : ""
+  const until = async (what, find) => { for (const end = Date.now() + 60_000; Date.now() < end; await new Promise((done) => setTimeout(done, 200))) { const found = find(); if (found) return found } assert(false, what, told() + ok("check", "status")) }
+  const line = (number) => until(`C${number} is told`, () => told().split("\n").find((one) => one.startsWith(`C${number} `)))
+  const suite = `"${process.execPath}" suite.mjs`
+
+  ok("init", "--name", "quay", "--prefix", "QY")
+  assert(ask("check", "feat/pier").stderr.includes("QY.yaml"), "without checks it says where to write them")
+  lacks(ok("coordinate"), "vstack check <branch>")
+  config(`check:\n  steps:\n    - command: '${suite}'\n      again: '${suite} again'\n    - copy: window\n      command: echo window\n`)
+  has(ok("coordinate"), "vstack check <branch>")
+  const refs = run("for-each-ref"), clash = ask("check", "feat/pier", "feat/red", "feat/blue")
+  assert(clash.status === 1 && clash.stdout.includes("lamp.txt: feat/red and feat/blue"), "a clash is said by file and branches", clash.stdout + clash.stderr)
+  assert(ask("check", "feat/none").stderr.includes("'feat/none' is not a branch"), "a branch that is not there")
+  has(ok("check", "feat/pier"), "C1 main@", "one line comes to this chat")
+  const good = await line(1)
+  has(good, "+ feat/pier@", ": PASS in ", "2 of 2 steps, 3 tests. Logs: ")
+  read.check = good.length
+  has(told(), `to ${MAIN}\n`)
+  ok("check", "feat/pier", "feat/slow", "feat/dark")
+  has(await line(2), ": FAIL in ", "1 of 3 tests: lamp lights. Log: ")
+  ok("check", "feat/pier", "feat/slow")
+  has(await line(3), ": PASS in ", "Only the second time: bell rings.")
+  same(run("for-each-ref"), refs, "no branch changed"); same(run("status", "--porcelain"), "", "the checkout is as it was")
+
+  config(`check:\n  steps:\n    - command: ping -n 90 127.0.0.1\n`)
+  ok("check", "feat/pier"); ok("check", "feat/slow")
+  has(ok("check", "feat/pier"), "is already on its way")
+  await until("C4 runs", () => ok("check", "status", "C4").includes("running for"))
+  has(ok("coordinate"), "Check C4 main@", "Check C5 main@")
+  ok("check", "stop", "C5"); ok("check", "status")
+  await until("C5 stops before its turn", () => ok("check", "status", "C5").includes("STOPPED"))
+  // The process of the check dies: the server is who tells.
+  process.kill(JSON.parse(readFileSync(join(home, "checks/QY/4/runner.json"), "utf8")).who.pid)
+  try { await start(exe, ["serve", "--port", String(await freePort())], { cwd: quay, env: own }); has(await line(4), "LOST") } finally { await stopAll() }
+  same(told().split("\n").filter((one) => /^C\d/.test(one)).length, 4, "each one is told once, and the one that was stopped to nobody")
+}
+
 const BUDGETS = {
   tools: 1400,
   coordinator: 6400,
@@ -690,6 +750,7 @@ const BUDGETS = {
   repair: 2048,
   models: 1200,
   sinceNoop: 100,
+  check: 400,
 }
 
 let failed = 0
