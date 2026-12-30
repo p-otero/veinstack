@@ -962,6 +962,32 @@ const CASES = {
     same(opened, [there], "what opened")
     same([asks(), reads(server) - read < 3], [asked, true], "it asks once, and opening does not read the board again")
   },
+  "a file that a question names is read beside it, and over the page in a narrow window": async (open, server, shot) => {
+    const there = "C:\\Invented\\harbour\\plan.md"
+    server.board.inbox.questions.find((own) => own.key === "TDW-Q1").context = `How it was measured is in ${there}.`
+    const said = async (request) => {
+      let text = ""
+      for await (const part of request) text += part
+      return JSON.parse(text)
+    }
+    server.rules["/api/places"] = async (request) => [200, { places: (await said(request)).paths.map((path) => ({ path, kind: "file" })) }]
+    const asked = []
+    server.rules["/api/places/read"] = async (request) => {
+      asked.push((await said(request)).path)
+      return [200, { path: there, text: "# Tides\n\nThe ferry sails at six.\n", picture: null }]
+    }
+    for (const [width, name] of [[1440, "file"], [390, "file-narrow"]]) {
+      const page = await open({ query: "?project=TDW&view=inbox", width })
+      await until("the link", async () => page.evaluate("[...document.querySelectorAll('#access button')].some((own) => own.ariaLabel.startsWith('Open file'))"), 3000)
+      await hit(page, "Open file")
+      await shows(page, "The ferry sails at six.", 2000)
+      await shot(page, name)
+      same((await box(page, "The ferry sails at six.")).x > 700, width > 1000, "it is beside the question only where there is room")
+      await page.key("Escape")
+      await until("the file to close", async () => !(await seen(page, "The ferry sails at six.")), 2000)
+    }
+    same(asked, [there, there], "what was read")
+  },
   "answers a question, sends its message again and finds it in the history": async (open, server, shot) => {
     const page = await open({ query: "?project=TDW&view=inbox" })
     await shows(page, "Keep the price it was sold at")

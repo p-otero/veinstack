@@ -33,7 +33,7 @@ test "the page asks which paths exist and opens one of them" {
 
 test "neither a phone nor another page learns what files there are" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        for path in [PLACES_API, PLACES_OPEN] {
+        for path in [PLACES_API, PLACES_OPEN, PLACES_READ] {
             let own = post(path, if path == PLACES_API { std.json.encode(PlacesAsked { paths: [SEEN] }) } else { asked_for(SEEN) })
             assert place_answer(from_phone(own)) == r##"403 {"error":"the files of the computer are opened on the computer"}"##
             let alone = Ask { method: own.method.clone(), target: own.target.clone(), headers: [item.clone() for item in own.headers if item.name != "x-vstack-board-token"], body: own.body.clone() }
@@ -58,5 +58,64 @@ test "Windows says what is at a path" {
             assert Explorer.kind("$windows\\no-such-thing") is .None
             assert Explorer.kind("\\\\localhost\\c$\\Windows") is .None
         }
+    }
+}
+
+/// A computer where every path that is asked about is a file, as those of a test's own folder are.
+priv layer Explorer.Files: Explorer {
+    fn kind(path: str) -> vstack.contracts.PlaceKind { if path.contains("gone") { .None } else { .File } }
+    fn show(_path: str, _kind: vstack.contracts.PlaceKind) -> bool { false }
+}
+
+priv const NOTES: str = "/invented/notes.md"
+priv const FRONT: str = "/invented/front & side.png"
+priv const PNG: [u8; 12] = [0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 1]
+
+priv fn file_answer(ask: Ask) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    provide { BoardSource.Memory(memory("/h")), Errands.Direct, Explorer.Files, PhoneAccess.Never, OpenWindow.None, vstack.update.Updates.Never("0.9.0"), PrivateAccess.OwnersPhone(false), Services.Idle, Trials.Idle } { respond(ask, site("/h")) }
+}
+
+priv fn file_read(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let reply = file_answer(post(PLACES_READ, asked_for(path)))
+    "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
+}
+
+priv fn leave_file(path: str, bytes: [u8]) needs { std.sys.Fs } { let _ = (try std.sys.Fs.write(path, std.slice.to_vec(bytes))).ok() }
+
+test "a file is read as its words, whatever Windows program wrote them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        (try std.sys.Fs.make_dir_all("/invented")).ok()
+        leave_file(NOTES, std.bytes.of_str("# Mañana"))
+        assert file_read(NOTES) == r##"200 {"path":"/invented/notes.md","text":"# Mañana"}"##
+        leave_file("/invented/marked.txt", [0xEF, 0xBB, 0xBF, 'a'])
+        assert file_read("/invented/marked.txt") == r##"200 {"path":"/invented/marked.txt","text":"a"}"##
+        leave_file("/invented/wide.log", [0xFF, 0xFE, 'a', 0, 0xF1, 0])
+        assert file_read("/invented/wide.log") == r##"200 {"path":"/invented/wide.log","text":"añ"}"##
+        leave_file("/invented/film.mp4", [0, 0, 0, 32, 'f'])
+        assert file_read("/invented/film.mp4").starts_with("415 ")
+        leave_file("/invented/huge.log", ['a' for _ in 0..MOST_TEXT + 1].view_of())
+        assert file_read("/invented/huge.log").starts_with("413 ")
+        assert file_read("/invented/gone.txt").starts_with("404 ")
+        assert file_answer(post(PLACES_READ, "{}")).status == 400
+    }
+}
+
+test "a picture comes at an address that only the page that read it has" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        (try std.sys.Fs.make_dir_all("/invented")).ok()
+        leave_file(FRONT, PNG)
+        leave_file(NOTES, std.bytes.of_str("words"))
+        let reply = file_answer(post(PLACES_READ, asked_for(FRONT)))
+        let read: Option<vstack.contracts.PlaceFile> = (try std.json.decode<vstack.contracts.PlaceFile>(std.text.from_utf8_lossy(reply.body.view_of()))).ok()
+        let .Some(own) = read else { assert false; return }
+        let address = own.picture ?? ""
+        assert own.text is .None && address.starts_with("$PLACES_PICTURE?path=%2Finvented%2Ffront%20%26%20side.png&key=")
+        let given = file_answer(get(address))
+        assert given.status == 200 && given.body.view_of() == PNG[..] && given.header("Content-Type") == .Some("image/png")
+        assert file_answer(from_phone(get(address))).status == 403
+        assert file_answer(get("$PLACES_PICTURE?path=%2Finvented%2Ffront%20%26%20side.png")).status == 403
+        assert file_answer(get(address.replace("front%20%26%20side.png", "notes.md"))).status == 403
+        leave_file(FRONT, std.bytes.of_str("words now"))
+        assert file_answer(get(address)).status == 415
     }
 }

@@ -41,7 +41,10 @@ Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pa
 - **Una ruta de Windows, un `file://` o una dirección web dentro de un texto es un enlace** (`view/text/links` los encuentra y
   `page/parts/places` los dibuja y los abre). Una ruta solo lo es cuando el servidor contesta que existe. Si lleva
   espacios se proponen varias lecturas y vale la más larga que exista.
-- **Nunca se ejecuta nada.** Una carpeta se abre en el Explorador; un archivo se enseña marcado en la suya.
+- **Un archivo se lee sin salir de la bandeja.** `page/detail/detail_reader`, el mismo lector de la revisión, lo pinta a la derecha de las
+  preguntas, que se quedan en una columna; donde no caben los dos, en un diálogo. Lee texto de hasta 1 MB y fotos PNG o JPEG de
+  hasta 32 MB. En las demás pantallas un archivo se enseña marcado en su carpeta.
+- **Nunca se ejecuta nada.** Una carpeta se abre en el Explorador; de un archivo se enseña lo que dice o dónde está.
 - **Son texto normal, a propósito**, las rutas de red y las unidades de red, porque solo mirarlas puede mandar a otro equipo la
   contraseña cifrada de Windows, y esos textos los escriben agentes. También todas las rutas desde el móvil.
 - Las rutas de una opción de una pregunta, que es un botón entero, y las de los adjuntos se abren en la ventana con el menú del
@@ -50,7 +53,9 @@ Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pa
 | Ruta | Qué hace |
 |---|---|
 | `POST /api/places` `{paths}` | Dice de cada una, hasta 64, si es `folder`, `file` o `none`. Solo desde la página del PC |
-| `POST /api/places/open` `{path}` | Vuelve a mirar qué es y la abre |
+| `POST /api/places/open` `{path}` | Vuelve a mirar qué es y la abre en el Explorador |
+| `POST /api/places/read` `{path}` | Lo que dice un archivo de texto o, si es una foto, la dirección de donde sacarla. Solo desde la página del PC |
+| `GET /api/places/picture` | Esa foto. La dirección lleva una clave que da `read` y que solo vale para ese archivo |
 
 ## Versiones nuevas
 

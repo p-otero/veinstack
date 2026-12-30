@@ -1,14 +1,20 @@
-/// The paths that the texts in view name: which exist, and showing one in Explorer. Both are only for whoever is at this
-/// computer: from a phone they would say what files there are and open windows where nobody is.
+/// The paths that the texts in view name: which exist, what a file says and showing one in Explorer. All are only for
+/// whoever is at this computer: from a phone they would say what files there are and open windows where nobody is.
 namespace vstack.board
 
 priv const PLACES_API: str = "/api/places"
 priv const PLACES_OPEN: str = "/api/places/open"
+priv const PLACES_READ: str = "/api/places/read"
+priv const PLACES_PICTURE: str = "/api/places/picture"
+
+/// Past these a page would be slow to lay out a text and to paint a picture.
+priv const MOST_TEXT: u64 = 1_048_576
+priv const MOST_PICTURE: u64 = 33_554_432
 
 @derive(Copy, Eq, Show)
-priv enum PlaceCall { Look, Open }
+priv enum PlaceCall { Look, Open, Read }
 
-priv fn place_call(path: str) -> Option<PlaceCall> { if path == PLACES_API { .Some(.Look) } else if path == PLACES_OPEN { .Some(.Open) } else { .None } }
+priv fn place_call(path: str) -> Option<PlaceCall> { if path == PLACES_API { .Some(.Look) } else if path == PLACES_OPEN { .Some(.Open) } else if path == PLACES_READ { .Some(.Read) } else { .None } }
 
 @derive(std.Json)
 priv struct PlacesAsked { paths: Vec<str> }
@@ -16,18 +22,81 @@ priv struct PlacesAsked { paths: Vec<str> }
 @derive(std.Json)
 priv struct PlaceAsked { path: str }
 
-priv fn place_reply(ask: Ask, call: PlaceCall, seat: Seat) -> Reply needs { Explorer } {
-    if seat is .Phone { return reply_error(ask, 403, "the files of the computer are opened on the computer") }
+priv fn not_from_phone(ask: Ask) -> Reply { reply_error(ask, 403, "the files of the computer are opened on the computer") }
+
+priv fn gone(ask: Ask, path: str) -> Reply { reply_error(ask, 404, "it is not there any more: $path") }
+
+/// The pictures that the window and every browser paint, by how they start.
+priv fn picture_type(bytes: [u8]) -> str {
+    if bytes.len > 8 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' { return "image/png" }
+    if bytes.len > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF { return "image/jpeg" }
+    ""
+}
+
+/// The words of a file, none when they are not. Notepad and PowerShell write UTF-16 too.
+priv fn text_in(bytes: [u8]) -> Option<str> {
+    if bytes.len >= 2 && bytes.len % 2 == 0 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return .Some(std.utf16.utf16_to_utf8_lossy([bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8) for i in 1..bytes.len / 2]))
+    }
+    for c in bytes { if c == 0 { return .None } }
+    let marked = bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    .Some(std.text.from_utf8_lossy(if marked { bytes[3..] } else { bytes }))
+}
+
+/// Lets a page show one picture: an image is asked for without the token that every other call carries.
+priv fn picture_key(site: Site, path: str) -> str { sha256_hex("$path\n${site.token}") }
+
+/// How large a file is and when it was written last, which tells one picture from the next at the same path.
+priv fn file_mark(stat: std.sys.Stat) -> str { "${stat.len}-${stat.modified.ns}" }
+
+priv fn picture_address(site: Site, path: str, stat: std.sys.Stat) -> str {
+    "$PLACES_PICTURE?path=${vstack.domain.encode_uri_component(path)}&key=${picture_key(site, path)}&as=${file_mark(stat)}"
+}
+
+priv fn read_place_file(ask: Ask, site: Site, path: str) -> Reply needs { Explorer, std.sys.Fs } {
+    if !(Explorer.kind(path) is .File) { return gone(ask, path) }
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(stat) = found else { return gone(ask, path) }
+    // A link may lead to another computer.
+    if !(stat.kind is .File) { return reply_error(ask, 415, "it is a link to somewhere else") }
+    let too_much = "it is too large to read here"
+    if stat.len > MOST_PICTURE { return reply_error(ask, 413, too_much) }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = read else { return reply_error(ask, 500, "Windows did not let it be read") }
+    if picture_type(bytes.view_of()) != "" { return reply_json(ask, 200, vstack.contracts.PlaceFile { path: path.clone(), picture: .Some(picture_address(site, path, stat)) }) }
+    let .Some(text) = text_in(bytes.view_of()) else { return reply_error(ask, 415, "it is neither text nor a PNG or JPEG picture") }
+    if bytes.len() > MOST_TEXT { return reply_error(ask, 413, too_much) }
+    reply_json(ask, 200, vstack.contracts.PlaceFile { path: path.clone(), text: .Some(text) })
+}
+
+priv fn picture_reply(ask: Ask, site: Site, target: Target, seat: Seat) -> Reply needs { Explorer, std.sys.Fs } {
+    if seat is .Phone { return not_from_phone(ask) }
+    let path = target.param("path") ?? ""
+    if !same_secret(target.param("key") ?? "", picture_key(site, path)) { return reply_error(ask, 403, "a picture is asked for by the page that read it") }
+    if !(Explorer.kind(path) is .File) { return gone(ask, path) }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(body) = move read else { return gone(ask, path) }
+    let kind = picture_type(body.view_of())
+    if kind == "" { return reply_error(ask, 415, "it is not a picture any more") }
+    Reply { status: 200, headers: [header("Content-Type", kind), header("Cache-Control", "no-store"), header("X-Content-Type-Options", "nosniff")], body }
+}
+
+priv fn place_reply(ask: Ask, site: Site, call: PlaceCall, seat: Seat) -> Reply needs { Explorer, std.sys.Fs } {
+    if seat is .Phone { return not_from_phone(ask) }
     match call {
         .Look => {
             let .Some(body) = decode_text<PlacesAsked>(.Fields([vstack.contracts.required("paths", .List([.Text]))]), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with paths") }
             if body.paths.len() > vstack.contracts.MOST_PLACES { return reply_error(ask, 400, "at most ${vstack.contracts.MOST_PLACES} paths are looked at in one call") }
             reply_json(ask, 200, vstack.contracts.Places { places: [vstack.contracts.Place { path: path.clone(), kind: Explorer.kind(path) } for path in body.paths] })
         }
+        .Read => {
+            let .Some(body) = decode_text<PlaceAsked>(.Fields([vstack.contracts.required("path", .Text)]), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with path") }
+            read_place_file(ask, site, body.path)
+        }
         .Open => {
             let .Some(body) = decode_text<PlaceAsked>(.Fields([vstack.contracts.required("path", .Text)]), body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with path") }
             let place = vstack.contracts.Place { path: body.path.clone(), kind: Explorer.kind(body.path) }
-            if place.kind is .None { return reply_error(ask, 404, "it is not there any more: ${place.path}") }
+            if place.kind is .None { return gone(ask, place.path) }
             if !Explorer.show(place.path, place.kind) { return reply_error(ask, 500, "Windows did not open ${place.path}") }
             reply_json(ask, 200, place)
         }

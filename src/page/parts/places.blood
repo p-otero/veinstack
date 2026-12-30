@@ -1,4 +1,5 @@
-/// The paths and addresses that the texts of the page name. What is not there stays plain text, so the server is asked
+/// The paths and addresses that the texts of the page name. In the Inbox a file is read beside the question, and anywhere
+/// else it is shown in its folder. What is not there stays plain text, so the server is asked
 /// first; a phone is not told, and there no path is a link.
 namespace vstack.page.places
 
@@ -22,12 +23,19 @@ pub struct State {
 pub enum Msg {
     /// Shows a file or a folder in Explorer.
     Open(str)
+    /// Reads a file here: its path, the question that names it and the link.
+    Read { path: str, question: str, opener: ui.Id }
+    /// Shows it over the page, and what has the keyboard once it is closed.
+    Enlarge(ui.Id)
+    /// Ends the reading of a file that is beside its question.
+    Shut
     /// The server's answer to an `Ask.Call` whose key began with `places:`, without that start.
     Answered(str, i64, str)
 }
 
 /// These calls change nothing of the board.
 pub const API: str = "/api/places"
+pub const READ: str = "/api/places/read"
 /// A folder may appear or go while its name is in view.
 priv const FRESH_MS: i64 = 60_000
 priv const MOST_KNOWN: u64 = 2000u64
@@ -37,6 +45,9 @@ priv struct Asked { paths: Vec<str> }
 
 @derive(std.Json)
 priv struct Opened { path: str }
+
+/// What the server is told of the one path that a call is about.
+pub fn body_of(path: str) -> str { std.json.encode(Opened { path: "$path" }) }
 
 @derive(std.Json)
 priv struct Complaint { @std.Json(omit_empty: true) error: Option<str> = .None }
@@ -63,11 +74,33 @@ priv fn looked(mut s: vstack.page.State, status: i64, body: str) {
     for own in found.places { let _ = s.places.known.insert("${own.path}", Known { kind: own.kind, at_ms: s.now_ms }) }
 }
 
-pub fn on(mut s: vstack.page.State, move msg: Msg) {
+/// Whether a file that a text names is read beside it.
+pub fn reads_here(s: vstack.page.State) -> bool { s.screen is .Inbox && s.detail.task == "" }
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
     match move msg {
-        .Open(path) => s.asks.push(.Call { key: "places:open:$path", method: "POST", path: "$API/open", body: std.json.encode(Opened { path }) }),
+        .Open(path) => s.asks.push(.Call { key: "places:open:$path", method: "POST", path: "$API/open", body: body_of(path) }),
+        .Read { path, question, opener } => {
+            let was = vstack.page.inbox.top_of(s, question)
+            vstack.page.reader.read_named(mut s, vstack.page.reader.Named { path: move path, question: "$question", opener }, mut cmds)
+            vstack.page.inbox.keep_at(mut s, question, was)
+        }
+        .Enlarge(opener) => if s.overlay is .None { vstack.page.reader.enlarge_named(mut s, opener, mut cmds) },
+        .Shut => {
+            let .Some(named) = vstack.page.reader.named_beside(s) else { return }
+            let was = vstack.page.inbox.top_of(s, named.question)
+            vstack.page.reader.dropped(mut s)
+            vstack.page.inbox.keep_at(mut s, named.question, was)
+            cmds.focus(named.opener)
+        }
         .Answered(key, status, body) => {
             if key == "look" { looked(mut s, status, body); return }
+            if key.starts_with("read:") {
+                let path = "${key["read:".len..]}"
+                if status == 404 { let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 }) }
+                vstack.page.reader.heard(mut s, path, status, body, mut cmds)
+                return
+            }
             if status == 200 { return }
             let path = "${key["open:".len..]}"
             let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 })
@@ -85,13 +118,24 @@ pub struct Found {
     pub place: str
     /// None for a web address.
     pub kind: Option<vstack.contracts.PlaceKind> = .None
+    /// It is a file that is read here.
+    pub reads: bool = false
 }
 
-pub fn Found.msg(own: Found) -> vstack.page.Msg { if own.kind is .Some(_) { .Place(.Open("${own.place}")) } else { .Link("${own.place}") } }
+pub fn Found.msg(own: Found, question: str = "", opener: ui.Id = ui.Id.none()) -> vstack.page.Msg {
+    if own.reads { return .Place(.Read { path: "${own.place}", question: "$question", opener }) }
+    if own.kind is .Some(_) { own.shows() } else { .Link("${own.place}") }
+}
+
+/// Shows it in Explorer.
+pub fn Found.shows(own: Found) -> vstack.page.Msg { .Place(.Open("${own.place}")) }
+
+pub const IN_FOLDER: str = "Show in folder"
 
 /// What a press does.
 pub fn Found.act(own: Found) -> str {
-    match own.kind { .Some(.File) => "Show in folder", .Some(_) => "Open folder", .None => "Open link" }
+    if own.reads { return "Open file" }
+    match own.kind { .Some(.File) => IN_FOLDER, .Some(_) => "Open folder", .None => "Open link" }
 }
 
 /// The places of a text that can be opened, in its order. Of the ways to read a path, the longest that exists.
@@ -105,7 +149,7 @@ pub fn found(s: vstack.page.State, text: str) -> Vec<Found> {
                 for at in ways {
                     let kind = if s.places.known.get_cloned_str(at.place) is .Some(own) { own.kind } else { vstack.contracts.PlaceKind.None }
                     if kind is .None { continue }
-                    out.push(Found { from: at.from, to: at.to, place: "${at.place}", kind: .Some(kind) })
+                    out.push(Found { from: at.from, to: at.to, place: "${at.place}", kind: .Some(kind), reads: kind is .File && reads_here(s) })
                     break
                 }
             }
@@ -120,8 +164,13 @@ pub fn found_at(s: vstack.page.State, text: str, at: u64) -> Option<Found> {
     .None
 }
 
-/// A text over as many lines as `most` where what it names can be pressed. `t` has the place that it scrolls in.
-pub fn prose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32, t: vstack.kit.theme.Theme, most: u64 = vstack.kit.prose.ALL) {
-    let links: Vec<vstack.kit.prose.Link<vstack.page.Msg>> = [vstack.kit.prose.Link { from: own.from, to: own.to, name: "${own.act()}: ${own.place}", msg: own.msg() } for own in found(s, text)]
+/// A text over as many lines as `most` where what it names can be pressed. `t` has the place that it scrolls in, and
+/// `question` is the one that it is of.
+pub fn prose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32, t: vstack.kit.theme.Theme, question: str = "", most: u64 = vstack.kit.prose.ALL) {
+    let list = found(s, text)
+    let links: Vec<vstack.kit.prose.Link<vstack.page.Msg>> = [vstack.kit.prose.Link {
+        from: list[i].from, to: list[i].to, name: "${list[i].act()}: ${list[i].place}"
+        msg: list[i].msg(question, if list[i].reads { vstack.kit.prose.link_id(v.scope_id().child(key), text, kind, face, room, i, list[i].from) } else { ui.Id.none() })
+    } for i in 0..list.len()]
     vstack.kit.prose.linked(mut v, key, text, kind, face, ink, room, most, links, t)
 }
