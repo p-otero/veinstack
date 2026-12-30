@@ -1,0 +1,364 @@
+/// What the Disk screen shows, from what the engine keeps: nothing here reads the disk itself.
+namespace vstack.disk
+
+/// Less than this free is little.
+pub const LOW_BYTES: u64 = 53_687_091_200
+
+priv const CURVE_POINTS: i64 = 60
+/// The share of the disk that has to be read before saying how much is left.
+priv const TELLING: f64 = 0.02
+/// How many tiles a folder is drawn with, and one of the folders inside it.
+priv const TILES: u64 = 12
+priv const INNER_TILES: u64 = 8
+/// A part of the map smaller than one in so many goes with the others.
+priv const SMALLEST: u64 = 200
+/// A folder that is almost only another one is drawn as that one.
+priv const ALMOST_ALL: u64 = 97
+
+pub struct DiskAsk {
+    /// The name of a disk, empty for the one of the folder or the first one.
+    pub disk: str = "",
+    /// Empty for the whole disk.
+    pub folder: str = "",
+    pub from: u64 = 0,
+    /// None for the last hour when little is free, and the last day otherwise.
+    pub lately: Option<vstack.contracts.DiskLately> = .None,
+}
+
+priv fn span_of(lately: vstack.contracts.DiskLately) -> (Lately, i64) {
+    match lately { .Hour => (.Hour, HOUR_MS), .Day => (.Day, DAY_MS), .Week => (.Week, 7 * DAY_MS) }
+}
+
+/// What a folder is made of, for who draws it.
+priv struct Makeup {
+    split: Split,
+    known: Map<str, Means>,
+}
+
+priv fn Makeup.of(home: str, disk: str) -> Makeup needs { std.sys.Fs } {
+    let split = if current_dir(home, disk) is .Some(dir) { read_split(dir) } else { Option<Split>.None }
+    Makeup { split: split ?? Split { rows: [] }, known: meanings() }
+}
+
+priv fn Makeup.sort(own: Makeup, mut tree: Tree, at: u32) -> Sort needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = tree.folder(at)?
+    if own.split.big(at, folder.id) is .Some(row) { return row.sort }
+    if folder.parent == NOBODY { return Sort.top() }
+    step(own.sort(mut tree, folder.parent)?, means_of(own.known, tree.name(folder)?))
+}
+
+/// The kinds of a folder. A small one is all of the kind its place says.
+priv fn Makeup.kinds(own: Makeup, at: u32, folder: Folder, sort: Sort) -> [u64; 9] {
+    if own.split.big(at, folder.id) is .Some(row) { return row.bytes }
+    let kinds = [0u64; 9]
+    kinds[sort.kind_at()] = folder.total
+    kinds
+}
+
+@derive(Copy)
+priv struct Weight {
+    bytes: u64,
+    kinds: [u64; 9],
+}
+
+priv fn Weight.less(own: Weight, other: Weight) -> Weight {
+    let out = Weight { bytes: own.bytes - std.num.min(own.bytes, other.bytes), kinds: own.kinds }
+    for kind in 0..KINDS { out.kinds[kind] = own.kinds[kind] - std.num.min(own.kinds[kind], other.kinds[kind]) }
+    out
+}
+
+priv struct Tile {
+    is: vstack.contracts.DiskTileIs,
+    at: u32,
+    sort: Sort,
+    path: str,
+    name: str,
+    weight: Weight,
+    from: u64 = 0,
+    count: u64 = 0,
+    inside: Vec<Tile> = [],
+}
+
+priv fn Tile.shown(tile: Tile) -> vstack.contracts.DiskTile {
+    vstack.contracts.DiskTile {
+        is: tile.is, path: tile.path.clone(), from: tile.from.to_i64(), name: tile.name.clone(), bytes: tile.weight.bytes.to_i64()
+        kinds: shown_kinds(tile.weight.kinds), count: tile.count.to_i64(), inside: [own.shown() for own in tile.inside]
+    }
+}
+
+priv fn shown_kinds(kinds: [u64; 9]) -> Vec<i64> { [kinds[kind].to_i64() for kind in 0..KINDS] }
+
+priv fn tile_at(mut tree: Tree, own: Makeup, at: u32, path: str, name: str, above: Option<Sort>) -> Tile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = tree.folder(at)?
+    let sort = if above is .Some(up) { step(up, means_of(own.known, tree.name(folder)?)) } else { own.sort(mut tree, at)? }
+    Tile { is: .Folder, at, sort, path: path.clone(), name: name.clone(), weight: Weight { bytes: folder.total, kinds: own.kinds(at, folder, sort) } }
+}
+
+/// The folders of `at` with their size, the biggest first.
+priv fn by_size(mut tree: Tree, at: u32) -> Vec<(u64, u32)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inside: Vec<(u64, u32)> = [(tree.folder(child)?.total, child) for child in tree.children(at)?]
+    inside.sort_by({ a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } })
+    inside
+}
+
+/// The last name of a tile, which may say more than one.
+priv fn last_name(name: str) -> str { name[(name.rfind("\\") ?? return name.clone()) + 1..].clone() }
+
+/// Goes down while a folder is almost only another one: `Users` and the one folder in it are drawn as one.
+priv fn go_down(mut tree: Tree, own: Makeup, tile: Tile) -> Tile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = tile.clone()
+    // Where the kind changes is where to stop: `worktrees` says more than the only one in it.
+    while here.sort.kind == tile.sort.kind && here.sort.kind_at() != Kind.Worktrees.at() {
+        let inside = by_size(mut tree, here.at)?
+        if inside.is_empty() || inside[0].0 == 0 || inside[0].0 * 100 < here.weight.bytes * ALMOST_ALL { break }
+        let name = tree.name(tree.folder(inside[0].1)?)?
+        here = tile_at(mut tree, own, inside[0].1, part(here.path, name), "${last_name(here.name)}\\$name", .Some(here.sort))?
+    }
+    here
+}
+
+/// What a folder is drawn with: its biggest folders, its own files and one more tile for everything else.
+priv fn tiles_of(mut tree: Tree, own: Makeup, folder: Tile, from: u64, most: u64, asked: Option<u64>) -> Vec<Tile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inside = by_size(mut tree, folder.at)?
+    let own_files = tree.folder(folder.at)?.own
+    let drawn = if from == 0 { own_files } else { 0 }
+    for i in from..inside.len() { drawn += inside[i].0 }
+    let least = asked ?? drawn / SMALLEST
+    let left = folder.weight
+    let out: Vec<Tile> = []
+    let taken = 0u64
+    for i in 0..inside.len() {
+        let (bytes, at) = inside[i]
+        if i >= from && (out.len() >= most || bytes < least) { break }
+        taken = i + 1
+        let name = tree.name(tree.folder(at)?)?
+        let tile = tile_at(mut tree, own, at, part(folder.path, name), name, .Some(folder.sort))?
+        if i < from {
+            left = left.less(tile.weight)
+            continue
+        }
+        let deep = go_down(mut tree, own, tile)?
+        left = left.less(deep.weight)
+        out.push(deep)
+    }
+    let files = Weight { bytes: own_files, kinds: [0u64; 9] }
+    files.kinds[folder.sort.kind_at()] = files.bytes
+    if from == 0 && files.bytes > 0 && (files.bytes >= least || taken == inside.len()) {
+        left = left.less(files)
+        out.push(Tile { is: .Files, at: folder.at, sort: folder.sort, path: "", name: "", weight: files })
+    }
+    if left.bytes > 0 && (left.bytes >= least || taken < inside.len()) {
+        out.push(Tile { is: .More, at: folder.at, sort: folder.sort, path: folder.path.clone(), name: "", weight: left, from: taken, count: inside.len() - taken })
+    }
+    sort_tiles(mut out)
+    out
+}
+
+priv fn sort_tiles(mut tiles: Vec<Tile>) { tiles.sort_by({ a, b => if a.weight.bytes > b.weight.bytes { .Less } else if a.weight.bytes < b.weight.bytes { .Greater } else if a.path < b.path { .Less } else { .Greater } }) }
+
+/// Puts the few big folders of a tile in its place, and what is left of it beside them. None when it says more whole.
+priv fn opened(mut tree: Tree, own: Makeup, tile: Tile, least: u64) -> Option<Vec<Tile>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(tile.is is .Folder) || !tile.sort.holds_more() || tile.sort.kind_at() == Kind.Worktrees.at() { return .None }
+    let out: Vec<Tile> = []
+    let left = tile.weight
+    for (bytes, at) in by_size(mut tree, tile.at)? {
+        if bytes < least { break }
+        if out.len() == 3 { return .None }
+        let name = tree.name(tree.folder(at)?)?
+        let inner = tile_at(mut tree, own, at, part(tile.path, name), "${last_name(tile.name)}\\$name", .Some(tile.sort))?
+        let deep = go_down(mut tree, own, inner)?
+        left = left.less(deep.weight)
+        out.push(deep)
+    }
+    if left.bytes * 2 > tile.weight.bytes { return .None }
+    if left.bytes > 0 { out.push(Tile { is: .Rest, at: tile.at, sort: tile.sort, path: tile.path.clone(), name: last_name(tile.name), weight: left }) }
+    .Some(out)
+}
+
+/// What is inside one of the big folders of the map.
+priv fn inner_tiles(mut tree: Tree, own: Makeup, tile: Tile, whole: u64) -> Vec<Tile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tiles = tiles_of(mut tree, own, tile, 0, INNER_TILES, .Some(whole / SMALLEST))?
+    for _ in 0..2 {
+        let next: Vec<Tile> = []
+        for one in tiles {
+            let parts: Option<Vec<Tile>> = if one.weight.bytes * 10 >= whole { opened(mut tree, own, one, whole / 25)? } else { .None }
+            if parts is .Some(found) { for own in found { next.push(own.clone()) } } else { next.push(one.clone()) }
+        }
+        tiles = next
+    }
+    sort_tiles(mut tiles)
+    tiles
+}
+
+/// A folder as the map draws it. What the disk uses and no folder has is one more tile at the top.
+priv fn draw_folder(mut tree: Tree, own: Makeup, at: u32, from: u64, used: u64) -> vstack.contracts.DiskFolder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = tree.path(at)?
+    let folder = tile_at(mut tree, own, at, path, path, .None)?
+    let is_top = at == 0 && from == 0
+    let unread = if is_top { used - std.num.min(used, folder.weight.bytes) } else { 0 }
+    let tiles = tiles_of(mut tree, own, folder, from, TILES, .None)?
+    let whole = unread
+    for tile in tiles { whole += tile.weight.bytes }
+    for tile in mut tiles {
+        if !(tile.is is .Folder) || tile.weight.bytes * 25 < whole { continue }
+        let inside = inner_tiles(mut tree, own, tile, whole)?
+        if inside.len() > 1 { tile.inside = inside }
+    }
+    if unread * SMALLEST >= whole && unread > 0 {
+        let weight = Weight { bytes: unread, kinds: [0u64; 9] }
+        weight.kinds[Kind.Windows.at()] = unread
+        tiles.push(Tile { is: .Unread, at: 0, sort: Sort.top(), path: "", name: "", weight })
+        sort_tiles(mut tiles)
+    }
+    vstack.contracts.DiskFolder { path, from: from.to_i64(), bytes: whole.to_i64(), tiles: [tile.shown() for tile in tiles] }
+}
+
+/// The folder those names lead to, or the last one of them that is still there.
+priv fn nearest(mut tree: Tree, steps: Vec<str>) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = steps.clone()
+    loop {
+        if walk_to(mut tree, names)? is .Some(at) { return at }
+        names.truncate(names.len() - 1)
+    }
+}
+
+priv struct Folders {
+    as_of: i64,
+    /// None while it has not been worked out.
+    kinds: Option<[u64; 9]>,
+    folder: vstack.contracts.DiskFolder,
+}
+
+/// None before the first pass ends.
+priv fn folders_of(home: str, disk: Disk, ask: DiskAsk, used: u64) -> Option<Folders> needs { std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    let steps: Vec<str> = if ask.folder.is_empty() { [] } else { steps_to(disk.root, ask.folder) ?? [] }
+    for _ in 0..TRIES {
+        let tree = open_settled(home, disk.name) ?? return .None
+        let read: Result<Folders, std.sys.IoError> = try {
+            let own = Makeup.of(home, disk.name)
+            let at = nearest(mut tree, steps)?
+            let top = tree.folder(0)?
+            let folder = draw_folder(mut tree, own, at, ask.from, used)?
+            Folders { as_of: tree.head.as_of, kinds: if own.split.big(0, top.id) is .Some(row) { .Some(row.bytes) } else { .None }, folder }
+        }
+        let settled = is_same(mut tree)
+        Tree.close(move tree)
+        if !settled { continue }
+        match move read {
+            .Ok(found) => return .Some(found),
+            .Err(e) => fail not_known("what is known of ${disk.root} cannot be read: $e"),
+        }
+    }
+    fail not_known("what is known of ${disk.root} is being written; ask again")
+}
+
+/// Everything the disk uses by kind: what no folder has goes with what is of Windows.
+priv fn whole_kinds(kinds: [u64; 9], used: u64) -> Vec<i64> {
+    let out = kinds
+    let told = 0u64
+    for kind in 0..KINDS { told += kinds[kind] }
+    out[Kind.Windows.at()] += used - std.num.min(used, told)
+    shown_kinds(out)
+}
+
+priv fn reading_of(state: Option<DiskState>, used: u64) -> Option<vstack.contracts.DiskReading> {
+    let .Some(own) = state else { return .None }
+    if own.doing != "reading" { return .None }
+    let share = if used == 0 { 0.0 } else { std.num.min(own.bytes.to_f64() / used.to_f64(), 1.0) }
+    if share < TELLING { return .Some(vstack.contracts.DiskReading { files: own.files.to_i64(), about: .None, share: .None }) }
+    .Some(vstack.contracts.DiskReading { files: own.files.to_i64(), about: .Some((own.files.to_f64() / share).to_i64()), share: .Some(share) })
+}
+
+/// The free space since `start`, a few points of it.
+priv fn curve_of(disk: str, start: i64, now: i64) -> Vec<SpaceAt> needs { sql.Db } fails { sql.Error } {
+    let each = std.num.max((now - start) / CURVE_POINTS, 1)
+    sql"SELECT MAX(at) AS at, free, total FROM space WHERE disk = $disk AND at >= $start AND at <= $now GROUP BY (at - $start) / $each ORDER BY at".query_as<SpaceAt>()?
+}
+
+/// What the screen shows of one disk.
+pub fn report_of(home: str, ask: DiskAsk, now: i64) -> vstack.contracts.DiskReport needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    let disks = DiskSystem.disks()
+    let picked: Option<Disk> = .None
+    for disk in disks {
+        if picked is .None && (if ask.folder.is_empty() { ask.disk.is_empty() || same_name(disk.name, ask.disk) } else { steps_to(disk.root, ask.folder) is .Some(_) }) { picked = .Some(disk.clone()) }
+    }
+    let names: Vec<vstack.contracts.DiskName> = [vstack.contracts.DiskName { name: disk.name.clone(), root: disk.root.clone() } for disk in disks]
+    let on = is_on(home)
+    let out = vstack.contracts.DiskReport {
+        disks: names, disk: "", root: "", total: 0, free: 0, limit: LOW_BYTES.to_i64(), on, running: is_watched(home), reading: .None, failed: .None, as_of: .None
+        kinds: [], folder: .None, lately: ask.lately ?? .Day, then: .None, curve: [], moved_since: .None, moved: []
+    }
+    let .Some(disk) = picked else {
+        if disks.is_empty() { return out }
+        fail not_known("no disk that vstack can watch has ${if ask.folder.is_empty() { ask.disk } else { ask.folder }}")
+    }
+    let space = DiskSystem.space(disk.root) ?? Space { total: 0, free: 0 }
+    let used = space.total - space.free
+    if ask.lately is .None && space.free < LOW_BYTES { out.lately = .Hour }
+    out.disk = disk.name.clone()
+    out.root = disk.root.clone()
+    out.total = space.total.to_i64()
+    out.free = space.free.to_i64()
+    let state = read_state(home, disk.name)
+    out.reading = if out.running { reading_of(state, used) } else { .None }
+    if state is .Some(own) && own.doing == "failed" { out.failed = own.why.clone() }
+    if folders_of(home, disk, ask, used)? is .Some(found) {
+        out.as_of = .Some(found.as_of)
+        out.folder = .Some(found.folder.clone())
+        if found.kinds is .Some(kinds) { out.kinds = whole_kinds(kinds, used) }
+    }
+    let (lately, length) = span_of(out.lately)
+    if std.sys.Fs.exists(history_file(home)) ?? false {
+        try {
+            provide { vstack.sqlite.Open(history_file(home), vstack.sqlite.Options { read_only: true }) } {
+                out.curve = [vstack.contracts.DiskPoint { at: point.at, free: point.free } for point in curve_of(disk.name, now - length, now)?]
+            }
+        } catch { e => fail not_known("the history of the disk cannot be read: $e") }
+        for one in moved_of(home, lately, now)? {
+            if one.disk.name != disk.name { continue }
+            out.moved_since = one.since
+            out.moved = [vstack.contracts.DiskChange { path: row.path.clone(), bytes: row.rest } for row in one.folders if is_worth_saying(row.rest)]
+        }
+    }
+    if !out.curve.is_empty() { out.then = .Some(out.curve[0]) }
+    out.curve.push(vstack.contracts.DiskPoint { at: now, free: out.free })
+    out
+}
+
+pub struct Weighed {
+    pub bytes: u64,
+    pub kinds: [u64; 9],
+}
+
+/// What each of those folders has, none for one that is not known; and the whole of the disks they are in.
+pub fn weigh(home: str, paths: Vec<str>) -> (Vec<Option<Weighed>>, Weighed) needs { DiskSystem, std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    let out: Vec<Option<Weighed>> = [Option<Weighed>.None for _ in paths]
+    let whole = Weighed { bytes: 0, kinds: [0u64; 9] }
+    for disk in DiskSystem.disks() {
+        let wanted: Vec<(u64, Vec<str>)> = []
+        for i in 0..paths.len() { if steps_to(disk.root, paths[i]) is .Some(steps) { wanted.push((i, steps.clone())) } }
+        if wanted.is_empty() { continue }
+        for _ in 0..TRIES {
+            let tree = open_settled(home, disk.name) ?? break
+            let read: Result<(Vec<(u64, Weight)>, Weight), std.sys.IoError> = try { weigh_in(mut tree, home, disk.name, wanted)? }
+            let settled = is_same(mut tree)
+            Tree.close(move tree)
+            if !settled { continue }
+            let .Ok((found, top)) = move read else { fail not_known("what is known of ${disk.root} cannot be read") }
+            for (i, weight) in found { out[i] = .Some(Weighed { bytes: weight.bytes, kinds: weight.kinds }) }
+            whole.bytes += top.bytes
+            for kind in 0..KINDS { whole.kinds[kind] += top.kinds[kind] }
+            break
+        }
+    }
+    (out, whole)
+}
+
+priv fn weigh_in(mut tree: Tree, home: str, disk: str, wanted: Vec<(u64, Vec<str>)>) -> (Vec<(u64, Weight)>, Weight) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = Makeup.of(home, disk)
+    let out: Vec<(u64, Weight)> = []
+    for (i, steps) in wanted {
+        if walk_to(mut tree, steps)? is .Some(at) { out.push((i, tile_at(mut tree, own, at, "", "", .None)?.weight)) }
+    }
+    (out, tile_at(mut tree, own, 0, "", "", .None)?.weight)
+}
