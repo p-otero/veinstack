@@ -853,6 +853,43 @@ const CASES = {
     await until("the failure to go", async () => !(await seen(page, "The telemetry sync failed")) && !(await seen(page, "the sync is broken")), 3000)
     same(posts(server).map((own) => [own.path, own.body ?? ""]), [["/api/sync", ""], ["/api/sync", ""]], "the requests")
   },
+  "a folder of the disk opens, has its address, and Back leaves it": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now(), kinds = (gb) => [gb * GB, 0, 0, 0, 0, 0, 0, 0, 0]
+    const tile = (path, gb, inside = []) => ({ is: "folder", path, from: 0, name: path.split("\\").at(-1), bytes: gb * GB, kinds: kinds(gb), count: 0, inside })
+    const FOLDERS = { "C:\\": [tile("C:\\Harbour", 300, [tile("C:\\Harbour\\maps", 200), tile("C:\\Harbour\\tides", 100)]), tile("C:\\Ropes", 80)], "C:\\Harbour\\maps": [tile("C:\\Harbour\\maps\\quays", 150), tile("C:\\Harbour\\maps\\berths", 50)] }
+    const disk = { on: false }
+    const report = (folder) => ({
+      disks: [{ name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 500 * GB, free: 120 * GB, limit: 50 * GB, on: disk.on, running: disk.on, reading: null, failed: null,
+      as_of: disk.on ? now : null, kinds: disk.on ? kinds(380) : [], folder: disk.on ? { path: folder, from: 0, bytes: 380 * GB, tiles: FOLDERS[folder] } : null,
+      lately: "day", then: null, curve: [{ at: now, free: 120 * GB }], moved_since: null, moved: [],
+    })
+    server.rules["/api/disk"] = (_request, url) => [200, report(url.searchParams.get("folder") ?? "C:\\")]
+    server.rules["/api/disk/watch"] = async (request) => {
+      disk.on = JSON.parse(Buffer.concat(await request.toArray())).on
+      return [200, report("C:\\")]
+    }
+    const page = await open({ query: "?project=TDW" })
+    await shows(page, "Harbour map")
+    await hit(page, "Disk")
+    await reaches(page, "?project=TDW&view=disk")
+    await shows(page, "See what fills this PC")
+    await shot(page, "off")
+    await hit(page, "Watch this PC")
+    await hit(page, "maps, 200 GB")
+    await reaches(page, "?project=TDW&view=disk&folder=C%3A%5CHarbour%5Cmaps")
+    await until("what is in it", () => control(page, "quays, 150 GB"), 3000)
+    await shot(page, "folder")
+    await page.evaluate("history.back()")
+    await reaches(page, "?project=TDW&view=disk")
+    await until("the whole disk again", () => control(page, "Ropes, 80 GB"), 3000)
+    await page.evaluate("history.forward()")
+    await until("the folder again", () => control(page, "quays, 150 GB"), 3000)
+    await page.evaluate("location.reload()")
+    await sleep(500)
+    await until("the folder after a reload", () => control(page, "quays, 150 GB"), 9000)
+    await hit(page, "Stop watching")
+    await shows(page, "See what fills this PC", 3000)
+  },
   "the environments of a project have their tabs in the address, and a port changes hands": async (open, server, shot) => {
     const project = inventProject(server)
     const page = await open()
