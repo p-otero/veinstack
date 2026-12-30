@@ -64,6 +64,8 @@ LUCIDE_LATER = {
     "PLAY": "play", "STOP": "square", "PHONE": "smartphone", "SHARE": "share", "ADD_BOX": "square-plus",
     "UNPLUG": "unplug", "SCROLL_TEXT": "scroll-text", "VIDEO": "video", "MORE": "ellipsis-vertical",
     "LOG_IN": "log-in", "FILTER": "list-filter", "CIRCLE_X": "circle-x", "POWER": "power", "DOWNLOAD": "download",
+    "ARCHIVE": "archive", "IMAGE": "image", "MUSIC": "music", "TABLE": "table-2", "DATABASE": "database",
+    "TERMINAL": "square-terminal",
 }
 
 RING = ("circle", 8, 8, 6)
@@ -84,7 +86,11 @@ UNASSIGNED = [
 
 
 def circle(cx, cy, r):
-    return f"M{cx + r} {cy}A{r} {r} 0 1 1 {cx - r} {cy}A{r} {r} 0 1 1 {cx + r} {cy}Z"
+    return ellipse(cx, cy, r, r)
+
+
+def ellipse(cx, cy, rx, ry):
+    return f"M{cx + rx} {cy}A{rx} {ry} 0 1 1 {cx - rx} {cy}A{rx} {ry} 0 1 1 {cx + rx} {cy}Z"
 
 
 def path_of(d):
@@ -132,6 +138,8 @@ def lucide_shapes(name):
             out.append(a["d"])
         elif tag == "circle":
             out.append(circle(f["cx"], f["cy"], f["r"]))
+        elif tag == "ellipse":
+            out.append(ellipse(f["cx"], f["cy"], f["rx"], f["ry"]))
         elif tag == "line":
             out.append(f"M{f['x1']} {f['y1']}L{f['x2']} {f['y2']}")
         elif tag == "polyline":

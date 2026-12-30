@@ -108,6 +108,9 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 - Los adjuntos que no son imagen ni vídeo son un árbol, como el de Changes, con el fichero elegido al lado (`detail_tree`). El
   árbol se pliega. Con ficheros de varios intentos, cada intento es una carpeta. Sin sitio al lado, como en el móvil, el árbol es
   una tarjeta y el fichero se abre sobre la página.
+- Cada fichero del árbol se llama como se llamaba al adjuntarlo (`AttachmentView.file`): su copia guarda el nombre, con 12 letras
+  de su hash antes de la extensión. El título del agente va después, en gris, o en el globo de ayuda. De los adjuntos antes de
+  este cambio solo queda su título, con guiones, y la extensión. `file_marks` elige el icono por la extensión.
 - `detail_reader` lee los de texto: Markdown compuesto, parches en rojo y verde, y código con colores y números de línea. El
   servidor dice en `AttachmentView.text` cuáles puede leer. Los de más de 2 MiB, los binarios y los de una copia fija del tablero
   se abren como fichero.
