@@ -96,6 +96,8 @@ struct ProjectBoard {
     /// The attachments whose file is not there.
     missing: Set<str>,
     repositories: vstack.work.Repositories,
+    /// The same one by one, with their names.
+    every: Vec<vstack.work.Repository>,
     /// Those that its attempts name besides the main one, whose git answers are part of the page.
     other_roots: Vec<str>,
 }
@@ -114,7 +116,15 @@ fn ProjectBoard.mark(board: ProjectBoard, records: ProjectRecords, now_ms: i64) 
         }
     }
     out.push(std.text.join(board.missing.items(), "\n"))
+    if board.every.len() > 1 { for own in board.every { out.push("\n${own.name} ${own.path}") } }
     out
+}
+
+/// What the page calls the repository at `root`.
+priv fn ProjectBoard.name_of(board: ProjectBoard, root: str) -> str needs { std.sys.Fs } {
+    let key = vstack.sources.path_key(root)
+    for own in board.every { if vstack.sources.path_key(own.path) == key { return own.name.clone() } }
+    board.repositories.name_of(root)
 }
 
 priv fn missing_files(records: ProjectRecords) -> Set<str> needs { std.sys.Fs } {
@@ -142,7 +152,8 @@ priv fn latest_notice_views(project_id: str) -> Map<str, vstack.contracts.TaskNo
     out
 }
 
-fn project_board(project: vstack.contracts.Project, records: ProjectRecords, home: str, t3_state: str, now_ms: i64) -> ProjectBoard needs { vstack.store.Store, vstack.work.T3State } fails { vstack.contracts.VstackError } {
+fn project_board(project: vstack.contracts.Project, records: ProjectRecords, home: str, t3_state: str, now_ms: i64) -> ProjectBoard needs { vstack.store.Store, vstack.work.T3State, Located } fails { vstack.contracts.VstackError } {
+    let repositories = vstack.work.repositories_of(project)?
     let places: Map<str, u64> = Map.new()
     for at in 0..records.records.tasks.len() { places.insert(records.records.tasks[at].key.clone(), at) }
     ProjectBoard {
@@ -152,7 +163,8 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
         notices: latest_notice_views(project.id)?,
         places,
         missing: missing_files(records),
-        repositories: vstack.work.repositories_of(project)?,
+        every: repositories.among(Located.repositories(project.root_path, false)),
+        repositories,
         other_roots: other_roots(records),
     }
 }
@@ -252,21 +264,35 @@ priv fn handover_view(attempts: [vstack.contracts.Attempt], records: ProjectReco
 priv fn newest_commit(attempt: vstack.contracts.Attempt) -> Option<str> { if attempt.commits.is_empty() { .None } else { .Some(attempt.commits[attempt.commits.len() - 1].clone()) } }
 
 /// Where a task that worked in more than the main repository is in each: what starting its parts together needs.
-priv fn repository_places(all: vstack.work.Repositories, attempts: Vec<vstack.contracts.Attempt>) -> Vec<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
+priv fn repository_places(board: ProjectBoard, attempts: Vec<vstack.contracts.Attempt>) -> Vec<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
     if !attempts.any({ attempt => attempt.repository is .Some(_) || !attempt.other_repositories.is_empty() }) { return [] }
     let out: Vec<vstack.contracts.WorkPlaceView> = []
-    for work in vstack.work.work_by_repository(all, attempts) {
+    for work in vstack.work.work_by_repository(board.repositories, attempts) {
         for own in work.attempts {
             if !own.kind.is_writing() || !vstack.work.has_record(own) { continue }
-            let here = vstack.contracts.WorkPlaceView { attempt: own.key.clone(), repo: all.name_of(work.root), root: .Some(work.root.clone()), folder: own.worktree.clone(), branch: own.branch.clone(), commit: newest_commit(own) }
+            let here = vstack.contracts.WorkPlaceView { attempt: own.key.clone(), repo: board.name_of(work.root), root: .Some(work.root.clone()), folder: own.worktree.clone(), branch: own.branch.clone(), commit: newest_commit(own) }
             if !out.is_empty() && out[out.len() - 1].root == here.root { out[out.len() - 1] = here } else { out.push(here) }
         }
     }
     out
 }
 
+/// The names of the repositories a task is about: those it worked in and then those it is planned in, or the main one when
+/// nothing says another. None in a project with only that one.
+priv fn repository_names(board: ProjectBoard, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> Vec<str> needs { std.sys.Fs } {
+    if board.every.len() < 2 { return [] }
+    let roots: Vec<str> = []
+    for work in vstack.work.work_by_repository(board.repositories, attempts) {
+        if work.attempts.any({ own => own.repository is .Some(_) || (own.kind.is_writing() && vstack.work.has_record(own)) }) { roots.push(work.root.clone()) }
+    }
+    for root in task.repositories { if !vstack.work.is_among(roots, root) { roots.push(root.clone()) } }
+    if roots.is_empty() { roots.push(board.project.root_path.clone()) }
+    [board.name_of(root) for root in roots]
+}
+
 /// Where the last work that says where it is is.
-priv fn place_view(all: vstack.work.Repositories, attempts: [vstack.contracts.Attempt]) -> Option<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
+priv fn place_view(board: ProjectBoard, attempts: [vstack.contracts.Attempt]) -> Option<vstack.contracts.WorkPlaceView> needs { std.sys.Fs } {
+    let all = board.repositories.clone()
     let found: Option<vstack.contracts.Attempt> = .None
     for attempt in attempts { if attempt.kind.is_writing() && (attempt.worktree is .Some(_) || attempt.branch is .Some(_) || !attempt.commits.is_empty()) { found = .Some(attempt.clone()) } }
     let .Some(own) = found else { return .None }
@@ -274,7 +300,7 @@ priv fn place_view(all: vstack.work.Repositories, attempts: [vstack.contracts.At
     let repo = if own.worktree is .Some(folder) { vstack.sources.repository_of_checkout(folder) ?? said } else { said }
     let elsewhere = own.repository is .None && all.known(repo) is .None
     .Some(vstack.contracts.WorkPlaceView {
-        attempt: own.key.clone(), repo: all.name_of(repo), elsewhere: if elsewhere { .Some(true) } else { .None }, folder: own.worktree.clone(), branch: own.branch.clone(), commit: newest_commit(own),
+        attempt: own.key.clone(), repo: board.name_of(repo), elsewhere: if elsewhere { .Some(true) } else { .None }, folder: own.worktree.clone(), branch: own.branch.clone(), commit: newest_commit(own),
     })
 }
 
@@ -309,8 +335,8 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
     let places: Vec<vstack.contracts.WorkPlaceView> = []
     if records.records.attempts.get_view(task.id) is .Some(attempts) {
         handover = handover_view(attempts.view_of(), records)
-        place = place_view(board.repositories, attempts.view_of())
-        places = repository_places(board.repositories, attempts.view_of().to_vec())
+        place = place_view(board, attempts.view_of())
+        places = repository_places(board, attempts.view_of().to_vec())
     }
     let depends_on: Vec<vstack.contracts.TaskDependencyView> = []
     for key in task.depends_on {
@@ -348,6 +374,7 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         handover,
         place,
         places,
+        repositories: repository_names(board, task, records.records.attempts.lookup(task.id) ?? []),
         reviewNotes: records.records.notes.lookup(task.id) ?? [],
         updatedAt: task.updated_at.clone(),
         notice: board.notices.lookup(task.key),

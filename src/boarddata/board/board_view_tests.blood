@@ -40,6 +40,39 @@ priv fn spent(id: str, attempt: str, source_key: str, at: str, input: Option<i64
     let _ = sql"INSERT INTO usage_events (id, source, source_key, machine_id, provider, model, ts, input_tokens, usage_status, is_subagent, cost_usd, cost_quality, attempt_id, bucket, created_at) VALUES ($id, 't3', $source_key, 'm', 'codex', 'model-x', $at, $input, 'complete', 0, $cost, $quality, $attempt, 'attempt', $at)".exec()?
 }
 
+test "a task says its repositories in a project with several, and nothing in one with its own alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, Icu, vstack.store.Notice.Silent, vstack.store.Connection.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-placed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = std.sync.Shared.new_mutex(GhState { installed: false })
+        defer std.sync.Shared.release_mutex(move fake)
+        let cache = LocationCache.new(LOCATION_TTL_MS)
+        defer LocationCache.release(move cache)
+        let home = dir.path().clone()
+        let (root, site) = (at_path(home, "app"), at_path(home, "site"))
+        for repo in [root.clone(), site.clone()] { let _ = feature_branch(repo)? }
+        provide { FakeGh(fake), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { Located.Cached(cache), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+                provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                    let project = new_project(root)?
+                    let (both, plain) = (new_task(project, "Pay from the page", false)?, new_task(project, "Tidy up", false)?)
+                    let attempt = started(project, both)?
+                    assert views(home, "$home/absent.sqlite")?.filter({ task => !task.repositories.is_empty() }).is_empty()
+                    let own = vstack.store.add_repository(project, vstack.store.AddRepositoryInput { path: site.clone(), name: "pages" })?
+                    let planned = vstack.store.add_task(project, vstack.store.AddTaskInput { title: "A button", goal: "g", acceptance: ["there"], repositories: [own.path.clone()] })?.key.clone()
+                    let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch {
+                        worktree: .Some(.Some(root.clone())), branch: .Some(.Some("feature/x"))
+                        repositories: [vstack.store.RepositoryPatch { repository: own.path.clone(), worktree: .Some(site.clone()), branch: .Some("feature/x") }]
+                    })?
+                    let shown = views(home, "$home/absent.sqlite")?
+                    assert [(task.id.clone(), task.repositories.clone()) for task in shown] == [(both.clone(), ["app", "pages"]), (plain.clone(), ["app"]), (planned, ["pages"])]
+                    assert [place.repo.clone() for place in shown[0].places] == ["app", "pages"]
+                }
+            }
+        }
+    }
+}
+
 test "tasks, dependencies, acceptance and attempts reach the page" {
     provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, Icu, vstack.store.Notice.Silent, vstack.store.Connection.Live } {
         let dir = std.r#test.TempDir.with_prefix("vstack-views")?

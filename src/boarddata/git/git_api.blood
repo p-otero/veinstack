@@ -192,13 +192,41 @@ priv fn task_branch_of(places: GitPlaces, key: str, repo: Option<str>) -> Option
     .Some(branch)
 }
 
+/// Whether a folder with a `.git` is only another checkout of a repository.
+priv fn is_worktree(path: str) -> bool needs { std.sys.Fs } {
+    vstack.sources.repository_of_checkout(path) is .Some(own) && vstack.sources.path_key(own) != vstack.sources.path_key(path)
+}
+
+/// The repositories of a workspace, or in a project with several, exactly its own by the names it gives them.
+priv fn repos_of(workspace: Workspace, refresh: bool) -> Vec<vstack.contracts.GitRepo> needs { GitReads } fails { vstack.contracts.VstackError } {
+    let every = vstack.work.repositories_of(workspace.project)?.among(Located.repositories(workspace.project.root_path, refresh))
+    if every.len() < 2 {
+        let root = vstack.sources.path_key(workspace.root)
+        let found = Located.repositories(workspace.root, refresh)
+        return vstack.sources.list_repos_at(workspace.root, [vstack.sources.FoundRepo { path: path.clone(), outside: false } for path in found if vstack.sources.path_key(path) == root || !is_worktree(path)])
+    }
+    let read = vstack.sources.list_repos_at(workspace.root, [vstack.sources.FoundRepo { path: own.path.clone(), outside: own.place is .Outside } for own in every if own.missing is .None])
+    let out: Vec<vstack.contracts.GitRepo> = []
+    for own in every {
+        let id = vstack.sources.repo_id(workspace.root, own.path)
+        let repo = read.find({ one => one.id == id }) ?? absent_repo(id, own.path)
+        // Its git folder is outside the workspace, which nobody named.
+        if repo.missing is .Some(_) && own.place is .Inside && own.missing is .None { continue }
+        repo.name = .Some(own.name.clone())
+        if own.place is .Outside { repo.outside = .Some(true) }
+        out.push(move repo)
+    }
+    out
+}
+
+priv fn absent_repo(id: str, path: str) -> vstack.contracts.GitRepo {
+    vstack.contracts.GitRepo { id: id.clone(), path: path.clone(), branch: .None, head: .None, dirty: false, uncommitted: 0, ahead: .None, behind: .None, upstream: .None, remote: .None, commits: .None, missing: .Some(true) }
+}
+
 /// What a read-only git route answers with.
 pub fn git_answer(places: GitPlaces, read: vstack.board.GitRead) -> vstack.board.GitAnswer needs { GitReads } fails { vstack.contracts.VstackError } {
     match read {
-        .Repos { project, refresh } => {
-            let workspace = workspace_of(places, project_by_prefix(project)?)
-            .Repos(vstack.sources.list_repos_at(workspace.root, Located.repositories(workspace.root, refresh)))
-        }
+        .Repos { project, refresh } => .Repos(repos_of(workspace_of(places, project_by_prefix(project)?), refresh)?),
         .Worktrees { project, repo } => .Worktrees(vstack.sources.list_worktrees(repo_of(places, project, repo)?.path)?),
         .Branches { project, repo, worktree } => {
             let own = repo_of(places, project, repo)?
