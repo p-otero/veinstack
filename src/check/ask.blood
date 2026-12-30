@@ -1,0 +1,95 @@
+namespace vstack.check
+
+priv const CLASHES_SAID: u64 = 20
+
+/// What became of asking for a check.
+pub enum Asked {
+    /// The branches cannot be joined, so nothing runs.
+    Clashes { line: str },
+    /// Another one that has not ended asks for the same.
+    Underway { ask: CheckAsk },
+    /// Kept with its number, for a process to run it.
+    Kept { ask: CheckAsk },
+}
+
+priv fn side_of(repo: str, name: str) -> vstack.sources.JoinSide needs { vstack.sources.Git } fails { vstack.contracts.VstackError } {
+    vstack.sources.join_side(repo, name) ?? fail vstack.contracts.VstackError { code: "not_found", message: "'$name' is not a branch of $repo" }
+}
+
+priv fn clashes_text(asked: CheckAsk, clashes: Vec<vstack.sources.JoinClash>) -> str {
+    let lines = ["  ${clash.file}: ${std.text.join(clash.first, ", ")} and ${clash.second}" for clash in clashes]
+    let said: Vec<str> = [lines[i].clone() for i in 0..std.num.min(lines.len(), CLASHES_SAID)]
+    if lines.len() > said.len() { said.push("  and ${lines.len() - said.len()} more") }
+    "These changes cannot be joined onto ${asked.base.name}@${asked.base.sha[..7]}, so nothing ran:\n${std.text.join(said, "\n")}"
+}
+
+/// Joins the branches and keeps what has to run over them. `branches` and `base` are names in the repository of the project.
+pub fn ask_check(home: str, project: vstack.contracts.Project, base: str, branches: Vec<str>, settings: vstack.contracts.CheckSettings, asked_by: Option<str>) -> Asked needs { Checking } fails { vstack.contracts.VstackError } {
+    let repo = project.root_path.clone()
+    let from = side_of(repo, base)?
+    let sides: Vec<vstack.sources.JoinSide> = []
+    for name in branches {
+        let side = side_of(repo, name)?
+        if !sides.contains(side) { sides.push(side) }
+    }
+    let joined = vstack.sources.join_branches(repo, from, sides)?
+    let now = vstack.board.now_ms()
+    let ask = CheckAsk {
+        project: project.prefix.clone(),
+        project_id: project.id.clone(),
+        repo,
+        base: from,
+        branches: sides,
+        commit: joined.commit.clone(),
+        changed: joined.changed.clone(),
+        settings: settings.clone(),
+        asked_by: asked_by.clone(),
+        asked_at: now,
+    }
+    if !joined.clashes.is_empty() { return .Clashes { line: clashes_text(ask, joined.clashes) } }
+    for (open, _) in open_checks(home, project.prefix, now) { if is_same(open, ask) { return .Underway { ask: open.clone() } } }
+    .Kept { ask: keep_ask(home, ask)? }
+}
+
+/// Of a check that nobody could start nothing is left.
+pub fn forget_check(home: str, ask: CheckAsk) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(check_dir(home, ask.project, ask.number)) }
+
+/// Ends it with everything it started, or before its turn comes; its own process does it.
+pub fn stop_check(home: str, ask: CheckAsk, by: Option<str>) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    write(check_file(check_dir(home, ask.project, ask.number), .Stop), Stop { by: by.clone() })?
+}
+
+/// The checks that ended and whose line nobody has been told, those of all projects. One whose process is gone ends here.
+pub fn untold_checks(home: str) -> Vec<(CheckAsk, CheckEnd)> needs { std.sys.Clock, std.sys.Fs, vstack.board.WindowsProcesses } {
+    let out: Vec<(CheckAsk, CheckEnd)> = []
+    let now = vstack.board.now_ms()
+    for project in checked_projects(home) {
+        for number in check_numbers(home, project) {
+            let dir = check_dir(home, project, number)
+            if std.sys.Fs.exists(check_file(dir, .Told)) ?? true { continue }
+            let .Some(ask) = read_check(home, project, number) else { continue }
+            if stage_of(home, ask, now) is .Gone {
+                let line = "${check_name(ask)}: LOST, its process ended before it did. Ask for it again. Logs: $dir"
+                let _ = try write(check_file(dir, .End), CheckEnd { outcome: .Lost, line, ended_at: now })
+            }
+            let .Some(end) = read_end(home, project, number) else { continue }
+            if end.outcome is .Stopped && ask.asked_by is .Some(_) && read<Stop>(check_file(dir, .Stop)) is .Some(stop) && stop.by == ask.asked_by {
+                mark_told(home, ask, .None)
+                continue
+            }
+            out.push((ask.clone(), end.clone()))
+        }
+    }
+    out
+}
+
+/// `why` is set when nobody could be told.
+pub fn mark_told(home: str, ask: CheckAsk, why: Option<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let _ = try write(check_file(check_dir(home, ask.project, ask.number), .Told), Told { at: vstack.board.now_ms(), why: why.clone() })
+}
+
+/// Held by the one process of this home that tells; none when another has it, or there are no checks.
+pub fn telling_lock(home: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path(home, "checks")) ?? false) { return .None }
+    (try std.sys.Fs.try_lock_path(path(path(home, "checks"), "tell"))).ok() ?? .None
+}

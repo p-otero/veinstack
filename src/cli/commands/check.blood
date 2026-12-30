@@ -1,0 +1,189 @@
+namespace vstack
+
+priv const RUNNER_FLAG: str = "runner"
+/// How often the server looks for checks that ended and nobody was told of.
+priv const TELL_NS: u64 = 30_000_000_000
+priv const TELL_ALWAYS_MS: i64 = 600_000
+priv const TELL_AGAIN_MS: i64 = 600_000
+priv const TELL_WINDOW_MS: i64 = 60_000
+priv const TELL_UNTIL_MS: i64 = 86_400_000
+priv const OWN_TRIES: i64 = 5
+priv const CHECKS_LISTED: u64 = 10
+
+/// The check that this process was started to run, as `APP/12`.
+priv fn run_of(argv: Vec<str>) -> Option<(str, i64)> {
+    if argv.len() != 2 || argv[0] != "check" || !argv[1].starts_with("--$RUNNER_FLAG=") { return .None }
+    let named: str = argv[1][RUNNER_FLAG.len() + 3..].clone()
+    let words = named.split("/")
+    if words.len() != 2 { return .None }
+    let number: Option<i64> = try std.num.parse_i64(words[1])
+    if number is .Some(own) { .Some((words[0].clone(), own)) } else { .None }
+}
+
+/// Runs it and tells whoever asked. What it cannot tell is left to the server.
+priv fn run_check_of(project: str, number: i64) -> u8 needs { System } {
+    let home = vstack.sources.vstack_home()
+    vstack.board.keep_crashes(home)
+    let ran: Result<(), vstack.contracts.VstackError> = try vstack.check.run_check(home, project, number, vstack.board.read_env())
+    if ran is .Err(e) {
+        vstack.board.log_line(home, "vstack: check $project/$number: ${e.message}")
+        return 1
+    }
+    let cli = Cli { json: false, project: .None, home: home.clone() }
+    for i in 0..OWN_TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.seconds(60)) }
+        try { over_store(cli, "check tell", Input { args: parse([], "check status", 0)? })? } catch { _ => vstack.board.log_line(home, "vstack: check $project/$number could not be told; the server tries again") }
+        if !vstack.check.untold_checks(home).any({ left => left.0.project == project && left.0.number == number }) { break }
+    }
+    0
+}
+
+/// Whether now is a moment to try again: at first always, later once in a while.
+priv fn is_time_to_tell(waited_ms: i64) -> bool { waited_ms < TELL_ALWAYS_MS || waited_ms % TELL_AGAIN_MS < TELL_WINDOW_MS }
+
+/// Tells the chat that asked for each check how it ended.
+priv fn tell_checks(home: str, t3_state: str) needs { vstack.work.Delivery, vstack.board.WindowsProcesses } {
+    let .Some(lock) = vstack.check.telling_lock(home) else { return }
+    for (ask, end) in vstack.check.untold_checks(home) {
+        let waited = vstack.board.now_ms() - end.ended_at
+        if !is_time_to_tell(waited) { continue }
+        let told: Result<vstack.store.NoticeResult, vstack.contracts.VstackError> = try vstack.work.tell_chat(t3_state, ask.project_id, ask.asked_by, end.line, vstack.domain.iso_text(ask.asked_at))
+        match told {
+            .Ok(.Sent) => vstack.check.mark_told(home, ask, .None),
+            .Ok(.Failed { error_kind, reason }) => {
+                if error_kind == vstack.contracts.NoticeErrorKind.ThreadNotFound.text() || waited > TELL_UNTIL_MS { vstack.check.mark_told(home, ask, .Some(reason ?? error_kind)) }
+            },
+            .Err(e) => { if waited > TELL_UNTIL_MS { vstack.check.mark_told(home, ask, .Some(e.message)) } },
+        }
+    }
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// Tells of the checks whose own process could not, until `stopping` closes.
+priv fn keep_telling(home: str, t3_state: str, stopping: std.sync.Channel<bool>) needs { vstack.sqlite.SharedDb, vstack.sqlite.Sys, vstack.store.Records, vstack.work.T3Sender, vstack.board.WindowsProcesses, std.sys.Clock, std.sys.Fs } {
+    while !stopping.is_closed() {
+        provide { vstack.sqlite.Through } { tell_checks(home, t3_state) }
+        let _ = stopping.recv_timeout(TELL_NS)
+    }
+}
+
+/// What the person has written of the checks of this project, or what is missing.
+priv fn check_settings(cli: Cli, project: vstack.contracts.Project, config: vstack.sources.ResolvedProjectConfig) -> vstack.contracts.CheckSettings fails { vstack.contracts.VstackError } {
+    config.check.clone() ?? fail vstack.contracts.VstackError { code: "no_checks", message: "nobody has said what to check in ${project.prefix}. Write it in ${vstack.sources.project_config_file(cli.home, project.prefix)}: check: { steps: [{ command: \"…\", again: \"…\" }] } (vstack help check)" }
+}
+
+priv fn started_text(ask: vstack.check.CheckAsk, others: u64) -> str {
+    let place = if others == 0 { "runs apart" } else { "waits for ${count_of(others, "check")} before it" }
+    "${vstack.check.check_name(ask)}: $place. Do not wait for it or ask how it goes: one line comes to this chat when it ends. To end it: vstack check stop C${ask.number}"
+}
+
+priv fn check(cli: Cli, a: Args) needs { Work } fails { UsageError, ExitStatus, vstack.contracts.VstackError } {
+    if a.positionals.is_empty() { fail UsageError { message: "vstack check needs the branches to join, such as 'vstack check feat/a feat/b'" } }
+    let project = current_project(cli)?
+    let config = vstack.sources.load_project_config(cli.home, project.prefix)?
+    let settings = check_settings(cli, project, config)?
+    let main_branch: Option<str> = if vstack.sources.default_branch(project.root_path, config.default_branch) is .Some(found) { .Some(found.name.clone()) } else { .None }
+    let base = a.text("base") ?? main_branch ?? fail UsageError { message: "vstack check does not know the main branch; say it with --base" }
+    match vstack.check.ask_check(cli.home, project, base, a.positionals, settings, own_thread())? {
+        .Clashes { line } => {
+            write_out("$line\n")
+            fail ExitStatus { code: 1 }
+        },
+        .Underway { ask } => emit(cli, ask, "${vstack.check.check_name(ask)} is already on its way, with these same commits; its line comes to the chat that asked for it"),
+        .Kept { ask } => {
+            if !vstack.board.start_outside(board_caller(cli, .None), cli.home, ["check", "--$RUNNER_FLAG=${ask.project}/${ask.number}"]) {
+                vstack.check.forget_check(cli.home, ask)
+                fail vstack.contracts.VstackError { code: "check_failed", message: "Windows did not let vstack start the process that runs the checks" }
+            }
+            let open = vstack.check.open_checks(cli.home, project.prefix, vstack.board.now_ms())
+            emit(cli, ask, started_text(ask, [one.0.number for one in open if one.0.number < ask.number].len()))
+        },
+    }
+}
+
+/// `C41`, `c41` or `41`.
+priv fn check_number(word: str) -> i64 fails { UsageError } {
+    let digits = if word.starts_with("C") || word.starts_with("c") { "${word[1..]}" } else { word.clone() }
+    let number: Option<i64> = try std.num.parse_i64(digits)
+    number ?? fail UsageError { message: "'$word' is not a check; they are named C41" }
+}
+
+priv fn asked_check(cli: Cli, project: vstack.contracts.Project, word: str) -> vstack.check.CheckAsk needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let number = check_number(word)?
+    vstack.check.read_check(cli.home, project.prefix, number) ?? fail vstack.contracts.VstackError { code: "not_found", message: "there is no check C$number in ${project.prefix}" }
+}
+
+@derive(std.Json)
+priv struct CheckView {
+    ask: vstack.check.CheckAsk,
+    stage: str,
+    steps: Vec<vstack.check.StepEnd>,
+    end: Option<vstack.check.CheckEnd>,
+}
+
+priv fn check_view(cli: Cli, ask: vstack.check.CheckAsk) -> CheckView needs { Work } {
+    let stage = match vstack.check.stage_of(cli.home, ask, vstack.board.now_ms()) {
+        .Waiting => "waiting",
+        .Running => "running",
+        .Ended => "ended",
+        .Gone => "lost",
+    }
+    CheckView { ask: ask.clone(), stage, steps: vstack.check.read_steps(cli.home, ask), end: vstack.check.read_end(cli.home, ask.project, ask.number) }
+}
+
+/// What a check does now, or how it ended.
+priv fn check_state_line(cli: Cli, ask: vstack.check.CheckAsk) -> str needs { Work } {
+    if vstack.check.read_end(cli.home, ask.project, ask.number) is .Some(end) { return end.line.clone() }
+    let now = vstack.board.now_ms()
+    let how = match vstack.check.stage_of(cli.home, ask, now) {
+        .Waiting => "waits for its turn",
+        .Running { since } => "running for ${vstack.check.time_text(now - since)}, ${vstack.check.read_steps(cli.home, ask).len()} of ${ask.settings.steps.len()} steps done",
+        .Ended | .Gone => "its process ended before it did; ask for it again",
+    }
+    "${vstack.check.check_name(ask)}: $how"
+}
+
+/// The checks of a project that have not ended.
+priv fn open_check_lines(cli: Cli, project: vstack.contracts.Project) -> Vec<str> needs { Work } {
+    ["Check ${check_state_line(cli, one.0)}" for one in vstack.check.open_checks(cli.home, project.prefix, vstack.board.now_ms())]
+}
+
+priv fn step_line(step: vstack.check.StepEnd) -> str {
+    let how = match step.outcome { .Passed => "PASS", .Failed => "FAIL", .Stopped => "STOPPED", .Lost => "LOST" }
+    let tests = if step.tests is .Some(all) { ", $all tests" } else { "" }
+    "  $how in ${vstack.check.time_text(step.ms)}$tests: ${step.command}\n    ${step.log}"
+}
+
+priv fn check_status(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    if !a.positionals.is_empty() {
+        let view = check_view(cli, asked_check(cli, project, a.positionals[0])?)
+        let lines: Vec<str> = [check_state_line(cli, view.ask)]
+        for step in view.steps { lines.push(step_line(step)) }
+        emit(cli, view, std.text.join(lines, "\n"))
+        return
+    }
+    let (views, lines): (Vec<CheckView>, Vec<str>) = ([], [])
+    let numbers = vstack.check.check_numbers(cli.home, project.prefix)
+    for i in 0..std.num.min(numbers.len(), CHECKS_LISTED) {
+        let .Some(ask) = vstack.check.read_check(cli.home, project.prefix, numbers[numbers.len() - 1 - i]) else { continue }
+        views.push(check_view(cli, ask))
+        lines.push(check_state_line(cli, ask))
+    }
+    emit(cli, views, if lines.is_empty() { "no checks" } else { std.text.join(lines, "\n") })
+}
+
+priv fn check_stop(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    let open = vstack.check.open_checks(cli.home, project.prefix, vstack.board.now_ms())
+    if a.positionals.is_empty() && open.len() != 1 {
+        fail UsageError { message: if open.is_empty() { "no check runs or waits" } else { "several checks are open; say which: ${std.text.join(["C${one.0.number}" for one in open], ", ")}" } }
+    }
+    let ask = if a.positionals.is_empty() { open[0].0.clone() } else { asked_check(cli, project, a.positionals[0])? }
+    if !open.any({ one => one.0.number == ask.number }) {
+        emit(cli, ask, "${vstack.check.check_name(ask)} had already ended")
+        return
+    }
+    vstack.check.stop_check(cli.home, ask, own_thread())?
+    emit(cli, ask, "${vstack.check.check_name(ask)} stops now, with everything it started")
+}

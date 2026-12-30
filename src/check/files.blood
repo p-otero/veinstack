@@ -1,0 +1,190 @@
+/// What a check is and what is known of it, in `~/.veinstack/checks/<PROJECT>/<NUMBER>`. Each file has one writer, so whoever
+/// asks, whoever runs it and whoever tells of it never step on each other.
+namespace vstack.check
+
+/// How long a runner may take to say that it is there.
+priv const LAUNCH_MS: i64 = 120_000
+priv const KEPT_CHECKS: u64 = 30
+
+/// What was asked for, with the commits of that moment.
+@derive(std.Json, Eq, Show)
+pub struct CheckAsk {
+    pub number: i64 = 0,
+    /// Its prefix.
+    pub project: str,
+    pub project_id: str,
+    pub repo: str,
+    pub base: vstack.sources.JoinSide,
+    pub branches: Vec<vstack.sources.JoinSide>,
+    /// Those branches joined to the base.
+    pub commit: str,
+    pub changed: Vec<vstack.sources.BranchFiles>,
+    pub settings: vstack.contracts.CheckSettings,
+    /// The chat that asked for it, which is the one that hears how it ends.
+    pub asked_by: Option<str>,
+    pub asked_at: i64,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+priv struct Runner {
+    priv who: vstack.board.Born,
+    /// None while it waits for another check.
+    priv began_at: Option<i64>,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CheckOutcome { Passed, Failed, Stopped, Lost }
+
+/// A name that two files give to two things.
+@derive(std.Json, Eq, Show)
+pub struct Twice {
+    pub name: str,
+    pub files: Vec<str>,
+}
+
+/// How a step ended.
+@derive(std.Json, Eq, Show)
+pub struct StepEnd {
+    pub command: str,
+    pub outcome: CheckOutcome,
+    pub ms: i64,
+    pub log: str,
+    pub tests: Option<i64> = .None,
+    /// The tests that failed also the second time.
+    pub failing: Vec<str> = [],
+    /// Those that only passed the second time.
+    pub retried: Vec<str> = [],
+    pub twice: Vec<Twice> = [],
+    /// What it said that it failed for, when it names no test.
+    pub why: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckEnd {
+    pub outcome: CheckOutcome,
+    /// All that whoever asked reads of it.
+    pub line: str,
+    pub ended_at: i64,
+}
+
+/// Who asked for it to end, which needs no message about it.
+@derive(std.Json, Eq, Show)
+priv struct Stop { priv by: Option<str> }
+
+/// Nobody has to be told of it any more.
+@derive(std.Json, Eq, Show)
+priv struct Told {
+    priv at: i64,
+    /// Why nobody could be.
+    priv why: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckStage {
+    Waiting,
+    Running { since: i64 },
+    Ended,
+    /// Its runner is gone and never said how it ended.
+    Gone,
+}
+
+@derive(Copy)
+priv enum CheckFile { Ask, Runner, End, Told, Stop }
+
+priv fn path(folder: str, name: str) -> str { vstack.board.child_path(folder, name) }
+
+pub fn checks_dir(home: str, project: str) -> str { path(path(home, "checks"), project) }
+
+pub fn check_dir(home: str, project: str, number: i64) -> str { path(checks_dir(home, project), "$number") }
+
+priv fn check_file(dir: str, file: CheckFile) -> str {
+    path(dir, match file { .Ask => "check.json", .Runner => "runner.json", .End => "end.json", .Told => "told.json", .Stop => "stop" })
+}
+
+priv fn failed(why: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "check_failed", message: why.clone() } }
+
+priv fn read<T: std.Json>(file: str) -> Option<T> needs { std.sys.Fs } {
+    let text: Option<Vec<u8>> = try std.sys.Fs.read(file)
+    let .Some(bytes) = text else { return .None }
+    let read: Option<T> = try std.json.decode<T>(std.text.from_utf8_lossy(bytes))
+    read
+}
+
+priv fn write<T: std.Json>(file: str, value: T) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try { std.sys.Fs.write_atomic(file, vstack.contracts.encode(value))? } catch { e => fail failed("$file could not be written: $e") }
+}
+
+pub fn read_check(home: str, project: str, number: i64) -> Option<CheckAsk> needs { std.sys.Fs } { read<CheckAsk>(check_file(check_dir(home, project, number), .Ask)) }
+
+pub fn read_end(home: str, project: str, number: i64) -> Option<CheckEnd> needs { std.sys.Fs } { read<CheckEnd>(check_file(check_dir(home, project, number), .End)) }
+
+pub fn read_steps(home: str, ask: CheckAsk) -> Vec<StepEnd> needs { std.sys.Fs } {
+    let out: Vec<StepEnd> = []
+    let dir = check_dir(home, ask.project, ask.number)
+    for i in 0..ask.settings.steps.len() { if read<StepEnd>(path(dir, "${i + 1}.json")) is .Some(end) { out.push(end.clone()) } }
+    out
+}
+
+/// The numbers of the checks of a project, the newest last.
+pub fn check_numbers(home: str, project: str) -> Vec<i64> needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(checks_dir(home, project))
+    let out: Vec<i64> = []
+    for entry in listed ?? [] {
+        let number: Option<i64> = try std.num.parse_i64(entry.name)
+        if number is .Some(found) { out.push(found) }
+    }
+    out.sort()
+    out
+}
+
+/// The projects that have checks.
+pub fn checked_projects(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path(home, "checks"))
+    [entry.name.clone() for entry in listed ?? []]
+}
+
+pub fn stage_of(home: str, ask: CheckAsk, now: i64) -> CheckStage needs { std.sys.Fs, vstack.board.WindowsProcesses } {
+    let dir = check_dir(home, ask.project, ask.number)
+    if read<CheckEnd>(check_file(dir, .End)) is .Some(_) { return .Ended }
+    let .Some(runner) = read<Runner>(check_file(dir, .Runner)) else { return if now - ask.asked_at < LAUNCH_MS { .Waiting } else { .Gone } }
+    if !vstack.board.still_lives(runner.who) { return .Gone }
+    if runner.began_at is .Some(since) { .Running { since } } else { .Waiting }
+}
+
+/// The checks of a project that have not ended.
+pub fn open_checks(home: str, project: str, now: i64) -> Vec<(CheckAsk, CheckStage)> needs { std.sys.Fs, vstack.board.WindowsProcesses } {
+    let out: Vec<(CheckAsk, CheckStage)> = []
+    for number in check_numbers(home, project) {
+        let .Some(ask) = read_check(home, project, number) else { continue }
+        let stage = stage_of(home, ask, now)
+        if stage is .Waiting | .Running { out.push((ask.clone(), stage)) }
+    }
+    out
+}
+
+/// Whether it asks for the same as another one that has not ended.
+priv fn is_same(a: CheckAsk, b: CheckAsk) -> bool { a.base == b.base && a.branches == b.branches && a.settings == b.settings }
+
+/// Keeps what was asked for with the next number, all at once: nobody ever sees half of it. The oldest ones go.
+priv fn keep_ask(home: str, asked: CheckAsk) -> CheckAsk needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let root = checks_dir(home, asked.project)
+    let ask = asked.clone()
+    let numbers = check_numbers(home, ask.project)
+    ask.number = if numbers.is_empty() { 1 } else { numbers[numbers.len() - 1] + 1 }
+    let fresh = path(root, "new-${ask.asked_at}-${ask.commit}")
+    try { std.sys.Fs.make_dir_all(fresh)? } catch { e => fail failed("$fresh could not be made: $e") }
+    loop {
+        write(check_file(fresh, .Ask), ask)?
+        let taken = check_dir(home, ask.project, ask.number)
+        if !(std.sys.Fs.exists(taken) ?? false) {
+            let moved: Result<(), std.sys.IoError> = try std.sys.Fs.rename(fresh, taken)
+            if moved is .Ok(_) { break }
+            if !(std.sys.Fs.exists(taken) ?? false) { fail failed("$taken could not be made") }
+        }
+        ask.number += 1
+    }
+    if numbers.len() >= KEPT_CHECKS {
+        for i in 0..numbers.len() - KEPT_CHECKS + 1 { let _ = try std.sys.Fs.remove_tree(check_dir(home, ask.project, numbers[i])) }
+    }
+    ask
+}

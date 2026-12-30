@@ -1,0 +1,214 @@
+/// Runs a check, in a process that has nothing else to do. The folders it runs in belong to the project and are used again, so
+/// only one check of each project runs at a time.
+namespace vstack.check
+
+priv const LOOK_NS: u64 = 500_000_000
+priv const WAIT_TURN_MS: i64 = 2_000
+priv const STEP_MINUTES: i64 = 60
+/// Of a log that is longer, what is read.
+priv const READ_MOST: u64 = 64_000_000
+priv const MAIN_COPY: str = "main"
+
+/// Everything that running a check touches.
+pub bundle Checking = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, vstack.board.WindowsProcesses, vstack.sources.Git }
+
+priv enum Ran { Exited { code: i64 }, TooLong, Stopped, NotStarted { why: str } }
+
+/// A step and its place in the list.
+priv struct Turn { at: u64, step: vstack.contracts.CheckStep }
+
+priv struct Bench {
+    home: str,
+    ask: CheckAsk,
+    dir: str,
+    env: Vec<str>,
+    git_env: Vec<str>,
+    shell: str,
+}
+
+priv fn is_stopped(dir: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(check_file(dir, .Stop)) ?? false }
+
+/// The variables of a VeinStack that runs are not those of the code that is checked.
+priv fn step_env(env: Vec<vstack.board.EnvEntry>, settings: vstack.contracts.CheckSettings) -> Vec<str> {
+    let kept: Vec<vstack.board.EnvEntry> = [entry.clone() for entry in env if !std.text.ascii_upper_str(entry.name).starts_with("VSTACK_")]
+    let own: Vec<vstack.board.EnvPair> = []
+    if settings.env is .Some(pairs) { for (key, value) in pairs.entries() { own.push(vstack.board.EnvPair { key: key.clone(), value: value.clone() }) } }
+    vstack.board.env_lines(vstack.board.with_pairs(kept, own))
+}
+
+/// Runs one command to its end, all it says in `log`.
+priv fn run_line(bench: Bench, line: str, folder: str, log: str, limit_ms: i64) -> Ran needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let command = std.sys.Command.win_shell(bench.shell, line)
+    command.cwd = folder.clone()
+    command.env = .Some(bench.env.clone())
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: false },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+    })
+    let until = vstack.board.now_ms() + limit_ms
+    match move started {
+        .Err(e) => .NotStarted { why: "$e" },
+        .Ok(child) => {
+            let end: Option<Ran> = .None
+            while end is .None {
+                let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(LOOK_NS)
+                match waited {
+                    .Ok(.Some(exit)) => { end = .Some(.Exited { code: if exit is .Code { code } { code.to_i64() } else { -1 } }) },
+                    .Ok(.None) => {
+                        if is_stopped(bench.dir) { end = .Some(.Stopped) } else if vstack.board.now_ms() > until { end = .Some(.TooLong) }
+                    },
+                    .Err(e) => { end = .Some(.NotStarted { why: "$e" }) },
+                }
+            }
+            // Whatever it left running goes too: the next step uses the same folder.
+            child.abort()
+            end ?? .Stopped
+        },
+    }
+}
+
+priv fn read_log(log: str) -> Output needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(log)
+    let bytes = read ?? []
+    let from = if bytes.len() > READ_MOST { bytes.len() - READ_MOST } else { 0 }
+    read_output(std.text.from_utf8_lossy(bytes.view_of()[from..]))
+}
+
+/// Whether the second time ran, and passed, every test that failed the first: a command that found nothing to repeat ends well
+/// too.
+priv fn passed_again(first: Output, second: Output, ran: Ran) -> bool { ran is .Exited { code: 0 } && second.failed == 0 && (second.tests ?? 0) >= first.failed }
+
+priv fn run_step(bench: Bench, turn: Turn, folder: str) -> StepEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let began = vstack.board.now_ms()
+    let limit = (turn.step.minutes ?? STEP_MINUTES) * 60_000
+    let log = path(bench.dir, "${turn.at + 1}.txt")
+    let end = StepEnd { command: turn.step.command.clone(), outcome: .Passed, ms: 0, log: log.clone() }
+    let ran = run_line(bench, turn.step.command, folder, log, limit)
+    let first = read_log(log)
+    end.tests = first.tests
+    end.twice = first.twice.clone()
+    match ran {
+        .Exited { code: 0 } => (),
+        .Exited { code } => {
+            end.outcome = .Failed
+            end.failing = first.failing.clone()
+            end.why = if first.why.is_empty() { "it ended with $code" } else { first.why.clone() }
+        },
+        .TooLong => {
+            end.outcome = .Failed
+            end.failing = first.failing.clone()
+            end.why = "it was ended after ${limit / 60_000} min"
+        },
+        .Stopped => { end.outcome = .Stopped },
+        .NotStarted { why } => {
+            end.outcome = .Failed
+            end.why = why.clone()
+        },
+    }
+    if ran is .Exited && end.outcome is .Failed && turn.step.again is .Some(line) && first.failed > 0 && !first.refused {
+        let second_log = path(bench.dir, "${turn.at + 1}-again.txt")
+        let again = run_line(bench, line, folder, second_log, limit)
+        let second = read_log(second_log)
+        if again is .Stopped { end.outcome = .Stopped } else if passed_again(first, second, again) {
+            end.outcome = .Passed
+            end.retried = first.failing.clone()
+            end.failing = []
+            end.why = ""
+        } else if second.failed > 0 {
+            end.log = second_log
+            end.retried = [name.clone() for name in first.failing if !second.failing.contains(name)]
+            end.failing = second.failing.clone()
+        }
+    }
+    end.ms = vstack.board.now_ms() - began
+    let _ = try write(path(bench.dir, "${turn.at + 1}.json"), end)
+    end
+}
+
+/// The steps of one folder in order, up to the first that fails.
+priv fn run_lane(bench: Bench, lane: Vec<Turn>) -> Vec<StepEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, vstack.sources.Git } {
+    let out: Vec<StepEnd> = []
+    if lane.is_empty() { return out }
+    let folder = path(checks_dir(bench.home, bench.ask.project), lane[0].step.copy ?? MAIN_COPY)
+    let laid: Result<(), vstack.contracts.VstackError> = try vstack.sources.lay_out(bench.ask.repo, bench.ask.commit, folder, bench.git_env)
+    if laid is .Err(e) {
+        out.push(StepEnd { command: "git read-tree", outcome: .Failed, ms: 0, log: bench.dir.clone(), why: e.message.clone() })
+        return out
+    }
+    for turn in lane {
+        let end = run_step(bench, turn, folder)
+        out.push(end.clone())
+        if end.outcome is .Passed { continue }
+        break
+    }
+    out
+}
+
+/// First the steps before any that has a folder of its own: when they fail nothing else is worth running. Then each folder by
+/// itself, all at once.
+priv fn lanes_of(steps: Vec<vstack.contracts.CheckStep>) -> (Vec<Turn>, Vec<Vec<Turn>>) {
+    let gate: Vec<Turn> = []
+    let lanes: Vec<Vec<Turn>> = []
+    for i in 0..steps.len() {
+        let turn = Turn { at: i, step: steps[i].clone() }
+        if lanes.is_empty() && turn.step.copy is .None {
+            gate.push(turn.clone())
+            continue
+        }
+        let place = lanes.len()
+        for at in 0..lanes.len() { if lanes[at][0].step.copy == turn.step.copy { place = at } }
+        if place == lanes.len() { lanes.push([]) }
+        lanes[place].push(turn.clone())
+    }
+    (gate, lanes)
+}
+
+priv fn run_steps(bench: Bench) -> Vec<StepEnd> needs { Checking } {
+    let (gate, lanes) = lanes_of(bench.ask.settings.steps)
+    let out = run_lane(bench, gate)
+    if out.any({ end => !(end.outcome is .Passed) }) { return out }
+    for ends in std.tasks.par_map(lanes.view_of(), { lane => run_lane(bench, lane) }) { for end in ends { out.push(end.clone()) } }
+    out
+}
+
+/// The folders of the project, once no check asked for before this one runs or waits.
+priv fn take_turn(home: str, ask: CheckAsk) -> Option<std.sys.Fs.Lock> needs { std.sys.Clock, std.sys.Fs, vstack.board.WindowsProcesses } {
+    if open_checks(home, ask.project, vstack.board.now_ms()).any({ open => open.0.number < ask.number }) { return .None }
+    (try std.sys.Fs.try_lock_path(path(checks_dir(home, ask.project), "turn"))).ok() ?? .None
+}
+
+priv fn finish(bench: Bench, steps: Vec<StepEnd>, began: i64) needs { std.sys.Clock, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let now = vstack.board.now_ms()
+    let stopped = is_stopped(bench.dir) || steps.any({ step => step.outcome is .Stopped })
+    let outcome: CheckOutcome = if stopped { .Stopped } else if steps.any({ step => step.outcome is .Failed }) { .Failed } else { .Passed }
+    let line = if stopped { "${check_name(bench.ask)}: STOPPED before it ended" } else { end_line(bench.home, bench.ask, steps, now - began) }
+    write(check_file(bench.dir, .End), CheckEnd { outcome, line, ended_at: now })?
+}
+
+/// Runs the check that was asked for, when its turn comes, and keeps how it ended.
+pub fn run_check(home: str, project: str, number: i64, env: Vec<vstack.board.EnvEntry>) needs { Checking } fails { vstack.contracts.VstackError } {
+    let .Some(ask) = read_check(home, project, number) else { fail failed("there is no check C$number of $project") }
+    let dir = check_dir(home, project, number)
+    if read_end(home, project, number) is .Some(_) { return }
+    let .Some(who) = vstack.board.born_now(vstack.board.own_pid()) else { fail failed("checks run only on Windows") }
+    write(check_file(dir, .Runner), Runner { who, began_at: .None })?
+    let bench = Bench { home: home.clone(), ask: ask.clone(), dir: dir.clone(), env: step_env(env, ask.settings), git_env: vstack.sources.read_only_env(), shell: vstack.board.env_value(env, "ComSpec") ?? "cmd.exe" }
+    let steps: Vec<StepEnd> = []
+    let began = vstack.board.now_ms()
+    while !is_stopped(dir) {
+        match take_turn(home, ask) {
+            .Some(lock) => {
+                began = vstack.board.now_ms()
+                let _ = try write(check_file(dir, .Runner), Runner { who, began_at: .Some(began) })
+                steps = run_steps(bench)
+                std.sys.Fs.Lock.release(move lock)
+                break
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(WAIT_TURN_MS)),
+        }
+    }
+    finish(bench, steps, began)?
+}

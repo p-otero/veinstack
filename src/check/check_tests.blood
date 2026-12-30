@@ -1,0 +1,213 @@
+namespace vstack.check
+
+priv const SHA: str = "d1e483f434640000000000000000000000000000"
+/// What `blood test` prints, with an invented suite.
+priv const FAILED_RUN: str = "lamp lights (depth 1, Direct) native\n  fail cases=1: assert at lamp.blood:3\nlamp waits (depth 1, Direct) native\n  timeout cases=1: case timed out after 3000 ms\nlamp shines (depth 2, Direct) native\n  pass cases=8\nlisted=0 picked=4 executed=4 passed=2 failed=2 skipped=0 refused=0\n"
+
+priv fn at(folder: str, name: str) -> str { std.path.normalize_in(std.path.host_flavor(), "$folder/$name") }
+
+priv fn invented_ask(steps: Vec<vstack.contracts.CheckStep>) -> CheckAsk {
+    CheckAsk {
+        number: 41,
+        project: "T",
+        project_id: "t",
+        repo: "C:\\repo",
+        base: vstack.sources.JoinSide { name: "main", sha: SHA },
+        branches: [vstack.sources.JoinSide { name: "feat/a", sha: SHA }, vstack.sources.JoinSide { name: "feat/b", sha: SHA }],
+        commit: SHA,
+        changed: [vstack.sources.BranchFiles { name: "feat/a", files: ["a.blood"] }, vstack.sources.BranchFiles { name: "feat/b", files: ["b.blood"] }],
+        settings: vstack.contracts.CheckSettings { env: .None, steps: steps.clone() },
+        asked_by: .Some("thread-1"),
+        asked_at: 0,
+    }
+}
+
+priv fn step(command: str) -> vstack.contracts.CheckStep { vstack.contracts.CheckStep { command: command.clone(), again: .None, copy: .None, minutes: .None } }
+
+/// Writes for the tests only, on repositories they create.
+priv fn git(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    for setting in ["user.name=Test", "user.email=test@example.test", "commit.gpgsign=false", "core.autocrlf=false"] {
+        command.args.push("-c")
+        command.args.push(setting.clone())
+    }
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = cwd.clone()
+    let _ = std.sys.Process.run(command)?
+}
+
+/// A repository whose `suite.cmd` says `first`, and `second` when it is asked to repeat; each of the two branches adds a file.
+priv fn new_repository(root: str, first: (str, i64), second: (str, i64)) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(root)?
+    git(root, ["init", "-q", "-b", "main"])?
+    std.sys.write_text(at(root, "first.txt"), first.0)?
+    std.sys.write_text(at(root, "second.txt"), second.0)?
+    std.sys.write_text(at(root, "suite.cmd"), "@echo off\r\nif \"%1\"==\"again\" (type second.txt & exit /b ${second.1})\r\ntype first.txt\r\nexit /b ${first.1}\r\n")?
+    git(root, ["add", "-A"])?
+    git(root, ["commit", "-q", "-m", "Start"])?
+    for name in ["a", "b"] {
+        git(root, ["checkout", "-q", "-b", "feat/$name", "main"])?
+        std.sys.write_text(at(root, "$name.blood"), "$name\n")?
+        git(root, ["add", "-A"])?
+        git(root, ["commit", "-q", "-m", "Add $name"])?
+    }
+    git(root, ["checkout", "-q", "main"])?
+}
+
+priv fn project_at(root: str) -> vstack.contracts.Project {
+    vstack.contracts.Project { id: "t", machine_id: "m", name: "demo", prefix: "T", root_path: root.clone(), remote_url: .None, coordinator_environment_id: .None, coordinator_thread_id: .None, coordinator_thread_link: .None, created_at: "" }
+}
+
+/// Asks for a check of both branches and runs it here.
+priv fn ran(dir: str, settings: vstack.contracts.CheckSettings) -> (CheckAsk, CheckEnd) needs { Checking } fails { vstack.contracts.VstackError } {
+    let home = at(dir, "home")
+    let .Kept { ask } = ask_check(home, project_at(at(dir, "repo")), "main", ["feat/a", "feat/b"], settings, .Some("thread-1"))? else { fail failed("it was not kept") }
+    run_check(home, "T", ask.number, vstack.board.with_pairs(vstack.board.read_env(), [vstack.board.EnvPair { key: "VSTACK_HOME", value: home.clone() }]))?
+    let .Some(end) = read_end(home, "T", ask.number) else { fail failed("it did not end") }
+    (ask.clone(), end.clone())
+}
+
+test "the output of a run gives its counts and the names that failed, also those that took too long" {
+    let out = read_output(FAILED_RUN)
+    assert (out.tests, out.failed, out.refused) == (.Some(4i64), 2i64, false)
+    assert out.failing == ["lamp lights", "lamp waits"]
+    let other = read_output("building\n\x1b[31mError: no lamp\x1b[0m\n  at lamp.js:1\n")
+    assert (other.tests, other.why) == (.None, "Error: no lamp")
+}
+
+test "a name that two branches define is said with both files and both branches" {
+    let out = read_output("[load] rejected duplicate_definition: `lamp.twice` is declared in a.blood and b.blood (b.blood) at b.blood:2:1\n")
+    assert out.refused
+    assert out.twice == [Twice { name: "lamp.twice", files: ["a.blood", "b.blood"] }]
+    let half = read_output("${FAILED_RUN.replace("refused=0", "refused=1")}refused lamp.off: [check] rejected type_mismatch: expected `str`\n")
+    assert half.refused && half.failing.is_empty() && half.why.starts_with("refused lamp.off: ")
+    let ask = invented_ask([step("blood check")])
+    let end = StepEnd { command: "blood check", outcome: .Failed, ms: 9_000, log: "1.txt", twice: out.twice.clone() }
+    let line = end_line("home", ask, [end], 9_000)
+    assert line == "C41 main@d1e483f + feat/a@d1e483f + feat/b@d1e483f: FAIL in 9 s. defined twice, so no test ran: lamp.twice in a.blood (feat/a) and b.blood (feat/b). Log: 1.txt"
+}
+
+test "the line stays short when everything fails" {
+    let names: Vec<str> = ["ñandú ${std.text.repeat("ñ", 90)} $i" for i in 0..300]
+    let end = StepEnd { command: std.text.repeat("x", 500), outcome: .Failed, ms: 60_000, log: "1.txt", tests: .Some(300), failing: names }
+    let line = end_line("home", invented_ask([step("x")]), [end], 60_000)
+    assert line.len() < 1_000
+    assert short_command("\"C:\\a tool\\blood.exe\" fetch && \"C:\\a tool\\blood.exe\" test --dev") == "blood.exe test --dev"
+    assert short_command("bun test") == "bun test"
+    assert line.contains("300 of 300 tests") && line.contains("and 294 more")
+}
+
+test "the steps before the first copy go first, and each copy goes by itself" {
+    let (gate, lanes) = lanes_of([step("fetch"), step("check"), vstack.contracts.CheckStep { copy: .Some("window"), ..step("window 1") }, step("suite"), vstack.contracts.CheckStep { copy: .Some("window"), ..step("window 2") }])
+    assert gate.map({ turn => turn.at }) == [0u64, 1u64]
+    assert lanes.map({ lane => lane.map({ turn => turn.at }) }) == [[2u64, 4u64], [3u64]]
+}
+
+test "both branches are there, the variables too, and it ends with one line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.board.WindowsProcesses } {
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-check")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            new_repository(at(dir.path(), "repo"), ("listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0\r\n", 0), ("", 1))?
+            let env: Map<str, str> = Map.new()
+            env.insert("LAMP", "on")
+            let settings = vstack.contracts.CheckSettings { env: .Some(env), steps: [step("type a.blood && type b.blood && if not \"%LAMP%\"==\"on\" exit 1"), step("if defined VSTACK_HOME exit 1"), step("call .\\suite.cmd"), vstack.contracts.CheckStep { copy: .Some("window"), ..step("call .\\suite.cmd") }] }
+            let (ask, end) = ran(dir.path(), settings)?
+            assert end.outcome is .Passed
+            assert end.line.starts_with("${check_name(ask)}: PASS in ") && end.line.contains(", 4 of 4 steps, 6 tests. Logs: ")
+            let (next, _) = ran(dir.path(), settings)?
+            assert (ask.number, next.number) == (1i64, 2i64)
+        }
+    }
+}
+
+test "what fails gets one second chance, and only counts when it ran every test that had failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.board.WindowsProcesses } {
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            let answers = [
+                ("listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0\r\n", 0i64, true),
+                ("listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0\r\n", 0i64, false),
+                ("lamp waits (depth 1, Direct) native\r\n  timeout cases=1: late\r\nlisted=0 picked=2 executed=2 passed=1 failed=1 skipped=0 refused=0\r\n", 1i64, false),
+            ]
+            let lines: Vec<str> = []
+            for (text, code, passes) in answers {
+                let dir = std.r#test.TempDir.with_prefix("vstack-again")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                new_repository(at(dir.path(), "repo"), (FAILED_RUN, 1), (text.clone(), code))?
+                let (_, end) = ran(dir.path(), vstack.contracts.CheckSettings { env: .None, steps: [vstack.contracts.CheckStep { again: .Some("call .\\suite.cmd again"), ..step("call .\\suite.cmd") }, step("echo more")] })?
+                assert (end.outcome is .Passed) == passes
+                lines.push(end.line.clone())
+            }
+            assert lines[0].contains("2 of 2 steps, 4 tests. Only the second time: lamp lights, lamp waits.")
+            assert lines[1].contains("'suite.cmd', 2 of 4 tests: lamp lights, lamp waits. Log: ")
+            assert lines[2].contains("'suite.cmd', 1 of 4 tests: lamp waits. Log: ")
+        }
+    }
+}
+
+test "branches that clash run nothing, and the same commits are not checked twice at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.board.WindowsProcesses } {
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-ask")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let (root, home) = (at(dir.path(), "repo"), at(dir.path(), "home"))
+            new_repository(root, ("", 0), ("", 0))?
+            git(root, ["checkout", "-q", "-b", "feat/c", "main"])?
+            std.sys.write_text(at(root, "b.blood"), "another\n")?
+            git(root, ["add", "-A"])?
+            git(root, ["commit", "-q", "-m", "Add c"])?
+            let settings = vstack.contracts.CheckSettings { env: .None, steps: [step("echo")] }
+            let .Clashes { line } = ask_check(home, project_at(root), "main", ["feat/a", "feat/b", "feat/c"], settings, .None)? else { assert false }
+            assert line.contains("  b.blood: feat/b and feat/c")
+            assert check_numbers(home, "T") == []
+            assert ask_check(home, project_at(root), "main", ["feat/a"], settings, .None)? is .Kept
+            let .Underway { ask } = ask_check(home, project_at(root), "main", ["feat/a"], settings, .None)? else { assert false }
+            assert ask.number == 1
+            assert ask_check(home, project_at(root), "main", ["feat/b"], settings, .None)? is .Kept
+        }
+    }
+}
+
+test "one that is stopped ends what it started, and one whose process is gone is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.board.WindowsProcesses } {
+        provide { vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-stop")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let (root, home) = (at(dir.path(), "repo"), at(dir.path(), "home"))
+            new_repository(root, ("", 0), ("", 0))?
+            let settings = vstack.contracts.CheckSettings { env: .None, steps: [step("ping -n 60 127.0.0.1")] }
+            let .Kept { ask } = ask_check(home, project_at(root), "main", ["feat/a"], settings, .Some("thread-1"))? else { assert false }
+            let began = vstack.board.now_ms()
+            scope {
+                let stopper = fork {
+                    while !(stage_of(home, ask, vstack.board.now_ms()) is .Running) && vstack.board.now_ms() - began < 20_000 { std.sys.Clock.sleep(std.time.millis(50)) }
+                    try { stop_check(home, ask, .Some("thread-1"))? } catch { _ => () }
+                }
+                let _ = try run_check(home, "T", ask.number, vstack.board.read_env())
+                let _ = std.tasks.Task.join(move stopper)
+            }
+            assert vstack.board.now_ms() - began < 30_000
+            let .Some(end) = read_end(home, "T", ask.number) else { assert false }
+            assert end.outcome is .Stopped
+            // Whoever stopped it is not told.
+            assert untold_checks(home).is_empty()
+            let .Kept { ask: other } = ask_check(home, project_at(root), "main", ["feat/b"], settings, .Some("thread-1"))? else { assert false }
+            write(check_file(check_dir(home, "T", other.number), .Runner), Runner { who: vstack.board.Born { pid: 4, at: 1 }, began_at: .Some(1) })?
+            let left = untold_checks(home)
+            assert left.len() == 1 && left[0].1.outcome is .Lost && left[0].1.line.contains("LOST")
+            mark_told(home, other, .None)
+            assert untold_checks(home).is_empty()
+        }
+    }
+}
+
+test "a command that never ends is ended when its time is over" {
+    provide { std.sys.Host, vstack.board.WindowsProcesses } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bench = Bench { home: dir.path(), ask: invented_ask([]), dir: dir.path(), env: vstack.board.env_lines(vstack.board.read_env()), git_env: [], shell: "cmd.exe" }
+        let began = vstack.board.now_ms()
+        assert run_line(bench, "ping -n 60 127.0.0.1", dir.path(), at(dir.path(), "1.txt"), 700) is .TooLong
+        assert vstack.board.now_ms() - began < 20_000
+    }
+}
