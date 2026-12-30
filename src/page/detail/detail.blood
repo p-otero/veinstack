@@ -8,14 +8,42 @@ pub enum Tab { Review, Try, Changes, Details }
 /// The tabs in order, with the name each one has in an address.
 pub const TABS: [(Tab, str); 4] = [(.Review, "review"), (.Try, "try"), (.Changes, "changes"), (.Details, "details")]
 
+pub const ZOOM_MIN: f32 = 0.5
+pub const ZOOM_MAX: f32 = 4.0
+pub const ZOOM_STEPS: [f32; 9] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0]
+
+pub fn clamp_zoom(z: f32) -> f32 { z.max(ZOOM_MIN).min(ZOOM_MAX) }
+
+pub fn next_zoom(current: f32) -> f32 {
+    for step in ZOOM_STEPS { if step > current + 0.001 { return step } }
+    ZOOM_MAX
+}
+
+pub fn prev_zoom(current: f32) -> f32 {
+    let out = ZOOM_MIN
+    for step in ZOOM_STEPS { if step < current - 0.001 { out = step } }
+    out
+}
+
+pub fn clamp_pan(x: f32, y: f32, max_x: f32, max_y: f32) -> (f32, f32) {
+    let mx = max_x.max(0.0)
+    let my = max_y.max(0.0)
+    (x.max(-mx).min(mx), y.max(-my).min(my))
+}
+
 /// The picture in view, among those of one attempt or of a question of the Inbox.
 @derive(Eq, Show)
 pub struct Viewer {
     pub attempt: str = ""
     pub question: str = ""
     pub at: u64
-    /// As large as it is, and not as large as fits.
-    pub actual: bool = false
+    /// Explicit zoom factor in [ZOOM_MIN, ZOOM_MAX], or None when fitting the stage.
+    pub zoom: Option<f32> = .None
+    /// Pan offset in pixels from the centred position.
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    /// Clamped pan offset when the current drag began.
+    pub drag_from: Option<(f32, f32)> = .None
 }
 
 /// A decision to approve on its way, or what went wrong with it.
@@ -99,7 +127,12 @@ pub enum Msg {
     /// Opens it on a picture of a question that waits.
     Show(str, u64)
     Step(i64)
-    Zoom
+    ZoomSet(f32)
+    ZoomStep(i64, f32)
+    ZoomFit
+    PanStart(f32, f32)
+    PanMove(f32, f32, f32, f32)
+    PanEnd
     /// How large a picture is, from the host that loaded it.
     Picture(vstack.page.detail_files.Size)
     Channel(Option<vstack.view.WriteChannel>)
@@ -458,7 +491,7 @@ priv fn view(mut s: vstack.page.State, move own: Viewer, mut cmds: ui.Cmds<vstac
     if s.overlay is .None { s.overlay = .Viewer }
     s.detail.viewer = .Some(move own)
     s.pieces.scroll(VIEWER, vstack.kit.scroller.Offset {})
-    cmds.focus(viewer_id().child("head").child("zoom").child("hit"))
+    cmds.focus(viewer_id().child("head").child("zoom-out").child("hit"))
 }
 
 priv fn step(mut s: vstack.page.State, by: i64) {
@@ -513,9 +546,26 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .View(attempt, at) => view(mut s, Viewer { attempt: move attempt, at }, mut cmds),
         .Show(question, at) => view(mut s, Viewer { question: move question, at }, mut cmds),
         .Step(by) => step(mut s, by),
-        .Zoom => if s.detail.viewer is .Some(viewer) {
-            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at, actual: !viewer.actual })
-            s.pieces.scroll(VIEWER, vstack.kit.scroller.Offset {})
+        .ZoomSet(z) => if s.detail.viewer is .Some(viewer) {
+            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at, zoom: .Some(clamp_zoom(z)), pan_x: viewer.pan_x, pan_y: viewer.pan_y, drag_from: .None })
+        },
+        .ZoomStep(by, from) => if s.detail.viewer is .Some(viewer) {
+            let next = if by > 0 { next_zoom(from) } else if by < 0 { prev_zoom(from) } else { clamp_zoom(from) }
+            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at, zoom: .Some(next), pan_x: viewer.pan_x, pan_y: viewer.pan_y, drag_from: .None })
+        },
+        .ZoomFit => if s.detail.viewer is .Some(viewer) {
+            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at })
+        },
+        .PanStart(x, y) => if s.detail.viewer is .Some(viewer) {
+            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at, zoom: viewer.zoom, pan_x: x, pan_y: y, drag_from: .Some((x, y)) })
+        },
+        .PanMove(dx, dy, max_x, max_y) => if s.detail.viewer is .Some(viewer) {
+            let (sx, sy) = viewer.drag_from ?? (viewer.pan_x, viewer.pan_y)
+            let (nx, ny) = clamp_pan(sx + dx, sy + dy, max_x, max_y)
+            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at, zoom: viewer.zoom, pan_x: nx, pan_y: ny, drag_from: .Some((sx, sy)) })
+        },
+        .PanEnd => if s.detail.viewer is .Some(viewer) {
+            s.detail.viewer = .Some(Viewer { attempt: "${viewer.attempt}", question: "${viewer.question}", at: viewer.at, zoom: viewer.zoom, pan_x: viewer.pan_x, pan_y: viewer.pan_y, drag_from: .None })
         },
         .Picture(size) => {
             for i in 0..s.detail.sizes.len() { if s.detail.sizes[i].source == size.source { s.detail.sizes[i] = move size; return } }

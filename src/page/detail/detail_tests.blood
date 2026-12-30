@@ -527,7 +527,7 @@ test "a picture opens in the viewer, which walks its attempt's and gives the key
     let second = vstack.page.detail_files.thumb_id(vstack.page.detail.body_home(), "TDW-005-A2", "phone")
     assert d.name(first) == "Open wide.png"
     d.press_id(first)
-    assert d.w.focused() == viewer_button("zoom")
+    assert d.w.focused() == viewer_button("zoom-out")
     assert !d.told(viewer_arrow("previous"))
     d.key(.Left, ui.Mods {})
     assert d.s.detail.viewer == .Some(vstack.page.detail.Viewer { attempt: "TDW-005-A2", at: 0u64 })
@@ -561,20 +561,105 @@ test "a picture reached in the viewer is in view in its strip when the viewer cl
     assert d.name(d.w.focused()) == "Open shot0.png"
 }
 
-test "a picture fits the viewer or shows its own size, which the next picture forgets" {
-    let d = Desk.reading(390.0)
+test "the viewer zooms in, out and back to fit with clamped bounds, wheel and drag-to-pan" {
+    let d = Desk.reading_of(1440.0, 900.0)
     d.send(.Detail(.Picture(vstack.page.detail_files.Size { source: "/api/attachments/wide.png", w: 1600.0, h: 1200.0 })))
     d.send(.Detail(.View("TDW-005-A2", 0u64)))
     let stage = vstack.page.detail.viewer_id().child("stage")
-    let shown = stage.child(vstack.page.detail.VIEWER).child("down").child("across").child("content").child("middle").child("place").child("picture")
-    let .Some(small) = d.w.rect_of(shown) else { assert false; return }
-    assert small.w < 390.0 && (small.w * 0.75 - small.h).abs() < 1.0
-    d.press_id(viewer_button("zoom"))
-    let .Some(large) = d.w.rect_of(shown) else { assert false; return }
-    assert large.w == 1600.0
+    let shown = stage.child("down").child("across").child("place").child("picture")
+    let .Some(fitted) = d.w.rect_of(shown) else { assert false; return }
+    assert fitted.w < 1152.0 && (fitted.w * 0.75 - fitted.h).abs() < 2.0
+    assert d.s.detail.viewer == .Some(vstack.page.detail.Viewer { attempt: "TDW-005-A2", at: 0u64 })
+    // Zoom in with button, up to 400% max bound.
+    assert d.click(viewer_button("zoom-in"))
+    let .Some(stepped) = d.w.rect_of(shown) else { assert false; return }
+    assert stepped.w > fitted.w
+    d.send(.Detail(.ZoomSet(8.0)))
+    let .Some(v_max) = d.s.detail.viewer.clone() else { assert false; return }
+    assert v_max.zoom == .Some(4.0)
+    let .Some(maxed) = d.w.rect_of(shown) else { assert false; return }
+    assert maxed.w == 6400.0
+    // Zoom out clamps at 50% min bound.
+    d.send(.Detail(.ZoomSet(0.1)))
+    let .Some(v_min) = d.s.detail.viewer.clone() else { assert false; return }
+    assert v_min.zoom == .Some(0.5)
+    let .Some(minned) = d.w.rect_of(shown) else { assert false; return }
+    assert minned.w == 800.0
+    // Mouse wheel over stage zooms in (negative dy) and out (positive dy).
+    let .Some(sr) = d.w.rect_of(stage) else { assert false; return }
+    let (cx, cy) = (sr.x + sr.w / 2.0, sr.y + sr.h / 2.0)
+    d.act(.Wheel { x: cx, y: cy, dy: -120.0, dx: 0.0 })
+    let .Some(v_up) = d.s.detail.viewer.clone() else { assert false; return }
+    assert v_up.zoom == .Some(0.75)
+    d.act(.Wheel { x: cx, y: cy, dy: 120.0, dx: 0.0 })
+    let .Some(v_dn) = d.s.detail.viewer.clone() else { assert false; return }
+    assert v_dn.zoom == .Some(0.5)
+    // Zoom to 150% and drag-to-pan moves the picture within bounds.
+    d.send(.Detail(.ZoomSet(1.5)))
+    let .Some(before_pan) = d.w.rect_of(shown) else { assert false; return }
+    d.act(.Move { x: cx, y: cy })
+    d.act(.Down { x: cx, y: cy })
+    d.act(.Move { x: cx + 120.0, y: cy - 80.0 })
+    d.act(.Up { x: cx + 120.0, y: cy - 80.0 })
+    let .Some(after_pan) = d.w.rect_of(shown) else { assert false; return }
+    assert (after_pan.x - (before_pan.x + 120.0)).abs() < 2.0
+    assert (after_pan.y - (before_pan.y - 80.0)).abs() < 2.0
+    // Extreme pan clamps inside bounds instead of losing the picture.
+    d.send(.Detail(.PanStart(0.0, 0.0)))
+    d.send(.Detail(.PanMove(99999.0, -99999.0, 300.0, 200.0)))
+    d.send(.Detail(.PanEnd))
+    let .Some(v_clamped) = d.s.detail.viewer.clone() else { assert false; return }
+    assert v_clamped.pan_x == 300.0 && v_clamped.pan_y == -200.0 && v_clamped.drag_from is .None
+    // Fit button resets zoom and pan.
+    assert d.click(viewer_button("zoom-fit"))
+    assert d.s.detail.viewer == .Some(vstack.page.detail.Viewer { attempt: "TDW-005-A2", at: 0u64 })
+    // Stepping to next image resets zoom and pan.
+    d.send(.Detail(.ZoomSet(2.0)))
+    d.send(.Detail(.PanMove(50.0, 40.0, 500.0, 500.0)))
     d.send(.Detail(.Step(1)))
-    let actual = if d.s.detail.viewer is .Some(own) { own.actual } else { true }
-    assert !actual
+    assert d.s.detail.viewer == .Some(vstack.page.detail.Viewer { attempt: "TDW-005-A2", at: 1u64 })
+}
+
+test "the viewer maximizes and restores on desktop with M hotkey and safe corner padding, and hides maximize on mobile" {
+    let d = Desk.reading_of(1440.0, 900.0)
+    d.send(.Detail(.View("TDW-005-A2", 0u64)))
+    let box = vstack.page.detail.viewer_id()
+    let .Some(normal_box) = d.w.rect_of(box) else { assert false; return }
+    let .Some(orig_btn) = d.w.rect_of(viewer_button("original")) else { assert false; return }
+    let .Some(max_btn) = d.w.rect_of(viewer_button("maximize")) else { assert false; return }
+    let .Some(close_btn) = d.w.rect_of(viewer_button("close")) else { assert false; return }
+    // Open original, Maximize/Restore and Close are clearly separated by 8px gaps with safe corner clearance.
+    assert ((max_btn.x - (orig_btn.x + orig_btn.w)) - 8.0).abs() < 0.5
+    assert ((close_btn.x - (max_btn.x + max_btn.w)) - 8.0).abs() < 0.5
+    assert (normal_box.x + normal_box.w) - (close_btn.x + close_btn.w) >= 10.0
+    assert close_btn.y - normal_box.y >= 10.0
+    assert d.name(viewer_button("original")) == "Open original"
+    assert d.name(viewer_button("maximize")) == "Maximize dialog (M)"
+    assert d.name(viewer_button("close")) == "Close (Esc)"
+    // Press M hotkey -> maximizes viewer dialog.
+    d.key(.Char { ch: 'm' }, ui.Mods {})
+    assert d.s.dialog_maximized
+    let .Some(wide_box) = d.w.rect_of(box) else { assert false; return }
+    assert wide_box.w > normal_box.w + 150.0
+    assert d.name(viewer_button("maximize")) == "Restore dialog (M)"
+    // Click Restore -> returns to normal size.
+    assert d.click(viewer_button("maximize"))
+    assert !d.s.dialog_maximized
+    let .Some(restored) = d.w.rect_of(box) else { assert false; return }
+    assert (restored.w - normal_box.w).abs() < 0.5
+    // Escape closes viewer and resets maximize.
+    d.key(.Char { ch: 'm' }, ui.Mods {})
+    assert d.s.dialog_maximized
+    d.key(.Escape, ui.Mods {})
+    assert d.s.overlay is .None && !d.s.dialog_maximized
+    // Mobile (390x844) hides Maximize button and ignores MaximizeDialog.
+    let mobile = Desk.reading_of(390.0, 844.0)
+    mobile.send(.Detail(.View("TDW-005-A2", 0u64)))
+    assert mobile.w.rect_of(viewer_button("maximize")) is .None
+    assert mobile.w.rect_of(viewer_button("original")) is .Some(_)
+    assert mobile.w.rect_of(viewer_button("close")) is .Some(_)
+    mobile.send(.MaximizeDialog)
+    assert !mobile.s.dialog_maximized
 }
 
 test "the strip asks a server for small copies, and one stands in until the picture is there" {
@@ -589,7 +674,7 @@ test "the strip asks a server for small copies, and one stands in until the pict
     let d = Desk.harbour(1440.0)
     d.send(.Load(harbour_board(AT).replace("/api/attachments/", "/artifacts/")))
     d.send(.Task("TDW-005"))
-    let place = vstack.page.detail.viewer_id().child("stage").child(vstack.page.detail.VIEWER).child("down").child("across").child("content").child("middle").child("place")
+    let place = vstack.page.detail.viewer_id().child("stage").child("down").child("across").child("place")
     d.send(.Detail(.View("TDW-005-A2", 0u64)))
     assert d.w.rect_of(place.child("stand-in")) is .None
     d.send(.Detail(.Picture(vstack.page.detail_files.Size { source: "/artifacts/wide.png?thumb=1", w: 320.0, h: 240.0 })))

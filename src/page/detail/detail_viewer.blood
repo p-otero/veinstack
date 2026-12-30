@@ -1,14 +1,21 @@
-/// The pictures of an attempt or of a question, one at a time and as large as the window lets them.
+/// The pictures of an attempt or of a question, one at a time, with real zoom, drag-to-pan and maximize.
 namespace vstack.page.detail_viewer
 
 priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
 priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MONO: u8 = vstack.kit.metrics.MONO
 /// The shape a picture takes until its own is known.
 priv const SHAPE: f32 = 0.75
+priv const PCT_W: f32 = 48.0
+priv const PCT_H: f32 = 26.0
+priv const DIV_W: f32 = 1.0
+priv const ACTION_GAP: f32 = 8.0
 
-/// The viewer measured: its box, and what is left in it for the picture.
+/// The viewer measured: its box, header geometry, and what is left in it for the picture.
 @derive(Copy)
 priv struct Plan {
+    x: f32
+    y: f32
     w: f32
     h: f32
     inner: f32
@@ -16,17 +23,72 @@ priv struct Plan {
     foot: f32
     stage: f32
     words: f32
+    round: f32
+    pad_x: f32
+    side: f32
+    compact: bool
+    maximizable: bool
+    maximized: bool
+    show_fit: bool
 }
 
-priv fn plan(own: vstack.contracts.AttachmentView, w: f32, h: f32, t: vstack.kit.theme.Theme) -> Plan {
+/// Measured picture scale and clamped pan offsets for the current stage.
+@derive(Copy)
+priv struct Stage {
+    scale: f32
+    img_w: f32
+    img_h: f32
+    own_w: f32
+    own_h: f32
+    pan_x: f32
+    pan_y: f32
+    max_x: f32
+    max_y: f32
+    known: bool
+    stand_in: bool
+}
+
+priv fn plan(s: vstack.page.State, own: vstack.contracts.AttachmentView, w: f32, h: f32, t: vstack.kit.theme.Theme) -> Plan {
     let sp = t.space
-    let wide = vstack.page.dialog.WIDEST.min(w - 2.0 * sp.floating_offset)
-    let tall = h - t.dialog_top() - sp.floating_offset
-    let inner = wide - 2.0
-    let head = sp.pressed(sp.control) + 2.0 * sp.item_pad_y + 1.0
-    let words = inner - 2.0 * sp.item_pad_x
+    let compact = w < vstack.page.dialog.SHEET
+    let maximizable = !compact
+    let maximized = maximizable && s.dialog_maximized
+    let wide = if compact { w } else if maximized { vstack.page.dialog.maximized_width(w, sp) } else { vstack.page.dialog.WIDEST.min(w - 2.0 * sp.floating_offset) }
+    let tall = if compact { (h - t.dialog_top()).max(1.0) } else { (h - t.dialog_top() - sp.floating_offset).max(1.0) }
+    let x = if compact { 0.0 } else if maximized { sp.floating_offset } else { ((w - wide) / 2.0).round() }
+    let y = t.dialog_top()
+    let inner = (wide - 2.0).max(1.0)
+    let round = t.shape.floating_at(tall)
+    // Keep corner buttons clear of rounded dialog corners (`pad >= radius * 0.6`).
+    let safe = (round * 0.65).ceil()
+    let pad_x = (if compact { 12.0f32 } else { 14.0f32 }).max(safe)
+    let side = sp.pressed(sp.control_small)
+    let pad_y = (if compact { 8.0f32 } else { 10.0f32 }).max(safe)
+    let head = side + 2.0 * pad_y + 1.0
+    let words = (inner - 2.0 * pad_x).max(1.0)
     let foot = if own.alt == "" || own.alt == own.name { 0.0 } else { vstack.kit.prose.height(own.alt, sp.body_small, REGULAR, words) + 2.0 * sp.item_pad_y + 1.0 }
-    Plan { w: wide, h: tall, inner, head, foot, stage: (tall - 2.0 - head - foot).max(1.0), words }
+    let show_fit = !(compact && sp.touch > 0.0)
+    Plan { x, y, w: wide, h: tall, inner, head, foot, stage: (tall - 2.0 - head - foot).max(1.0), words, round, pad_x, side, compact, maximizable, maximized, show_fit }
+}
+
+priv fn measure_stage(s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, p: Plan, t: vstack.kit.theme.Theme) -> Stage {
+    let pad = t.space.group
+    let source = vstack.page.detail_files.source_of(own, t.dark, false)
+    let strip = vstack.page.detail_files.source_of(own, t.dark, true)
+    let known_size = vstack.page.detail_files.size_of(s, source)
+    // Until the picture is there its place shows the strip's, which has the same shape.
+    let stand_in_size: Option<(f32, f32)> = if known_size is .None { vstack.page.detail_files.size_of(s, strip) } else { .None }
+    let (room_w, room_h) = ((p.inner - 2.0 * pad).max(1.0), (p.stage - 2.0 * pad).max(1.0))
+    let (own_w, own_h) = known_size ?? stand_in_size ?? (room_w, room_w * SHAPE)
+    let fit_raw = (room_w / own_w).min(room_h / own_h)
+    let fit_scale = if stand_in_size is .Some(_) { fit_raw } else { fit_raw.min(1.0) }
+    let scale = if stand_in_size is .Some(_) { fit_raw } else if viewer.zoom is .Some(z) { vstack.page.detail.clamp_zoom(z) } else { fit_scale }
+    let img_w = (own_w * scale).round().max(1.0)
+    let img_h = (own_h * scale).round().max(1.0)
+    let max_x = ((img_w + 2.0 * pad - p.inner) / 2.0).max(0.0)
+    let max_y = ((img_h + 2.0 * pad - p.stage) / 2.0).max(0.0)
+    let (pan_x, pan_y) = vstack.page.detail.clamp_pan(viewer.pan_x, viewer.pan_y, max_x, max_y)
+    Stage { scale, img_w, img_h, own_w, own_h, pan_x, pan_y, max_x, max_y, known: known_size is .Some(_), stand_in: stand_in_size is .Some(_) }
 }
 
 /// The viewer and the pictures among which the one in the viewer is.
@@ -41,7 +103,7 @@ pub fn ends(s: vstack.page.State) -> vstack.kit.place.Ends {
     let box = vstack.page.detail.viewer_id()
     let .Some((viewer, list)) = shown(s) else { return vstack.kit.place.Ends {} }
     let last = if viewer.at + 1u64 < list.len() { arrow_id("next") } else if viewer.at > 0u64 { arrow_id("previous") } else { box.child("head").child("close").child("hit") }
-    vstack.kit.place.Ends { first: box.child("head").child("zoom").child("hit"), before: last }
+    vstack.kit.place.Ends { first: box.child("head").child("zoom-out").child("hit"), before: last }
 }
 
 priv fn arrow_id(key: str) -> ui.Id { vstack.page.detail.viewer_id().child("stage").child("$key-place").child(key).child("hit") }
@@ -50,17 +112,19 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let .Some((viewer, list)) = shown(s) else { return }
     let own = list[viewer.at].clone()
     let (w, h) = (v.width(), v.height() - t.strip)
-    let p = plan(own, w, h, t)
+    let p = plan(s, own, w, h, t)
+    let st = measure_stage(s, own, viewer, p, t)
     v.stack("viewer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        vstack.page.at(mut v, ((w - p.w) / 2.0).round(), t.dialog_top()) { mut v => box(mut v, s, own, viewer, list.len(), p, t) }
+        vstack.page.at(mut v, p.x, p.y) { mut v => box(mut v, own, viewer, list.len(), p, st, t) }
     }
 }
 
-priv fn box(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, t: vstack.kit.theme.Theme) {
+priv fn box(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
     let base = t.dialog
     let edge = t.edge_on(base)
+    let radii = if p.compact { ui.CornerRadii.new(p.round, p.round, 0.0, 0.0) } else { ui.CornerRadii.new(p.round, p.round, p.round, p.round) }
     let style = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(base), border_w: 1.0, border: .Some(t.floating_edge()), radius: t.shape.floating_at(p.h)
+        overlay: true, blocks_input: true, bg: .Some(base), border_w: 1.0, border: .Some(t.floating_edge()), radii: .Some(radii)
         pad: ui.Insets.all(1.0), clip_children: true
         ..t.floating()
     })
@@ -68,13 +132,18 @@ priv fn box(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.c
         v.describe_dialog()
         v.key(.Left, ui.Mods {}, .Detail(.Step(-1)))
         v.key(.Right, ui.Mods {}, .Detail(.Step(1)))
-        head(mut v, own, viewer, count, p, t)
+        v.key(.Char { ch: '+' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
+        v.key(.Char { ch: '=' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
+        v.key(.Char { ch: '-' }, ui.Mods {}, .Detail(.ZoomStep(-1, st.scale)))
+        v.key(.Char { ch: '0' }, ui.Mods {}, .Detail(.ZoomFit))
+        if p.maximizable { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
+        head(mut v, own, viewer, count, p, st, t)
         line(mut v, "head-edge", p.inner, edge)
-        stage(mut v, s, own, viewer, count, p, t)
+        stage(mut v, own, viewer, count, p, st, t)
         if p.foot > 0.0 {
             line(mut v, "foot-edge", p.inner, edge)
             let sp = t.space
-            v.col("caption", ui.Box { w: .Fixed(p.inner), h: .Hug, pad: ui.Insets { left: sp.item_pad_x, right: 0.0, top: sp.item_pad_y, bottom: sp.item_pad_y } }) { mut v =>
+            v.col("caption", ui.Box { w: .Fixed(p.inner), h: .Hug, pad: ui.Insets { left: p.pad_x, right: 0.0, top: sp.item_pad_y, bottom: sp.item_pad_y } }) { mut v =>
                 vstack.kit.prose.draw(mut v, "text", own.alt, sp.body_small, REGULAR, t.quiet, p.words)
             }
         }
@@ -86,54 +155,138 @@ priv fn line(mut v: ui.View<vstack.page.Msg>, key: str, w: f32, fill: ui.Color) 
     v.decorative()
 }
 
-priv fn head(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, t: vstack.kit.theme.Theme) {
+priv fn head(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let base = t.dialog
-    let side = sp.pressed(sp.control)
-    let score = if count > 1u64 { "${viewer.at + 1u64} / $count" } else { "" }
-    let after = if score == "" { 0.0 } else { sp.items + vstack.kit.metrics.width(score, SMALL.size, REGULAR) }
-    let room = p.inner - 2.0 * sp.item_pad_x - 3.0 * (side + sp.items) - after
-    v.row("head", ui.Box { w: .Fixed(p.inner), h: .Fixed(p.head - 1.0), gap: sp.items, align: .Center, pad: ui.Insets { left: sp.item_pad_x, right: sp.item_pad_x, top: 0.0, bottom: 0.0 } }) { mut v =>
-        v.row("title", ui.Box { w: .Fixed(room), h: .Fixed(sp.title_small.line) }) { mut v =>
-            let text = vstack.kit.metrics.fit(own.name, sp.title_small.size, vstack.kit.metrics.SEMIBOLD, room)
+    let edge = t.edge_on(base)
+    let side = p.side
+    let gap = if p.compact { 4.0 } else { ACTION_GAP }
+    let round = t.shape.control_at(side)
+    let plain = vstack.kit.controls.Skin.ghost(t, base, round)
+    let info = t.tint(.Info)
+    let active_skin = vstack.kit.controls.Skin { fill: info.soft, hover: info.soft, edge: .Some(info.edge), radius: round }
+    let pct_text = if st.known || viewer.zoom is .Some(_) { "${(st.scale * 100.0).round().to_i64()}%" } else { "Fit" }
+    let show_res = !p.compact && st.known && p.inner >= 720.0
+    let res_text = if show_res { "${st.own_w.round().to_i64()}×${st.own_h.round().to_i64()}" } else { "" }
+    let res_w = if show_res { vstack.kit.metrics.width(res_text, 11.0, MONO) + 16.0 } else { 0.0 }
+    let score = if count > 1u64 && !p.compact { "${viewer.at + 1u64} / $count" } else { "" }
+    let score_w = if score == "" { 0.0 } else { vstack.kit.metrics.width(score, SMALL.size, REGULAR) }
+    let meta_w = (if show_res { res_w + gap } else { 0.0 }) + (if score != "" { score_w + gap } else { 0.0 })
+    let zoom_w = 2.0 * side + PCT_W + 2.0 * gap + (if p.show_fit { side + gap } else { 0.0 })
+    let actions_w = if p.maximizable { 3.0 * side + 2.0 * gap } else { 2.0 * side + gap }
+    let icon_w = if p.compact && sp.touch > 0.0 { 0.0 } else { 15.0 + gap }
+    let right_w = zoom_w + 2.0 * gap + DIV_W + actions_w
+    let title_w = (p.inner - 2.0 * p.pad_x - icon_w - meta_w - right_w - 2.0 * gap).max(40.0)
+    v.row("head", ui.Box { w: .Fixed(p.inner), h: .Fixed(p.head - 1.0), gap, align: .Center, pad: ui.Insets { left: p.pad_x, right: p.pad_x, top: 0.0, bottom: 0.0 } }) { mut v =>
+        if icon_w > 0.0 { vstack.kit.controls.glyph(mut v, "img-icon", vstack.kit.icon.FILE_IMAGE, 15.0, t.quiet) }
+        v.row("title", ui.Box { w: .Fixed(title_w), h: .Fixed(sp.title_small.line), align: .Center }) { mut v =>
+            let text = vstack.kit.metrics.fit(own.name, sp.title_small.size, vstack.kit.metrics.SEMIBOLD, title_w)
             vstack.kit.controls.line(mut v, "heading", text, sp.title_small.size, vstack.kit.metrics.SEMIBOLD, t.ink, sp.title_small.line)
         }
+        v.spacer("spacer", .Fill, .Fixed(1.0))
+        if show_res {
+            let chip_s = v.style(ui.Style { bg: .Some(t.card_on(base)), border_w: 1.0, border: .Some(edge), radius: t.shape.chip_at(20.0), pad: ui.Insets { left: 7.0, right: 7.0, top: 2.0, bottom: 2.0 } })
+            v.row("res", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: chip_s }) { mut v =>
+                vstack.kit.controls.line(mut v, "res-text", res_text, 11.0, MONO, t.quiet, 14.0)
+            }
+        }
         if score != "" { vstack.kit.controls.line(mut v, "counter", score, SMALL.size, REGULAR, t.quiet, SMALL.line) }
-        let round = t.shape.control_at(side)
-        let plain = vstack.kit.controls.Skin.ghost(t, base, round)
-        let (skin, ink) = if viewer.actual { (vstack.kit.controls.Skin { fill: t.primary, hover: t.primary, radius: round }, t.primary_ink) } else { (plain, t.ink) }
-        vstack.kit.controls.icon_button(mut v, "zoom", "Actual size", vstack.kit.icon.ZOOM_IN, side, ink, skin, .Detail(.Zoom), ui.SELECTABLE | (if viewer.actual { ui.SELECTED } else { 0u8 }))
-        vstack.kit.controls.icon_button(mut v, "original", "Open original", vstack.kit.icon.EXTERNAL_LINK, side, t.ink, plain, .Link("${own.href ?? own.src}"))
-        vstack.kit.controls.icon_button(mut v, "close", "Close viewer", vstack.kit.icon.X, side, t.ink, plain, .Close)
+        let at_min = viewer.zoom is .Some(z) && z <= vstack.page.detail.ZOOM_MIN + 0.001
+        let at_max = viewer.zoom is .Some(z) && z >= vstack.page.detail.ZOOM_MAX - 0.001
+        vstack.kit.controls.icon_button(mut v, "zoom-out", "Zoom out (-)", vstack.kit.icon.CIRCLE_MINUS, side, if at_min { t.quiet } else { t.ink }, plain, .Detail(.ZoomStep(-1, st.scale)), 0u8, 15.0)
+        let pct_style = v.style(ui.Style { bg: .Some(t.card_on(base)), border_w: 1.0, border: .Some(edge), radius: round })
+        v.row("zoom-pct", ui.Box { w: .Fixed(PCT_W), h: .Fixed(PCT_H), align: .Center, justify: .Center, style: pct_style }) { mut v =>
+            vstack.kit.controls.line(mut v, "pct-text", pct_text, 11.5, MONO, t.ink, 16.0)
+        }
+        vstack.kit.controls.icon_button(mut v, "zoom-in", "Zoom in (+)", vstack.kit.icon.ZOOM_IN, side, if at_max { t.quiet } else { t.ink }, plain, .Detail(.ZoomStep(1, st.scale)), 0u8, 15.0)
+        if p.show_fit {
+            let fit_flags = ui.SELECTABLE | (if viewer.zoom is .None { ui.SELECTED } else { 0u8 })
+            vstack.kit.controls.icon_button(mut v, "zoom-fit", "Fit to view (0)", vstack.kit.icon.ROWS, side, t.ink, plain, .Detail(.ZoomFit), fit_flags, 14.0)
+        }
+        v.rect("div", ui.Box { w: .Fixed(DIV_W), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(edge) }) })
+        v.decorative()
+        vstack.kit.controls.icon_button(mut v, "original", "Open original", vstack.kit.icon.EXTERNAL_LINK, side, t.ink, plain, .Link("${own.href ?? own.src}"), 0u8, 15.0)
+        if p.maximizable {
+            let (max_label, max_icon, max_skin, max_ink) = if p.maximized {
+                ("Restore dialog (M)", vstack.kit.icon.MINIMIZE, active_skin, info.ink)
+            } else {
+                ("Maximize dialog (M)", vstack.kit.icon.MAXIMIZE, plain, t.ink)
+            }
+            vstack.kit.controls.icon_button(mut v, "maximize", max_label, max_icon, side, max_ink, max_skin, .MaximizeDialog, 0u8, 15.0)
+        }
+        vstack.kit.controls.icon_button(mut v, "close", "Close (Esc)", vstack.kit.icon.X, side, t.ink, plain, .Close, 0u8, 15.0)
     }
 }
 
-priv fn stage(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, t: vstack.kit.theme.Theme) {
+priv fn pan_drag(st: Stage, event: ui.DragEvent) -> Option<vstack.page.Msg> {
+    match event.kind {
+        .Start => .Some(.Detail(.PanStart(st.pan_x, st.pan_y))),
+        .Move => .Some(.Detail(.PanMove(event.x - event.start_x, event.y - event.start_y, st.max_x, st.max_y))),
+        .End | .Cancel => .Some(.Detail(.PanEnd)),
+    }
+}
+
+priv fn stage_wheel(scale: f32, event: ui.InputEvent) -> ui.Reply<vstack.page.Msg> {
+    let .Wheel { dy, .. } = event.kind else { return .Pass }
+    if dy < 0.0 { return .Send(.Detail(.ZoomStep(1, scale))) }
+    if dy > 0.0 { return .Send(.Detail(.ZoomStep(-1, scale))) }
+    .Pass
+}
+
+priv fn stage(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let source = vstack.page.detail_files.source_of(own, t.dark, false)
-    let (room_w, room_h) = (p.inner - 2.0 * sp.group, (p.stage - 2.0 * sp.group).max(1.0))
-    let known = vstack.page.detail_files.size_of(s, source)
     let strip = vstack.page.detail_files.source_of(own, t.dark, true)
-    // Until the picture is there its place shows the strip's, which has the same shape.
-    let stand_in: Option<(f32, f32)> = if known is .None { vstack.page.detail_files.size_of(s, strip) } else { .None }
-    let (own_w, own_h) = known ?? stand_in ?? (room_w, room_w * SHAPE)
-    let fit = (room_w / own_w).min(room_h / own_h)
-    let scale = if stand_in is .Some(_) { fit } else if viewer.actual && known is .Some(_) { 1.0 } else { fit.min(1.0) }
-    let (w, h) = (own_w * scale, own_h * scale)
     let ground = vstack.kit.theme.over(t.dialog, t.muted, 0.6)
-    let area = vstack.kit.scroller.Area { name: vstack.page.detail.VIEWER, label: "${own.name}", w: p.inner, h: p.stage, inner_w: p.inner.max(w + 2.0 * sp.group), inner_h: p.stage.max(h + 2.0 * sp.group) }
-    v.stack("stage", ui.Box { w: .Fixed(p.inner), h: .Fixed(p.stage), style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v =>
-        vstack.kit.scroller.draw(mut v, s, area, t) { mut v => centred(mut v, area, source, if stand_in is .Some(_) { strip } else { "" }, own.alt, w, h, t.shape.control_at(h)) }
+    let img_x = ((p.inner - st.img_w) / 2.0 + st.pan_x).round()
+    let img_y = ((p.stage - st.img_h) / 2.0 + st.pan_y).round()
+    let radius = t.shape.control_at(st.img_h)
+    v.stack("stage", ui.Box { w: .Fixed(p.inner), h: .Fixed(p.stage), style: v.style(ui.Style { bg: .Some(ground), clip_children: true }) }) { mut v =>
+        // Positioned via `justify: .End` so both positive and negative offsets work without negative box sizes.
+        v.col("down", ui.Box { w: .Fill, h: .Fixed((st.img_h + img_y).max(1.0)), justify: .End }) { mut v =>
+            v.row("across", ui.Box { w: .Fixed((st.img_w + img_x).max(1.0)), h: .Fixed(st.img_h), justify: .End }) { mut v =>
+                v.stack("place", ui.Box { w: .Fixed(st.img_w), h: .Fixed(st.img_h) }) { mut v =>
+                    if st.stand_in { vstack.page.drawing.picture(mut v, "stand-in", strip, ui.Size { w: st.img_w, h: st.img_h }, "", radius) }
+                    vstack.page.drawing.picture(mut v, "picture", source, ui.Size { w: st.img_w, h: st.img_h }, own.alt, radius)
+                }
+            }
+        }
+        v.rect("pan-surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.decorative()
+        v.on_drag { event => pan_drag(st, event) }
+        v.on_input { move event => stage_wheel(st.scale, event) }
+        if !p.compact { hint_pill(mut v, p, st.max_x > 0.0 || st.max_y > 0.0, t) }
+        else if count > 1u64 { counter_pill(mut v, p, "${viewer.at + 1u64} / $count", t) }
         if viewer.at > 0u64 { arrow(mut v, "previous", sp.group, -1, viewer.at == 1u64, p, t) }
         if viewer.at + 1u64 < count { arrow(mut v, "next", p.inner - sp.group - sp.pressed(sp.control), 1, viewer.at + 2u64 == count, p, t) }
     }
 }
 
-priv fn centred(mut v: ui.View<vstack.page.Msg>, area: vstack.kit.scroller.Area, source: str, stand_in: str, alt: str, w: f32, h: f32, radius: f32) {
-    v.row("middle", ui.Box { w: .Fixed(area.inner_w), h: .Fixed(area.inner_h), align: .Center, justify: .Center }) { mut v =>
-        v.stack("place", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-            if stand_in != "" { vstack.page.drawing.picture(mut v, "stand-in", stand_in, ui.Size { w, h }, "", radius) }
-            vstack.page.drawing.picture(mut v, "picture", source, ui.Size { w, h }, alt, radius)
+priv fn counter_pill(mut v: ui.View<vstack.page.Msg>, p: Plan, score: str, t: vstack.kit.theme.Theme) {
+    let w = (vstack.kit.metrics.width(score, SMALL.size, REGULAR) + 16.0).ceil()
+    let h = 24.0
+    if p.inner < w + 16.0 || p.stage < h + 16.0 { return }
+    vstack.page.at(mut v, ((p.inner - w) / 2.0).round(), p.stage - h - 10.0) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(t.popover), border_w: 1.0, border: .Some(t.floating_edge()), radius: t.shape.chip_at(h) })
+        v.row("counter-pill", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style }) { mut v =>
+            vstack.kit.controls.line(mut v, "counter", score, SMALL.size, REGULAR, t.quiet, SMALL.line)
+        }
+    }
+}
+
+priv fn hint_pill(mut v: ui.View<vstack.page.Msg>, p: Plan, pannable: bool, t: vstack.kit.theme.Theme) {
+    let text = if pannable { "Drag to pan · Scroll to zoom" } else { "Scroll to zoom" }
+    let hint_w = (vstack.kit.metrics.width(text, 11.0, REGULAR) + 18.0).ceil()
+    let hint_h = 24.0
+    if p.inner < hint_w + 28.0 || p.stage < hint_h + 24.0 { return }
+    vstack.page.at(mut v, p.inner - hint_w - 14.0, p.stage - hint_h - 10.0) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(t.popover), border_w: 1.0, border: .Some(t.floating_edge()), radius: t.shape.chip_at(hint_h)
+            pad: ui.Insets { left: 8.0, right: 8.0, top: 3.0, bottom: 3.0 }
+        })
+        v.row("pan-hint", ui.Box { w: .Fixed(hint_w), h: .Fixed(hint_h), align: .Center, justify: .Center, style }) { mut v =>
+            v.decorative()
+            vstack.kit.controls.line(mut v, "hint-text", text, 11.0, REGULAR, t.quiet, 16.0)
         }
     }
 }
