@@ -1,0 +1,205 @@
+namespace vstack
+
+@derive(std.Json)
+priv struct DisksJson { disks: Vec<DiskView> }
+
+@derive(std.Json, Copy)
+priv struct WatchJson { on: bool, running: bool }
+
+/// A disk in the JSON of `vstack disk`. What is not known is `null`.
+@derive(std.Json)
+priv struct DiskView {
+    disk: str,
+    root: str,
+    totalBytes: i64,
+    freeBytes: i64,
+    usedBytes: i64,
+    on: bool,
+    running: bool,
+    /// `reading`, `watching` or `failed`; none while it is off or nobody does it.
+    doing: Option<str>,
+    why: Option<str>,
+    /// How far a first pass is.
+    readFiles: Option<i64>,
+    asOf: Option<str>,
+    readAt: Option<str>,
+    countedBytes: Option<i64>,
+    files: Option<i64>,
+    folders: Option<i64>,
+    deniedFolders: Option<i64>,
+    /// Used and in no folder that can be read.
+    notCountedBytes: Option<i64>,
+    biggest: Vec<FolderView>,
+}
+
+@derive(std.Json)
+priv struct FolderView {
+    path: str,
+    bytes: i64,
+    /// Its own files. `null` when it cannot be read.
+    files: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct MapView {
+    path: str,
+    bytes: i64,
+    ownBytes: i64,
+    files: Option<i64>,
+    asOf: str,
+    folders: Vec<FolderView>,
+    moreFolders: i64,
+    moreBytes: i64,
+}
+
+@derive(std.Json)
+priv struct MovedJson { disks: Vec<MovedView> }
+
+@derive(std.Json)
+priv struct MovedView {
+    disk: str,
+    root: str,
+    since: Option<str>,
+    /// Up to when the folders are known.
+    until: Option<str>,
+    freeThenBytes: Option<i64>,
+    freeNowBytes: i64,
+    folders: Vec<MovedFolderView>,
+}
+
+@derive(std.Json)
+priv struct MovedFolderView {
+    path: str,
+    bytes: i64,
+    restBytes: i64,
+}
+
+priv fn counted_files(files: Option<u32>) -> Option<i64> { if files is .Some(many) { .Some(many.to_i64()) } else { .None } }
+
+priv fn folder_views(map: vstack.disk.DiskMap) -> Vec<FolderView> { [FolderView { path: one.path.clone(), bytes: one.bytes.to_i64(), files: counted_files(one.files) } for one in map.folders] }
+
+priv fn disk_view(now: vstack.disk.DiskNow, biggest: Option<vstack.disk.DiskMap>) -> DiskView {
+    let used = (now.space.total - now.space.free).to_i64()
+    let view = DiskView {
+        disk: now.disk.name.clone(), root: now.disk.root.clone(), totalBytes: now.space.total.to_i64(), freeBytes: now.space.free.to_i64(), usedBytes: used
+        on: now.on, running: now.running, doing: .None, why: .None, readFiles: .None, asOf: .None, readAt: .None, countedBytes: .None
+        files: .None, folders: .None, deniedFolders: .None, notCountedBytes: .None, biggest: if biggest is .Some(map) { folder_views(map) } else { [] }
+    }
+    if now.state is .Some(state) {
+        if now.running || state.doing == "failed" { view.doing = .Some(state.doing.clone()) }
+        view.why = state.why.clone()
+        if now.running && state.doing == "reading" { view.readFiles = .Some(state.files.to_i64()) }
+    }
+    if now.head is .Some(head) {
+        view.asOf = .Some(vstack.domain.iso_text(head.as_of))
+        view.readAt = .Some(vstack.domain.iso_text(head.scanned_at))
+        view.countedBytes = .Some(now.counted.to_i64())
+        view.files = .Some(head.files.to_i64())
+        view.folders = .Some(head.folders().to_i64())
+        view.deniedFolders = .Some(head.denied.to_i64())
+        view.notCountedBytes = .Some(std.num.max(used - now.counted.to_i64(), 0))
+    }
+    view
+}
+
+/// `1234567` as `1,234,567`.
+priv fn many_text(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    for at in 0..digits.len() {
+        if at > 0 && (digits.len() - at) % 3 == 0 { out.push(",") }
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+priv fn age_line(iso: Option<str>, now: i64) -> str {
+    let .Some(text) = iso else { return "—" }
+    vstack.domain.relative_age(vstack.domain.age_of(text, now))
+}
+
+priv fn watch_line(view: DiskView, now: i64) -> str {
+    let known = if view.asOf is .Some(_) { "; what is below is from ${age_line(view.asOf, now)}" } else { "" }
+    if !view.on { return "off: 'vstack disk watch on' turns it on$known" }
+    if !view.running { return "on, but no vstack serve is doing it: 'vstack serve --background' starts it$known" }
+    if view.doing == .Some("failed") { return "could not be read: ${view.why ?? "—"}. vstack tries again in ten minutes$known" }
+    if view.readFiles is .Some(files) { return "reading the whole disk, ${many_text(files)} files so far$known" }
+    if view.asOf is .None { return "about to read the whole disk" }
+    let trouble = if view.why is .Some(why) { "; $why" } else { "" }
+    "on, last looked ${age_line(view.asOf, now)}$trouble"
+}
+
+priv fn size_line(bytes: i64, path: str) -> str { "${pad_start(size_text(bytes), 10)}  $path" }
+
+priv fn disk_lines(view: DiskView, now: i64) -> Vec<str> {
+    let lines: Vec<str> = ["${view.root}  ${size_text(view.freeBytes)} free of ${size_text(view.totalBytes)}, ${size_text(view.usedBytes)} used", "  watching   ${watch_line(view, now)}"]
+    let .Some(counted) = view.countedBytes else { return lines }
+    lines.push("  folders    ${size_text(counted)} in ${many_text(view.files ?? 0)} files and ${many_text(view.folders ?? 0)} folders")
+    lines.push("  not known  ${size_text(view.notCountedBytes ?? 0)}: ${many_text(view.deniedFolders ?? 0)} folders without permission, and what the disk keeps for itself")
+    lines.push("  biggest")
+    for one in view.biggest { lines.push("  ${size_line(one.bytes, one.path)}") }
+    lines
+}
+
+priv fn disks_text(views: Vec<DiskView>, now: i64) -> str {
+    if views.is_empty() { return "no disk of this computer can be watched" }
+    let lines: Vec<str> = []
+    for view in views { append(mut lines, disk_lines(view, now)) }
+    lines.push("more: vstack disk map <folder>   vstack disk moved --hour|--day|--week")
+    std.text.join(lines, "\n")
+}
+
+priv fn map_view(map: vstack.disk.DiskMap) -> MapView {
+    MapView {
+        path: map.path.clone(), bytes: map.bytes.to_i64(), ownBytes: map.own.to_i64(), files: counted_files(map.files), asOf: vstack.domain.iso_text(map.as_of)
+        folders: folder_views(map), moreFolders: map.more_folders.to_i64(), moreBytes: map.more_bytes.to_i64()
+    }
+}
+
+priv fn map_text(map: vstack.disk.DiskMap, now: i64) -> str {
+    let lines: Vec<str> = ["${map.path}  ${size_text(map.bytes.to_i64())}, as of ${age_line(.Some(vstack.domain.iso_text(map.as_of)), now)}"]
+    for one in map.folders { lines.push(size_line(one.bytes.to_i64(), if one.files is .None { "${one.name}  (cannot be read)" } else { one.name.clone() })) }
+    if map.more_folders > 0 { lines.push(size_line(map.more_bytes.to_i64(), "in ${many_text(map.more_folders.to_i64())} smaller folders")) }
+    if map.files is .Some(files) { if files > 0 { lines.push(size_line(map.own.to_i64(), "in ${many_text(files.to_i64())} files of its own")) } } else { lines.push("it cannot be read") }
+    std.text.join(lines, "\n")
+}
+
+priv fn iso_of(at: Option<i64>) -> Option<str> { if at is .Some(ms) { .Some(vstack.domain.iso_text(ms)) } else { .None } }
+
+priv fn moved_view(moved: vstack.disk.DiskMoved) -> MovedView {
+    let known = moved.since is .Some(_)
+    MovedView {
+        disk: moved.disk.name.clone(), root: moved.disk.root.clone(), since: iso_of(moved.since), until: iso_of(moved.until)
+        freeThenBytes: if known { .Some(moved.free_then) } else { .None }, freeNowBytes: moved.free_now
+        folders: [MovedFolderView { path: one.path.clone(), bytes: one.bytes, restBytes: one.rest } for one in moved.folders]
+    }
+}
+
+priv fn signed_size(bytes: i64) -> str { if bytes < 0 { "-${size_text(0 - bytes)}" } else { "+${size_text(bytes)}" } }
+
+priv fn moved_text(all: Vec<vstack.disk.DiskMoved>, now: i64) -> str {
+    if all.is_empty() { return "no disk of this computer can be watched" }
+    let lines: Vec<str> = []
+    for moved in all {
+        let .Some(since) = moved.since else {
+            lines.push("${moved.disk.root}  nothing is known yet: 'vstack disk' says whether it is watched")
+            continue
+        }
+        let free = moved.free_now - moved.free_then
+        lines.push("${moved.disk.root}  since ${vstack.domain.iso_text(since)}: ${size_text(moved.free_now)} free, ${signed_size(free)}; folders up to ${age_line(iso_of(moved.until), now)}")
+        let told = 0u64
+        for one in moved.folders {
+            if one.rest < vstack.disk.WORTH_SAYING && one.rest > 0 - vstack.disk.WORTH_SAYING { continue }
+            told += 1
+            lines.push("${pad_start(signed_size(one.rest), 11)}  ${one.path}")
+        }
+        if told == 0 { lines.push("  no folder changed by 100 MB or more") }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn watch_text(on: bool, running: bool) -> str {
+    if !on { return "the disk is not watched; 'vstack disk watch on' turns it on" }
+    if running { return "the disk is watched; 'vstack disk' says up to when" }
+    "the watch over the disk is on, and vstack serve does it: it begins in seconds if one is running, and 'vstack serve --background' starts one"
+}
