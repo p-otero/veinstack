@@ -43,10 +43,29 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
         v.col("git", ui.Box { w: .Fixed(w), h: .Hug, gap, style: v.style(ui.Style { pad }) }) { mut v =>
             v.row("heading", ui.Box { w: .Fill, h: .Fixed(sp.control), align: .Center, gap: sp.inline }) { mut v =>
                 vstack.kit.controls.heading(mut v, "title", vstack.page.screen_label(.Git), t)
-                if slim { beside_title(mut v, s, t, room) }
+                if slim { beside_title(mut v, s, t, room) } else if several(s) { repository(mut v, s, t, (room - title_width(sp)) / 2.0, room - title_width(sp)) }
             }
             content(mut v, s, t, room, free)
         }
+    }
+}
+
+priv fn title_width(sp: vstack.kit.theme.Space) -> f32 {
+    vstack.kit.metrics.width(vstack.page.screen_label(.Git), sp.display.size, vstack.kit.metrics.DISPLAY).ceil() + 2.0 * sp.inline
+}
+
+/// Whether the project has several repositories, whose picker then goes with the title of the screen.
+priv fn several(s: vstack.page.State) -> bool {
+    let .Some(place) = vstack.page.git.place(s) else { return false }
+    vstack.view.has_several(s.git.reads.repositories(place.repositories) ?? [])
+}
+
+priv fn repository(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, room: f32, beyond: f32) {
+    let .Some(place) = vstack.page.git.place(s) else { return }
+    let .Some(checkout) = place.checkout else { return }
+    let list = s.git.reads.repositories(place.repositories) ?? []
+    v.row("repository", ui.Box { w: .Hug, h: .Fixed(t.space.control_small) }) { mut v =>
+        vstack.page.git_pickers.draw(mut v, s, [vstack.page.git_pickers.repositories(list, checkout.repo.id)], room, beyond, t, t.page)
     }
 }
 
@@ -64,14 +83,22 @@ priv fn beside_title(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: v
     let .Some(checkout) = place.checkout else { return }
     if s.git.location.commit is .Some(_) || s.git.location.changes is .Some(_) { return }
     let own = Sheet { place: place.clone(), checkout: checkout.clone(), wide: false, narrow: true, w: room, h: 0.0 }
-    let title = vstack.kit.metrics.width(vstack.page.screen_label(.Git), sp.display.size, vstack.kit.metrics.DISPLAY).ceil() + 2.0 * sp.inline
-    let left = room - title - sp.control - sp.inline
-    v.row("scope", ui.Box { w: .Fixed(left), h: .Fixed(sp.control_small) }) { mut v =>
-        pick(mut v, s, own, t, left, left, t.page, true)
-        if alone(s, own) && checkout.branch is .Some(branch) { vstack.kit.controls.clipped(mut v, "branch", branch, vstack.kit.theme.TEXT.size, MEDIUM, t.quiet, sp.control_small, left) }
-    }
+    let left = room - title_width(sp) - sp.control - sp.inline
+    if several(s) { repository(mut v, s, t, left, left) } else { checkout_line(mut v, s, own, t, left) }
     v.spacer("rest", .Fill, .Fixed(1.0))
     vstack.kit.controls.icon_button(mut v, "refresh", "Read the repositories again", vstack.kit.icon.REFRESH, sp.control, t.ink, vstack.kit.controls.Skin.ghost(t, t.page, t.shape.control_at(sp.control)), .Git(.Refresh))
+}
+
+/// The worktree and the branch in a line of a narrow window, with the repository when it can be picked there.
+priv fn checkout_line(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet, t: vstack.kit.theme.Theme, room: f32) {
+    let sp = t.space
+    v.row("scope", ui.Box { w: .Fixed(room), h: .Fixed(sp.control_small) }) { mut v =>
+        pick(mut v, s, own, t, room, room, t.page, true)
+        if alone(s, own) && own.checkout.branch is .Some(branch) {
+            if several(s) { vstack.kit.controls.gap_w(mut v, "lead", sp.item_pad_x) }
+            vstack.kit.controls.clipped(mut v, "branch", branch, vstack.kit.theme.TEXT.size, MEDIUM, t.quiet, sp.control_small, room)
+        }
+    }
 }
 
 priv fn failure(what: str, why: str, href: str) -> vstack.page.git_panes.Failure {
@@ -228,6 +255,7 @@ priv fn stacked(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shee
     let sp = t.space
     let top = above(s, own)
     if s.slim() {
+        if several(s) { checkout_line(mut v, s, own, t, own.w) }
         over(mut v, top, t, own.w)
         if s.git.reads.pending(own.place.log) { vstack.page.git_panes.history_bones(mut v, t, own.w, vstack.page.git_panes.history_bones_height(sp), false) }
         else {
@@ -238,8 +266,10 @@ priv fn stacked(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shee
         if own.place.pane is .Changes { pane(mut v, s, own, t, own.w, STACKED) }
         return
     }
-    v.row("scope", ui.Box { w: .Fixed(own.w), h: .Fixed(sp.control_small) }) { mut v =>
-        pick(mut v, s, own, t, own.w, own.w, t.page, false)
+    if picks(s, own, false) {
+        v.row("scope", ui.Box { w: .Fixed(own.w), h: .Fixed(sp.control_small) }) { mut v =>
+            pick(mut v, s, own, t, own.w, own.w, t.page, false)
+        }
     }
     over(mut v, top, t, own.w)
     let tall = if s.git.reads.pending(own.place.log) { vstack.page.git_panes.history_bones_height(sp) } else { s.git.history.height(own.w, sp) }
@@ -249,29 +279,37 @@ priv fn stacked(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shee
 
 priv const SCOPE_BAR: f32 = 96.0
 
-/// The repository, the worktree and, inside the history, the branch.
-priv fn pick(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet, t: vstack.kit.theme.Theme, room: f32, beyond: f32, base: ui.Color, branch: bool) {
-    let sp = t.space
+/// The repository, unless it goes with the title, the worktree and, with `branch`, the branch.
+priv fn pickers(s: vstack.page.State, own: Sheet, branch: bool) -> Vec<vstack.page.git_pickers.Picker> {
     let reads = s.git.reads
     let list: Vec<vstack.page.git_pickers.Picker> = []
     let repositories = reads.repositories(own.place.repositories) ?? []
-    if repositories.len() > 1u64 || !s.slim() { list.push(vstack.page.git_pickers.repositories(repositories, own.checkout.repo.id)) }
-    let bar = reads.pending(own.place.worktrees)
+    if !several(s) && (repositories.len() > 1u64 || !s.slim()) { list.push(vstack.page.git_pickers.repositories(repositories, own.checkout.repo.id)) }
     if reads.worktrees(own.place.worktrees) is .Some(trees) {
         if trees.len() > 1u64 { if own.checkout.picked is .Some(picked) { list.push(vstack.page.git_pickers.worktrees(trees, picked.path)) } }
     }
     if branch { for one in branches(s, own) { list.push(one.clone()) } }
+    move list
+}
+
+/// Whether [[pick]] has anything to show.
+priv fn picks(s: vstack.page.State, own: Sheet, branch: bool) -> bool { s.git.reads.pending(own.place.worktrees) || !pickers(s, own, branch).is_empty() }
+
+priv fn pick(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet, t: vstack.kit.theme.Theme, room: f32, beyond: f32, base: ui.Color, branch: bool) {
+    let sp = t.space
+    let list = pickers(s, own, branch)
+    let bar = s.git.reads.pending(own.place.worktrees)
     v.row("pick", ui.Box { w: .Hug, h: .Fixed(sp.control_small), gap: sp.inline, align: .Center }) { mut v =>
         vstack.page.git_pickers.draw(mut v, s, list, room - (if bar { SCOPE_BAR + sp.inline } else { 0.0 }), beyond, t, base)
         if bar { vstack.page.git_panes.bones(mut v, "coming", "Reading the worktrees…", SCOPE_BAR, sp.control_small, ui.Style { bg: .Some(base) }, [ui.Rect.new(0.0, 0.0, SCOPE_BAR, sp.control_small)], t) }
     }
 }
 
-/// Whether there is nothing to pick: one repository with one worktree and one branch.
+/// Whether there is nothing to pick beside the branch: one worktree with one branch, of the only repository or of the one in the title.
 priv fn alone(s: vstack.page.State, own: Sheet) -> bool {
     let reads = s.git.reads
     let trees = reads.worktrees(own.place.worktrees)
-    (reads.repositories(own.place.repositories) ?? []).len() < 2u64 && !(trees is .Some(list) && list.len() > 1u64) && branches(s, own).is_empty()
+    (several(s) || (reads.repositories(own.place.repositories) ?? []).len() < 2u64) && !(trees is .Some(list) && list.len() > 1u64) && branches(s, own).is_empty()
 }
 
 /// The picker of branches, when there is something to pick.
@@ -294,7 +332,7 @@ priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Sheet, 
     let label = if switched || name == "" { 0.0 } else { vstack.kit.metrics.width(name, sp.dense().size, MEDIUM) + sp.inline }
     let left = (room - fixed - vstack.kit.metrics.width(words, small.size, REGULAR)).max(sp.control)
     v.row("scope", ui.Box { w: .Fixed(left), h: .Fixed(sp.control), gap: sp.inline, align: .Center }) { mut v =>
-        if own.wide {
+        if own.wide && picks(s, own, switched) {
             pick(mut v, s, own, t, left - label.min(left / 3.0), beyond, t.card, switched)
         } else if switched {
             vstack.page.git_pickers.draw(mut v, s, branches(s, own), left, beyond, t, t.card)
@@ -322,7 +360,7 @@ priv fn history(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Shee
     let reads = s.git.reads
     if reads.failure(own.place.log) is .Some(why) {
         v.col("history", ui.Box { w: .Fixed(w), h: .Hug, gap: sp.items }) { mut v =>
-            if own.wide {
+            if own.wide && !several(s) {
                 v.row("scope", ui.Box { w: .Fixed(w), h: .Fixed(sp.control_small) }) { mut v =>
                     vstack.page.git_pickers.draw(mut v, s, [vstack.page.git_pickers.repositories(s.git.reads.repositories(own.place.repositories) ?? [], own.checkout.repo.id)], w, own.w, t, t.page)
                 }
