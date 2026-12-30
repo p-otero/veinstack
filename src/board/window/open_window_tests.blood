@@ -1,0 +1,78 @@
+namespace vstack.board
+
+/// Does what a window does with a link, until one arrives or three seconds go by.
+priv fn answer_as_window(home: str) -> Option<TaskPlace> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let until = now_ms() + 3_000
+    while now_ms() < until {
+        if take_asked_place(home) is .Some(place) { return .Some(place.clone()) }
+        pause_ms(5)
+    }
+    .None
+}
+
+priv fn window_files(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(window_dir(home))
+    [entry.name.clone() for entry in listed ?? []]
+}
+
+priv fn from_browser(target: str) -> Ask { with(get(target), "sec-fetch-dest", "document") }
+
+/// The answer to a link: its status, and where it leads or what it says.
+priv fn followed(ask: Ask, home: str) -> (u16, str) needs { std.sys.Fs, std.sys.Clock, WindowsProcesses } {
+    provide { BoardSource.Memory(memory(home)), Errands.Direct, PhoneAccess.Never, OpenWindow.Live(home), vstack.update.Updates.Never("0.9.0"), PrivateAccess.Off, Services.Idle, Trials.Idle } {
+        let reply = respond(ask, site(home))
+        (reply.status, reply.header("Location") ?? std.text.from_utf8_lossy(reply.body.view_of()))
+    }
+}
+
+test "a link shows its task in the open window, and only when a person follows it here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsProcesses } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-window")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}"
+        record_window(home, 0)
+        let seen: Option<TaskPlace> = .None
+        let answer: (u16, str) = (0, "")
+        scope {
+            let window = fork { answer_as_window(home) }
+            answer = followed(from_browser("/open/bx-001/changes"), home)
+            seen = std.tasks.Task.join(move window).ok() ?? .None
+        }
+        assert seen == .Some(TaskPlace { task: "BX-001", tab: "changes" })
+        assert answer.0 == 200 && answer.1.contains("BX-001 is open in the VeinStack window") && answer.1.contains("href=\"/?project=BX&amp;task=BX-001&amp;tab=changes\"")
+        // An agent that reads it, a picture of another page and a browser that looks ahead move nothing.
+        for ask in [get("/open/BX-001"), with(get("/open/BX-001"), "sec-fetch-dest", "image"), with(from_browser("/open/BX-001"), "sec-purpose", "prefetch")] {
+            assert followed(ask, home) == (302, "/?project=BX&task=BX-001")
+            assert take_asked_place(home) == .None
+        }
+        forget_window(home)
+        assert window_files(home).is_empty()
+    }
+}
+
+test "without a window that answers, a link leads to the same place of the board" {
+    provide { std.sys.Host, WindowsProcesses } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-window")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}"
+        assert followed(from_browser("/open/BX-001/review"), home) == (302, "/?project=BX&task=BX-001")
+        // One that crashed left its record, and its pid may be of another process now.
+        let .Some(own) = born_now(own_pid()) else { assert false; return }
+        std.sys.Fs.make_dir_all(window_dir(home))?
+        std.sys.write_text(window_file(home, own.pid), vstack.contracts.encode(WindowRecord { who: Born { pid: own.pid, at: own.at - 1 }, window: 0 }))?
+        assert followed(from_browser("/open/BX-001/try"), home) == (302, "/?project=BX&task=BX-001&tab=try")
+        assert window_files(home).is_empty()
+        // One that is stuck does not keep what it did not take.
+        record_window(home, 0)
+        assert followed(from_browser("/open/BX-001/details"), home) == (302, "/?project=BX&task=BX-001&tab=details")
+        assert window_files(home) == ["${own.pid}.json"]
+    }
+}
+
+test "a link names a task that is recorded" {
+    provide { std.sys.Host, WindowsProcesses } {
+        assert followed(from_browser("/open/BX-099"), "/h").0 == 404
+        for wrong in ["/open", "/open/", "/open/BX", "/open/BX-001/a.b", "/open/BX-001/review/2"] { assert followed(from_browser(wrong), "/h").0 == 404 }
+        assert task_link("/h", "BX-001", REVIEW_TAB) == "http://localhost:4674/open/BX-001/review"
+    }
+}
