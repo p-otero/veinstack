@@ -21,7 +21,6 @@ priv const DIV_W: f32 = 1.0
 priv const ACTION_GAP: f32 = 8.0
 
 /// The viewer measured: its box, header/transport geometry, and what is left in it for the media stage.
-@derive(Copy)
 priv struct Plan {
     x: f32
     y: f32
@@ -42,6 +41,11 @@ priv struct Plan {
     maximized: bool
     show_fit: bool
     is_video: bool
+    /// The band of the tools that draw notes, under a picture, and the one of the notes there are.
+    tools: f32
+    strip: f32
+    /// What the last band leaves under it, clear of the round corners.
+    low: f32
 }
 
 /// Measured media scale and clamped pan offsets for the current stage.
@@ -83,10 +87,18 @@ priv fn plan(s: vstack.page.State, own: vstack.contracts.AttachmentView, w: f32,
     let scrub = sp.pressed(SCRUB_H)
     // Only the lowest band meets the round corners of the box.
     let low = if foot > 0.0 { TRANSPORT_PAD } else { safe.max(TRANSPORT_PAD) }
-    let transport = if is_video { TRANSPORT_PAD + scrub + TRANSPORT_GAP + side + low } else { 0.0 }
+    let notes = vstack.page.notes.in_viewer(s) is .Some(_)
+    let listed = notes && !vstack.page.notes.on_media(s, own).is_empty()
+    let over_strip = if listed { TRANSPORT_PAD } else { low }
+    let transport = if is_video { TRANSPORT_PAD + scrub + TRANSPORT_GAP + side + over_strip } else { 0.0 }
+    let gap = tool_gap(compact)
+    // Beside the controls of a video when both fit.
+    let beside = is_video && 4.0 * side + SPEED_W + 6.0 * gap + vstack.page.notes_marks.tools_width(compact, side, gap) <= words
+    let tools = if notes && !beside { TRANSPORT_PAD + side + over_strip + 1.0 } else { 0.0 }
+    let strip = if listed { vstack.page.notes_marks.strip_height(TRANSPORT_PAD, low) + 1.0 } else { 0.0 }
     let transport_total = if is_video { transport + 1.0 } else { 0.0 }
     let show_fit = !(compact && sp.touch > 0.0)
-    Plan { x, y, w: wide, h: tall, inner, head, transport, scrub, foot, stage: (tall - 2.0 - head - transport_total - foot).max(1.0), words, round, pad_x, side, compact, maximizable, maximized, show_fit, is_video }
+    Plan { x, y, w: wide, h: tall, inner, head, transport, scrub, foot, stage: (tall - 2.0 - head - transport_total - tools - strip - foot).max(1.0), words, round, pad_x, side, compact, maximizable, maximized, show_fit, is_video, tools, strip, low }
 }
 
 priv fn measure_stage(s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, p: Plan, t: vstack.kit.theme.Theme) -> Stage {
@@ -130,9 +142,17 @@ priv fn shown(s: vstack.page.State) -> Option<(vstack.page.detail.Viewer, Vec<vs
 
 /// The first control of the viewer and the last.
 pub fn ends(s: vstack.page.State) -> vstack.kit.place.Ends {
+    if s.detail.notes.draft is .Some(_) { return vstack.page.notes_card.ends(s) }
     let box = vstack.page.detail.viewer_id()
     let .Some((viewer, list)) = shown(s) else { return vstack.kit.place.Ends {} }
-    let last = if list[viewer.at].kind is .Video {
+    let notes = vstack.page.notes.in_viewer(s) is .Some(_)
+    let listed = if notes { vstack.page.notes.on_media(s, list[viewer.at]) } else { [] }
+    let last = if !listed.is_empty() {
+        vstack.page.notes_marks.chip_id(listed[listed.len() - 1].1.id)
+    } else if notes {
+        let beside = plan(s, list[viewer.at], s.width, 0.0, s.theme()).tools == 0.0
+        box.child(if beside { "transport" } else { "tools" }).child(if beside { "ctrl-row" } else { "line" }).child("arrow").child("hit")
+    } else if list[viewer.at].kind is .Video {
         box.child("transport").child("ctrl-row").child("ab-loop").child("hit")
     } else if viewer.at + 1u64 < list.len() {
         arrow_id("next")
@@ -153,11 +173,54 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let p = plan(s, own, w, h, t)
     let st = measure_stage(s, own, viewer, p, t)
     v.stack("viewer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        vstack.page.at(mut v, p.x, p.y) { mut v => box(mut v, own, viewer, list.len(), p, st, t) }
+        vstack.page.at(mut v, p.x, p.y) { mut v => box(mut v, s, own, viewer, list.len(), p, st, t) }
+        if s.detail.notes.draft is .Some(draft) { vstack.page.notes_card.draw_at(mut v, s, draft.clone(), noted_at(draft, p, st), t) }
     }
 }
 
-priv fn box(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
+/// Where the picture is in the stage.
+priv fn frame_of(p: Plan, st: Stage) -> vstack.page.notes_marks.Frame {
+    vstack.page.notes_marks.Frame { x: ((p.inner - st.img_w) / 2.0 + st.pan_x).round(), y: ((p.stage - st.img_h) / 2.0 + st.pan_y).round(), w: st.img_w, h: st.img_h }
+}
+
+/// Where in the window what a note marks is, as far as the stage shows it.
+priv fn noted_at(draft: vstack.page.notes.Draft, p: Plan, st: Stage) -> vstack.kit.tips.Spot {
+    let own = frame_of(p, st)
+    let mark = draft.spot.mark ?? vstack.contracts.NoteMark { tool: .Pin, x: 0.5, y: 0.5, x2: 0.5, y2: 0.5 }
+    let (x, y) = (p.x + 1.0, p.y + 1.0 + p.head)
+    let around = if mark.tool is .Pin { 12.0 } else { 0.0 }
+    let left = (own.x + mark.x.min(mark.x2).to_f32() * own.w - around).max(0.0).min(p.inner)
+    let right = (own.x + mark.x.max(mark.x2).to_f32() * own.w + around).max(0.0).min(p.inner)
+    let top = (own.y + mark.y.min(mark.y2).to_f32() * own.h - around).max(0.0).min(p.stage)
+    let bottom = (own.y + mark.y.max(mark.y2).to_f32() * own.h + around).max(0.0).min(p.stage)
+    vstack.kit.tips.Spot { x: x + left, y: y + top, w: right - left, h: bottom - top }
+}
+
+/// The keys of the viewer. While a note is written they are letters.
+priv fn keys(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, st: Stage) {
+    if s.pieces.typing() { return }
+    v.key(.Left, ui.Mods {}, .Detail(.Step(-1)))
+    v.key(.Right, ui.Mods {}, .Detail(.Step(1)))
+    v.key(.Char { ch: '+' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
+    v.key(.Char { ch: '=' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
+    v.key(.Char { ch: '-' }, ui.Mods {}, .Detail(.ZoomStep(-1, st.scale)))
+    v.key(.Char { ch: '0' }, ui.Mods {}, .Detail(.ZoomFit))
+    if p.maximizable { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
+    if p.is_video {
+        v.key(.Char { ch: ' ' }, ui.Mods {}, .Detail(.VideoToggle))
+        v.key(.Char { ch: ',' }, ui.Mods {}, .Detail(.VideoStep(-1)))
+        v.key(.Char { ch: '.' }, ui.Mods {}, .Detail(.VideoStep(1)))
+        v.key(.Char { ch: 'l' }, ui.Mods {}, .Detail(.VideoLoopCycle))
+        v.key(.Char { ch: '[' }, ui.Mods {}, .Detail(.VideoSpeedStep(-1)))
+        v.key(.Char { ch: ']' }, ui.Mods {}, .Detail(.VideoSpeedStep(1)))
+    }
+    if vstack.page.notes.in_viewer(s) is .None { return }
+    v.key(.Char { ch: '1' }, ui.Mods {}, .Detail(.Note(.Tool(.Pin))))
+    v.key(.Char { ch: '2' }, ui.Mods {}, .Detail(.Note(.Tool(.Rect))))
+    v.key(.Char { ch: '3' }, ui.Mods {}, .Detail(.Note(.Tool(.Arrow))))
+}
+
+priv fn box(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
     let base = t.dialog
     let edge = t.edge_on(base)
     let radii = if p.compact { ui.CornerRadii.new(p.round, p.round, 0.0, 0.0) } else { ui.CornerRadii.new(p.round, p.round, p.round, p.round) }
@@ -168,27 +231,23 @@ priv fn box(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentVie
     })
     v.col("box", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), style }) { mut v =>
         v.describe_dialog()
-        v.key(.Left, ui.Mods {}, .Detail(.Step(-1)))
-        v.key(.Right, ui.Mods {}, .Detail(.Step(1)))
-        v.key(.Char { ch: '+' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
-        v.key(.Char { ch: '=' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
-        v.key(.Char { ch: '-' }, ui.Mods {}, .Detail(.ZoomStep(-1, st.scale)))
-        v.key(.Char { ch: '0' }, ui.Mods {}, .Detail(.ZoomFit))
-        if p.maximizable { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
-        if p.is_video {
-            v.key(.Char { ch: ' ' }, ui.Mods {}, .Detail(.VideoToggle))
-            v.key(.Char { ch: ',' }, ui.Mods {}, .Detail(.VideoStep(-1)))
-            v.key(.Char { ch: '.' }, ui.Mods {}, .Detail(.VideoStep(1)))
-            v.key(.Char { ch: 'l' }, ui.Mods {}, .Detail(.VideoLoopCycle))
-            v.key(.Char { ch: '[' }, ui.Mods {}, .Detail(.VideoSpeedStep(-1)))
-            v.key(.Char { ch: ']' }, ui.Mods {}, .Detail(.VideoSpeedStep(1)))
-        }
+        keys(mut v, s, p, st)
         head(mut v, own, viewer, count, p, st, t)
         line(mut v, "head-edge", p.inner, edge)
-        stage(mut v, own, viewer, count, p, st, t)
+        stage(mut v, s, own, viewer, count, p, st, t)
         if p.is_video {
             line(mut v, "transport-edge", p.inner, edge)
-            transport(mut v, viewer.video, p, t)
+            transport(mut v, s, own, viewer.video, p, t)
+        }
+        if p.tools > 0.0 {
+            line(mut v, "tools-line", p.inner, edge)
+            v.col("tools", ui.Box { w: .Fixed(p.inner), h: .Fixed(p.tools - 1.0), pad: ui.Insets { left: p.pad_x, right: p.pad_x, top: TRANSPORT_PAD, bottom: 0.0 } }) { mut v =>
+                v.row("line", ui.Box { w: .Fill, h: .Fixed(p.side), align: .Center, justify: .End, gap: tool_gap(p.compact) }) { mut v => vstack.page.notes_marks.tools(mut v, s, p.compact, p.side, tool_gap(p.compact), t, base) }
+            }
+        }
+        if p.strip > 0.0 {
+            line(mut v, "strip-line", p.inner, edge)
+            vstack.page.notes_marks.strip(mut v, s, own, p.words, TRANSPORT_PAD, p.low, t)
         }
         if p.foot > 0.0 {
             line(mut v, "foot-edge", p.inner, edge)
@@ -199,6 +258,8 @@ priv fn box(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentVie
         }
     }
 }
+
+priv fn tool_gap(compact: bool) -> f32 { if compact { 4.0 } else { 6.0 } }
 
 priv fn line(mut v: ui.View<vstack.page.Msg>, key: str, w: f32, fill: ui.Color) {
     v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(fill) }) })
@@ -292,13 +353,21 @@ priv fn stage_wheel(scale: f32, event: ui.InputEvent) -> ui.Reply<vstack.page.Ms
     .Pass
 }
 
-priv fn stage(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
+/// A press that draws a note, or that moves the picture.
+priv fn stage_drag(st: Stage, is_video: bool, tool: Option<vstack.contracts.NoteTool>, frame: vstack.page.notes_marks.Frame, event: ui.DragEvent) -> Option<vstack.page.Msg> {
+    if tool is .Some(own) { vstack.page.notes_marks.dragged(frame, own, event) } else { pan_drag(st, is_video, event) }
+}
+
+priv fn stage(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let source = vstack.page.detail_files.source_of(own, t.dark, false)
     let strip = if p.is_video { "${own.href ?? own.src}${vstack.page.detail_files.FILM}" } else { vstack.page.detail_files.source_of(own, t.dark, true) }
     let ground = vstack.kit.theme.over(t.dialog, t.muted, 0.6)
-    let img_x = ((p.inner - st.img_w) / 2.0 + st.pan_x).round()
-    let img_y = ((p.stage - st.img_h) / 2.0 + st.pan_y).round()
+    let frame = frame_of(p, st)
+    let (img_x, img_y) = (frame.x, frame.y)
+    let notes = vstack.page.notes.in_viewer(s) is .Some(_)
+    let marks = if notes { vstack.page.notes_marks.in_view(s, own, if p.is_video { .Some(viewer.video.clone()) } else { .None }) } else { [] }
+    let tool: Option<vstack.contracts.NoteTool> = if notes { s.detail.notes.tool } else { .None }
     // A corner as round as the theme's would hide a part of what the video proves.
     let own_round = t.shape.control_at(st.img_h)
     let radius = if p.is_video { own_round.min(VIDEO_ROUND) } else { own_round }
@@ -317,12 +386,15 @@ priv fn stage(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.AttachmentV
                 }
             }
         }
+        vstack.page.notes_marks.lines(mut v, marks, frame, p.inner, p.stage)
         v.rect("pan-surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.decorative()
-        v.on_drag { event => pan_drag(st, p.is_video, event) }
+        v.on_drag { event => stage_drag(st, p.is_video, tool, frame, event) }
         v.on_input { move event => stage_wheel(st.scale, event) }
+        vstack.page.notes_marks.numbers(mut v, marks, frame, p.inner, p.stage)
         if p.is_video && viewer.video.error != "" { error_pill(mut v, p, viewer.video.error, t) }
-        if !p.compact { hint_pill(mut v, p, st.max_x > 0.0 || st.max_y > 0.0, t) }
+        if tool is .Some(held) { hint_pill(mut v, p, vstack.page.notes_marks.hint(held, s.touch), t) }
+        else if !p.compact { hint_pill(mut v, p, if st.max_x > 0.0 || st.max_y > 0.0 { "Drag to pan · Scroll to zoom" } else { "Scroll to zoom" }, t) }
         else if count > 1u64 { counter_pill(mut v, p, "${viewer.at + 1u64} / $count", t) }
         if viewer.at > 0u64 { arrow(mut v, "previous", sp.group, -1, viewer.at == 1u64, p, t) }
         if viewer.at + 1u64 < count { arrow(mut v, "next", p.inner - sp.group - sp.pressed(sp.control), 1, viewer.at + 2u64 == count, p, t) }
@@ -335,12 +407,13 @@ priv fn scrub_drag(duration_ms: i64, event: ui.DragEvent) -> Option<vstack.page.
     .Some(.Detail(.VideoSeek((event.ratio_x() * duration_ms.to_f32()).round().to_i64())))
 }
 
-priv fn transport(mut v: ui.View<vstack.page.Msg>, video: vstack.page.detail.VideoState, p: Plan, t: vstack.kit.theme.Theme) {
+priv fn transport(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, video: vstack.page.detail.VideoState, p: Plan, t: vstack.kit.theme.Theme) {
     let base = t.dialog
     let side = p.side
-    let gap = if p.compact { 4.0 } else { 6.0 }
+    let gap = tool_gap(p.compact)
     let round = t.shape.control_at(side)
     let plain = vstack.kit.controls.Skin.ghost(t, base, round)
+    let notes = vstack.page.notes.in_viewer(s) is .Some(_)
     let picked = t.picked(base)
     let looping = vstack.kit.controls.Skin { fill: picked, hover: picked, edge: .Some(t.picked_edge(base)), radius: round }
     let play_skin = vstack.kit.controls.Skin.primary(t, round)
@@ -395,6 +468,7 @@ priv fn transport(mut v: ui.View<vstack.page.Msg>, video: vstack.page.detail.Vid
                     v.rect("thumb", ui.Box { w: .Fixed(THUMB), h: .Fixed(THUMB), style: v.style(ui.Style { bg: .Some(t.primary), border_w: 2.0, border: .Some(base), radius: 99.0 }) })
                     v.decorative()
                 }
+                if notes { vstack.page.notes_marks.moments(mut v, s, own, video.duration_ms, track_w) }
                 v.rect("scrub-hit", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
                 v.decorative()
                 v.on_drag { event => scrub_drag(video.duration_ms, event) }
@@ -414,6 +488,10 @@ priv fn transport(mut v: ui.View<vstack.page.Msg>, video: vstack.page.detail.Vid
             }
             let loop_flags = ui.SELECTABLE | (if video.loop_a is .Some(_) { ui.SELECTED } else { 0u8 })
             vstack.kit.controls.icon_button(mut v, "ab-loop", loop_tip, vstack.kit.icon.ARROW_LEFT_RIGHT, side, loop_ink, loop_skin, .Detail(.VideoLoopCycle), loop_flags, 14.0)
+            if notes && p.tools == 0.0 {
+                v.spacer("rest", .Fill, .Fixed(1.0))
+                vstack.page.notes_marks.tools(mut v, s, p.compact, side, gap, t, base)
+            }
         }
     }
 }
@@ -471,8 +549,7 @@ priv fn counter_pill(mut v: ui.View<vstack.page.Msg>, p: Plan, score: str, t: vs
     }
 }
 
-priv fn hint_pill(mut v: ui.View<vstack.page.Msg>, p: Plan, pannable: bool, t: vstack.kit.theme.Theme) {
-    let text = if pannable { "Drag to pan · Scroll to zoom" } else { "Scroll to zoom" }
+priv fn hint_pill(mut v: ui.View<vstack.page.Msg>, p: Plan, text: str, t: vstack.kit.theme.Theme) {
     let hint_w = (vstack.kit.metrics.width(text, 11.0, REGULAR) + 18.0).ceil()
     let hint_h = 24.0
     if p.inner < hint_w + 28.0 || p.stage < hint_h + 24.0 { return }

@@ -160,8 +160,11 @@ pub fn lines(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, name: str, d
     let area = vstack.kit.scroller.Area { name: "$name", label: "${d.source.label}", w: p.w, h, inner_w: p.inner, inner_h: p.rows.height() }
     let from = area.at(s)
     let home = d.active ?? d.first_stop(p, from.y)
-    vstack.kit.scroller.silent_list(mut v, s, area, t, p.rows) { mut v, i => row(mut v, s, name, d, p, t, from, h, home, i) }
-    v.on_input { move event => heard(name, d, p, area, from, home, event) }
+    let notes = vstack.page.notes.lines_of(s, name)
+    let writes = notes.writes
+    vstack.kit.scroller.silent_list(mut v, s, area, t, p.rows) { mut v, i => row(mut v, s, name, d, p, t, from, h, home, i, notes) }
+    let own = v.scope_id().child(name)
+    v.on_input { move event => heard(name, d, p, area, from, home, event, writes, own) }
     if !d.focused { return }
     if !d.doc.rows.is_empty() && d.doc.rows[d.doc.rows.len() - 1u64].kind is .Rest {
         v.key(ui.KeyIn.End, ui.Mods { cmd: true }, .Piece(.Scroll("$name", vstack.kit.scroller.Offset { x: from.x, y: area.last().y })))
@@ -255,7 +258,7 @@ priv fn State.side_of(d: State, row: u64) -> Cell {
 }
 
 priv fn heard(
-    name: str, d: State, p: Plan, area: vstack.kit.scroller.Area, from: vstack.kit.scroller.Offset, home: Cell, event: ui.InputEvent,
+    name: str, d: State, p: Plan, area: vstack.kit.scroller.Area, from: vstack.kit.scroller.Offset, home: Cell, event: ui.InputEvent, writes: bool, own: ui.Id,
 ) -> ui.Reply<vstack.page.Msg> {
     match event.kind {
         .Wheel { .. } => return vstack.kit.scroller.wheel(area, from, event),
@@ -264,12 +267,21 @@ priv fn heard(
         .Down { button, .. } => {
             if !(button is .Left) { return .Pass }
             let act = d.touched(p, from, event) ?? return .Pass
+            // The note waits for the pointer to come up: a finger that scrolls writes none, and a browser gives the
+            // keyboard to what is under a press after telling it.
+            if writes && act is .Touch { cell, .. } && d.is_line(cell) { return .Take }
             return .Send(.Piece(.Diff("$name", act)))
+        }
+        .Up { button } => {
+            if !writes || !(button is .Left) || event.y < 0.0 || event.y > area.h { return .Pass }
+            let act = d.touched(p, from, event) ?? return .Pass
+            return if act is .Touch { cell, .. } && d.is_line(cell) { .Send(note_on(name, d, p, from, cell, event.rect, own)) } else { .Pass }
         }
         _ => {},
     }
     let .Key { key, .. } = event.kind else { return .Pass }
     if event.mods.cmd || event.mods.ctrl || event.mods.opt || d.doc.rows.is_empty() { return .Pass }
+    if writes && d.is_line(home) && (key is .Enter || key == ui.KeyIn.Char { ch: ' ' }) { return .Send(note_on(name, d, p, from, home, event.rect, own)) }
     let extend = event.mods.shift
     let page = vstack.page.rows.page(area.h, p.kind.line).to_i64()
     let to: Option<Cell> = match key {
@@ -298,6 +310,15 @@ priv fn heard(
         }
         _ => .Pass,
     }
+}
+
+/// Writes a note on a line, whose card opens beside what is in view of it. `box` is where the rows are in the window.
+priv fn note_on(name: str, d: State, p: Plan, from: vstack.kit.scroller.Offset, cell: Cell, box: ui.Rect, opener: ui.Id) -> vstack.page.Msg {
+    let two = d.doc.rows[cell.row].kind is .Pair && lone(d, d.doc.rows[cell.row].file) is .None
+    let left = if two && cell.col == 1u64 { (p.inner / 2.0 - from.x).max(0.0) } else { 0.0 }
+    let right = if two && cell.col == 0u64 { (p.inner / 2.0 - from.x).min(box.w) } else { box.w }
+    let at = vstack.kit.tips.Spot { x: box.x + left, y: box.y + p.rows.tops[cell.row] - from.y, w: (right - left).max(0.0), h: p.rows.tops[cell.row + 1u64] - p.rows.tops[cell.row] }
+    .Detail(.Note(.Line { name: "$name", cell, at, opener }))
 }
 
 priv fn State.press(d: State, cell: Cell, extend: bool) -> Act {
@@ -334,7 +355,7 @@ priv fn State.lit(d: State, home: Cell, cell: Cell) -> Lit {
 
 priv fn row(
     mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, name: str, d: State, p: Plan, t: vstack.kit.theme.Theme
-    from: vstack.kit.scroller.Offset, tall: f32, home: Cell, i: u64,
+    from: vstack.kit.scroller.Offset, tall: f32, home: Cell, i: u64, notes: vstack.page.notes.Lines,
 ) {
     let at = d.doc.rows[i]
     let h = p.rows.tops[i + 1u64] - p.rows.tops[i]
@@ -345,25 +366,25 @@ priv fn row(
         .Gap => gap(mut v, name, d, p, t, from.x, i, h, d.lit(home, Cell { row: i, col: 0u64 })),
         .Line => {
             let file = d.doc.files[at.file]
-            side(mut v, "line$i", d, p, t, from.x, at.file, file.line(at, at.left), file.line(at, at.right), p.inner, h, d.lit(home, Cell { row: i, col: 0u64 }), p.one && lone(d, at.file) == .Some(0u64))
+            side(mut v, "line$i", d, p, t, from.x, at.file, file.line(at, at.left), file.line(at, at.right), p.inner, h, d.lit(home, Cell { row: i, col: 0u64 }), p.one && lone(d, at.file) == .Some(0u64), notes)
         }
-        .Pair => pair(mut v, d, p, t, from.x, i, h, home),
+        .Pair => pair(mut v, d, p, t, from.x, i, h, home, notes),
     }
 }
 
-priv fn pair(mut v: ui.View<vstack.page.Msg>, d: State, p: Plan, t: vstack.kit.theme.Theme, x: f32, i: u64, h: f32, home: Cell) {
+priv fn pair(mut v: ui.View<vstack.page.Msg>, d: State, p: Plan, t: vstack.kit.theme.Theme, x: f32, i: u64, h: f32, home: Cell, notes: vstack.page.notes.Lines) {
     let at = d.doc.rows[i]
     let file = d.doc.files[at.file]
     let same = at.left == at.right
     if lone(d, at.file) is .Some(col) {
-        side(mut v, "line$i", d, p, t, x, at.file, file.line(at, if col == 0u64 { at.left } else { at.right }), .None, p.inner, h, d.lit(home, Cell { row: i, col }), col == 0u64)
+        side(mut v, "line$i", d, p, t, x, at.file, file.line(at, if col == 0u64 { at.left } else { at.right }), .None, p.inner, h, d.lit(home, Cell { row: i, col }), col == 0u64, notes)
         return
     }
     let half = p.inner / 2.0
     v.row("line$i", ui.Box { w: .Fixed(p.inner), h: .Fixed(h) }) { mut v =>
         let (old, new) = (file.line(at, at.left), file.line(at, at.right))
-        side(mut v, "old", d, p, t, x, at.file, old, if same { .None } else { new }, half, h, d.lit(home, Cell { row: i, col: 0u64 }), true)
-        side(mut v, "new", d, p, t, x - half, at.file, new, if same { .None } else { old }, half, h, d.lit(home, Cell { row: i, col: 1u64 }), false)
+        side(mut v, "old", d, p, t, x, at.file, old, if same { .None } else { new }, half, h, d.lit(home, Cell { row: i, col: 0u64 }), true, notes)
+        side(mut v, "new", d, p, t, x - half, at.file, new, if same { .None } else { old }, half, h, d.lit(home, Cell { row: i, col: 1u64 }), false, notes)
     }
 }
 
@@ -382,7 +403,7 @@ priv fn write(mut v: ui.View<vstack.page.Msg>, text: str, x: f32, y: f32, w: f32
 /// One line of code on one side; `x` is how far the side is scrolled out on the left.
 priv fn side(
     mut v: ui.View<vstack.page.Msg>, key: str, d: State, p: Plan, t: vstack.kit.theme.Theme, x: f32, file: u64
-    line: Option<vstack.view.DiffLine>, partner: Option<vstack.view.DiffLine>, w: f32, h: f32, lit: Lit, old: bool,
+    line: Option<vstack.view.DiffLine>, partner: Option<vstack.view.DiffLine>, w: f32, h: f32, lit: Lit, old: bool, notes: vstack.page.notes.Lines,
 ) {
     let .Some(own) = line else {
         v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.muted) }) })
@@ -401,17 +422,37 @@ priv fn side(
     if p.wrap { parts = broken(own.text, p.columns(!p.split || lone(d, file) is .Some(_))) }
     v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
         let marks = changed(own, partner)
+        let pin = notes.pin(d.doc.files[file].path, own)
+        if pin is .Some(noted) { around(mut v, noted, x.max(0.0), w.min(x + p.w), h) }
         if change is .Some(c) {
-            paint(mut v, p.gutter_x(), 0.0, 2.0 * p.ch, h, c.gutter)
+            if pin is .None { paint(mut v, p.gutter_x(), 0.0, 2.0 * p.ch, h, c.gutter) }
             if !marks.is_empty() { pieces(mut v, [], marks, own.text, parts, p, t, .Some(c.strong), x) }
         }
-        numbers(mut v, own, p, t, change, old)
+        if pin is .Some(noted) { badge(mut v, noted, p.gutter_x() + p.ch, p.kind.line) }
+        numbers(mut v, own, p, t, if pin is .None { change } else { .None }, old)
         pieces(mut v, d.spans(file, own), marks, own.text, parts, p, t, .None, x)
         if lit.picked { paint(mut v, 0.0, 0.0, BAR, h, t.ring) }
         if lit.ring { ring(mut v, x.max(0.0), (w - x.max(0.0)).min(p.w), h, t) }
         v.describe(0u8, if own.no_newline { "${own.spoken()}, no newline at end of file" } else { own.spoken() })
         words(mut v, own.text, parts, p, t)
     }
+}
+
+/// What shows that a line has a note, from `from` to `to`.
+priv fn around(mut v: ui.View<vstack.page.Msg>, pin: vstack.page.notes.Pin, from: f32, to: f32, h: f32) {
+    let ink = vstack.page.notes_marks.ink(pin.colour)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from + 1.0, 0.0, to - from - 2.0, h), fill: vstack.kit.controls.faded(ink, 0.12), radius: 4.0, border_w: 1.5, border_color: ink })
+}
+
+/// The number of the note on a line, where the sign of a change goes, around `middle`.
+priv fn badge(mut v: ui.View<vstack.page.Msg>, pin: vstack.page.notes.Pin, middle: f32, line: f32) {
+    let side = (line - 2.0).min(16.0)
+    let x = middle - side / 2.0
+    paint(mut v, x, (line - side) / 2.0, side, side, vstack.page.notes_marks.ink(pin.colour), side / 2.0)
+    let text = "${pin.number}"
+    let kind = vstack.kit.theme.Type { size: 11.0, line: side }
+    let wide = text.len().to_f32() * kind.size * ADVANCE
+    write(mut v, text, x + (side - wide) / 2.0, (line - side) / 2.0, wide + 2.0, kind, vstack.page.notes_marks.white())
 }
 
 priv fn numbers(mut v: ui.View<vstack.page.Msg>, own: vstack.view.DiffLine, p: Plan, t: vstack.kit.theme.Theme, change: Option<vstack.kit.theme.Change>, old: bool) {

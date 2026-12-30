@@ -246,6 +246,20 @@ const CASES = {
     await shot(page, "thumbnail")
     same(await colours([0.05, 0.5, 0.95]), ["green", "green", "green"], "the thumbnail shows its middle and does not squeeze it")
   },
+  "a finger draws the mark of a note over a picture": async (open, server, shot) => {
+    const task = server.task("TDW-005")
+    task.attachments = [{ id: "wide", attempt: task.attempts.at(-1).id, name: "wide.png", kind: "image", src: "/api/attachments/wide", alt: "Three bands" }]
+    server.files["/api/attachments/wide"] = bands(900, 600)
+    const page = await open({ ...PHONE, query: "?project=TDW&task=TDW-005" })
+    await tap(page, "Annotate")
+    await tap(page, "Open Three bands")
+    await tap(page, "Rectangle")
+    await page.touch("touchStart", [[120, 380]])
+    for (let i = 1; i <= 8; i++) { await page.touch("touchMove", [[120 + i * 12, 380 + i * 8]]); await sleep(16) }
+    await page.touch("touchEnd", [])
+    await until("the note to be written", () => control(page, "Save note"), 1500)
+    await shot(page, "note-by-finger")
+  },
   "a task has its address": async (open) => {
     const page = await open()
     await shows(page, "Hold a berth")

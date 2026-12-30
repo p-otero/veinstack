@@ -1,0 +1,405 @@
+/// The notes that a person writes over what there is to see of a task before deciding on it: on a criterion, on a line of its
+/// changes, on a picture or a moment of a video. The server keeps each one, and they go with the decision.
+namespace vstack.page.notes
+
+/// A note that is being written.
+@derive(Eq, Show)
+pub struct Draft {
+    pub spot: vstack.contracts.NoteSpot
+    pub colour: vstack.contracts.NoteColour = .Red
+    /// The note that is being written again; none for a new one.
+    pub id: str = ""
+    /// What it is about, for its card to open beside it: in the window or, with `area`, in what that one scrolls.
+    pub at: vstack.kit.tips.Spot = vstack.kit.tips.Spot { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub area: str = ""
+    /// The control that gets the keyboard back.
+    pub opener: ui.Id = ui.Id.none()
+}
+
+pub struct State {
+    /// A press on what is there to see writes a note about it.
+    pub on: bool = false
+    pub colour: vstack.contracts.NoteColour = .Red
+    /// What the pointer draws in the viewer; without one it moves the picture.
+    pub tool: Option<vstack.contracts.NoteTool> = .None
+    pub draft: Option<Draft> = .None
+    pub drawing: Option<vstack.contracts.NoteMark> = .None
+    pub sending: bool = false
+    /// The note that is being removed.
+    pub leaving: str = ""
+    pub error: str = ""
+    /// What was written of a note whose card was closed, for when it opens again.
+    left: Option<(vstack.contracts.NoteSpot, str)> = .None
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Turn
+    Write(Draft)
+    /// Writes a note on a line of a diff.
+    Line { name: str, cell: vstack.page.diff.Cell, at: vstack.kit.tips.Spot, opener: ui.Id }
+    /// Opens a note that is there; one on a video goes to its moment.
+    Open(str)
+    Save
+    /// Gives up what is being written.
+    Discard
+    Remove(str)
+    Colour(vstack.contracts.NoteColour)
+    Tool(vstack.contracts.NoteTool)
+    Draw(vstack.contracts.NoteMark)
+    Drawn
+    Undrawn
+}
+
+/// The text area of the card, and where the one of a note in a decision keeps its words.
+pub const FIELD: str = "review-note"
+pub fn words_name(id: str) -> str { "note-words:$id" }
+
+pub const COLOUR_KEY: str = "vstack-board.note-colour"
+
+/// A box or an arrow smaller than this part of its picture was a slip of the pointer.
+priv const LEAST_MARK: f64 = 0.012
+
+/// The notes of a task that no decision has taken yet. The number of each one is its place here, counted from 1.
+pub fn of_task(s: vstack.page.State, task: str) -> Vec<vstack.contracts.ReviewNote> {
+    let at = vstack.page.detail.index_of(s, task) ?? return []
+    let .Some(board) = s.board else { return [] }
+    board.tasks[at].reviewNotes.clone()
+}
+
+pub fn all(s: vstack.page.State) -> Vec<vstack.contracts.ReviewNote> { of_task(s, s.detail.task) }
+
+/// Whether the task in view takes notes.
+pub fn offered(s: vstack.page.State) -> bool { vstack.page.detail_bar.decides(s) }
+
+/// Whether a press on the page writes a note.
+pub fn active(s: vstack.page.State) -> bool { s.detail.notes.on && offered(s) }
+
+/// The number that the note being written has, or will have.
+pub fn number(s: vstack.page.State, draft: Draft) -> u64 {
+    let list = all(s)
+    (list.find_index({ own => own.id == draft.id }) ?? list.len()) + 1
+}
+
+/// Whether two notes are on the same part of the page. Each mark on a picture is a place of its own.
+fn same_place(a: vstack.contracts.NoteSpot, b: vstack.contracts.NoteSpot) -> bool {
+    !(a.target is .Media) && a.target == b.target && a.place == b.place && a.line == b.line && a.side == b.side
+}
+
+/// A note as it shows on what it is about.
+@derive(Copy, Eq, Show)
+pub struct Pin {
+    pub number: u64
+    pub colour: vstack.contracts.NoteColour
+}
+
+/// The notes on a part of the page, with the one being written there.
+pub fn pins(s: vstack.page.State, spot: vstack.contracts.NoteSpot) -> Vec<Pin> {
+    let list = all(s)
+    let out: Vec<Pin> = []
+    for i in 0..list.len() { if same_place(list[i].spot, spot) { out.push(Pin { number: i + 1, colour: list[i].colour }) } }
+    if s.detail.notes.draft is .Some(draft) { if draft.id == "" && same_place(draft.spot, spot) { out.push(Pin { number: list.len() + 1, colour: draft.colour }) } }
+    move out
+}
+
+/// The attachment that a picture is with these colours: each one of a pair is its own.
+pub fn media_id(own: vstack.contracts.AttachmentView, dark: bool) -> str {
+    let source = vstack.page.detail_files.source_of(own, dark, false)
+    if !source.starts_with("/artifacts/") { return own.id.clone() }
+    let rest = source["/artifacts/".len..]
+    let end = rest.find("?") ?? rest.len
+    end = std.num.min(end, rest.find("/") ?? rest.len)
+    "${rest[..end]}"
+}
+
+pub fn is_on(spot: vstack.contracts.NoteSpot, own: vstack.contracts.AttachmentView) -> bool {
+    spot.target is .Media && (spot.place == own.id || spot.place == media_id(own, false) || spot.place == media_id(own, true))
+}
+
+/// The notes on a picture or a video, with their numbers.
+pub fn on_media(s: vstack.page.State, own: vstack.contracts.AttachmentView) -> Vec<(u64, vstack.contracts.ReviewNote)> {
+    let list = all(s)
+    [(i + 1, list[i].clone()) for i in 0..list.len() if is_on(list[i].spot, own)]
+}
+
+/// The attachment in the viewer, when it takes notes.
+pub fn in_viewer(s: vstack.page.State) -> Option<vstack.contracts.AttachmentView> {
+    let .Some(viewer) = s.detail.viewer else { return .None }
+    if viewer.question != "" || !offered(s) { return .None }
+    let list = vstack.page.detail.viewed(s, viewer)
+    if viewer.at < list.len() { .Some(list[viewer.at].clone()) } else { .None }
+}
+
+/// Whether the viewer shows the moment of a note.
+pub fn in_sight(video: vstack.page.detail.VideoState, spot: vstack.contracts.NoteSpot) -> bool {
+    let .Some(ms) = spot.positionMs else { return true }
+    if video.fps > 0.1 && spot.frame is .Some(frame) { return video.frame_number().to_i64() == frame }
+    (video.position_ms - ms).abs() * 2 <= video.frame_ms()
+}
+
+/// A line of the changes as a note names it.
+priv fn line_spot(path: str, line: vstack.view.DiffLine) -> vstack.contracts.NoteSpot {
+    let old = line.kind is .Removed
+    let number = if old { line.old_line } else { line.new_line }
+    vstack.contracts.NoteSpot { target: .Diff, place: "$path", name: "$path", line: .Some(number), side: .Some(if old { .Old } else { .New }), code: .Some("${line.text}") }
+}
+
+/// The notes on the lines of the diff called `name`, which only the changes of a task have.
+pub struct Lines {
+    pub writes: bool = false
+    spots: Vec<(vstack.contracts.NoteSpot, Pin)> = []
+}
+
+pub fn lines_of(s: vstack.page.State, name: str) -> Lines {
+    if name != vstack.page.changes.PANE && name != vstack.page.detail_changes.FILE || !offered(s) { return Lines {} }
+    let list = all(s)
+    let spots: Vec<(vstack.contracts.NoteSpot, Pin)> = [(list[i].spot.clone(), Pin { number: i + 1, colour: list[i].colour }) for i in 0..list.len() if list[i].spot.target is .Diff]
+    if s.detail.notes.draft is .Some(draft) { if draft.id == "" && draft.spot.target is .Diff { spots.push((draft.spot.clone(), Pin { number: list.len() + 1, colour: draft.colour })) } }
+    Lines { writes: s.detail.notes.on, spots: move spots }
+}
+
+/// The server keeps no more than this of a line.
+priv const CUT: u64 = 236
+
+priv fn says(line: str, code: str) -> bool { line == code || code.len() >= CUT && line.starts_with(code) }
+
+/// The note on a line. One whose line says something else by now was about another.
+pub fn Lines.pin(own: Lines, path: str, line: vstack.view.DiffLine) -> Option<Pin> {
+    for (spot, pin) in own.spots {
+        if spot.place != path { continue }
+        let there = line_spot(path, line)
+        if spot.line == there.line && spot.side == there.side && says(line.text, spot.code ?? "") { return .Some(pin) }
+    }
+    .None
+}
+
+/// The words of the notes that go with a decision, as they are now in its dialog.
+pub fn words(s: vstack.page.State, task: str) -> Vec<vstack.contracts.NoteWords> {
+    [vstack.contracts.NoteWords { id: own.id.clone(), text: vstack.domain.js_trim(s.pieces.written(words_name(own.id))) } for own in of_task(s, task)]
+}
+
+/// Puts the notes of a task where a decision lets them change.
+pub fn prepare(mut s: vstack.page.State, task: str) {
+    s.detail.notes.error = ""
+    for own in of_task(s, task) { s.pieces.write(words_name(own.id), own.text) }
+}
+
+/// Gives the open dialog of a decision the words of a note that came after it opened.
+pub fn arrived(mut s: vstack.page.State) {
+    let task = if s.overlay is .Reject { vstack.page.reject.task_of(s) } else if s.overlay is .Approve { "${s.detail.task}" } else { return }
+    for own in of_task(s, task) { if !s.pieces.has(words_name(own.id)) { s.pieces.write(words_name(own.id), own.text) } }
+}
+
+/// Why a decision cannot take its notes, if so.
+pub fn refusal(s: vstack.page.State, task: str) -> str {
+    let list = words(s, task)
+    for i in 0..list.len() { if list[i].text == "" { return "Note ${i + 1} says nothing. Write it, or remove it." } }
+    ""
+}
+
+/// Where the field of the card is.
+pub fn field_id(s: vstack.page.State) -> ui.Id {
+    let over = ui.key("vstack").child("overlay")
+    let home = if s.overlay is .Viewer { over.child("viewer") } else { over }
+    vstack.page.area.field_id(home.child("note").child("place").child("line").child("card").child("inside"), FIELD)
+}
+
+/// Takes back the colour of an earlier visit.
+pub fn restore(mut s: vstack.page.State, value: str) {
+    for own in vstack.contracts.NoteColour.all() { if own.text() == value { s.detail.notes.colour = own } }
+}
+
+/// Opens the card of a note, or of the one that is already there.
+priv fn write(mut s: vstack.page.State, move draft: Draft, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if !offered(s) { return }
+    let text: str = ""
+    for own in all(s) {
+        if own.id == draft.id || draft.id == "" && same_place(own.spot, draft.spot) {
+            draft.id = own.id.clone()
+            draft.colour = own.colour
+            text = own.text.clone()
+        }
+    }
+    if s.detail.notes.left is .Some((spot, words)) { if spot == draft.spot { text = words.clone() } }
+    s.detail.notes.left = .None
+    s.detail.notes.error = ""
+    s.detail.notes.sending = false
+    if s.overlay is .None {
+        s.overlay = .Note
+        s.opener = draft.opener
+        make_room(mut s, draft)
+    }
+    s.detail.notes.draft = .Some(move draft)
+    s.pieces.write(FIELD, text)
+    s.pieces.enter(FIELD)
+    cmds.focus(field_id(s))
+}
+
+/// So much of a narrow page is over the sheet of a note.
+priv const OVER_SHEET: f32 = 120.0
+
+/// Moves a narrow page so that the sheet does not cover what the note is about.
+priv fn make_room(mut s: vstack.page.State, draft: Draft) {
+    if draft.area == "" || !vstack.page.detail.is_compact(s) { return }
+    let from = s.pieces.offset(draft.area)
+    if draft.at.y - from.y > OVER_SHEET { s.pieces.scroll(draft.area, vstack.kit.scroller.Offset { x: from.x, y: (draft.at.y - OVER_SHEET).max(0.0) }) }
+}
+
+priv fn write_line(mut s: vstack.page.State, name: str, cell: vstack.page.diff.Cell, at: vstack.kit.tips.Spot, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let nth = s.pieces.diff(name) ?? return
+    let .Some((path, line)) = s.pieces.diffs[nth].1.line_at(cell) else { return }
+    s.pieces.diffs[nth].1.active = .Some(cell)
+    write(mut s, Draft { spot: line_spot(path, line), colour: s.detail.notes.colour, at, opener }, mut cmds)
+}
+
+/// Opens a note where it is: in the viewer, at its moment.
+priv fn open(mut s: vstack.page.State, id: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let list = all(s)
+    let nth = list.find_index({ own => own.id == id }) ?? return
+    let spot = list[nth].spot.clone()
+    if spot.positionMs is .Some(ms) {
+        if vstack.page.detail.active_video(s) is .Some(video) { if video.playing { vstack.page.detail.on(mut s, .VideoToggle, mut cmds) } }
+        vstack.page.detail.on(mut s, .VideoSeek(ms), mut cmds)
+    }
+    write(mut s, Draft { spot: move spot, id: "$id" }, mut cmds)
+}
+
+@derive(std.Json)
+priv struct Written {
+    spot: vstack.contracts.NoteSpot
+    colour: vstack.contracts.NoteColour
+    text: str
+    @std.Json(omit_empty: true) attempt: Option<str>
+}
+
+@derive(std.Json)
+priv struct Rewritten { text: str }
+
+@derive(std.Json)
+priv struct Kept { notes: Vec<vstack.contracts.ReviewNote> }
+
+priv fn path_of(s: vstack.page.State, task: str) -> Option<str> {
+    let .Some(channel) = s.detail.channel else { return .None }
+    .Some("${channel.actions}/${vstack.domain.encode_uri_component(task)}/notes")
+}
+
+priv fn save(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(draft) = s.detail.notes.draft.clone() else { return }
+    let .Some(path) = path_of(s, s.detail.task) else { return }
+    if s.detail.notes.sending { return }
+    let text = vstack.domain.js_trim(s.pieces.written(FIELD))
+    if text == "" {
+        s.detail.notes.error = "Write what the next attempt should know."
+        cmds.focus(field_id(s))
+        return
+    }
+    let attempt: Option<str> = .None
+    if vstack.page.detail.in_view(s) is .Some(task) { if !task.attempts.is_empty() { attempt = .Some(task.attempts[task.attempts.len() - 1].id.clone()) } }
+    let body = if draft.id == "" { std.json.encode(Written { spot: draft.spot, colour: draft.colour, text, attempt }) } else { std.json.encode(Rewritten { text }) }
+    s.asks.push(.Call { key: "task:note:${s.detail.task}", method: "POST", path: if draft.id == "" { path } else { "$path/${draft.id}" }, body })
+    s.detail.notes.sending = true
+    s.detail.notes.error = ""
+}
+
+/// Takes a note away, from its card or from the dialog of a decision.
+priv fn remove(mut s: vstack.page.State, id: str) {
+    let task = if s.overlay is .Reject { vstack.page.reject.task_of(s) } else { "${s.detail.task}" }
+    let .Some(path) = path_of(s, task) else { return }
+    if s.detail.notes.leaving != "" { return }
+    s.detail.notes.leaving = "$id"
+    s.detail.notes.error = ""
+    s.asks.push(.Call { key: "task:note-gone:$task", method: "POST", path: "$path/$id/remove", body: "{}" })
+}
+
+/// Takes the answer to a note that was saved, or with `gone` to one that was removed: the notes the task has now.
+pub fn answered(mut s: vstack.page.State, gone: bool, task: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let got = vstack.page.project.fetched<Kept>(.None, status, body)
+    let left = "${s.detail.notes.leaving}"
+    if gone { s.detail.notes.leaving = "" } else { s.detail.notes.sending = false }
+    let .Some(kept) = got.data else {
+        s.detail.notes.error = got.error ?? "The note was not kept."
+        return
+    }
+    vstack.page.detail.put_notes(mut s, task, kept.notes.clone())
+    let .Some(draft) = s.detail.notes.draft else { return }
+    if s.detail.task == task && (!gone || draft.id == left) { let _ = put_down(mut s, false, mut cmds) }
+}
+
+/// Closes the card, and with `keep` remembers what was written in it. Says whether there was one.
+pub fn put_down(mut s: vstack.page.State, keep: bool, mut cmds: ui.Cmds<vstack.page.Msg>) -> bool {
+    if s.detail.notes.draft is .None { return false }
+    if !keep { s.pieces.write(FIELD, "") }
+    dropped(mut s)
+    if s.overlay is .Note { vstack.page.close(mut s, mut cmds) } else { cmds.focus(vstack.page.detail.viewer_id()) }
+    true
+}
+
+/// Forgets the card that was over the page.
+pub fn dropped(mut s: vstack.page.State) {
+    let text = s.pieces.written(FIELD)
+    if s.detail.notes.draft is .Some(draft) { if vstack.domain.js_trim(text) != "" { s.detail.notes.left = .Some((draft.spot.clone(), move text)) } }
+    s.pieces.write(FIELD, "")
+    s.detail.notes.draft = .None
+    s.detail.notes.drawing = .None
+    s.detail.notes.sending = false
+    s.detail.notes.error = ""
+}
+
+/// Another task is in view, or none.
+pub fn left(mut s: vstack.page.State) {
+    dropped(mut s)
+    s.detail.notes.on = false
+    s.detail.notes.left = .None
+}
+
+/// What the pointer does in the viewer that opens now.
+pub fn viewing(mut s: vstack.page.State) { s.detail.notes.tool = if active(s) { .Some(s.detail.notes.tool ?? .Pin) } else { .None } }
+
+priv fn draw(mut s: vstack.page.State, mark: vstack.contracts.NoteMark, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if in_viewer(s) is .None { return }
+    if s.detail.notes.draft is .Some(_) {
+        if vstack.domain.js_trim(s.pieces.written(FIELD)) != "" { return }
+        dropped(mut s)
+    }
+    if vstack.page.detail.active_video(s) is .Some(video) { if video.playing { vstack.page.detail.on(mut s, .VideoToggle, mut cmds) } }
+    s.detail.notes.drawing = .Some(mark)
+}
+
+priv fn drawn(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(mark) = s.detail.notes.drawing else { return }
+    s.detail.notes.drawing = .None
+    let .Some(own) = in_viewer(s) else { return }
+    if mark.tool is .Pin { mark.x = mark.x2; mark.y = mark.y2 }
+    else if (mark.x2 - mark.x).abs() < LEAST_MARK && (mark.y2 - mark.y).abs() < LEAST_MARK { return }
+    let spot = vstack.contracts.NoteSpot { target: .Media, place: media_id(own, s.dark()), name: own.name.clone(), mark: .Some(mark) }
+    if vstack.page.detail.active_video(s) is .Some(video) {
+        spot.positionMs = .Some(video.position_ms)
+        if video.fps > 0.1 { spot.frame = .Some(video.frame_number().to_i64()) }
+    }
+    write(mut s, Draft { spot: move spot, colour: s.detail.notes.colour }, mut cmds)
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Turn => {
+            if !offered(s) { return }
+            s.detail.notes.on = !s.detail.notes.on
+            if s.detail.notes.on && !(s.detail.tab is .Review || s.detail.tab is .Changes) { vstack.page.detail.on(mut s, .Tab(.Review), mut cmds) }
+        }
+        .Write(draft) => write(mut s, move draft, mut cmds),
+        .Line { name, cell, at, opener } => write_line(mut s, name, cell, at, opener, mut cmds),
+        .Open(id) => open(mut s, id, mut cmds),
+        .Save => save(mut s, mut cmds),
+        .Discard => { let _ = put_down(mut s, false, mut cmds) }
+        .Remove(id) => remove(mut s, id),
+        .Colour(colour) => {
+            s.detail.notes.colour = colour
+            if s.detail.notes.draft.clone() is .Some(draft) { if draft.id == "" { draft.colour = colour; s.detail.notes.draft = .Some(move draft) } }
+            s.asks.push(.Keep { key: "$COLOUR_KEY", value: colour.text() })
+        }
+        .Tool(tool) => s.detail.notes.tool = if s.detail.notes.tool == .Some(tool) { .None } else { .Some(tool) },
+        .Draw(mark) => draw(mut s, mark, mut cmds),
+        .Drawn => drawn(mut s, mut cmds),
+        .Undrawn => s.detail.notes.drawing = .None,
+    }
+}

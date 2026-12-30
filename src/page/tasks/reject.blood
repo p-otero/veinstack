@@ -16,7 +16,7 @@ priv const CLOSE: str = "Close"
 
 pub fn comment_id() -> ui.Id { vstack.page.area.field_id(vstack.page.dialog.body_id().child("field"), DRAFT) }
 
-priv fn task_of(s: vstack.page.State) -> str { if s.reject.desk.rejection is .Some(own) { "${own.task}" } else { "" } }
+fn task_of(s: vstack.page.State) -> str { if s.reject.desk.rejection is .Some(own) { "${own.task}" } else { "" } }
 
 /// Whether one of the two dialogs is in view.
 priv fn is_shown(s: vstack.page.State) -> bool { s.reject.desk.rejecting || s.reject.desk.refused_open }
@@ -29,6 +29,7 @@ pub fn open(mut s: vstack.page.State, id: str, opener: ui.Id, mut cmds: ui.Cmds<
     s.reject.opener = opener
     s.pieces.write(DRAFT, s.reject.drafts.comment(id))
     s.pieces.enter(DRAFT)
+    vstack.page.notes.prepare(mut s, id)
     show(mut s)
     cmds.focus(comment_id())
     s.pieces.first = comment_id()
@@ -60,11 +61,15 @@ priv fn keep(mut s: vstack.page.State, task: str, comment: str) {
 pub fn send(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let .Some(channel) = s.detail.channel.clone() else { return }
     if !s.reject.desk.rejecting || s.reject.desk.sending { return }
-    let .Some(request) = s.reject.desk.submit(channel, s.pieces.written(DRAFT)) else {
+    let task = task_of(s)
+    s.reject.desk.error = .None
+    let empty = vstack.page.notes.refusal(s, task)
+    if empty != "" { s.detail.notes.error = empty; return }
+    let .Some(request) = s.reject.desk.submit(channel, s.pieces.written(DRAFT), vstack.page.notes.words(s, task)) else {
         cmds.focus(comment_id())
         return
     }
-    s.asks.push(.Call { key: "task:reject:${task_of(s)}", method: "POST", path: "${request.href}", body: "${request.body}" })
+    s.asks.push(.Call { key: "task:reject:$task", method: "POST", path: "${request.href}", body: "${request.body}" })
 }
 
 /// Closing the dialog in any way gives up its comment.
@@ -128,24 +133,40 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let .Some(own) = s.reject.desk.rejection else { return }
     let sp = t.space
     let w = v.width()
-    let room = vstack.page.dialog.room(w, vstack.page.dialog.MEDIUM, sp, s.dialog_maximized)
+    let wide = if vstack.page.notes.of_task(s, own.task).is_empty() { vstack.page.dialog.MEDIUM } else { vstack.page.notes_list.WIDE }
+    let room = vstack.page.dialog.room(w, wide, sp, s.dialog_maximized)
     let kind = sp.entry()
     let text = vstack.kit.theme.TEXT
     let wrong = s.reject.desk.error ?? ""
+    let list = vstack.page.notes.of_task(s, own.task)
+    let noted = !list.is_empty()
+    let send = if noted { "Reject with ${vstack.domain.notes_count(list.len())}" } else { SEND.clone() }
+    let onward = vstack.page.dialog.button_id(if w < vstack.page.dialog.SHEET { send } else { CANCEL })
     let spec = vstack.page.area.Spec {
-        name: DRAFT.clone(), after: vstack.page.dialog.button_id(if w < vstack.page.dialog.SHEET { SEND } else { CANCEL }), label: "Comment"
+        name: DRAFT.clone(), after: vstack.page.notes_list.first_id(s, own.task) ?? onward, label: if noted { "Summary comment (optional)" } else { "Comment" }
         hint: vstack.view.REJECT_PLACEHOLDER, w: room, wrong: wrong != ""
     }
     let said = if wrong == "" { 0.0 } else { sp.inline + vstack.kit.prose.height(wrong, text, vstack.kit.metrics.REGULAR, room) }
     let frame = vstack.page.dialog.Frame {
-        title: own.title(), about: vstack.view.REJECT_TEXT
-        body: text.line + sp.inline + vstack.page.area.height(s, spec, sp, kind) + said
+        title: if noted { "Send ${own.task} back for changes" } else { own.title() }, about: if noted { sent_with(list) } else { vstack.view.REJECT_TEXT }, wide, wrong: s.detail.notes.error.clone()
+        body: text.line + sp.inline + vstack.page.area.height(s, spec, sp, kind) + said + (if noted { sp.group + vstack.page.notes_list.height(s, own.task, room, sp) } else { 0.0 })
         buttons: [
             vstack.page.dialog.Button { text: "$CANCEL", look: .Plain, msg: .Close }
-            vstack.page.dialog.Button { text: "$SEND", look: .Destructive, msg: .SendBack, waits: s.reject.desk.sending }
+            vstack.page.dialog.Button { text: move send, look: .Destructive, msg: .SendBack, waits: s.reject.desk.sending }
         ]
     }
-    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => field(mut v, s, spec, wrong, t, kind, room) }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
+        field(mut v, s, spec, wrong, t, kind, room)
+        vstack.page.notes_list.draw(mut v, s, own.task, t, room, onward)
+    }
+}
+
+/// What goes to the next attempt besides the comment.
+fn sent_with(list: Vec<vstack.contracts.ReviewNote>) -> str {
+    let pictures = vstack.page.notes_list.pictures(list)
+    let drawn = if pictures > 0 { " and ${vstack.page.notes_list.pictures_text(pictures)}" } else { "" }
+    let one = list.len() == 1 && pictures == 0
+    "${if list.len() == 1 { "This note" } else { "These ${list.len()} notes" }}$drawn ${if one { "goes" } else { "go" }} into the repair brief."
 }
 
 priv fn field(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, spec: vstack.page.area.Spec, wrong: str, t: vstack.kit.theme.Theme, kind: vstack.kit.theme.Type, room: f32) {

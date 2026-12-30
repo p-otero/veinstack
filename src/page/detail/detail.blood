@@ -168,6 +168,7 @@ pub struct State {
     pub channel: Option<vstack.view.WriteChannel> = .Some(vstack.view.WriteChannel { actions: "/api/tasks", token: "" })
     pub sizes: Vec<vstack.page.detail_files.Size> = []
     pub sorting: vstack.page.detail_sorting.State = vstack.page.detail_sorting.State {}
+    pub notes: vstack.page.notes.State = vstack.page.notes.State {}
     /// The task the page was opened with, and what it was opened from: the keyboard goes back there.
     first: str = ""
     opener: ui.Id = ui.Id.none()
@@ -236,6 +237,8 @@ pub enum Msg {
     Again
     /// How the task was sorted.
     Sorting(vstack.page.detail_sorting.Msg)
+    /// The notes over what there is to see of it.
+    Note(vstack.page.notes.Msg)
 }
 
 /// The areas that scroll: what the tab in view shows, what stands beside it, the files of a narrow page and the picture of the viewer.
@@ -296,6 +299,16 @@ priv fn put(mut s: vstack.page.State, at: u64, move task: vstack.contracts.TaskV
     let board = std.mem.replace(mut s.board, .None) ?? return
     board.tasks[at] = move task
     s.board = .Some(move board)
+}
+
+/// Puts the notes that the server says a task has now.
+fn put_notes(mut s: vstack.page.State, id: str, move notes: Vec<vstack.contracts.ReviewNote>) {
+    let at = index_of(s, id) ?? return
+    let .Some(board) = s.board else { return }
+    let task = board.tasks[at].clone()
+    task.reviewNotes = move notes
+    put(mut s, at, move task)
+    vstack.page.notes.arrived(mut s)
 }
 
 /// Asks for all of the task in view when the board has it in brief.
@@ -416,6 +429,7 @@ pub fn open(mut s: vstack.page.State, move id: str, opener: ui.Id, mut cmds: ui.
         s.detail.file = ""
         s.detail.sought = ""
         s.detail.open = []
+        vstack.page.notes.left(mut s)
         for name in [AREA, CHECKS, FILES] { s.pieces.scroll(name, vstack.kit.scroller.Offset {}) }
     }
     complete(mut s)
@@ -446,6 +460,7 @@ pub fn leave(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     vstack.page.uncover(mut s)
     s.detail.task = ""
     s.detail.file = ""
+    vstack.page.notes.left(mut s)
     vstack.page.changes.hide(mut s)
     vstack.page.trial.turn(mut s, false, mut cmds)
     vstack.page.trial.hide(mut s)
@@ -460,6 +475,7 @@ pub fn leave(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
 }
 
 priv fn step_back(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if vstack.page.notes.active(s) { s.detail.notes.on = false; return }
     if is_compact(s) && s.detail.tab is .Try && !(vstack.page.trial.side(s) is .App) { vstack.page.trial.on(mut s, .Side(.App), mut cmds); return }
     if is_compact(s) && s.detail.tab is .Changes && s.detail.file != "" { on(mut s, .File(""), mut cmds); return }
     leave(mut s, mut cmds)
@@ -467,6 +483,7 @@ priv fn step_back(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) 
 
 /// Forgets what was over the page, once that is closed.
 pub fn uncovered(mut s: vstack.page.State) {
+    vstack.page.notes.dropped(mut s)
     s.detail.viewer = .None
     s.detail.confirm = .None
 }
@@ -489,6 +506,7 @@ priv fn ask_approval(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<
     if s.detail.channel is .None || !vstack.view.awaits_approval(board.tasks[at]) { return }
     s.detail.confirm = .Some(Confirm { task: "${s.detail.task}", shown: vstack.view.TaskRevision.of(board.tasks[at]) })
     if !s.detail.approval_of(s.detail.task).sending { s.detail.set_approval(Approval { task: "${s.detail.task}" }) }
+    vstack.page.notes.prepare(mut s, "${s.detail.task}")
     s.overlay = .Approve
     s.opener = opener
     s.pieces.first = ui.Id.none()
@@ -500,13 +518,21 @@ priv fn ask_approval(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<
 pub fn approve(mut s: vstack.page.State, id: str) {
     let .Some(at) = index_of(s, id) else { return }
     let .Some(board) = s.board else { return }
-    accept(mut s, id, vstack.view.TaskRevision.of(board.tasks[at]))
+    let notes = [vstack.contracts.NoteWords { id: own.id.clone(), text: own.text.clone() } for own in board.tasks[at].reviewNotes]
+    accept(mut s, id, vstack.view.TaskRevision.of(board.tasks[at]), move notes)
 }
 
-priv fn accept(mut s: vstack.page.State, id: str, shown: vstack.view.TaskRevision) {
+/// Approves with the notes as its dialog has them.
+priv fn confirmed(mut s: vstack.page.State, own: Confirm) {
+    let refusal = vstack.page.notes.refusal(s, own.task)
+    if refusal != "" { s.detail.set_approval(Approval { task: "${own.task}", error: refusal }); return }
+    accept(mut s, own.task, own.shown, vstack.page.notes.words(s, own.task))
+}
+
+priv fn accept(mut s: vstack.page.State, id: str, shown: vstack.view.TaskRevision, move notes: Vec<vstack.contracts.NoteWords>) {
     let .Some(channel) = s.detail.channel else { return }
     if s.detail.approval_of(id).sending { return }
-    let request = vstack.view.review_request(channel, id, .Accept, shown)
+    let request = vstack.view.review_request(channel, id, .Accept, shown, .None, move notes)
     s.asks.push(.Call { key: "task:accept:$id", method: "POST", path: "${request.href}", body: "${request.body}" })
     s.detail.set_approval(Approval { task: "$id", sending: true })
 }
@@ -543,12 +569,14 @@ pub fn loaded(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) -> b
         kept.push(Again { task: "${own.task}", press: own.press.clone(), answered: own.answered })
     }
     s.detail.again = move kept
+    vstack.page.notes.arrived(mut s)
     if s.detail.task == "" { return false }
     let here = index_of(s, s.detail.task) is .Some(_)
     let gone = s.detail.seen && !here
     let came = here && !s.detail.seen
     s.detail.seen = here
     if came && s.overlay is .None { cmds.focus(landing(s)) }
+    if s.overlay is .Note && !vstack.page.notes.offered(s) { vstack.page.close(mut s, mut cmds) }
     if !gone { complete(mut s); vstack.page.detail_sorting.look(mut s) }
     gone
 }
@@ -591,6 +619,8 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         "reject" => vstack.page.reject.answered(mut s, task, status, body, mut cmds),
         "notice" => notified(mut s, task, status, body),
         "whole" => completed(mut s, task, status, body),
+        "note" => vstack.page.notes.answered(mut s, false, task, status, body, mut cmds),
+        "note-gone" => vstack.page.notes.answered(mut s, true, task, status, body, mut cmds),
         other => vstack.page.detail_sorting.answered(mut s, other, task, status, body),
     }
 }
@@ -611,6 +641,7 @@ priv fn init_viewer_video(s: vstack.page.State, move own: Viewer) -> Viewer {
 
 priv fn view(mut s: vstack.page.State, move own: Viewer, mut cmds: ui.Cmds<vstack.page.Msg>) {
     if s.overlay is .None { s.overlay = .Viewer }
+    vstack.page.notes.viewing(mut s)
     let ready = init_viewer_video(s, move own)
     s.detail.viewer = .Some(move ready)
     s.pieces.scroll(VIEWER, vstack.kit.scroller.Offset {})
@@ -622,6 +653,7 @@ priv fn step(mut s: vstack.page.State, by: i64) {
     let .Some(viewer) = s.detail.viewer.clone() else { return }
     let to = viewer.at.to_i64() + by
     if to < 0 || to >= viewed(s, viewer).len().to_i64() { return }
+    vstack.page.notes.dropped(mut s)
     if viewer.question != "" {
         let next = Viewer { question: "${viewer.question}", at: to.to_u64() }
         s.detail.viewer = .Some(init_viewer_video(s, move next))
@@ -668,7 +700,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Seen => vstack.page.detail_changes.seen(mut s, mut cmds),
         .Beside(by) => if vstack.page.detail_queue.beside(s, by) is .Some(id) { on(mut s, .Open(id.clone(), ui.Id.none()), mut cmds) },
         .Ask(opener) => ask_approval(mut s, opener, mut cmds),
-        .Confirm => if s.detail.confirm.clone() is .Some(own) { accept(mut s, own.task, own.shown) },
+        .Confirm => if s.detail.confirm.clone() is .Some(own) { confirmed(mut s, own) },
         .View(attempt, at) => view(mut s, Viewer { attempt: move attempt, at }, mut cmds),
         .Show(question, at) => view(mut s, Viewer { question: move question, at }, mut cmds),
         .Step(by) => step(mut s, by),
@@ -798,5 +830,6 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Look => vstack.page.reject.look(mut s, mut cmds),
         .Again => complete(mut s),
         .Sorting(own) => vstack.page.detail_sorting.on(mut s, move own, mut cmds),
+        .Note(own) => vstack.page.notes.on(mut s, move own, mut cmds),
     }
 }

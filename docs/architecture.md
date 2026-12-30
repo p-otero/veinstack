@@ -115,10 +115,29 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 | Antes y después | Capturas de la base, emparejadas con las de la rama |
 | Por qué nadie lo ha probado | El motivo de un criterio sin comprobar |
 | «It works» en un criterio | El veredicto de la persona por criterio |
-| Comentarios en líneas y capturas | Comentarios guardados |
 | Avisos de variables nuevas | Unir la página con el motor de entornos, que ya las encuentra |
 | Cambios agrupados y explicados | El grupo de cada fichero y su explicación |
 | `Viewed` al volver otro día | Guardar qué ficheros vio la persona; ahora dura lo que la página |
+
+### Las notas de una revisión
+
+«Annotate» (o la tecla `A`) deja escribir sobre un punto de la revisión, una línea de Changes, una captura o un fotograma de
+un vídeo. En las imágenes se marca con un número, un rectángulo o una flecha, en rojo si no se elige otro color.
+
+- Se guardan en `review_notes` en cuanto se escriben, con su tarea. Las que siguen abiertas llegan con ella (`reviewNotes`).
+- El sitio de una marca va de 0 a 1 dentro de la imagen, así que vale para cualquier zoom. El de una línea guarda también lo que
+  dice, porque su número cambia con el siguiente commit.
+- Approve y Reject las enseñan y dejan corregirlas o quitarlas. Con la decisión salen de la lista y llegan al coordinador y al
+  encargo de la reparación, con una copia en PNG de cada captura con sus marcas dibujadas. El original no se toca.
+
+| Ruta | Qué hace |
+|---|---|
+| `POST /api/tasks/<TAREA>/notes` `{spot, colour, text}` | Guarda una nota |
+| `POST /api/tasks/<TAREA>/notes/<ID>` `{text}` | Cambia lo que dice |
+| `POST /api/tasks/<TAREA>/notes/<ID>/remove` | La quita |
+| `POST /api/tasks/<TAREA>/accept` o `reject`, con `notes: [{id, text}]` | Las notas que van con la decisión; las demás siguen abiertas |
+
+La página está en `src/page/detail/notes*.blood` y el dibujo del PNG en `src/boarddata/board/annotated_image.blood`.
 
 ## Quién reparte y quién hace
 
