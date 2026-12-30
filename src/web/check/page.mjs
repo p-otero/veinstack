@@ -58,6 +58,20 @@ const CASES = {
     const far = await copy(page)
     assert(far.startsWith("Estimated cost") && far.trimEnd().endsWith("Awaiting a decision"), "shift extends", far)
   },
+  "select a word and a paragraph of several lines": async (open) => {
+    const page = await open({ query: "?project=TDW&view=inbox", width: 400 })
+    const whole = "A guest who paid in March may see a new price in June."
+    const lines = await page.evaluate(`wordsOf().filter(n => n.className !== 'unseen' && n.textContent && ${JSON.stringify(whole)}.includes(n.textContent)).map(n => { const b = n.getBoundingClientRect(); return { left: b.left, y: b.top + b.height / 2 } })`)
+    assert(lines.length > 1, "the paragraph has several lines", lines)
+    const { left, y } = lines[0]
+    for (const clickCount of [1, 2]) await page.click(left + 14, y, { clickCount })
+    same((await copy(page)).trim(), "guest", "a double click takes a word of a line")
+    await page.click(left + 14, y, { clickCount: 3 })
+    same(await copy(page), whole, "a triple click takes the paragraph, as if it were one line")
+    const label = await box(page, "Ask the guest")
+    await page.drag([label.left + 1, label.y], [label.right - 1, label.y])
+    same(await copy(page), "Ask the guest", "a drag takes the label of an option")
+  },
   // The find bar itself is out of reach here: it moves to a match as this does, and only through areas a person can scroll.
   "go to a text that is out of view": async (open, shot) => {
     const page = await open({ height: 600 })

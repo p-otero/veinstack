@@ -11,6 +11,8 @@ struct Frame {
     focus: ui.Id = ui.Id.none()
     /// The page was drawn since the last [[follow]].
     drawn: bool = true
+    /// What a page that is still told of the mouse was told last.
+    cursor: ui.PointerCursor = .Default
 }
 
 fn Frame.open() -> Frame { Frame { pictures: Pictures {}, video: VideoHost {}, copying: Copying.empty(), bar: Bar {}, logo: Logo {} } }
@@ -21,6 +23,7 @@ fn Frame.draw(mut f: Frame, s: vstack.page.State, mut v: ui.View<vstack.page.Msg
     vstack.page.ring(mut v, f.focus)
     f.copying.keys(mut v)
     f.copying.draw(mut v, s.dark())
+    f.copying.draw_menu(mut v, s.theme())
     f.bar.draw(mut v, s.theme())
     f.logo.resolve(mut v)
     f.video.resolve(mut v)
@@ -37,19 +40,51 @@ priv fn follow_scale(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame) -
 }
 
 /// What a turn finds in the window: the control with the keyboard, for its ring and because Ctrl+C belongs to a
-/// field; the end of a copy that was shown for a moment; and whether the window went to or from maximized.
+/// field; the end of a copy that was shown for a moment; what the mouse selects; and whether the window went to or from maximized.
 priv fn follow(mut r: ui.app.Runner<Win, vstack.page.Msg>, s: vstack.page.State, mut f: Frame, info: ui.WindowInfo) needs { Chrome, ui.WindowHost } {
     let .Some(at) = r.find_slot(Win {}) else { return }
     let slot = r.take_slot(at)
     let .Some(own) = move slot else { return }
     let turned = f.bar.follow(own.session.scene, info, s.theme().space.topbar() - 1.0, f.drawn)
-    f.drawn = false
     let focus = own.session.scene.focused()
     let typing = is_field(own.session.scene, focus)
+    let hand = f.bar.hand()
+    let redrawn = f.drawn || own.session.scene.slab.ran.len() > 0u64
+    f.drawn = false
+    let owned = own.session.scene.eph.drag is .Some(_) || vstack.page.area.grabbed(s) || over_field(own.session.scene, hand.x.to_f32() / info.scale, hand.y.to_f32() / info.scale)
+    let turn = f.copying.hear(own.session.scene, info, hand, owned, redrawn, s.theme().space, r.now_ns())
+    let cursor = f.copying.cursor(own.session.scene, info, hand)
     r.restore_slot(at, move own)
+    if turn.page is .Some(page) {
+        f.bar.decide(page)
+        if !page { let _ = r.with_window(Win {}) { mut shell => leave(mut shell) } }
+    }
+    if turn.ends { f.bar.rest() }
+    if turn.rolls is .Some((x, y, by)) { f.bar.wheel((x * info.scale).to_i32(), (y * info.scale).to_i32(), by) }
+    if cursor != f.cursor {
+        f.cursor = cursor
+        let _ = r.with_window(Win {}) { mut shell => let _ = shell.set_cursor(cursor) }
+    }
     let moved = focus != f.focus
     f.focus = focus
-    if f.copying.follow(typing, area_of(s), r.now_ns()) || moved || turned { r.invalidate(Win {}) }
+    if f.copying.follow(typing, area_of(s), r.now_ns()) || moved || turned || turn.draws { r.invalidate(Win {}) }
+}
+
+/// Tells the page that the pointer left with the button up, so that what was pressed does nothing.
+priv fn leave(mut shell: ui.Window) needs { ui.WindowHost } {
+    for event in [ui.engine.EV_MOVE, ui.engine.EV_UP] { let _ = shell.post_event(event, 0u32, -16i32, -16i32) }
+}
+
+/// Whether a point is on a field of one line, or on the paper of a text area.
+fn over_field(scene: ui.Scene<vstack.page.Msg>, x: f32, y: f32) -> bool {
+    let decl = scene.slab.v.decl
+    for i in 0u64..scene.slab.v.fields.len() {
+        let node = scene.slab.v.fields[i].node.to_u64()
+        let area = vstack.page.area.paper(scene.slab.v, decl.id[node])
+        let r = scene.slab.shown.presented[area ?? node]
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return true }
+    }
+    false
 }
 
 priv fn is_field(scene: ui.Scene<vstack.page.Msg>, id: ui.Id) -> bool {

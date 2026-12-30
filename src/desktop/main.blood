@@ -1,4 +1,5 @@
-/// VeinStack's board in a native window. `--fonts`, `--settings`, `--browser` and `--scheme light|dark` replace the defaults.
+/// VeinStack's board in a native window. `--fonts`, `--settings`, `--browser` and `--scheme light|dark` replace the defaults,
+/// and `--clipboard FILE` keeps there what is copied instead of in Windows' clipboard.
 namespace vstack.desktop
 
 @derive(Copy, Eq, Show)
@@ -70,8 +71,15 @@ priv fn hear_picture(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.p
     r.invalidate(Win {})
 }
 
+/// Copies what is selected.
+priv fn copy_selected(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    f.copying.menu = .None
+    r.invalidate(Win {})
+    if f.copying.selected is .Some(own) { copy(mut r, own.text.replace("\n", "\r\n")) }
+}
+
 /// Copies what the pointer is over, alone or from where the last copy started.
-priv fn copy_pointed(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame, on: bool) needs { ui.WindowHost } {
+priv fn copy_pointed(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame, on: bool) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
     let .Some(info) = r.window(Win {}) else { return }
     let .Some(at) = r.find_slot(Win {}) else { return }
     let slot = r.take_slot(at)
@@ -83,7 +91,8 @@ priv fn copy_pointed(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut f: Frame, o
     if copied is .Some(words) { copy(mut r, words) }
 }
 
-priv fn copy(mut r: ui.app.Runner<Win, vstack.page.Msg>, text: str) needs { ui.WindowHost } {
+priv fn copy(mut r: ui.app.Runner<Win, vstack.page.Msg>, text: str) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    if option("--clipboard") is .Some(file) { (try std.sys.Fs.write(file, std.bytes.of_str(text))).ok(); return }
     let _ = r.with_window(Win {}) { mut own =>
         if own.clipboard_write(text) { let _ = own.a11y_announce("Copied", true) }
     }
@@ -111,7 +120,7 @@ priv fn selection(mut r: ui.app.Runner<Win, vstack.page.Msg>) -> Option<ui.doc.S
 }
 
 /// The clipboard's keys in a text area.
-priv fn on_lines(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.State, act: str) needs { ui.WindowHost } {
+priv fn on_lines(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.State, act: str) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
     let name = area_of(s)
     let .Some(from) = selection(mut r) else { return }
     let change = vstack.page.area.Change { operation: .Cut, anchor: from.anchor, caret: from.caret, text: "", time_ns: r.now_ns(), basis: .None }
@@ -133,12 +142,14 @@ priv fn on_lines(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.
 priv const KEPT: str = "/artifacts/"
 
 /// A link of the page, or one of the window's own keys.
-priv fn follow_link(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.State, mut f: Frame, href: str, browser: Option<str>) needs { Chrome, Links, Board, ui.WindowHost } {
+priv fn follow_link(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.State, mut f: Frame, href: str, browser: Option<str>) needs { Chrome, Links, Board, ui.WindowHost, std.sys.Env, std.sys.Fs } {
     if href.starts_with(KEPT) {
         if Board.file_of(href[KEPT.len()..].clone()) is .Some(path) { let _ = open_file(path) }
         return
     }
     if f.bar.press(href) { return }
+    if href == COPY_IT { copy_selected(mut r, mut f) }
+    if href == LET_GO && f.copying.let_go() { r.invalidate(Win {}) }
     if href == HERE || href == UP_TO { copy_pointed(mut r, mut f, href == UP_TO) }
     if href == COPY || href == CUT || href == PASTE { on_lines(mut r, mut s, href) }
     let _ = open_link(href, browser)
@@ -166,6 +177,8 @@ priv fn idle_ms(feed: vstack.words.feed.Feed, choices: Choices, now_ms: i64, mos
 priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 priv const ANSWER_WAIT_MS: u64 = 16u64
+/// While the button is down: `pkg/ui` does not wake for a drag that it does not hear of.
+priv const HAND_WAIT_MS: u64 = 8u64
 /// A decision on its way when the window closes has this long to reach the server.
 priv const LAST_WAIT_NS: u64 = 2_000_000_000u64
 
@@ -287,6 +300,7 @@ priv fn show(live: bool, project: Option<str>, home: str, line: Line) needs { Bo
         if leaving { break }
         if choices.rest_ms(now_ms) is .Some(0) { let _ = choices.write() }
         let rest = if pictures_out > 0u64 { ANSWER_WAIT_MS } else { idle_ms(feed, choices, now_ms, look_ms.to_i64()) }
+        if f.bar.hand().does == DOWN || f.bar.hand().does == PULLS { rest = HAND_WAIT_MS }
         r.set_idle_wait_ms(std.num.min(rest, f.video.rest_ms((r.now_ns() / 1_000_000u64).to_i64()) ?? rest))
     }
     if home != "" { vstack.board.forget_window(home) }

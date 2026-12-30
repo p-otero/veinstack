@@ -1,6 +1,7 @@
-/// Copying in the window, where `pkg/ui` has no text selection outside a field: Ctrl+C copies the
-/// text or line of code under the pointer, Ctrl+Shift+C goes on from there to the pointer. In a text
-/// area the window has the clipboard's keys too, as `pkg/ui` makes a line break of a field a space.
+/// Selecting and copying in the window, where `pkg/ui` has no text selection outside a field. The pointer selects as in a
+/// browser, and Ctrl+C or the menu of the right button copies it. With nothing selected Ctrl+C copies the text or line of
+/// code under the pointer, and Ctrl+Shift+C goes on from there to the pointer. In a text area the window has the
+/// clipboard's keys too, as `pkg/ui` makes a line break of a field a space.
 namespace vstack.desktop
 
 priv const HERE: str = "copy-here"
@@ -9,6 +10,31 @@ priv const COPY: str = "copy-lines"
 priv const CUT: str = "cut-lines"
 priv const PASTE: str = "paste-lines"
 priv const SHOWN_NS: u64 = 700_000_000u64
+/// What the menu does, and what ends the selection.
+priv const COPY_IT: str = "copy-selected"
+priv const LET_GO: str = "copy-let-go"
+
+/// How near the edge of its area a drag moves it, how often, and by how much of a turn of the wheel.
+priv const EDGE: f32 = 28.0
+priv const ROLL_NS: u64 = 30_000_000u64
+priv const ROLL: i32 = 60i32
+
+/// The menu of the right button, at a point of the window.
+@derive(Copy, Eq, Show)
+struct Menu { x: f32, y: f32 }
+
+/// What a turn of the window asks for after following the mouse.
+@derive(Copy, Eq, Show)
+struct Turn {
+    /// Something else is to be drawn.
+    draws: bool = false
+    /// Whose the drag that waits is: the page's or not.
+    page: Option<bool> = .None
+    /// The drag over text ended.
+    ends: bool = false
+    /// The wheel turns by this much at that point, in points of the window.
+    rolls: Option<(f32, f32, i32)> = .None
+}
 
 struct Copying {
     text: vstack.words.TextFrame
@@ -20,6 +46,18 @@ struct Copying {
     typing: bool = false
     /// The text area that has the keyboard, by the name of its draft.
     area: str = ""
+    selected: Option<vstack.words.Selection> = .None
+    menu: Option<Menu> = .None
+    /// The presses of each button that were seen.
+    presses: i32 = 0i32
+    menus: i32 = 0i32
+    /// The page has not heard yet of the last press.
+    fresh: bool = false
+    /// The last press is for the menu.
+    on_menu: bool = false
+    rolled_ns: u64 = 0u64
+    /// The texts are those of an older frame.
+    stale: bool = true
 }
 
 fn Copying.empty() -> Copying { Copying { text: vstack.words.TextFrame.empty() } }
@@ -37,7 +75,14 @@ fn Copying.follow(mut c: Copying, typing: bool, area: str, now_ns: u64) -> bool 
 /// The keys hang from a layer of their own over the page: a dialog keeps those of what is under it.
 fn Copying.keys(c: Copying, mut v: ui.View<vstack.page.Msg>) {
     v.stack("copying", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        if c.area != "" {
+        if c.selected is .Some(_) || c.menu is .Some(_) { v.key(.Escape, ui.Mods {}, .Link(LET_GO)) }
+        if c.selected is .Some(_) {
+            v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Link(COPY_IT))
+            if c.area != "" {
+                v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Link(CUT))
+                v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Link(PASTE))
+            }
+        } else if c.area != "" {
             v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Link(COPY))
             v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Link(CUT))
             v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Link(PASTE))
@@ -48,19 +93,55 @@ fn Copying.keys(c: Copying, mut v: ui.View<vstack.page.Msg>) {
     }
 }
 
-/// Shows for a moment what was copied.
+/// Shows what is selected, and for a moment what was copied.
 fn Copying.draw(c: Copying, mut v: ui.View<vstack.page.Msg>, dark: bool) {
-    if c.marks.len() == 0u64 { return }
+    if c.selected is .Some(own) { marks(mut v, "selected", own.marks, dark) }
+    marks(mut v, "copied", c.marks, dark)
+}
+
+priv const MENU_W: f32 = 200.0
+
+fn menu_height(sp: vstack.kit.theme.Space) -> f32 { sp.pressed(sp.control_small) + 2.0 * sp.inline + 2.0 }
+
+/// Where the menu goes to be whole inside the window.
+fn Menu.corner(m: Menu, w: f32, h: f32, tall: f32) -> (f32, f32) { (m.x.min(w - MENU_W - 4.0).max(4.0), m.y.min(h - tall - 4.0).max(4.0)) }
+
+/// The menu, over a layer that keeps the presses from the page.
+fn Copying.draw_menu(c: Copying, mut v: ui.View<vstack.page.Msg>, t: vstack.kit.theme.Theme) {
+    let .Some(menu) = c.menu else { return }
+    let sp = t.space
+    let tall = menu_height(sp)
+    let (x, y) = menu.corner(v.width(), v.height(), tall)
+    v.stack("copy-menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        vstack.page.at(mut v, x, y) { mut v =>
+            vstack.page.floating(mut v, "menu", t, MENU_W, tall, sp.inline, 0.0) { mut v => menu_row(mut v, "copy", "Copy", vstack.kit.icon.COPY, COPY_IT, t) }
+        }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<vstack.page.Msg>, key: str, text: str, mark: str, href: str, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let h = sp.pressed(sp.control_small)
+    vstack.kit.controls.pressable(mut v, key, text, MENU_W - 2.0 * sp.inline - 2.0, h, vstack.kit.controls.Skin.ghost(t, t.popover, t.shape.control_at(h)), .Link("$href"), 0u8) { mut v =>
+        vstack.kit.controls.gap_w(mut v, "lead", sp.item_pad_x)
+        vstack.kit.controls.glyph(mut v, "icon", mark, 16.0, t.quiet)
+        vstack.kit.controls.gap_w(mut v, "gap", sp.items)
+        vstack.kit.controls.line(mut v, "text", text, vstack.kit.theme.TEXT.size, vstack.kit.metrics.REGULAR, t.ink, vstack.kit.theme.TEXT.line)
+    }
+}
+
+priv fn marks(mut v: ui.View<vstack.page.Msg>, key: str, list: Vec<ui.Rect>, dark: bool) {
+    if list.is_empty() { return }
     let ink = vstack.kit.theme.Theme.of(dark, vstack.kit.theme.Space.of(false), .Default, true).tint(.Info).solid
-    v.stack("copied", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        for i in 0u64..c.marks.len() {
-            let r = c.marks[i]
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        for i in 0u64..list.len() {
+            let r = list[i]
             v.stack_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("down", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     v.spacer("top", .Fixed(1.0), .Fixed(r.y))
                     v.row("line", ui.Box { w: .Fill, h: .Fixed(r.h) }) { mut v =>
                         v.spacer("left", .Fixed(r.x), .Fixed(1.0))
-                        v.stack("mark", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { bg: .Some(ink.with_alpha(0.3)), radius: 3.0 }) }) { mut _v => }
+                        v.stack("mark", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { bg: .Some(ink.with_alpha(0.3)), radius: 2.0 }) }) { mut _v => }
                     }
                 }
             }
@@ -86,4 +167,138 @@ fn Copying.take(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.Windo
     }
     c.marks = c.text.marks(first, last)
     .Some(c.text.text(bytes, first, last))
+}
+
+/// Ends the selection and closes the menu. True when there was one of them.
+fn Copying.let_go(mut c: Copying) -> bool {
+    let had = c.selected is .Some(_) || c.menu is .Some(_)
+    c.selected = .None
+    c.menu = .None
+    had
+}
+
+priv fn Copying.gather(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.WindowInfo) {
+    if !c.stale { return }
+    c.text.gather(scene, info.w, info.h)
+    c.stale = false
+}
+
+/// The text of the right button's menu: what is selected if the point is on it, or the paragraph there.
+priv fn Copying.open_menu(mut c: Copying, bytes: [u8], x: f32, y: f32) {
+    let on_it = false
+    if c.selected is .Some(own) { for r in own.marks { if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { on_it = true } } }
+    if !on_it {
+        if c.text.under(bytes, x, y) is .None { return }
+        c.selected = vstack.words.Selection.at(c.text, bytes, x, y, .Paragraph)
+    }
+    if c.selected is .Some(_) { c.menu = .Some(Menu { x, y }) }
+}
+
+/// Follows the mouse. `owned` says that the page has what the pointer took, as the thumb of a scroll bar, and `redrawn`
+/// that there is a new frame since the last turn.
+fn Copying.hear(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.WindowInfo, hand: Hand, owned: bool, redrawn: bool, sp: vstack.kit.theme.Space, now_ns: u64) -> Turn {
+    let turn = Turn {}
+    let (x, y) = (hand.x.to_f32() / info.scale, hand.y.to_f32() / info.scale)
+    let (to_x, to_y) = (hand.to_x.to_f32() / info.scale, hand.to_y.to_f32() / info.scale)
+    if redrawn { c.stale = true }
+    let bytes: [u8] = scene.slab.v.decl.bytes.view_of()
+    let was_fresh = c.fresh
+    c.fresh = false
+    if hand.presses != c.presses {
+        c.presses = hand.presses
+        c.fresh = true
+        c.on_menu = c.menu is .Some(_)
+        if c.menu is .Some(menu) {
+            let tall = menu_height(sp)
+            let (left, top) = menu.corner(info.w, info.h, tall)
+            if x < left || x >= left + MENU_W || y < top || y >= top + tall { c.menu = .None; turn.draws = true }
+        } else {
+            c.gather(scene, info)
+            turn.draws = c.press(bytes, x, y, hand)
+        }
+    } else if hand.does == DOWN && hand.moved && !was_fresh {
+        let page = owned || c.on_menu
+        turn.page = .Some(page)
+        if !page && c.selected is .None {
+            c.gather(scene, info)
+            c.selected = vstack.words.Selection.at(c.text, bytes, x, y, .Letter)
+        }
+        if !page { turn.draws = c.reach(scene, info, to_x, to_y) }
+        turn.ends = !page && hand.let_go
+    } else if hand.does == PULLS || hand.does == PULLED {
+        turn.draws = c.reach(scene, info, to_x, to_y)
+        turn.ends = hand.does == PULLED
+        if hand.does == PULLS && now_ns >= c.rolled_ns + ROLL_NS && c.rolls(to_x, to_y) is .Some(way) { c.rolled_ns = now_ns; turn.rolls = .Some(way) }
+    } else if c.selected is .Some(_) && redrawn {
+        c.gather(scene, info)
+        turn.draws = c.refresh(bytes)
+    }
+    if hand.menus != c.menus {
+        c.menus = hand.menus
+        c.gather(scene, info)
+        c.menu = .None
+        c.open_menu(bytes, to_x, to_y)
+        turn.draws = true
+    }
+    if turn.ends && c.selected is .Some(own) && own.is_empty() { c.selected = .None }
+    turn
+}
+
+/// A press lets go of what was selected, unless Shift goes on with it, and two or three take a word or a paragraph.
+priv fn Copying.press(mut c: Copying, bytes: [u8], x: f32, y: f32, hand: Hand) -> bool {
+    if hand.shift && c.selected is .Some(_) {
+        with_selected(mut c) { mut own, text => own.reach(text, bytes, x, y) }
+        return true
+    }
+    let had = c.selected is .Some(_)
+    c.selected = .None
+    if hand.clicks < 2i32 || !(c.text.what(x, y) is .Text) { return had }
+    c.selected = vstack.words.Selection.at(c.text, bytes, x, y, vstack.words.Unit.of(hand.clicks.to_u64()))
+    true
+}
+
+priv fn Copying.reach(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.WindowInfo, x: f32, y: f32) -> bool {
+    c.gather(scene, info)
+    let bytes: [u8] = scene.slab.v.decl.bytes.view_of()
+    let before = c.painted()
+    with_selected(mut c) { mut own, text => own.reach(text, bytes, x, y) }
+    c.painted() != before
+}
+
+/// Takes the selection out while a new frame changes it.
+priv fn with_selected(mut c: Copying, change: |mut vstack.words.Selection, vstack.words.TextFrame| -> ()) {
+    let held = std.mem.replace(mut c.selected, .None)
+    if move held is .Some(own) {
+        change(mut own, c.text)
+        c.selected = .Some(move own)
+    }
+}
+
+priv fn Copying.painted(c: Copying) -> Vec<ui.Rect> { if c.selected is .Some(own) { own.marks.clone() } else { [] } }
+
+priv fn Copying.refresh(mut c: Copying, bytes: [u8]) -> bool {
+    let before = c.painted()
+    let there = true
+    with_selected(mut c) { mut own, text => there = own.follow(text, bytes) }
+    if !there { c.selected = .None; c.menu = .None }
+    !there || c.painted() != before
+}
+
+/// The shape of the pointer: over words that can be selected, over what can be pressed, or anywhere else.
+fn Copying.cursor(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.WindowInfo, hand: Hand) -> ui.PointerCursor {
+    if hand.does == PULLS { return .Text }
+    let (x, y) = (scene.eph.pointer_x, scene.eph.pointer_y)
+    if x < 0.0 || y < 0.0 { return .Default }
+    if over_field(scene, x, y) { return .Text }
+    c.gather(scene, info)
+    match c.text.what(x, y) { .Text => .Text, .Control => .Pointer, .Nothing => .Default }
+}
+
+/// Near an edge of the area it started in, a drag moves that area.
+priv fn Copying.rolls(c: Copying, x: f32, y: f32) -> Option<(f32, f32, i32)> {
+    let .Some(own) = c.selected else { return .None }
+    let .Some(area) = own.area(c.text) else { return .None }
+    let edge = EDGE.min(area.h / 4.0)
+    let by = if y < area.y + edge { ROLL } else if y > area.y + area.h - edge { 0i32 - ROLL } else { return .None }
+    .Some((x.max(area.x + 1.0).min(area.x + area.w - 2.0), y.max(area.y + 1.0).min(area.y + area.h - 2.0), by))
 }

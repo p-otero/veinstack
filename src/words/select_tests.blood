@@ -1,0 +1,149 @@
+/// What a selection takes in the window: letters, words and paragraphs, over one text or several.
+namespace vstack.words.tests
+
+@derive(Copy)
+enum Sel { Nothing, Pressed }
+
+struct Two { first: str, second: str, room: f32, covered: bool = false, down: f32 = 0.0 }
+
+priv const KIND: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const FACE: u8 = vstack.kit.metrics.REGULAR
+
+priv fn sel_prose(mut v: ui.View<Sel>, key: str, text: str, room: f32) { vstack.kit.prose.draw(mut v, key, text, KIND, FACE, ui.Color.srgb(20u8, 20u8, 20u8, 1.0), room) }
+
+priv fn sel_draw(p: Two, mut v: ui.View<Sel>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("area", ui.Box { w: .Fixed(p.room), h: .Fixed(200.0), style: clip }) { mut v =>
+            v.list("rows", ui.Box { w: .Fill, h: .Fixed(200.0) }, ui.ListAt { first: 0u64, end: 1u64, anchor: 0u64, top: 0.0 - p.down, sticky: .None, count: 1u64 }) { mut v =>
+                v.col("texts", ui.Box { w: .Fill, h: .Fixed(400.0) }) { mut v =>
+                    sel_prose(mut v, "first", p.first, p.room)
+                    v.spacer("gap", .Fixed(1.0), .Fixed(10.0))
+                    sel_prose(mut v, "second", p.second, p.room)
+                }
+            }
+        }
+        if p.covered {
+            v.col("dialog", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v => sel_prose(mut v, "asked", "Close it now", p.room) }
+        }
+    }
+}
+
+priv fn sel_shown(p: Two) -> (ui.Scene<Sel>, vstack.words.TextFrame) {
+    let scene = ui.Scene.open<Sel>(512u64, 600.0, 400.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(p, mut sh, ui.OutlineText {}, sel_draw)
+    let f = vstack.words.TextFrame.empty()
+    f.gather(scene, 600.0, 400.0)
+    (move scene, move f)
+}
+
+/// The text from the press at `a` to the point `b`, by whole units.
+priv fn pulled(p: Two, a: (f32, f32), b: (f32, f32), clicks: u64 = 1u64) -> str {
+    let (scene, f) = sel_shown(p)
+    let bytes: [u8] = scene.slab.v.decl.bytes.view_of()
+    let unit = vstack.words.Unit.of(clicks)
+    let .Some(start) = f.take(bytes, a.0, a.1, unit, .None) else { return "nothing" }
+    let .Some(end) = f.take(bytes, b.0, b.1, unit, f.home(start.0)) else { return "nothing" }
+    let (from, to) = f.join(start, end)
+    let .Some(taken) = f.between_spots(bytes, from, to) else { return "gone" }
+    taken.text
+}
+
+priv fn upto(text: str) -> f32 { vstack.kit.metrics.width(text, KIND.size, FACE) }
+
+priv fn short() -> Two { Two { first: "Berths by pontoon", second: "Second line", room: 400.0 } }
+
+test "a drag takes letters, forwards and backwards" {
+    let (from, to) = (upto("Ber"), upto("Berths by"))
+    assert pulled(short(), (from, 8.0), (to, 8.0)) == "ths by"
+    assert pulled(short(), (to, 8.0), (from, 8.0)) == "ths by"
+}
+
+test "a drag goes on in the next text, with a line break between them" {
+    let line = KIND.line
+    assert pulled(short(), (upto("Berths by "), 8.0), (upto("Second"), line + 18.0)) == "pontoon\nSecond"
+    assert pulled(short(), (upto("Second"), line + 18.0), (upto("Berths by "), 8.0)) == "pontoon\nSecond"
+}
+
+test "two presses take the word and three the paragraph, and a drag goes on by them" {
+    let x = upto("Berths b")
+    assert pulled(short(), (x, 8.0), (x, 8.0), 2u64) == "by"
+    assert pulled(short(), (x, 8.0), (upto("Ber"), 8.0), 2u64) == "Berths by"
+    assert pulled(short(), (x, 8.0), (x, 8.0), 3u64) == "Berths by pontoon"
+}
+
+test "the end of a short line is the line's, however near the next one is" {
+    assert pulled(short(), (1.0, 8.0), (390.0, KIND.line - 2.0)) == "Berths by pontoon"
+}
+
+priv const LONG: str = "The pictures are in C:\\Work\\harbour\\out\\measure-berths-by-pontoon\\september-second-round\\before-and-after and nowhere else."
+
+test "a paragraph is copied as it was written, though a path is cut between lines" {
+    for room in [90.0f32, 140.0, 200.0, 333.0] {
+        assert pulled(Two { first: LONG, second: "x", room }, (4.0, 8.0), (4.0, 8.0), 3u64) == LONG
+    }
+}
+
+test "an empty line stays, and a paragraph ends at a line break" {
+    let two = Two { first: "One two three\nfour\n\nfive", second: "x", room: 60.0 }
+    assert pulled(two, (1.0, 1.0), (59.0, 5.0 * KIND.line - 2.0)) == "One two three\nfour\n\nfive"
+    assert pulled(two, (1.0, 1.0), (1.0, 1.0), 3u64) == "One two three"
+}
+
+test "a dialog takes the pointer from what is under it, and a drag does not leave it" {
+    let two = Two { covered: true, ..short() }
+    assert pulled(two, (1.0, 8.0), (399.0, 8.0)) == "Close it now"
+    assert pulled(two, (1.0, 8.0), (399.0, KIND.line + 18.0)) == "Close it now"
+}
+
+test "a selection stays on its words when the page moves" {
+    let (scene, f) = sel_shown(short())
+    let .Some(start) = f.take(scene.slab.v.decl.bytes.view_of(), upto("Berths b"), 8.0, .Word, .None) else { assert false; return }
+    let (later, g) = sel_shown(Two { down: 12.0, ..short() })
+    let .Some(taken) = g.between_spots(later.slab.v.decl.bytes.view_of(), start.0, start.1) else { assert false; return }
+    assert taken.text == "by" && taken.marks.len() == 1u64
+    // Only what the area still shows of the line is painted.
+    assert taken.marks[0].y == 0.0 && taken.marks[0].h == KIND.line - 12.0
+}
+
+test "words end at signs, so each part of a path is one" {
+    for (at, word) in [(0u64, "C"), (1u64, "C"), (3u64, "Work"), (7u64, "Work"), (8u64, "año_2")] {
+        let (from, to) = vstack.words.word_in("C:\\Work\\año_2", at)
+        assert "C:\\Work\\año_2"[from..to] == word
+    }
+    assert vstack.words.word_in("", 0u64) == (0u64, 0u64)
+}
+
+priv fn list_draw(from: u64, mut v: ui.View<Sel>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("area", ui.Box { w: .Fixed(300.0), h: .Fixed(100.0), style: clip }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: from, end: from + 6u64, anchor: from, top: 0.0, sticky: .None, count: 40u64 }) { mut v =>
+            for i in from..from + 6u64 { v.col_ix(i, ui.Box { w: .Fill, h: .Fixed(20.0) }) { mut v => sel_prose(mut v, "row", "row number $i", 300.0) } }
+        }
+    }
+}
+
+test "a drag over a list keeps the rows that left the view" {
+    let scene = ui.Scene.open<Sel>(512u64, 600.0, 400.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let f = vstack.words.TextFrame.empty()
+    let from: u64 = 3u64
+    let _ = scene.step_with(from, mut sh, ui.OutlineText {}, list_draw)
+    f.gather(scene, 600.0, 400.0)
+    let .Some(own) = vstack.words.Selection.at(f, scene.slab.v.decl.bytes.view_of(), upto("row "), 28.0, .Letter) else { assert false; return }
+    let all: Vec<str> = ["number 4"]
+    while from < 13u64 {
+        from += 2u64
+        scene.invalidate()
+        let _ = scene.step_with(from, mut sh, ui.OutlineText {}, list_draw)
+        f.gather(scene, 600.0, 400.0)
+        own.reach(f, scene.slab.v.decl.bytes.view_of(), 290.0, 90.0)
+    }
+    for i in 5u64..18u64 { all.push("row number $i") }
+    assert own.text == std.text.join(all, "\n")
+    // The first rows are out of view, so they have no mark.
+    assert own.marks.len() == 5u64
+}

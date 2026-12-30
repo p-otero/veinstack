@@ -55,6 +55,11 @@ priv const SPOKEN: u8 = 1u8
 priv const GUTTER: u8 = 2u8
 priv const HEADING: u8 = 4u8
 priv const UNSEEN: u8 = 8u8
+/// How a text goes on from the one before it in a box whose whole text is known: with nothing between, after a space, or
+/// after an empty line when it says both. With only [[TOLD]] it starts a line of its own.
+priv const GLUED: u8 = 16u8
+priv const SPACED: u8 = 32u8
+priv const TOLD: u8 = 64u8
 
 priv const NONE: u32 = 0xFFFFFFFFu32
 priv const LEAD: f32 = 64.0
@@ -168,6 +173,9 @@ priv fn TextFrame.item(mut f: TextFrame, item: TextItem) {
     if !f.spans[at].scrolls { f.reach(item.group, ui.Rect.new(item.x, item.y, item.w, item.h)) }
 }
 
+/// Whether a group is a list, which draws only the rows in view.
+fn TextFrame.is_list(f: TextFrame, group: u64) -> bool { f.spans[group].full > 0.0 }
+
 /// Turns window positions into positions inside each group, and signs the result.
 priv fn TextFrame.settle(mut f: TextFrame, bytes: [u8]) {
     for i in 0..f.groups.len() {
@@ -219,6 +227,39 @@ priv fn list_extent<Msg>(scene: ui.Scene<Msg>, node: u64, at: ui.ListAt) -> (f32
     (at.first.to_f32() * row + laid[node].y - laid[first].y, at.count.to_f32() * row)
 }
 
+/// A box that holds its whole text, unseen, before the pieces of it that are painted.
+@derive(Copy)
+priv struct Whole {
+    end: u64 = 0u64
+    box: u32 = 0u32
+    room: f32 = 0.0
+    /// Where the rest of the text is, and where it ends.
+    at: u64 = 0u64
+    last: u64 = 0u64
+    begun: bool = false
+}
+
+priv const CUT: str = "…"
+
+/// How `piece` goes on from the last one, or none when the whole text does not go on with it. Only the last piece may
+/// end in an ellipsis that is not in the text.
+priv fn Whole.take(mut w: Whole, bytes: [u8], from: u64, to: u64) -> Option<u8> {
+    let start = w.at
+    let breaks: u64 = 0u64
+    while start < w.last && (bytes[start] == 32u8 || bytes[start] == 10u8) && bytes[start] != bytes[from] {
+        if bytes[start] == 10u8 { breaks += 1u64 }
+        start += 1u64
+    }
+    let cut: [u8] = CUT
+    let end = if to >= from + cut.len() && bytes[to - cut.len()..to] == cut && (start + to - from > w.last || bytes[start..start + to - from] != bytes[from..to]) { to - cut.len() } else { to }
+    let long = end - from
+    if start + long > w.last || bytes[start..start + long] != bytes[from..end] { return .None }
+    let how = if !w.begun || breaks == 1u64 { TOLD } else if breaks > 1u64 { TOLD | GLUED | SPACED } else if start == w.at { TOLD | GLUED } else { TOLD | SPACED }
+    w.at = start + long
+    w.begun = true
+    .Some(how)
+}
+
 pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: f32) {
     f.groups.clear()
     f.items.clear()
@@ -236,6 +277,7 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
     let mark: u64 = 0u64
     let shield_end: u64 = 0u64
     let gutter_end: u64 = 0u64
+    let whole = Whole {}
     let i: u64 = 0u64
     while i < count {
         while nest.len() > 1u64 && nest[nest.len() - 1u64].1.to_u64() <= i { nest.truncate(nest.len() - 1u64) }
@@ -304,6 +346,15 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
                 if !visible { flags |= UNSEEN }
                 if i < gutter_end { flags |= GUTTER }
                 if parent < i && id == decl.id[parent].child("heading") { flags |= HEADING }
+                let from = base.byte_off.to_u64()
+                if !visible && parent < i && id == decl.id[parent].child(vstack.kit.prose.WHOLE) {
+                    whole = Whole { end: decl.end[parent].to_u64(), box: (decl.id[parent].bits & 0xFFFFFFFFu64).to_u32(), room: shown.presented[parent].w, at: from, last: from + base.byte_len.to_u64() }
+                } else if visible && i < whole.end {
+                    match whole.take(bytes, from, from + base.byte_len.to_u64()) {
+                        .Some(how) => { flags |= how; base.box = whole.box; base.room = whole.room }
+                        .None => whole.end = 0u64,
+                    }
+                }
                 let left = ui.nonneg_f32(style.pad.left)
                 let top_pad = ui.nonneg_f32(style.pad.top)
                 f.item(TextItem {

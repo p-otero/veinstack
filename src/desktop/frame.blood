@@ -13,6 +13,9 @@ pub shareable extern service Chrome {
     priv fn to_client(window: u64, @ptr mut point: [i32]) -> i32 = "ScreenToClient";
     priv fn client(window: u64, @ptr mut rect: [i32]) -> i32 = "GetClientRect";
     priv fn place(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    priv fn to_screen(window: u64, @ptr mut point: [i32]) -> i32 = "ClientToScreen";
+    priv fn told_ms() -> i32 = "GetMessageTime";
+    priv fn double_ms() -> u32 = "GetDoubleClickTime";
     priv fn post(window: u64, message: u32, w: u64, l: i64) -> i32 = "PostMessageW";
     priv fn heap() -> u64 = "GetProcessHeap";
     priv fn reserve(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
@@ -32,6 +35,12 @@ priv const NCLBUTTONUP: u32 = 0xA2u32
 priv const NCLBUTTONDBLCLK: u32 = 0xA3u32
 priv const SYSCOMMAND: u32 = 0x112u32
 priv const MOUSEMOVE: u32 = 0x200u32
+priv const LBUTTONDOWN: u32 = 0x201u32
+priv const LBUTTONUP: u32 = 0x202u32
+priv const RBUTTONUP: u32 = 0x205u32
+priv const MOUSEWHEEL: u32 = 0x20Au32
+priv const CAPTURECHANGED: u32 = 0x215u32
+priv const SHIFT_DOWN: u64 = 4u64
 
 priv const CLIENT: i64 = 1
 priv const CAPTION: i64 = 2
@@ -53,6 +62,84 @@ priv const WORDS: u64 = 134u64
 priv const NEWS: u64 = 133u64
 priv const MOST_BOXES: u64 = 32u64
 priv const HEAD: u64 = 2u64
+
+/// After [[WORDS]], in the same memory: what the left button does and where the right one was let go.
+/// The page has no say when Windows speaks, so a drag waits here until [[Bar.decide]] says whose it is.
+priv const HAND: u64 = 12u64
+
+/// The left button is up, or the page has what it does; down, and nobody knows what for; dragging over text; let go after that.
+priv const FREE: i32 = 0i32
+priv const DOWN: i32 = 1i32
+priv const PULLS: i32 = 2i32
+priv const PULLED: i32 = 3i32
+priv const GIVEN: i32 = 4i32
+
+/// How far, in pixels, the pointer goes before a press is a drag.
+priv const SLIP: i32 = 4i32
+
+/// What the mouse did, in pixels of the window.
+@derive(Copy, Eq, Show)
+struct Hand {
+    does: i32 = 0i32
+    /// Where the button went down, how many times so far, and how many of them in a row.
+    x: i32 = 0i32
+    y: i32 = 0i32
+    presses: i32 = 0i32
+    clicks: i32 = 0i32
+    shift: bool = false
+    to_x: i32 = 0i32
+    to_y: i32 = 0i32
+    /// It moved before anybody said what the press is for, and whether it was let go since.
+    moved: bool = false
+    let_go: bool = false
+    /// When the button went down, to count the presses in a row.
+    at_ms: i32 = 0i32
+    /// How many times the right button was let go; the last one was at `to_x` and `to_y`.
+    menus: i32 = 0i32
+}
+
+fn Hand.of(w: [i32]) -> Hand {
+    Hand { does: w[0] & 0xFi32, shift: (w[0] & 0x10i32) != 0i32, moved: (w[0] & 0x20i32) != 0i32, let_go: (w[0] & 0x40i32) != 0i32, x: w[1], y: w[2], presses: w[3], clicks: w[4], to_x: w[5], to_y: w[6], at_ms: w[7], menus: w[8] }
+}
+
+fn Hand.words(h: Hand) -> [i32; 12] {
+    let first = h.does | (if h.shift { 0x10i32 } else { 0i32 }) | (if h.moved { 0x20i32 } else { 0i32 }) | (if h.let_go { 0x40i32 } else { 0i32 })
+    [first, h.x, h.y, h.presses, h.clicks, h.to_x, h.to_y, h.at_ms, h.menus, 0i32, 0i32, 0i32]
+}
+
+/// What the page hears of a message of the mouse.
+@derive(Copy, Eq, Show)
+enum Heard { All, Nothing, LeftWindow }
+
+/// Follows a message of the mouse at a point.
+fn Hand.follow(mut h: Hand, message: u32, x: i32, y: i32, shift: bool, now_ms: i32, double_ms: i32) -> Heard {
+    if message == LBUTTONDOWN {
+        let again = h.presses > 0i32 && now_ms - h.at_ms <= double_ms && (x - h.x).abs() <= SLIP && (y - h.y).abs() <= SLIP
+        h = Hand { does: DOWN, x, y, to_x: x, to_y: y, presses: h.presses + 1i32, clicks: if again { h.clicks + 1i32 } else { 1i32 }, shift, at_ms: now_ms, menus: h.menus }
+        return .All
+    }
+    if message == RBUTTONUP { if h.does == FREE { h.menus += 1i32; h.to_x = x; h.to_y = y }; return .All }
+    if message == CAPTURECHANGED {
+        if h.does == PULLS { h.does = PULLED } else if h.does == DOWN || h.does == GIVEN { h.does = FREE }
+        return .All
+    }
+    if h.does == FREE || h.does == PULLED || h.does == GIVEN {
+        if message == LBUTTONUP && h.does == GIVEN { h.does = FREE }
+        return .All
+    }
+    if h.does == DOWN && !h.moved {
+        if message == LBUTTONUP { h.does = FREE; return .All }
+        if (x - h.x).abs() <= SLIP && (y - h.y).abs() <= SLIP { return .All }
+        h.moved = true
+    }
+    h.to_x = x
+    h.to_y = y
+    if message == LBUTTONUP {
+        if h.does == PULLS { h.does = PULLED; return .LeftWindow }
+        h.let_go = true
+    }
+    .Nothing
+}
 
 /// What a point of the window is to Windows. `kept` is laid out as [[WORDS]] says.
 fn part_at(kept: [i32], x: i32, y: i32, wide: i32, edge: i32) -> i64 {
@@ -116,10 +203,35 @@ priv fn turn_maximized(window: u64) needs { Chrome } { command(window, if Chrome
 /// woke it.
 fn tells(message: u32) -> bool { message == SETTING_CHANGE || message == SIZE || message == NOTHING }
 
+priv fn is_mouse(message: u32) -> bool { message == MOUSEMOVE || message == LBUTTONDOWN || message == LBUTTONUP || message == RBUTTONUP || message == CAPTURECHANGED }
+
+priv fn hand_at(kept: u64) -> Hand needs { Chrome } {
+    let own: [i32; 12] = [0i32; 12]
+    if kept != 0u64 { let _ = Chrome.read(mut own, kept + WORDS * 4u64, HAND * 4u64) }
+    Hand.of(own)
+}
+
+priv fn keep_hand(kept: u64, hand: Hand) needs { Chrome } { let _ = Chrome.write(kept + WORDS * 4u64, hand.words(), HAND * 4u64) }
+
+/// Out of the window, for a point.
+priv const NOWHERE: i64 = 0xFFFFFFFF
+
+priv fn on_mouse(window: u64, message: u32, w: u64, l: i64, kept: u64) -> i64 needs { Chrome } {
+    let hand = hand_at(kept)
+    let heard = hand.follow(message, low(l), high(l), (w & SHIFT_DOWN) != 0u64, Chrome.told_ms(), Chrome.double_ms().to_i32())
+    keep_hand(kept, hand)
+    match heard {
+        .All => Chrome.next(window, message, w, l),
+        .Nothing => 0,
+        .LeftWindow => Chrome.next(window, message, w, NOWHERE),
+    }
+}
+
 /// Windows asks here before it asks `pkg/ui`.
 @c_fn("vstack_frame")
 fn on_frame_message(window: u64, message: u32, w: u64, l: i64, _id: u64, kept: u64) -> i64 needs { Chrome } {
     if tells(message) { let _ = Chrome.write(kept + NEWS * 4u64, [1i32], 4u64) }
+    if is_mouse(message) { return on_mouse(window, message, w, l, kept) }
     if !has_frame(window) { return Chrome.next(window, message, w, l) }
     if message == NCCALCSIZE && w != 0u64 { return on_size(window, w, l) }
     if message == NCHITTEST { return on_hit(window, w, l, kept) }
@@ -153,13 +265,40 @@ struct Bar {
 /// Takes the title bar of Windows away. False when it stays.
 fn Bar.take(mut b: Bar, window: u64) -> bool needs { Chrome } {
     if window == 0u64 { return false }
-    let kept = Chrome.reserve(Chrome.heap(), 8u32, WORDS * 4u64)
+    let kept = Chrome.reserve(Chrome.heap(), 8u32, (WORDS + HAND) * 4u64)
     if kept == 0u64 || Chrome.hook(window, Chrome.answers(), 1u64, kept) == 0 { return false }
     b.window = window
     b.kept = kept
     b.shown = true
     let _ = Chrome.place(window, 0u64, 0, 0, 0, 0, 0x37u32)
     true
+}
+
+fn Bar.hand(b: Bar) -> Hand needs { Chrome } { hand_at(b.kept) }
+
+/// Says whose a drag is that waits: the page's, which then hears what it missed, or the text's. The page has to be told
+/// apart that the button is no longer down.
+fn Bar.decide(b: Bar, page: bool) needs { Chrome } {
+    let hand = b.hand()
+    if hand.does != DOWN || b.kept == 0u64 { return }
+    if !page {
+        keep_hand(b.kept, Hand { does: if hand.let_go { PULLED } else { PULLS }, ..hand })
+        return
+    }
+    keep_hand(b.kept, Hand { does: GIVEN, moved: false, let_go: false, ..hand })
+    let at = (hand.to_x.to_i64() & 0xFFFF) | ((hand.to_y.to_i64() & 0xFFFF) << 16)
+    if hand.moved { let _ = Chrome.post(b.window, MOUSEMOVE, 1u64, at) }
+    if hand.let_go { let _ = Chrome.post(b.window, LBUTTONUP, 0u64, at) }
+}
+
+/// The page heard of the end of a drag over text.
+fn Bar.rest(b: Bar) needs { Chrome } { if b.kept != 0u64 { keep_hand(b.kept, Hand { does: FREE, ..b.hand() }) } }
+
+/// Turns the wheel at a point of the window, in pixels.
+fn Bar.wheel(b: Bar, x: i32, y: i32, by: i32) needs { Chrome } {
+    let point: [i32; 2] = [x, y]
+    let _ = Chrome.to_screen(b.window, mut point)
+    let _ = Chrome.post(b.window, MOUSEWHEEL, ((by.to_i64() & 0xFFFF) << 16).to_u64(), (point[0].to_i64() & 0xFFFF) | ((point[1].to_i64() & 0xFFFF) << 16))
 }
 
 /// Whether Windows said something since the last time.

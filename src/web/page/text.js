@@ -3,6 +3,9 @@ const OVERLAY = 1
 const STALE = 1, MOVING = 2
 const KIND = { text: 0, control: 1, shield: 2, group: 3, picture: 4 }
 const SPOKEN = 1, GUTTER = 2, HEADING = 4, UNSEEN = 8
+/** How a text goes on from the one before it, when the page knows the whole text of their box. */
+const GLUED = 16, SPACED = 32, TOLD = 64
+const BREAKS = { [TOLD]: '\n', [TOLD | GLUED]: '', [TOLD | SPACED]: ' ', [TOLD | GLUED | SPACED]: '\n\n' }
 const MONO = 20
 const WEIGHT = { 16: 400, 17: 500, 18: 600, 19: 650, 20: 400 }
 const ALIGN = ['left', 'center', 'right']
@@ -59,13 +62,24 @@ const isWrapped = (a, b) => a.item.face !== MONO && a.item.box === b.item.box &&
   && Math.abs(a.left - b.left) < 1 && Math.abs(b.top - a.bottom) < 0.5 * a.item.h
   && a.right - a.left + widthOf(` ${b.item.text.split(' ', 1)[0]}`, a.item) > a.item.room + 0.5
 
+const howOf = item => item.flags & (TOLD | GLUED | SPACED)
+const isTold = (a, b) => (a.flags & TOLD) !== 0 && (b.flags & TOLD) !== 0 && a.box === b.box
+
 const separator = (a, b) => {
+  if (isTold(a.item, b.item)) return BREAKS[howOf(b.item)]
   if (!sameLine(a, b) || b.left < a.left) return isWrapped(a, b) ? ' ' : '\n'
   if (!a.text || !b.text) return ''
   if (/\s$/.test(a.text) || /^\s/.test(b.text)) return ''
   const gap = b.left - a.right
   if (a.item.face === MONO && b.item.face === MONO) return ' '.repeat(Math.max(0, Math.round(gap / (MONO_ADVANCE * a.item.size))))
   return gap < 0.12 * a.item.size ? '' : ' '
+}
+
+/** Whether a text goes on with the paragraph or the line of code of the one before it. */
+const isJoined = (a, b) => {
+  if (a.item.flags & UNSEEN || b.item.flags & UNSEEN || a.item.group !== b.item.group) return false
+  if (b.item.flags & TOLD) return isTold(a.item, b.item) && ['', ' '].includes(BREAKS[howOf(b.item)])
+  return (a.item.face === MONO && b.item.face === MONO && a.item.box === b.item.box && sameLine(a, b)) || isWrapped(a, b)
 }
 
 /** What the selection says, with the spaces and line breaks the page draws between its texts. */
@@ -499,6 +513,32 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     main.box.scrollTop = Math.min(most, Math.max(0, main.box.scrollTop + by))
   }
 
+  /** Selects the whole paragraph that a text is a line of. */
+  const takeParagraph = node => {
+    const at = items.indexOf(itemOf.get(node))
+    if (at < 0) return
+    const part = i => {
+      if (items[i]?.kind !== KIND.text) return null
+      const box = nodes.get(keyOf(items[i])).getBoundingClientRect()
+      return { item: items[i], text: items[i].text, left: box.left, right: box.right - items[i].reach, top: box.top, bottom: box.bottom }
+    }
+    const goesOn = (a, b) => a !== null && b !== null && isJoined(a, b)
+    let first = at, last = at
+    while (goesOn(part(first - 1), part(first))) first--
+    while (goesOn(part(last), part(last + 1))) last++
+    const [from, to] = [first, last].map(i => nodes.get(keyOf(items[i])).firstChild)
+    if (from && to) getSelection().setBaseAndExtent(from, 0, to, to.data.length)
+  }
+
+  /** Two presses take a word, which the browser does, and three a paragraph. On a control they are only presses. */
+  const takePresses = e => {
+    if (!itemOf.has(e.target)) return true
+    if (controls().some(box => e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom)) return false
+    if (e.detail === 2) return true
+    takeParagraph(e.target)
+    return false
+  }
+
   /** Where the controls in view are: a finger may fall beside the one it means. */
   const controls = () => {
     const found = []
@@ -521,5 +561,5 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     return group
   }
 
-  return { sync, scrollMain, finishScroll, controls, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
+  return { sync, scrollMain, finishScroll, controls, takePresses, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
 }

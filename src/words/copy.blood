@@ -19,7 +19,7 @@ priv fn same_line(a: ui.Rect, b: ui.Rect) -> bool {
     (a.y + a.h).min(b.y + b.h) - a.y.max(b.y) > 0.5 * a.h.min(b.h)
 }
 
-priv fn TextFrame.words(f: TextFrame, bytes: [u8], at: u64) -> str {
+fn TextFrame.words(f: TextFrame, bytes: [u8], at: u64) -> str {
     let it = f.items[at]
     let start = it.byte_off.to_u64()
     if (it.flags & GUTTER) != 0u8 { "" } else { std.text.from_utf8_lossy(bytes[start..start + it.byte_len.to_u64()]) }
@@ -41,30 +41,97 @@ priv fn TextFrame.wrapped(f: TextFrame, bytes: [u8], a: u64, b: u64) -> bool {
     first.w + vstack.kit.metrics.width(word, up.size, up.face) > up.room + 0.5
 }
 
-/// The first and last items to copy for a point: a whole line of code, or the text there with the
-/// lines it is wrapped in.
-pub fn TextFrame.under(f: TextFrame, bytes: [u8], x: f32, y: f32) -> Option<(u64, u64)> {
+/// What can be pointed at from a place: what covers it leaves out the items before `from` and every layer under `root`.
+@derive(Copy)
+priv struct Layer {
+    from: u64 = 0u64
+    root: u64 = 0u64
+}
+
+fn TextFrame.box(f: TextFrame, group: u64) -> ui.Rect {
+    let g = f.groups[group]
+    ui.Rect.new(g.x, g.y, g.w, g.h)
+}
+
+/// Whether the areas around an item show it at that point.
+fn TextFrame.shows(f: TextFrame, group: u64, x: f32, y: f32) -> bool {
+    let at = group
+    while f.groups[at].parent != 0u32 {
+        if !holds(f.box(at), x, y) { return false }
+        at = f.groups[at].parent.to_u64() - 1u64
+    }
+    holds(f.box(at), x, y)
+}
+
+fn TextFrame.root(f: TextFrame, group: u64) -> u64 {
+    let at = group
+    while f.groups[at].parent != 0u32 { at = f.groups[at].parent.to_u64() - 1u64 }
+    at
+}
+
+fn TextFrame.layer(f: TextFrame, x: f32, y: f32) -> Layer {
+    let out = Layer {}
+    for i in 0u64..f.items.len() {
+        let it = f.items[i]
+        if it.kind != KIND_SHIELD || !holds(f.place(i), x, y) || !f.shows(it.group.to_u64(), x, y) { continue }
+        let root = f.root(it.group.to_u64())
+        if root >= out.root { out = Layer { from: i + 1u64, root } }
+    }
+    out
+}
+
+fn TextFrame.reached(f: TextFrame, over: Layer, i: u64) -> bool {
+    let root = f.root(f.items[i].group.to_u64())
+    root > over.root || root == over.root && i >= over.from
+}
+
+/// The text at a point of the window that nothing covers.
+fn TextFrame.at(f: TextFrame, x: f32, y: f32) -> Option<u64> {
+    let over = f.layer(x, y)
     let hit: Option<u64> = .None
     for i in 0u64..f.items.len() {
         let it = f.items[i]
-        let g = f.groups[it.group.to_u64()]
-        if !readable(it) || !holds(ui.Rect.new(g.x, g.y, g.w, g.h), x, y) { continue }
+        if !readable(it) || !f.shows(it.group.to_u64(), x, y) { continue }
         let at = f.place(i)
         let row = ui.Rect.new(at.x, at.y, if it.face == vstack.kit.metrics.MONO { 1.0e6 } else { at.w }, at.h)
-        if holds(row, x, y) { hit = .Some(i) }
+        if holds(row, x, y) && f.reached(over, i) { hit = .Some(i) }
     }
-    let .Some(found) = hit else { return .None }
+    hit
+}
+
+/// What the pointer is on.
+@derive(Copy, Eq, Show)
+pub enum Under { Nothing, Text, Control }
+
+pub fn TextFrame.what(f: TextFrame, x: f32, y: f32) -> Under {
+    let over = f.layer(x, y)
+    for i in 0u64..f.items.len() {
+        let it = f.items[i]
+        if it.kind == KIND_CONTROL && holds(f.place(i), x, y) && f.shows(it.group.to_u64(), x, y) && f.reached(over, i) { return .Control }
+    }
+    if f.at(x, y) is .Some(_) { .Text } else { .Nothing }
+}
+
+/// The first and last items to copy for a point: a whole line of code, or the text there with the
+/// lines it is wrapped in.
+pub fn TextFrame.under(f: TextFrame, bytes: [u8], x: f32, y: f32) -> Option<(u64, u64)> {
+    let .Some(found) = f.at(x, y) else { return .None }
+    .Some(f.around(bytes, found))
+}
+
+fn TextFrame.around(f: TextFrame, bytes: [u8], found: u64) -> (u64, u64) {
     let first = found
     let last = found
     while first > 0u64 && f.joined(bytes, first - 1u64, first) { first -= 1u64 }
     while last + 1u64 < f.items.len() && f.joined(bytes, last, last + 1u64) { last += 1u64 }
-    .Some((first, last))
+    (first, last)
 }
 
 priv fn TextFrame.joined(f: TextFrame, bytes: [u8], a: u64, b: u64) -> bool {
     let left = f.items[a]
     let right = f.items[b]
     if !readable(left) || !readable(right) || left.group != right.group { return false }
+    if (right.flags & TOLD) != 0u8 { return left.box == right.box && (right.flags & (GLUED | SPACED) == GLUED || right.flags & (GLUED | SPACED) == SPACED) }
     let code = left.face == vstack.kit.metrics.MONO && right.face == vstack.kit.metrics.MONO
     code && left.box == right.box && same_line(f.place(a), f.place(b)) || f.wrapped(bytes, a, b)
 }
@@ -82,7 +149,11 @@ pub fn TextFrame.text(f: TextFrame, bytes: [u8], from: u64, to: u64) -> str {
     out
 }
 
-priv fn TextFrame.between(f: TextFrame, bytes: [u8], a: u64, b: u64) -> str {
+fn TextFrame.between(f: TextFrame, bytes: [u8], a: u64, b: u64) -> str {
+    let how = f.items[b].flags
+    if (how & TOLD) != 0u8 && f.items[a].box == f.items[b].box && (f.items[a].flags & TOLD) != 0u8 {
+        return match (how & GLUED != 0u8, how & SPACED != 0u8) { (true, true) => "\n\n", (true, false) => "", (false, true) => " ", _ => "\n" }
+    }
     let first = f.place(a)
     let next = f.place(b)
     if !same_line(first, next) || next.x < first.x { return if f.wrapped(bytes, a, b) { " " } else { "\n" } }
@@ -103,13 +174,23 @@ pub fn TextFrame.marks(f: TextFrame, first: u64, last: u64) -> Vec<ui.Rect> {
     for i in first..last + 1u64 {
         let it = f.items[i]
         if !readable(it) || (it.flags & GUTTER) != 0u8 { continue }
-        let r = f.place(i)
-        let g = f.groups[it.group.to_u64()]
-        let x = r.x.max(g.x)
-        let y = r.y.max(g.y)
-        let w = (r.x + r.w).min(g.x + g.w) - x
-        let h = (r.y + r.h).min(g.y + g.h) - y
-        if w > 0.0 && h > 0.0 { out.push(ui.Rect.new(x, y, w, h)) }
+        f.mark(mut out, it.group.to_u64(), f.place(i))
     }
     out
+}
+
+/// The part of `r` that the areas around it show.
+fn TextFrame.mark(f: TextFrame, mut out: Vec<ui.Rect>, group: u64, r: ui.Rect) {
+    let (x, y, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h)
+    let at = group
+    loop {
+        let g = f.groups[at]
+        x = x.max(g.x)
+        y = y.max(g.y)
+        right = right.min(g.x + g.w)
+        bottom = bottom.min(g.y + g.h)
+        if g.parent == 0u32 { break }
+        at = g.parent.to_u64() - 1u64
+    }
+    if right > x && bottom > y { out.push(ui.Rect.new(x, y, right - x, bottom - y)) }
 }

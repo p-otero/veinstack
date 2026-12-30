@@ -1,0 +1,308 @@
+/// A selection in a frame's texts: from a point to a letter, a word or a paragraph, and what lies between two places.
+/// The browser has its own; this is for the window. Places go by the node of a text, so they outlast a scroll and a refresh.
+namespace vstack.words
+
+/// Before the byte `at` of the text of node `id`.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub id: u64
+    pub at: u64
+}
+
+/// How much a press takes: one press a letter, two a word and three a paragraph.
+@derive(Copy, Eq, Show)
+pub enum Unit { Letter, Word, Paragraph }
+
+pub fn Unit.of(clicks: u64) -> Unit { if clicks < 2u64 { .Letter } else if clicks == 2u64 { .Word } else { .Paragraph } }
+
+/// What a selection says and where it is painted.
+@derive(Eq)
+pub struct Taken {
+    pub text: str
+    pub marks: Vec<ui.Rect>
+}
+
+pub fn TextFrame.find(f: TextFrame, id: u64) -> Option<u64> {
+    for i in 0u64..f.items.len() { if f.items[i].id == id && f.items[i].kind == KIND_TEXT { return .Some(i) } }
+    .None
+}
+
+/// Where a text starts in its box, by how it is aligned.
+priv fn TextFrame.start(f: TextFrame, i: u64, text: str) -> f32 {
+    let it = f.items[i]
+    let left = f.place(i).x
+    if it.align == 0u8 { return left }
+    let spare = it.w - vstack.kit.metrics.width(text, it.size, it.face)
+    left + (if it.align == 1u8 { spare / 2.0 } else { spare })
+}
+
+/// The innermost area with texts at a point.
+priv fn TextFrame.area_at(f: TextFrame, over: Layer, x: f32, y: f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..f.items.len() {
+        let group = f.items[i].group.to_u64()
+        if readable(f.items[i]) && f.reached(over, i) && f.shows(group, x, y) && group >= (found ?? 0u64) { found = .Some(group) }
+    }
+    found
+}
+
+/// The text nearest to a point and the byte that it falls before. A line reaches as far as its box, so the end of a
+/// short line is nearer than the line under it. Out of the area `home`, the point counts as on its edge.
+priv fn TextFrame.nearest(f: TextFrame, bytes: [u8], x: f32, y: f32, home: Option<u64>) -> Option<(u64, u64)> {
+    let over = f.layer(x, y)
+    let (px, py) = (x, y)
+    let area = f.area_at(over, x, y)
+    if home is .Some(own) && (area is .None || !f.within(area ?? own, own)) {
+        let r = f.box(own)
+        px = x.max(r.x).min(r.x + r.w - 1.0)
+        py = y.max(r.y).min(r.y + r.h - 1.0)
+        over = Layer {}
+        area = .Some(own)
+    }
+    let .Some(group) = area else { return .None }
+    let best: Option<u64> = .None
+    let least: (f32, f32) = (1.0e9, 1.0e9)
+    for i in 0u64..f.items.len() {
+        let it = f.items[i]
+        if !readable(it) || (it.flags & GUTTER) != 0u8 || it.group.to_u64() != group || !f.reached(over, i) { continue }
+        let r = f.place(i)
+        let end = r.x + r.w.max(if it.face == vstack.kit.metrics.MONO { 1.0e6 } else { it.room })
+        let far = (r.y - py).max(py - r.y - r.h).max(0.0) * STEEP + (r.x - px).max(px - end).max(0.0)
+        let aside = (r.x - px).max(px - r.x - r.w).max(0.0)
+        if far < least.0 || far == least.0 && aside <= least.1 { least = (far, aside); best = .Some(i) }
+    }
+    let .Some(i) = best else { return .None }
+    .Some((i, f.byte_at(bytes, i, px)))
+}
+
+/// How much further a line above or below is than a text beside.
+priv const STEEP: f32 = 4.0
+
+priv fn TextFrame.within(f: TextFrame, group: u64, home: u64) -> bool {
+    let at = group
+    loop {
+        if at == home { return true }
+        if f.groups[at].parent == 0u32 { return false }
+        at = f.groups[at].parent.to_u64() - 1u64
+    }
+}
+
+priv fn TextFrame.byte_at(f: TextFrame, bytes: [u8], i: u64, x: f32) -> u64 {
+    let it = f.items[i]
+    let text = f.words(bytes, i)
+    let to = x - f.start(i, text)
+    let at: u64 = 0u64
+    let before: f32 = 0.0
+    while at < text.len {
+        let next = text.next_grapheme(at)
+        let after = vstack.kit.metrics.width(text[0u64..next], it.size, it.face)
+        if to < (before + after) / 2.0 { break }
+        before = after
+        at = next
+    }
+    at
+}
+
+/// Letters go with letters and digits, and any other sign is on its own.
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 128u8 }
+
+/// The word that the byte `at` of a text is in, or the one that ends there.
+fn word_in(text: str, at: u64) -> (u64, u64) {
+    if text.len == 0u64 { return (0u64, 0u64) }
+    let from = std.num.min<u64>(at, text.len)
+    if from == text.len || !is_letter(text.byte(from)) && from > 0u64 && is_letter(text.byte(from - 1u64)) { from = text.floor_char_boundary(from - 1u64) }
+    let to = from
+    if !is_letter(text.byte(from)) { return (from, text.next_grapheme(from)) }
+    while from > 0u64 && is_letter(text.byte(from - 1u64)) { from -= 1u64 }
+    while to < text.len && is_letter(text.byte(to)) { to += 1u64 }
+    (from, to)
+}
+
+/// What is taken around a point: both ends, the first one before the last in reading order.
+pub fn TextFrame.take(f: TextFrame, bytes: [u8], x: f32, y: f32, unit: Unit, home: Option<u64>) -> Option<(Spot, Spot)> {
+    let group: Option<u64> = .None
+    if home is .Some(id) { for i in 0u64..f.groups.len() { if f.groups[i].id == id { group = .Some(i) } } }
+    let .Some((i, at)) = f.nearest(bytes, x, y, group) else { return .None }
+    let own = f.items[i].id
+    match unit {
+        .Letter => .Some((Spot { id: own, at }, Spot { id: own, at })),
+        .Word => {
+            let (from, to) = word_in(f.words(bytes, i), at)
+            .Some((Spot { id: own, at: from }, Spot { id: own, at: to }))
+        }
+        .Paragraph => {
+            let (first, last) = f.around(bytes, i)
+            .Some((Spot { id: f.items[first].id, at: 0u64 }, Spot { id: f.items[last].id, at: f.words(bytes, last).len }))
+        }
+    }
+}
+
+/// The area of a text, by its node.
+pub fn TextFrame.home(f: TextFrame, spot: Spot) -> Option<u64> {
+    let .Some(i) = f.find(spot.id) else { return .None }
+    .Some(f.groups[f.items[i].group.to_u64()].id)
+}
+
+/// Whether a place comes before another one, both of them in the frame.
+priv fn TextFrame.precedes(f: TextFrame, a: Spot, b: Spot) -> bool {
+    let (i, j) = (f.find(a.id) ?? 0u64, f.find(b.id) ?? 0u64)
+    i < j || i == j && a.at <= b.at
+}
+
+/// From the first to the last of the places of two takes.
+pub fn TextFrame.join(f: TextFrame, a: (Spot, Spot), b: (Spot, Spot)) -> (Spot, Spot) {
+    (if f.precedes(a.0, b.0) { a.0 } else { b.0 }, if f.precedes(a.1, b.1) { b.1 } else { a.1 })
+}
+
+/// The text between two places in reading order, and the marks over it. None when one of them is not in the frame.
+pub fn TextFrame.between_spots(f: TextFrame, bytes: [u8], from: Spot, to: Spot) -> Option<Taken> {
+    let .Some(first) = f.find(from.id) else { return .None }
+    let .Some(last) = f.find(to.id) else { return .None }
+    let out = Taken { text: "", marks: [] }
+    let past: Option<u64> = .None
+    for i in first..last + 1u64 {
+        let it = f.items[i]
+        if !readable(it) { continue }
+        if past is .Some(before) { out.text.push(f.between(bytes, before, i)) }
+        past = .Some(i)
+        let text = f.words(bytes, i)
+        let start = if i == first { text.floor_char_boundary(std.num.min<u64>(from.at, text.len)) } else { 0u64 }
+        let end = if i == last { text.floor_char_boundary(std.num.min<u64>(to.at, text.len)) } else { text.len }
+        if end <= start { continue }
+        out.text.push(text[start..end])
+        let r = f.place(i)
+        let x = f.start(i, text)
+        let left = vstack.kit.metrics.width(text[0u64..start], it.size, it.face)
+        let right = vstack.kit.metrics.width(text[0u64..end], it.size, it.face)
+        f.mark(mut out.marks, it.group.to_u64(), ui.Rect.new(x + left, r.y, right - left, r.h))
+    }
+    .Some(move out)
+}
+
+/// A text of a list, and what goes between it and the one before.
+@derive(Eq)
+priv struct Row {
+    id: u64
+    text: str
+    before: str = ""
+}
+
+/// The rows of a list that were in view since the selection began: a list draws no others, and the selection may go over
+/// more than fit.
+priv struct Trail { rows: Vec<Row> = [] }
+
+priv fn Trail.find(t: Trail, id: u64) -> Option<u64> {
+    for i in 0u64..t.rows.len() { if t.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn TextFrame.rows_of(f: TextFrame, bytes: [u8], group: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let last: Option<u64> = .None
+    for i in 0u64..f.items.len() {
+        let it = f.items[i]
+        if !readable(it) || it.group.to_u64() != group { continue }
+        out.push(Row { id: it.id, text: f.words(bytes, i), before: if last is .Some(before) { f.between(bytes, before, i) } else { "" } })
+        last = .Some(i)
+    }
+    move out
+}
+
+/// Adds the rows that came into view at either end. What has nothing in common with the last look starts again.
+priv fn Trail.follow(mut t: Trail, move seen: Vec<Row>) {
+    let first: Option<(u64, u64)> = .None
+    let last: Option<(u64, u64)> = .None
+    for i in 0u64..seen.len() {
+        let .Some(own) = t.find(seen[i].id) else { continue }
+        if first is .None { first = .Some((i, own)) }
+        last = .Some((i, own))
+    }
+    let .Some((from, own)) = first else { t.rows = move seen; return }
+    let .Some((to, end)) = last else { return }
+    let out: Vec<Row> = []
+    if own == 0u64 { for i in 0u64..from { out.push(seen[i].clone()) } }
+    for i in 0u64..t.rows.len() {
+        out.push(t.rows[i].clone())
+        if i == own && own == 0u64 && from > 0u64 { let at = out.len() - 1u64; out[at].before = seen[from].before.clone() }
+    }
+    if end + 1u64 == t.rows.len() { for i in to + 1u64..seen.len() { out.push(seen[i].clone()) } }
+    t.rows = move out
+}
+
+/// What the person selected in the window.
+pub struct Selection {
+    /// What the press took, which stays inside however the drag goes.
+    priv start: (Spot, Spot)
+    pub from: Spot
+    pub to: Spot
+    priv unit: Unit
+    /// The area it started in, which it does not leave.
+    priv home: u64
+    priv trail: Trail = Trail {}
+    pub text: str = ""
+    pub marks: Vec<ui.Rect> = []
+}
+
+/// What a press at a point starts, or none where there is no text around.
+pub fn Selection.at(f: TextFrame, bytes: [u8], x: f32, y: f32, unit: Unit) -> Option<Selection> {
+    let .Some(start) = f.take(bytes, x, y, unit, .None) else { return .None }
+    let .Some(home) = f.home(start.0) else { return .None }
+    let own = Selection { start, from: start.0, to: start.1, unit, home }
+    let _ = own.follow(f, bytes)
+    .Some(move own)
+}
+
+priv fn Selection.precedes(s: Selection, f: TextFrame, a: Spot, b: Spot) -> bool {
+    if s.trail.find(a.id) is .Some(i) && s.trail.find(b.id) is .Some(j) { return i < j || i == j && a.at <= b.at }
+    f.precedes(a, b)
+}
+
+/// Goes on to a point, back or forth.
+pub fn Selection.reach(mut s: Selection, f: TextFrame, bytes: [u8], x: f32, y: f32) {
+    let _ = s.follow(f, bytes)
+    let .Some((from, to)) = f.take(bytes, x, y, s.unit, .Some(s.home)) else { return }
+    s.from = if s.precedes(f, s.start.0, from) { s.start.0 } else { from }
+    s.to = if s.precedes(f, s.start.1, to) { to } else { s.start.1 }
+    let _ = s.follow(f, bytes)
+}
+
+/// Finds its words in a new frame. False when their area is gone. Words out of view leave what it says as it was.
+pub fn Selection.follow(mut s: Selection, f: TextFrame, bytes: [u8]) -> bool {
+    let group: Option<u64> = .None
+    for i in 0u64..f.groups.len() { if f.groups[i].id == s.home { group = .Some(i) } }
+    let .Some(own) = group else { return false }
+    if f.is_list(own) { s.trail.follow(f.rows_of(bytes, own)) }
+    if s.trail.find(s.from.id) is .Some(first) && s.trail.find(s.to.id) is .Some(last) {
+        s.recall(f, bytes, first, last)
+        return true
+    }
+    match f.between_spots(bytes, s.from, s.to) {
+        .Some(taken) => { s.text = taken.text.clone(); s.marks = taken.marks.clone() }
+        .None => s.marks = [],
+    }
+    true
+}
+
+/// What it says by the rows of the trail, painted where they are in view.
+priv fn Selection.recall(mut s: Selection, f: TextFrame, bytes: [u8], first: u64, last: u64) {
+    s.text = ""
+    s.marks = []
+    for i in first..last + 1u64 {
+        let row = s.trail.rows[i].clone()
+        if i > first { s.text.push(row.before) }
+        let from = if i == first { std.num.min<u64>(s.from.at, row.text.len) } else { 0u64 }
+        let to = if i == last { std.num.min<u64>(s.to.at, row.text.len) } else { row.text.len }
+        if to <= from { continue }
+        s.text.push(row.text[from..to])
+        if f.between_spots(bytes, Spot { id: row.id, at: from }, Spot { id: row.id, at: to }) is .Some(taken) { for mark in taken.marks { s.marks.push(mark) } }
+    }
+}
+
+/// Whether nothing is selected yet, as before a press becomes a drag.
+pub fn Selection.is_empty(s: Selection) -> bool { s.text == "" }
+
+/// Where the area it started in is in the window.
+pub fn Selection.area(s: Selection, f: TextFrame) -> Option<ui.Rect> {
+    for i in 0u64..f.groups.len() { if f.groups[i].id == s.home { return .Some(f.box(i)) } }
+    .None
+}
