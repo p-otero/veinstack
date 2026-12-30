@@ -111,8 +111,8 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 - `detail_reader` lee los de texto: Markdown compuesto, parches en rojo y verde, y código con colores y números de línea. El
   servidor dice en `AttachmentView.text` cuáles puede leer. Los de más de 2 MiB, los binarios y los de una copia fija del tablero
   se abren como fichero.
-- El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono del proveedor del último. La flecha
-  enseña todos los que trabajaron en ella.
+- El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono de T3 Code. La flecha enseña todos
+  los que trabajaron en ella, cada uno con el icono de su proveedor.
 
 ### Lo que el diseño pide y VeinStack no sabe
 
