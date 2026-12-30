@@ -1,0 +1,79 @@
+/// Who works in a folder of the disk: the attempt or the chat of T3 Code whose worktree it is in.
+namespace vstack.boarddata
+
+/// The attempt whose folder has `path`, the one deepest inside. In the same folder, one at work and then the latest.
+priv fn attempt_in(path: str) -> Option<vstack.store.AttemptFolder> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let best: Option<vstack.store.AttemptFolder> = .None
+    for one in vstack.store.attempt_folders()? {
+        if !vstack.disk.is_within(one.folder, path) { continue }
+        let nearer = if best is .Some(own) { vstack.disk.is_within(own.folder, one.folder) } else { true }
+        if nearer { best = .Some(one.clone()) }
+    }
+    best
+}
+
+/// The chats whose worktree has `path`, those deepest inside.
+priv fn chats_in(path: str, t3_state: str) -> Vec<vstack.sources.T3ChatFolder> needs { vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let best: Vec<vstack.sources.T3ChatFolder> = []
+    for one in vstack.sources.chats_in_folders(t3_state) {
+        if !vstack.disk.is_within(one.folder, path) { continue }
+        if !best.is_empty() {
+            if !vstack.disk.is_within(best[0].folder, one.folder) { continue }
+            if !vstack.disk.is_within(one.folder, best[0].folder) { best.clear() }
+        }
+        best.push(one.clone())
+    }
+    best
+}
+
+priv fn is_at_work(now: vstack.sources.T3ChatNow) -> bool { now.liveness is .Some(_) }
+
+/// Of several chats in one folder, the one at work and then the one that spoke last.
+priv fn likeliest(chats: Vec<vstack.sources.T3ChatFolder>, now: Map<str, vstack.sources.T3ChatNow>) -> Option<(str, vstack.sources.T3ChatNow)> {
+    let best: Option<(str, vstack.sources.T3ChatNow)> = .None
+    for one in chats {
+        let .Some(own) = now.lookup(one.thread) else { continue }
+        let better = if best is .Some((_, known)) {
+            if is_at_work(own) != is_at_work(known) { is_at_work(own) } else { (own.last_at.clone() ?? "") > (known.last_at.clone() ?? "") }
+        } else { true }
+        if better { best = .Some((one.thread.clone(), own.clone())) }
+    }
+    best
+}
+
+priv fn chats_now(t3_state: str, threads: Vec<str>) -> Map<str, vstack.sources.T3ChatNow> needs { vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let read: Option<Map<str, vstack.sources.T3ChatNow>> = try vstack.sources.read_chats_now(t3_state, threads)
+    read ?? Map.new()
+}
+
+/// Who works in `path`, none when nobody that is known does.
+priv fn chat_in(path: str, home: str, t3_state: str) -> Option<vstack.contracts.DiskChat> needs { sql.Db, vstack.sqlite.Info, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let chats = chats_in(path, t3_state)
+    let owner = attempt_in(path)?
+    // A chat with a folder of its own inside the one of an attempt is who works there.
+    if owner is .Some(own) && !chats.is_empty() && !vstack.disk.is_within(chats[0].folder, own.folder) { owner = .None }
+    let .Some(own) = owner else {
+        let .Some((thread, now)) = likeliest(chats, chats_now(t3_state, [one.thread.clone() for one in chats])) else { return .None }
+        let href: Option<str> = if vstack.sources.t3_environment(t3_state) is .Some(environment) { .Some(deep_link(environment, thread)) } else { .None }
+        return .Some(vstack.contracts.DiskChat { title: now.title.clone(), href, working: is_at_work(now) })
+    }
+    let attempt = vstack.store.get_attempt(own.project_id, own.attempt)?
+    let project = located([vstack.store.get_project(own.project_id)?], t3_state)[0].clone()
+    let config = vstack.sources.load_project_config(home, project.prefix)?
+    let chat = vstack.contracts.DiskChat { task: .Some(attempt.task_key.clone()), href: thread_href_of(attempt, project, config.t3_deep_links), working: own.live == 1 }
+    if attempt.thread_id is .Some(thread) {
+        if chats_now(t3_state, [thread.clone()]).lookup(thread) is .Some(now) {
+            chat.title = now.title.clone()
+            chat.working = is_at_work(now)
+        }
+    }
+    .Some(chat)
+}
+
+/// The warning with who works in the folder that grew. It does without it when that cannot be read.
+pub fn with_chat(low: vstack.contracts.DiskLow, home: str, t3_state: str) -> vstack.contracts.DiskLow needs { sql.Db, vstack.sqlite.Info, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let .Some(grew) = low.grew else { return low.clone() }
+    let found: Result<Option<vstack.contracts.DiskChat>, vstack.contracts.VstackError> = try chat_in(grew.path, home, t3_state)
+    let chat: Option<vstack.contracts.DiskChat> = match move found { .Ok(own) => move own, .Err(_) => .None }
+    vstack.contracts.DiskLow { grew: .Some(vstack.contracts.DiskGrew { chat, ..grew.clone() }), ..low.clone() }
+}
