@@ -37,6 +37,7 @@ const MAIN = "chat:main", NEXT = "chat:next", read = {}
 // What the invented T3 Code keeps of its chats, from when a story needs it.
 const t3 = (use) => { const db = new DatabaseSync(env.VSTACK_T3_STATE); try { return use(db) } finally { db.close() } }
 const wrote = (thread, text, createdBy = "user") => t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'r', 'user', ?, ?, ?)").run(`m${Math.random()}`, thread, new Date().toISOString(), "", JSON.stringify({ createdBy, text })))
+const answered = (thread, run, text) => t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'assistant', ?, ?, ?)").run(`m${process.hrtime.bigint()}`, thread, run, new Date().toISOString(), "", JSON.stringify({ text })))
 const pause = () => new Promise((done) => setTimeout(done, 15))
 
 // The one line that every agent gets, by which a chat of T3 Code is known as one of them, and the chats it opens and ends.
@@ -362,19 +363,34 @@ const stories = {
     const text = did(MAIN, ["coordinate", "clean"])
     has(text, "lo del muelle me gusta", "TD-006", "Nothing noted of these")
     lacks(text, "TD-012 is back")
-    refused(MAIN, ["coordinate", "clean", "--checked"], "TD-006")
-    did(MAIN, ["note", "add", "--task", "TD-006", "--kind", "decision", "--text", "In two parts"])
+    refused(MAIN, ["coordinate", "clean", "--checked"], "what was talked about TD-009, TD-010 is not on its sheet")
     has(did(MAIN, ["note", "list", "--task", "TD-009"]), "No notes.")
     did(MAIN, ["note", "add", "--task", "TD-009", "--kind", "decision", "--text", "The moon does it"])
     did(MAIN, ["note", "add", "--task", "TD-010", "--kind", "decision", "--text", "Tomorrow"])
     await pause(); wrote(MAIN, "[Assistant quote](t3-citation://v1/x?text=one+quay&comment=y+azul)")
     refused(MAIN, ["coordinate", "clean", "--checked"], "wrote after you looked")
-    await pause(); did(MAIN, ["coordinate", "clean"])
-    same(call(did(MAIN, ["coordinate", "clean", "--checked"])), { threadId: MAIN, message: call(did(MAIN, ["coordinate", "clean"]) && did(MAIN, ["coordinate", "clean", "--checked"])).message, mode: "queue", freshContext: true }, "the call that cleans its own chat")
+    await pause()
+    const before = did(MAIN, ["coordinate", "clean"])
+    has(before, "Being done, with its assignment on the board", "TD-012  Build it", "Then the handover", "in 2048 bytes at most")
+    lacks(before, "There are no notes of the whole project", "Your last handover")
+    refused(MAIN, ["coordinate", "clean", "--checked"], "missing --handover")
+    refused(MAIN, ["coordinate", "clean", "--checked", "--handover", "x".repeat(2049)], "2048 is the most")
+    answered(MAIN, "t1", "Let me look"); answered(MAIN, "t1", "The quay is done. Shall I paint it?"); answered(MAIN, "t2", "TD-012 is read")
+    const clean = (left) => call(did(MAIN, ["coordinate", "clean", "--checked", "--handover", left]))
+    const asked = clean("The tide waits for TD-012.\n\nI asked if the quay is painted.")
+    same(asked, { threadId: MAIN, message: asked.message, mode: "queue", freshContext: true }, "the call that cleans its own chat")
+    await pause(); wrote(MAIN, "píntalo ya")
     const back = did(MAIN, ["coordinate"])
     read.cleaned = back.length
     has(back, "word for word", "lo del muelle me gusta", "(on “one quay”) y azul", "TD-011 Shape of the harbour", "Never publish")
-    lacks(back, "TD-012 is back")
+    has(back, "Handover, left by the chat", "  The tide waits for TD-012.\n  I asked if the quay is painted.\n", "How the last turns of the chat ended", "The quay is done. Shall I paint it?", "TD-012 is read")
+    has(back, "píntalo ya", "TD-012-A1 implementation: ", "  Build it")
+    lacks(back, "TD-012 is back", "Let me look", "No notes of the whole project")
+    assert(Buffer.byteLength(back) <= 16384, "all it reads fits in 16 KB", `${Buffer.byteLength(back)} bytes`)
+    has(did(MAIN, ["coordinate", "clean"]), "Your last handover, of ", "The tide waits for TD-012.", "píntalo ya")
+    clean("Nothing waits.")
+    const again = did(MAIN, ["coordinate"])
+    has(again, "Nothing waits."); lacks(again, "The tide waits for")
     refused("chat:builder", ["coordinate", "clean"], "does not coordinate")
   },
   "another chat takes over only when the person says so"() {

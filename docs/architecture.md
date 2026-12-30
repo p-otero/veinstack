@@ -214,7 +214,9 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
 | Objetivo, límites, decisiones, descartes y dudas del proyecto | `vstack note add` | Al empezar y después de cada limpieza |
 | Lo hablado de cada tema: es una tarea, con su hoja | `vstack note add --task` | Al volver a ese tema. Entra también en el encargo de quien lo hace, con las hojas de lo que hay por encima y de aquello de lo que depende |
 | Qué está abierto, quién hace qué | El tablero | Al empezar |
-| Los últimos mensajes de la persona, palabra por palabra | La base de T3 Code, solo leída | Después de limpiar o de un relevo |
+| El traspaso: qué prometió, a qué espera y qué ha preguntado | `vstack coordinate clean --checked --handover`, hasta 2 KB; cada uno sustituye al anterior | Después de limpiar |
+| Los últimos mensajes de la persona, palabra por palabra, y cómo acabaron los últimos turnos | La base de T3 Code, solo leída | Después de limpiar o de un relevo |
+| Lo hecho en el último día: commit, si está en la rama principal y si está subido | El tablero y git | Al empezar |
 
 - **Nada se corta en silencio.** Las notas del proyecto, y las de cada tema, caben en 8 KB: la que no cabe se rechaza y hay
   que juntar otras. Lo que se deja fuera de los últimos mensajes se dice.
@@ -222,6 +224,12 @@ se guarda en VeinStack y el chat puede empezar limpio cuando acaba un trabajo en
 - **Antes de limpiar comprueba el programa, no la memoria del modelo**: `vstack coordinate clean` enseña lo que dijo la persona
   desde la última vez, y no sigue si un diseño abierto no tiene hoja, si acabó un estudio que nadie anotó o si la persona ha
   escrito mientras tanto. Después imprime la llamada de T3 Code que limpia su mismo chat; la persona lo sigue viendo entero.
+- **Una tarea que alguien está haciendo no necesita nota para limpiar**: su encargo ya está en el tablero. Se nombra, por si se habló
+  de ella después de repartirla.
+- **Sin notas de todo el proyecto no se limpia**: pide las normas de la persona o `--no-rules`, si nunca dijo ninguna.
+- **Un mensaje escrito mientras se limpia también se lee**: se enseña hasta ahora, no hasta la limpieza.
+- **Todo cabe en 16 KB** (`handover_text.blood`): primero el traspaso y el tablero, luego las notas y lo último que se habló. Lo que se
+  deja fuera se cuenta. De una cita se guarda el principio y el final, porque lo que importa es lo que la persona dijo de ella.
 - **Una hoja que nadie enlazó no se pierde en silencio.** Al repartir se dice qué hojas van y cuáles no, y el encargo nombra los
   otros temas hablados para que se puedan leer.
 - **Un proyecto, un coordinador.** Si otro chat ejecuta `vstack coordinate`, se le dice quién lo lleva y pregunta a la persona;
