@@ -95,6 +95,39 @@ test "a v26 store takes the notes of its reviews and keeps all it had" {
     }
 }
 
+/// Every value of the columns a table had, row by row.
+priv fn contents(file: str, table: str, names: str) -> str needs { vstack.sqlite.Sys } fails { sql.Error } {
+    let each = std.text.join(["quote($name)" for name in names.split(",")], " || '|' || ")
+    cell(file, "SELECT coalesce(group_concat(line, char(10)), '') FROM (SELECT $each AS line FROM $table ORDER BY rowid)")?
+}
+
+test "a v27 store takes more repositories and answers what it answered" {
+    provide { std.sys.Host, vstack.sqlite.Sys, Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-v27")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        store_at(home, 27)?
+        raw(home, "UPDATE projects SET prefix = CASE id WHEN 'p1' THEN 'T' ELSE 'U' END; UPDATE tasks SET key = 'U-002' WHERE id = 't2'; UPDATE attempts SET worktree = 'C:/w', branch = 'b', base_commit = 'a1'; INSERT INTO attempt_commits (attempt_id, position, sha) SELECT id, 1, 'b2' FROM attempts")?
+        let file = db_path(home)
+        let tables = ["projects", "tasks", "attempts", "attempt_commits", "task_events", "task_acceptance"]
+        let shapes = [columns(file, table)? for table in tables]
+        let before = [contents(file, tables[i], shapes[i])? for i in 0..tables.len()]
+        assert before.all({ rows => rows.len() > 0 }) && cell(file, "SELECT count(*) FROM sqlite_master WHERE name = 'attempt_repositories'")? == "0"
+        open_and(Options { home: home.clone() }, "")?
+        assert version_of(file)? == "$LATEST"
+        assert [contents(file, tables[i], shapes[i])? for i in 0..tables.len()] == before
+        assert cell(file, "SELECT count(*) FROM attempts WHERE repository IS NOT NULL")? == "0"
+        provide { vstack.sqlite.Open(file, connection()), Records.Live("m") } {
+            provide { Migrated(Options { home: home.clone() }) } {
+                for task in list_tasks(.None, .None)? {
+                    assert !vstack.contracts.encode(task).contains("repositor")
+                    for attempt in list_attempts(task.project_id, task.key)? { assert !vstack.contracts.encode(attempt).contains("repositor") }
+                }
+            }
+        }
+    }
+}
+
 test "a migration that fails halfway leaves the store at its version, without the step's changes" {
     provide { std.sys.Host, vstack.sqlite.Sys, Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-halfway")?

@@ -10,6 +10,8 @@ priv struct GuardRequest {
     priv provider: Option<str>,
     priv model: Option<str>,
     priv branch: Option<str>,
+    /// Whose branch it is; empty for the main repository.
+    priv repository: str,
     priv limits: Option<vstack.contracts.PolicyLimits>,
     /// Why the policy resolved no route for the start; absent when the caller named one.
     priv route_unresolved: Option<str>,
@@ -44,12 +46,15 @@ priv struct LaterWorkRow {
     priv repair_of: Option<str>,
     priv event: str,
     priv note: Option<str>,
+    priv repository: Option<str>,
+    priv root_path: str,
 }
 
 /// What a decision to skip the review covers.
 priv struct SkippedReview {
     priv id: str,
-    priv head: Option<str>,
+    /// Where it left each repository.
+    priv heads: Vec<RepositoryHead>,
 }
 
 /// What the task's reviews say about the work an integration would take. `standing` objections hold
@@ -147,7 +152,7 @@ priv fn integration_branch(request: GuardRequest) -> Option<Refusal> {
 priv fn integration_lock(request: GuardRequest) -> Option<Refusal> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     if !(request.kind is .Integration) { return .None }
     let .Some(branch) = request.branch else { return .None }
-    let live = live_keys(request.project_id, sql"a.kind = 'integration' AND a.branch = $branch")?
+    let live = live_keys(request.project_id, sql"a.kind = 'integration' AND a.branch = $branch AND COALESCE(a.repository, '') = ${request.repository}")?
     if live.len() == 0 { return .None }
     refusal_of(.Integration, "integration_locked", "$branch already has a live integration (${listed(live)}); finish it first, or $OVERRIDE_HINT")
 }
@@ -159,12 +164,16 @@ priv fn commits_added(note: Option<str>) -> i64 {
     count
 }
 
+priv fn is_decided(decision: SkippedReview, repository: str, sha: str) -> bool {
+    decision.heads.any({ own => own.repository == repository && vstack.domain.same_commit(own.sha, sha) })
+}
+
 /// The first attempt that started, or recorded a commit other than the decided head, after the
 /// decision: the skip did not cover that work. Commits are only ever appended, so the ones added
 /// since are the last of the attempt.
 priv fn work_after(task_id: str, decision: SkippedReview) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let later = rows<LaterWorkRow>(sql"SELECT a.id, a.key, a.kind, a.repair_of, e.kind AS event, e.note
-        FROM task_events e JOIN attempts a ON a.id = e.attempt_id
+    let later = rows<LaterWorkRow>(sql"SELECT a.id, a.key, a.kind, a.repair_of, e.kind AS event, e.note, a.repository, p.root_path
+        FROM task_events e JOIN attempts a ON a.id = e.attempt_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
         WHERE a.task_id = $task_id AND e.id > ${decision.id} AND e.kind IN ('attempt_started', 'attempt_updated')
         ORDER BY e.id")?
     let added: Map<str, i64> = Map.new()
@@ -174,11 +183,26 @@ priv fn work_after(task_id: str, decision: SkippedReview) -> Option<str> needs {
         let count = (added.lookup(row.id) ?? 0) + commits_added(row.note)
         added.insert(row.id.clone(), count)
         for sha in cells(sql"SELECT sha AS cell FROM attempt_commits WHERE attempt_id = ${row.id} ORDER BY position DESC LIMIT $count")? {
-            let covered = decision.head is .Some(head) && vstack.domain.same_commit(sha, head)
-            if !covered { return .Some("${row.key} recorded a commit") }
+            if !is_decided(decision, row.repository ?? "", sha) { return .Some("${row.key} recorded a commit") }
+        }
+        if !(row.note.clone() ?? "").contains("commit in ") { continue }
+        for own in other_repositories(sql"a.id = ${row.id}")?.lookup(row.id) ?? [] {
+            if own.commits.is_empty() { continue }
+            if !is_decided(decision, if own.repository == row.root_path { "" } else { own.repository.clone() }, own.commits[own.commits.len() - 1]) { return .Some("${row.key} recorded a commit in ${folder_name(own.repository)}") }
         }
     }
     .None
+}
+
+priv fn decided_heads(record: std.json.Value) -> Vec<RepositoryHead> {
+    let out: Vec<RepositoryHead> = []
+    let .Some(others) = record.get_view("others") else { return out }
+    if others is .List { items } {
+        for i in 0..items.len() {
+            if vstack.domain.text_field(items[i], "repository") is .Some(repository) && vstack.domain.text_field(items[i], "head") is .Some(sha) { out.push(RepositoryHead { repository, sha }) }
+        }
+    }
+    out
 }
 
 /// The skip a `review_decision` note records, unless it asks for a review or cannot be read.
@@ -186,8 +210,10 @@ priv fn skipped_review(row: NoteRow) -> Option<SkippedReview> {
     let .Some(note) = row.note else { return .None }
     let .Some(record) = vstack.domain.parse_json_object(.Some(note.clone())) else { return .None }
     if !(record.get_view("review") is .Some(review) && review.as_bool() == .Some(false)) { return .None }
-    let .Some(head) = record.get_view("head") else { return .Some(SkippedReview { id: row.id.clone(), head: .None }) }
-    if head.is_null() || head.is_str() { .Some(SkippedReview { id: row.id.clone(), head: head.as_str() }) } else { .None }
+    let heads = decided_heads(record)
+    let .Some(head) = record.get_view("head") else { return .Some(SkippedReview { id: row.id.clone(), heads }) }
+    if head.as_str() is .Some(sha) { heads.push(RepositoryHead { repository: vstack.domain.text_field(record, "repository") ?? "", sha }) }
+    if head.is_null() || head.is_str() { .Some(SkippedReview { id: row.id.clone(), heads }) } else { .None }
 }
 
 /// Why the task's newest review_decision does not let an integration start.
@@ -208,11 +234,11 @@ priv fn review_state(request: GuardRequest) -> ReviewState needs { sql.Db, vstac
     if reviews.len() == 0 { return .Missing }
     reviews.sort_by(|a: Judged, b: Judged| -> Ordering { vstack.domain.locale_compare(a.row.ended_at ?? "", b.row.ended_at ?? "") })
     let subject = vstack.domain.review_subject([attempt_work(attempt.row) for attempt in attempts])
-    let head: Option<str> = .None
-    if subject is .Some(work) { for attempt in attempts { if attempt.row.key == work.key { head = attempt.recorded.clone() } } }
+    let heads: Vec<RepositoryHead> = []
+    if subject is .Some(work) { for attempt in attempts { if attempt.row.key == work.key { heads = attempt.recorded.clone() } } }
     let current: Option<Judged> = .None
     for review in reviews {
-        if review.row.verdict is .Some(_) && review.head is .Some(read) && head is .Some(sha) && vstack.domain.same_commit(read, sha) { current = .Some(review.clone()) }
+        if review.row.verdict is .Some(_) && covers(review.heads, heads) { current = .Some(review.clone()) }
     }
     let judged = current.clone() ?? reviews[reviews.len() - 1].clone()
     let .Some(verdict) = known(judged.row.verdict) else { return .Open }
@@ -224,15 +250,16 @@ priv fn review_state(request: GuardRequest) -> ReviewState needs { sql.Db, vstac
         return .Refused { why: "$key has no implementation attempt for $review to have reviewed; record one first", standing: changes }
     }
     if current is .Some(_) {
-        return .Refused { why: "$review asked for changes on ${head.clone() ?? ""}; repair it with 'vstack delegate $key --repair-of ${work.key}'", standing: true }
+        return .Refused { why: "$review asked for changes on ${heads_text(heads)}; repair it with 'vstack delegate $key --repair-of ${work.key}'", standing: true }
     }
-    let .Some(read) = judged.head else {
+    let read = heads_text(judged.heads)
+    if judged.heads.is_empty() {
         return .Refused { why: "$review names no reviewed commit; record it with 'vstack attempt update $review --add-commit <sha>'", standing: changes }
     }
-    let .Some(sha) = head else {
+    if heads.is_empty() {
         return .Refused { why: "${work.key} records no commit to compare with the review of $read in $review; record it with 'vstack attempt update ${work.key} --add-commit <sha>'", standing: changes }
     }
-    .Refused { why: "$review reviewed $read, but ${work.key} is at $sha; review it again with 'vstack delegate $key --kind review --to <provider:model> --why <text>'", standing: false }
+    .Refused { why: "$review reviewed $read, but ${work.key} is at ${heads_text(heads)}; review it again with 'vstack delegate $key --kind review --to <provider:model> --why <text>'", standing: false }
 }
 
 /// An integration needs an accepted review of the commit it takes, or a decision that skips one.

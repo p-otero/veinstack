@@ -42,6 +42,7 @@ priv struct AttemptRow {
     priv last_verified: Option<str>,
     priv remaining: Option<str>,
     priv instructions: Option<str>,
+    priv repository: Option<str>,
 }
 
 @derive(sql.Row)
@@ -57,7 +58,7 @@ priv fn check_of(row: CheckRow) -> vstack.contracts.AttemptCheck {
 }
 
 /// An attempt from its row and the rows it owns: commits and checks in order, the repaired key.
-priv fn attempt_of(row: AttemptRow, task_key: str, commits: Vec<str>, checks: Vec<vstack.contracts.AttemptCheck>, repair_of: Option<str>) -> vstack.contracts.Attempt {
+priv fn attempt_of(row: AttemptRow, task_key: str, commits: Vec<str>, checks: Vec<vstack.contracts.AttemptCheck>, repair_of: Option<str>, others: Vec<vstack.contracts.AttemptRepository>) -> vstack.contracts.Attempt {
     let fallbacks: Vec<std.json.Value> = []
     if vstack.domain.from_json(row.fallbacks) is .List { items } { for i in 0..items.len() { fallbacks.push(items[i].clone()) } }
     let last: Option<str> = if commits.len() > 0 { .Some(commits[commits.len() - 1].clone()) } else { .None }
@@ -106,6 +107,8 @@ priv fn attempt_of(row: AttemptRow, task_key: str, commits: Vec<str>, checks: Ve
         remaining: row.remaining.clone(),
         checks: checks.clone(),
         instructions: row.instructions.clone(),
+        repository: row.repository.clone(),
+        other_repositories: others.clone(),
     }
 }
 
@@ -113,7 +116,7 @@ priv fn load_attempt(row: AttemptRow, task_key: str) -> vstack.contracts.Attempt
     let commits = cells(sql"SELECT sha AS cell FROM attempt_commits WHERE attempt_id = ${row.id} ORDER BY position")?
     let checks = rows<CheckRow>(sql"SELECT position, command, result, detail FROM attempt_checks WHERE attempt_id = ${row.id} ORDER BY position")?
     let repaired: Option<str> = if row.repair_of is .Some(id) { one_cell(sql"SELECT key AS cell FROM attempts WHERE id = $id")? } else { .None }
-    attempt_of(row, task_key, commits, [check_of(check) for check in checks], repaired)
+    attempt_of(row, task_key, commits, [check_of(check) for check in checks], repaired, other_repositories(sql"a.id = ${row.id}")?.lookup(row.id) ?? [])
 }
 
 /// Every thread an attempt of the project records, finished attempts included.
@@ -151,6 +154,10 @@ pub struct WorktreeTask {
 
 /// Every worktree an attempt of the project recorded, the latest attempt last.
 pub fn list_worktree_tasks(project_id: str) -> Vec<WorktreeTask> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    rows<WorktreeTask>(sql"SELECT a.worktree, t.key, t.title FROM attempts a JOIN tasks t ON t.id = a.task_id
-        WHERE t.project_id = $project_id AND a.worktree IS NOT NULL ORDER BY a.started_at, a.id")?
+    rows<WorktreeTask>(sql"SELECT worktree, key, title FROM (
+            SELECT a.worktree, t.key, t.title, a.started_at, a.id FROM attempts a JOIN tasks t ON t.id = a.task_id
+            WHERE t.project_id = $project_id AND a.worktree IS NOT NULL
+            UNION ALL
+            SELECT r.worktree, t.key, t.title, a.started_at, a.id FROM attempt_repositories r JOIN attempts a ON a.id = r.attempt_id JOIN tasks t ON t.id = a.task_id
+            WHERE t.project_id = $project_id AND r.worktree IS NOT NULL) ORDER BY started_at, id")?
 }

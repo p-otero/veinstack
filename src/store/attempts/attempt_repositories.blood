@@ -1,0 +1,147 @@
+/// What an attempt did in the repositories of its project besides the one its own columns tell of.
+namespace vstack.store
+
+/// What an update changes of an attempt in one repository; an absent field stays.
+@derive(Show)
+pub struct RepositoryPatch {
+    pub repository: str,
+    pub worktree: Option<str> = .None,
+    pub branch: Option<str> = .None,
+    pub base_commit: Option<str> = .None,
+    pub add_commits: Vec<str> = [],
+}
+
+/// The commit a review read in one repository more.
+@derive(Eq, Show)
+pub struct ReviewedIn {
+    pub repository: str,
+    pub head: str,
+}
+
+@derive(sql.Row)
+priv struct AttemptRepositoryRow {
+    priv owner: str,
+    priv repository: str,
+    priv worktree: Option<str>,
+    priv branch: Option<str>,
+    priv base_commit: Option<str>,
+    priv reviewed_head: Option<str>,
+    priv from_report: i64,
+}
+
+@derive(sql.Row)
+priv struct RepositoryCommitRow {
+    priv owner: str,
+    priv repository: str,
+    priv sha: str,
+}
+
+/// Those of every attempt that `filter` keeps, in order; `a` is the attempt and `t` its task.
+priv fn other_repositories(filter: sql.Query) -> Map<str, Vec<vstack.contracts.AttemptRepository>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, Vec<vstack.contracts.AttemptRepository>> = Map.new()
+    let found = rows<AttemptRepositoryRow>(sql"SELECT r.attempt_id AS owner, r.repository, r.worktree, r.branch, r.base_commit, r.reviewed_head, r.from_report
+        FROM attempt_repositories r JOIN attempts a ON a.id = r.attempt_id JOIN tasks t ON t.id = a.task_id WHERE $filter ORDER BY r.attempt_id, r.position")?
+    if found.is_empty() { return out }
+    let commits: Map<str, Vec<str>> = Map.new()
+    for row in rows<RepositoryCommitRow>(sql"SELECT c.attempt_id AS owner, c.repository, c.sha FROM attempt_repository_commits c
+        JOIN attempts a ON a.id = c.attempt_id JOIN tasks t ON t.id = a.task_id WHERE $filter ORDER BY c.attempt_id, c.repository, c.position")? {
+        gather(mut commits, "${row.owner} ${row.repository}", row.sha.clone())
+    }
+    for row in found {
+        gather(mut out, row.owner, vstack.contracts.AttemptRepository {
+            repository: row.repository.clone(),
+            worktree: row.worktree.clone(),
+            branch: row.branch.clone(),
+            base_commit: row.base_commit.clone(),
+            commits: commits.lookup("${row.owner} ${row.repository}") ?? [],
+            reviewed_head: row.reviewed_head.clone(),
+            from_report: if row.from_report == 1 { .Some(true) } else { .None },
+        })
+    }
+    out
+}
+
+priv fn ensure_repository(attempt_id: str, repository: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exec(sql"INSERT OR IGNORE INTO attempt_repositories (attempt_id, position, repository)
+        VALUES ($attempt_id, (SELECT COALESCE(MAX(position), 0) + 1 FROM attempt_repositories WHERE attempt_id = $attempt_id), $repository)")?
+}
+
+/// Writes a patch and answers what changed, as its event names it.
+priv fn patch_repository(attempt_id: str, patch: RepositoryPatch, from_report: bool) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let repository = patch.repository.clone()
+    ensure_repository(attempt_id, repository)?
+    let name = folder_name(repository)
+    let sets: Vec<sql.Query> = []
+    let changed: Vec<str> = []
+    if patch.worktree is .Some(value) { sets.push(sql"worktree = $value"); changed.push("worktree in $name") }
+    if patch.branch is .Some(value) { sets.push(sql"branch = $value"); changed.push("branch in $name") }
+    let reported: i64 = if from_report { 1 } else { 0 }
+    if !sets.is_empty() { sets.push(sql"from_report = $reported") }
+    if patch.base_commit is .Some(value) { sets.push(sql"base_commit = $value"); changed.push("base in $name") }
+    if !sets.is_empty() { exec(sql"UPDATE attempt_repositories ${sql.set_all(sets)} WHERE attempt_id = $attempt_id AND repository = $repository")? }
+    for given_sha in patch.add_commits {
+        let sha = vstack.domain.text("commit", .Some(given_sha.clone()))?
+        if exists(sql"SELECT 1 AS found FROM attempt_repository_commits WHERE attempt_id = $attempt_id AND repository = $repository AND sha = $sha")? { continue }
+        exec(sql"INSERT INTO attempt_repository_commits (attempt_id, repository, position, sha)
+            VALUES ($attempt_id, $repository, (SELECT COALESCE(MAX(position), 0) + 1 FROM attempt_repository_commits WHERE attempt_id = $attempt_id AND repository = $repository), $sha)")?
+        changed.push("commit in $name")
+    }
+    changed
+}
+
+/// A commit in one repository; the main one of the project has no name.
+@derive(Eq, Show)
+priv struct RepositoryHead {
+    priv repository: str,
+    priv sha: str,
+}
+
+@derive(sql.Row)
+priv struct HeadRow {
+    priv owner: str,
+    priv repository: str,
+    priv sha: str,
+}
+
+/// The last commit that each attempt of a task recorded in each repository, by attempt.
+priv fn recorded_heads(task_id: str) -> Map<str, Vec<RepositoryHead>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    heads_by_attempt(sql"SELECT owner, repository, sha FROM (
+            SELECT c.attempt_id AS owner, COALESCE(a.repository, '') AS repository, c.sha, c.position, 0 AS other
+            FROM attempt_commits c JOIN attempts a ON a.id = c.attempt_id WHERE a.task_id = $task_id
+            UNION ALL
+            SELECT c.attempt_id, CASE WHEN c.repository = p.root_path THEN '' ELSE c.repository END, c.sha, c.position, 1
+            FROM attempt_repository_commits c JOIN attempts a ON a.id = c.attempt_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+            WHERE a.task_id = $task_id) ORDER BY owner, other, repository, position")?
+}
+
+/// What a review says it read in the repositories that are not the first of its attempt.
+priv fn reviewed_heads(task_id: str) -> Map<str, Vec<RepositoryHead>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    heads_by_attempt(sql"SELECT r.attempt_id AS owner, CASE WHEN r.repository = p.root_path THEN '' ELSE r.repository END AS repository, r.reviewed_head AS sha
+        FROM attempt_repositories r JOIN attempts a ON a.id = r.attempt_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+        WHERE a.task_id = $task_id AND r.reviewed_head IS NOT NULL ORDER BY r.attempt_id, r.position")?
+}
+
+/// The last of each repository wins, in the order the rows name them.
+priv fn heads_by_attempt(query: sql.Query) -> Map<str, Vec<RepositoryHead>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, Vec<RepositoryHead>> = Map.new()
+    for row in rows<HeadRow>(query)? {
+        let own = (out.remove(row.owner) ?? []).filter({ head => head.repository != row.repository })
+        own.push(RepositoryHead { repository: row.repository.clone(), sha: row.sha.clone() })
+        out.insert(row.owner.clone(), own)
+    }
+    out
+}
+
+/// Whether who read `read` read all of `wanted`: the same commit in each of its repositories. Nothing covers nothing.
+priv fn covers(read: Vec<RepositoryHead>, wanted: Vec<RepositoryHead>) -> bool {
+    if wanted.is_empty() { return false }
+    for head in wanted {
+        if !read.any({ own => own.repository == head.repository && vstack.domain.same_commit(own.sha, head.sha) }) { return false }
+    }
+    true
+}
+
+/// `abc, def in engine`.
+priv fn heads_text(heads: Vec<RepositoryHead>) -> str {
+    std.text.join([if head.repository.is_empty() { head.sha.clone() } else { "${head.sha} in ${folder_name(head.repository)}" } for head in heads], ", ")
+}

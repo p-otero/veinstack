@@ -17,20 +17,15 @@ priv struct VerdictRow {
     priv verdict: Option<Word<vstack.contracts.AttemptVerdict>>,
     priv ended_at: Option<str>,
     priv reviewed_head: Option<str>,
+    priv repository: Option<str>,
 }
 
-@derive(sql.Row)
-priv struct CommitRow {
-    priv attempt_id: str,
-    priv sha: str,
-}
-
-/// An attempt with the commit a review read, or the last one any other attempt recorded.
+/// An attempt with the commits a review read, or the last ones any other attempt recorded, one for each repository.
 priv struct Judged {
     priv row: VerdictRow,
-    /// The last commit the attempt recorded.
-    priv recorded: Option<str>,
-    priv head: Option<str>,
+    /// The last commit the attempt recorded in each.
+    priv recorded: Vec<RepositoryHead>,
+    priv heads: Vec<RepositoryHead>,
 }
 
 priv fn is_commit_sha(text: str) -> bool {
@@ -57,29 +52,28 @@ priv fn review_conclusion(row: AttemptRow, status: vstack.contracts.AttemptStatu
     ReviewConclusion { verdict: .Some(concluded), reviewed_head: if head is .Some(sha) { .Some(vstack.domain.js_lower(sha)) } else { .None } }
 }
 
-/// The last commit of every attempt `filter` names; `a` is the attempt.
-priv fn last_commits(filter: sql.Query) -> Map<str, str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let out: Map<str, str> = Map.new()
-    for commit in rows<CommitRow>(sql"SELECT c.attempt_id, c.sha FROM attempt_commits c JOIN attempts a ON a.id = c.attempt_id
-        WHERE $filter ORDER BY c.attempt_id, c.position")? { out.insert(commit.attempt_id.clone(), commit.sha.clone()) }
-    out
-}
-
 priv fn attempt_work(row: VerdictRow) -> vstack.domain.AttemptWork {
     vstack.domain.AttemptWork { key: row.key.clone(), kind: row.kind.value, repair_of: row.repair_of.clone(), status: row.status.value }
 }
 
 priv fn judged_attempts(task_id: str) -> Vec<Judged> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    let heads = last_commits(sql"a.task_id = $task_id")?
-    let found = rows<VerdictRow>(sql"SELECT id, key, seq, kind, status, repair_of, verdict, ended_at, reviewed_head
+    let recorded = recorded_heads(task_id)?
+    let reviewed = reviewed_heads(task_id)?
+    let found = rows<VerdictRow>(sql"SELECT id, key, seq, kind, status, repair_of, verdict, ended_at, reviewed_head, repository
         FROM attempts WHERE task_id = $task_id ORDER BY seq")?
-    [Judged { row: row.clone(), recorded: heads.lookup(row.id), head: either(row.reviewed_head, heads.lookup(row.id)) } for row in found]
+    let out: Vec<Judged> = []
+    for row in found {
+        let own = recorded.lookup(row.id) ?? []
+        let read: Vec<RepositoryHead> = []
+        if row.reviewed_head is .Some(sha) { read.push(RepositoryHead { repository: row.repository.clone() ?? "", sha: sha.clone() }) }
+        for other in reviewed.lookup(row.id) ?? [] { read.push(other.clone()) }
+        out.push(Judged { row: row.clone(), recorded: own.clone(), heads: if read.is_empty() { own } else { read } })
+    }
+    out
 }
 
-priv fn answers(later: Judged, changes: Judged, subject_head: Option<str>) -> bool {
-    let .Some(read) = later.head else { return false }
-    if !(known(later.row.verdict) is .Some(.Accept)) { return false }
-    (changes.head is .Some(sha) && vstack.domain.same_commit(sha, read)) || (subject_head is .Some(sha) && vstack.domain.same_commit(sha, read))
+priv fn answers(later: Judged, changes: Judged, subject_heads: Vec<RepositoryHead>) -> bool {
+    known(later.row.verdict) is .Some(.Accept) && (covers(later.heads, changes.heads) || covers(later.heads, subject_heads))
 }
 
 /// Why a review that asked for changes keeps a task open: no later work succeeded and no later
@@ -87,8 +81,8 @@ priv fn answers(later: Judged, changes: Judged, subject_head: Option<str>) -> bo
 priv fn standing_changes(task: TaskNode) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let attempts = judged_attempts(task.id)?
     let subject = vstack.domain.review_subject([attempt_work(attempt.row) for attempt in attempts])
-    let subject_head: Option<str> = .None
-    if subject is .Some(work) { for attempt in attempts { if attempt.row.key == work.key { subject_head = attempt.head.clone() } } }
+    let subject_heads: Vec<RepositoryHead> = []
+    if subject is .Some(work) { for attempt in attempts { if attempt.row.key == work.key { subject_heads = attempt.heads.clone() } } }
     let ended = attempts.filter { attempt => attempt.row.status.value is .Succeeded }
     ended.sort_by(|a: Judged, b: Judged| -> Ordering { vstack.domain.locale_compare(a.row.ended_at ?? "", b.row.ended_at ?? "") })
     let at = ended.len()
@@ -99,11 +93,11 @@ priv fn standing_changes(task: TaskNode) -> Option<str> needs { sql.Db, vstack.s
         let answered = false
         for i in 0..ended.len() {
             let repaired = ended[i].row.kind.value.is_writing() && ended[i].row.seq > review.row.seq
-            answered = answered || repaired || (i > at && answers(ended[i], review, subject_head))
+            answered = answered || repaired || (i > at && answers(ended[i], review, subject_heads))
         }
         if answered { continue }
         let repair = if subject is .Some(work) { "repair it with 'vstack delegate ${task.key} --repair-of ${work.key}', " } else { "" }
-        let on = if review.head is .Some(sha) { " on $sha" } else { "" }
+        let on = if review.heads.is_empty() { "" } else { " on ${heads_text(review.heads)}" }
         return .Some("${task.key}: ${review.row.key} asked for changes$on and nothing answers it; ${repair}review it again, or use --override --reason <text> to close it anyway")
     }
     .None

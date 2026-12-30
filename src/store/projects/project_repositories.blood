@@ -1,0 +1,106 @@
+namespace vstack.store
+
+pub struct AddRepositoryInput {
+    pub path: str,
+    pub name: str,
+    pub remote_url: Option<str> = .None,
+}
+
+@derive(sql.Row)
+priv struct RepositoryRow {
+    priv id: str,
+    priv project_id: str,
+    priv path: str,
+    priv name: str,
+    priv remote_url: Option<str>,
+    priv created_at: str,
+}
+
+@derive(sql.Row)
+priv struct PlannedRow {
+    priv owner: str,
+    priv repository: str,
+}
+
+priv fn repository_of_row(row: RepositoryRow) -> vstack.contracts.ProjectRepository {
+    vstack.contracts.ProjectRepository {
+        id: row.id.clone(), project_id: row.project_id.clone(), path: row.path.clone(), name: row.name.clone(), remote_url: row.remote_url.clone(), created_at: row.created_at.clone(),
+    }
+}
+
+/// The repositories that every project named outside its folder.
+pub fn named_repositories() -> Vec<vstack.contracts.ProjectRepository> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [repository_of_row(row) for row in rows<RepositoryRow>(sql"SELECT id, project_id, path, name, remote_url, created_at FROM project_repositories ORDER BY project_id, name")?]
+}
+
+/// Names a repository as one of the project. Whether it may be its own is for the caller to know.
+pub fn add_repository(project_id: str, input: AddRepositoryInput) -> vstack.contracts.ProjectRepository needs { Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let name = vstack.domain.text("name", .Some(input.name.clone()))?
+    let path = normalize_path(input.path)?
+    if exists(sql"SELECT 1 AS found FROM project_repositories WHERE project_id = $project_id AND name = $name")? {
+        fail rejection("conflict", "the project already has a repository named '$name'; pass --name")
+    }
+    let id = Records.fresh_id()?
+    exec(sql"INSERT INTO project_repositories (id, machine_id, project_id, path, name, remote_url, created_at)
+        VALUES ($id, ${Records.machine()}, $project_id, $path, $name, ${vstack.domain.opt_text(input.remote_url)}, ${now_text()})")?
+    let .Some(row) = one<RepositoryRow>(sql"SELECT id, project_id, path, name, remote_url, created_at FROM project_repositories WHERE id = $id")? else {
+        fail rejection("not_found", "repository '$name' not found")
+    }
+    repository_of_row(row)
+}
+
+/// The project stops having it. What its tasks did there stays written.
+pub fn remove_repository(id: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exec(sql"DELETE FROM project_repositories WHERE id = $id")?
+}
+
+/// A repository of the project is now at `to`: the row that names it, the tasks planned there and the attempts that
+/// worked there follow it. Answers how many attempts.
+pub fn move_repository(project_id: str, from: str, to: str) -> i64 needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { follow_repository(project_id, from, normalize_path(to)?)? } }?
+}
+
+priv fn own_attempts(project_id: str) -> sql.Query { sql"(SELECT a.id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.project_id = $project_id)" }
+
+/// The repositories, besides the main one, that the tasks of a project were planned in or worked in.
+pub fn worked_repositories(project_id: str) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let own = own_attempts(project_id)
+    cells(sql"SELECT repository AS cell FROM task_repositories WHERE task_id IN (SELECT id FROM tasks WHERE project_id = $project_id)
+        UNION SELECT repository FROM attempts WHERE repository IS NOT NULL AND id IN $own
+        UNION SELECT repository FROM attempt_repositories WHERE attempt_id IN $own")?
+}
+
+priv fn follow_repository(project_id: str, from: str, to: str) -> i64 needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let own = own_attempts(project_id)
+    let known = worked_repositories(project_id)?
+    for row in cells(sql"SELECT path AS cell FROM project_repositories WHERE project_id = $project_id")? { if !known.contains(row) { known.push(row.clone()) } }
+    let key = path_key(from)?
+    let moved: i64 = 0
+    for old in known {
+        if path_key(old)? != key || old == to { continue }
+        moved += number(sql"SELECT COUNT(*) FROM (SELECT id FROM attempts WHERE repository = $old AND id IN $own
+            UNION SELECT attempt_id FROM attempt_repositories WHERE repository = $old AND attempt_id IN $own)")?
+        exec(sql"UPDATE project_repositories SET path = $to WHERE project_id = $project_id AND path = $old")?
+        exec(sql"UPDATE task_repositories SET repository = $to WHERE repository = $old AND task_id IN (SELECT id FROM tasks WHERE project_id = $project_id)")?
+        exec(sql"UPDATE attempt_repository_commits SET repository = $to WHERE repository = $old AND attempt_id IN $own")?
+        // Whoever worked in its main checkout worked in the folder that moved.
+        exec(sql"UPDATE attempt_repositories SET worktree = CASE WHEN worktree = $old THEN $to ELSE worktree END, repository = $to WHERE repository = $old AND attempt_id IN $own")?
+        exec(sql"UPDATE attempts SET worktree = CASE WHEN worktree = $old THEN $to ELSE worktree END, repository = $to WHERE repository = $old AND id IN $own")?
+    }
+    moved
+}
+
+/// The repositories each task that `filter` keeps is planned in, in order; `t` is the task.
+priv fn planned_repositories(filter: sql.Query) -> Map<str, Vec<str>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, Vec<str>> = Map.new()
+    for row in rows<PlannedRow>(sql"SELECT r.task_id AS owner, r.repository FROM task_repositories r JOIN tasks t ON t.id = r.task_id
+        WHERE $filter ORDER BY r.task_id, r.position")? { gather(mut out, row.owner, row.repository.clone()) }
+    out
+}
+
+priv fn plan_repositories(task_id: str, repositories: Vec<str>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exec(sql"DELETE FROM task_repositories WHERE task_id = $task_id")?
+    for i in 0..repositories.len() {
+        exec(sql"INSERT OR IGNORE INTO task_repositories (task_id, position, repository) VALUES ($task_id, ${i.to_i64() + 1}, ${repositories[i]})")?
+    }
+}
