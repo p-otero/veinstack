@@ -90,6 +90,19 @@ const PHONE = { width: 390, height: 844, scale: 2, touch: true }
 /** Opens the page as a phone does, by the name of another machine. */
 const fromPhone = (open, server, agent, more = {}) => open({ ...PHONE, ...more, at: `http://board-pc.localhost:${server.port}/`, before: `Object.defineProperty(navigator, 'userAgent', { value: '${agent}' });${more.before ?? ""}` })
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) Safari/604.1", ANDROID = "Mozilla/5.0 (Linux; Android 16) Chrome/140.0 Mobile Safari/537.36"
+/** The colour that iOS gives its status bar, or null when it finds none and blurs the top of the page instead: that of the
+ * fixed box, wide and more than 10px tall, that is 4px under the top, whatever it paints and whether it can be pressed. */
+const statusColour = (page) => page.evaluate(`(() => {
+  const all = document.head.appendChild(document.createElement('style'))
+  all.textContent = '* { pointer-events: auto !important }'
+  let own = document.elementFromPoint(innerWidth / 2, 4)
+  while (own && getComputedStyle(own).position !== 'fixed') own = own.parentElement
+  all.remove()
+  if (!own) return null
+  const { width, height } = own.getBoundingClientRect(), { backgroundColor, opacity, visibility } = getComputedStyle(own)
+  const taken = width >= innerWidth * 0.9 && height > 10 && height < innerHeight * 0.9 && opacity === '1' && visibility === 'visible'
+  return taken && /^rgb\\(/.test(backgroundColor) ? backgroundColor : null
+})()`)
 /** What a camera reads in a picture of the page, or null without an ffmpeg that has quirc. */
 const readCode = (picture) => {
   const { status, stderr } = spawnSync("ffmpeg", ["-hide_banner", "-i", "-", "-vf", "quirc", "-f", "null", "-"], { input: picture, encoding: "utf8" })
@@ -622,6 +635,28 @@ const CASES = {
     const kept = await fromPhone(open, server, IPHONE, { before: "Object.defineProperty(navigator, 'standalone', { value: true })" })
     await shows(kept, "Harbour map")
     assert(!(await seen(kept, "Keep it on your home screen")), "nor where it is already an app")
+  },
+  "an iPhone shows the whole top bar, sharp and under its status bar": async (open, server, shot) => {
+    server.rules["/api/phone"] = () => [403, { error: "only there", code: "only_here" }]
+    server.board.projects.find((own) => own.prefix === "TDW").coordinator = { title: "Tidewater", href: "https://app.t3.codes/local/meta-tidewater" }
+    // From its icon the page starts under the status bar; where it starts at the top of the screen, it is told how tall that is.
+    for (const [name, notch, height] of [["icon", 0, 785], ["whole", 59, 844]]) {
+      const page = await fromPhone(open, server, IPHONE, { notch, height, strip: 34, before: "Object.defineProperty(navigator, 'standalone', { value: true })" })
+      await shows(page, "Harbour map")
+      const bar = await page.evaluate(`[...document.querySelectorAll('button[aria-label]')].map(own => [own.ariaLabel, own.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && box.top < ${notch} + 40).map(([label, box]) => [label, box.left, box.top, box.right, box.bottom])`)
+      assert(["Open navigation", "Project: ", "Right now, ", "Open the Meta Thread"].every((label) => bar.some(([own]) => own.startsWith(label))), "what the bar has", bar)
+      same(bar.filter(([, left, top, right]) => left < 0 || top < notch || right > PHONE.width), [], "what is cut or under the status bar")
+      same(await statusColour(page), "rgb(255, 255, 255)", "the colour of the status bar")
+      await shot(page, `phone-top-${name}`)
+      await page.media({ "prefers-color-scheme": "dark" })
+      await page.settle(300)
+      same(await statusColour(page), "rgb(10, 10, 10)", "its colour in the dark")
+      await shot(page, `phone-top-${name}-dark`)
+      await tap(page, "Open navigation")
+      await until("the drawer", () => control(page, "Close navigation"), 2000)
+    }
+    const chosen = await fromPhone(open, server, IPHONE, { before: "localStorage.setItem('vstack-board.color-scheme', 'dark')" })
+    same(await statusColour(chosen), "rgb(10, 10, 10)", "the colour of the scheme that was chosen")
   },
   "a phone keeps the last board while the PC is silent, and says what to look at when it has none": async (open, server, shot) => {
     server.rules["/api/phone"] = () => [403, { error: "only there", code: "only_here" }]

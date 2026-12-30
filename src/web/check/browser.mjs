@@ -73,7 +73,7 @@ export const launch = async (name = "chrome", flags = []) => {
     socket.send(JSON.stringify({ id, method, params, sessionId }))
   })
 
-  const open = async (url, { width = 1440, height = 900, scale = 1, touch = false, strip = 0, media = {}, before = "", ready = READY, context } = {}) => {
+  const open = async (url, { width = 1440, height = 900, scale = 1, touch = false, strip = 0, notch = 0, media = {}, before = "", ready = READY, context } = {}) => {
     const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId
     const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, ...(context ? {} : { width, height }) })
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true })
@@ -88,8 +88,8 @@ export const launch = async (name = "chrome", flags = []) => {
     await call("Page.enable")
     await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: scale, mobile: touch })
     if (touch) await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 })
-    // What a phone keeps for its own gesture under the page.
-    if (strip) await call("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: strip } })
+    // What a phone keeps for its status bar over the page, and for its own gesture under it.
+    if (strip || notch) await call("Emulation.setSafeAreaInsetsOverride", { insets: { top: notch, bottom: strip } })
     const dress = (extra) => call("Emulation.setEmulatedMedia", { features: Object.entries({ "prefers-color-scheme": "light", "prefers-reduced-motion": "reduce", ...media, ...extra }).map(([name, value]) => ({ name, value })) })
     await dress({})
     if (before) await call("Page.addScriptToEvaluateOnNewDocument", { source: before })
