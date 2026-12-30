@@ -18,8 +18,14 @@ priv struct Coordination {
     repositories: Vec<vstack.work.Repository> = [],
     notes: Vec<vstack.contracts.Note> = [],
     topics: Vec<vstack.contracts.Topic> = [],
-    /// The person's last messages before the chat started clean, or in the chat it takes over from.
+    /// The person's messages that nobody has noted yet, or those of the chat it takes over from.
     said: Vec<vstack.sources.SaidMessage> = [],
+    answers: Vec<vstack.sources.SaidMessage> = [],
+    handover: Option<str> = .None,
+    handover_at: Option<str> = .None,
+    /// The tasks somebody is doing, to know which one an agent that ends was doing.
+    doing: Vec<vstack.contracts.TaskRef> = [],
+    accepted: Vec<Accepted> = [],
     cleans: vstack.contracts.CleanWhen = .Whole,
     taken: Option<TakenOver> = .None,
 }
@@ -37,6 +43,9 @@ priv struct BeforeClean {
     said: Vec<vstack.sources.SaidMessage>,
     size: i64,
     topics: Vec<vstack.contracts.Topic>,
+    doing: Vec<vstack.contracts.TaskRef> = [],
+    handover: Option<str> = .None,
+    handover_at: Option<str> = .None,
 }
 
 priv fn held_text(project: vstack.contracts.Project, chat: str, since: str, working: Vec<str>) -> str {
@@ -76,7 +85,13 @@ priv fn before_clean_text(found: BeforeClean) -> str {
     if found.behind.len() > 0 {
         append(mut out, task_ref_lines("Nothing noted of these since they were last worked on, so you cannot go on yet:", found.behind))
     }
-    out.push("Note what is missing (vstack note add), join or drop what no longer holds, and then: vstack coordinate clean --checked")
+    if found.doing.len() > 0 { append(mut out, task_ref_lines("Being done, with its assignment on the board. Note only what was said of it after you handed it out:", found.doing)) }
+    if found.size == 0 {
+        out.push("There are no notes of the whole project. Note now, one by one, the rules of the person that hold for all of it, also those you know from your own memory or the instructions of the repository, which another chat may not have: $STANDING_RULES. vstack note add --kind limit|decision --text \"…\" --why \"…\". If they never said any, add --no-rules.")
+    }
+    if handover_lines(found.handover, found.handover_at).len() > 0 { out.push("Your last handover, of ${minute_of(found.handover_at ?? "")} UTC, which this one replaces. Carry over what still waits:\n  ${beneath(found.handover ?? "", "  ")}") }
+    out.push("Then the handover, the only thing besides the notes and the board that you will remember, in ${vstack.store.HANDOVER_MOST} bytes at most and with the keys of the tasks: $HANDOVER_SAYS.")
+    out.push("Note what is missing (vstack note add), join or drop what no longer holds, and then: vstack coordinate clean --checked --handover \"…\"")
     std.text.join(out, "\n")
 }
 
@@ -92,22 +107,27 @@ priv fn memory_rules(found: Coordination) -> Vec<str> {
 
 priv fn is_inline_note(kind: vstack.contracts.NoteKind) -> bool { !(kind is .Discarded) }
 
-priv fn memory_lines(found: Coordination) -> Vec<str> {
-    let out: Vec<str> = []
+/// What it has to remember, in `room` bytes: its own notes first, then what is open and what was said last.
+priv fn memory_lines(found: Coordination, room: u64) -> Vec<str> {
+    let out: Vec<str> = handover_lines(found.handover, found.handover_at)
     if found.taken is .Some(from) {
         out.push("You took over from ${from.chat}, thread ${from.thread}.${if from.working.len() > 0 { " Still answering there: ${std.text.join(from.working, ", ")}; it passes them on, and vstack attempt reconcile tells you if one ended." } else { "" }}")
     }
+    let left = room_left(room, length_of(out))
+    let answers = answer_lines(found.answers, std.num.min(ANSWERS_MOST, std.num.max(ANSWERS_LEAST, left / 3)))
+    let rest = room_left(room, length_of(answers))
     if found.notes.len() > 0 {
         let size = vstack.store.notes_size(found.notes)
         out.push("Your notes (${notes_size_text(size)}):")
         let inline_kinds: Vec<vstack.contracts.NoteKind> = [.Limit, .Decision, .Goal, .Open]
         let used: u64 = 0
+        let most = std.num.min(COORD_NOTES_INLINE_CAP, room_left(rest, length_of(out)) / 2)
         let pointers: Vec<str> = []
         for kind in inline_kinds {
             for note in found.notes {
                 if note.kind != kind { continue }
                 let line = "  ${note_line(note)}"
-                if used + line.len() + 1 <= COORD_NOTES_INLINE_CAP {
+                if used + line.len() + 1 <= most {
                     used += line.len() + 1
                     out.push(line)
                 } else {
@@ -120,11 +140,18 @@ priv fn memory_lines(found: Coordination) -> Vec<str> {
                 pointers.push("${note.key} ${note.kind.text()} (${note.text.len()} B)")
             }
         }
-        if pointers.len() > 0 { out.push("  Other project notes (vstack note list): ${std.text.join(pointers, ", ")}") }
+        if pointers.len() > 0 { out.push("  Other project notes (vstack note list): ${named_notes(pointers)}") }
         put(mut out, nearly_full(size))
+    } else { out.push("No notes of the whole project: if the person has rules for all of it, nobody would know them after you. Note them as they come up: $STANDING_RULES.") }
+    if found.topics.len() > 0 {
+        out.push("Topics open, each with its sheet (vstack note list --task <KEY>):")
+        append(mut out, fitting(topic_lines(found.topics), std.num.min(TOPICS_MOST, room_left(rest, length_of(out)) / 3), "vstack note list"))
     }
-    if found.topics.len() > 0 { out.push("Topics open, each with its sheet (vstack note list --task <KEY>):"); append(mut out, topic_lines(found.topics)) }
-    if found.said.len() > 0 { out.push("UNDISTILLED SAID (word for word, UTC):"); append(mut out, last_said(found.said)) }
+    if found.said.len() > 0 {
+        out.push("UNDISTILLED SAID (word for word, UTC):")
+        append(mut out, last_said(found.said, std.num.min(SAID_MOST, room_left(rest, length_of(out)))))
+    }
+    append(mut out, answers)
     if out.len() > 0 { out.push("") }
     out
 }
@@ -153,7 +180,7 @@ priv fn setting_text(setting: vstack.contracts.ReviewSetting) -> str { "${review
 priv fn is_alive(liveness: Option<vstack.contracts.AttemptLiveness>) -> bool { liveness is .Some(.Running) }
 
 priv fn capped_ref_lines(heading: str, refs: Vec<vstack.contracts.TaskRef>, cap: u64, more_cmd: str) -> Vec<str> {
-    let shown: Vec<vstack.contracts.TaskRef> = [refs[i].clone() for i in 0u64..std.num.min(refs.len(), cap)]
+    let shown: Vec<vstack.contracts.TaskRef> = [vstack.contracts.TaskRef { key: refs[i].key.clone(), title: brief_title(refs[i].title) } for i in 0u64..std.num.min(refs.len(), cap)]
     let out = task_ref_lines(heading, shown)
     if refs.len() > cap { out.push("  ... and ${refs.len() - cap} more ($more_cmd)") }
     out
@@ -169,7 +196,8 @@ priv fn state_lines(found: Coordination) -> Vec<str> {
             let alive = attempt.liveness ?? .None
             lost = lost || !is_alive(alive)
             if shown < BOARD_ACTIVE_CAP {
-                out.push("  ${attempt.key} ${attempt.kind.text()}: ${liveness_word(alive)}")
+                let title = if found.doing.find({ task => task.key == attempt.task }) is .Some(task) { "  ${brief_title(task.title)}" } else { "" }
+                out.push("  ${attempt.key} ${attempt.kind.text()}: ${liveness_word(alive)}$title")
                 shown += 1
             }
         }
@@ -199,10 +227,10 @@ priv fn coordinate_delta_text(found: Coordination, note_changed: bool, board_cha
     let out: Vec<str> = ["COORD rev=${found.rev} proto=v${COORD_PROTO_VERSION} unchanged"]
     if found.said.len() > 0 {
         out.push("UNDISTILLED SAID (word for word, UTC):")
-        append(mut out, last_said(found.said))
+        append(mut out, last_said(found.said, SAID_MOST))
     }
     if note_changed {
-        let mem = memory_lines(Coordination { said: [], ..found.clone() })
+        let mem = memory_lines(Coordination { said: [], ..found.clone() }, COORDINATE_MOST)
         append(mut out, mem)
     }
     if board_changed { append(mut out, state_lines(found)) }
@@ -246,9 +274,11 @@ priv fn coordinate_text(found: Coordination) -> str {
     }
     append(mut out, memory_rules(found))
     out.push("")
-    append(mut out, memory_lines(found))
-    append(mut out, state_lines(found))
-    if found.app_unknown { out.push("Nobody has said how the app starts. Offer it to the person once; with their yes, a --kind research task proposes it, with --do \"Read vstack guide setup and follow it\".") }
+    let state = state_lines(found)
+    append(mut state, accepted_lines(found.accepted, std.num.min(ACCEPTED_MOST, room_left(COORDINATE_MOST, length_of(out) + length_of(state)) / 5)))
+    if found.app_unknown { state.push("Nobody has said how the app starts. Offer it to the person once; with their yes, a --kind research task proposes it, with --do \"Read vstack guide setup and follow it\".") }
+    append(mut out, memory_lines(found, room_left(COORDINATE_MOST, length_of(out) + length_of(state) + HEADINGS)))
+    append(mut out, state)
     std.text.join(out, "\n")
 }
 

@@ -1,0 +1,81 @@
+namespace vstack
+
+priv fn an_empty_board() -> Coordination {
+    Coordination {
+        project: read<vstack.contracts.Project>(r##"{"id":"p1","machine_id":"m","name":"havana","prefix":"HV","root_path":"C:/w/havana","remote_url":null,"coordinator_environment_id":null,"coordinator_thread_id":null,"coordinator_thread_link":null,"created_at":"2026-01-02T03:04:05.006Z"}"##),
+        setting: vstack.contracts.ReviewSetting { reviews: .Asked, from: .Default },
+        summary: vstack.contracts.StatusSummary { counts: vstack.contracts.StatusCounts { proposed: 0, todo: 0, working: 0, review: 0, blocked: 0, done: 0, cancelled: 0 }, total: 0, live_attempts: [], ready: [], proposals: [] },
+        in_review: [], blocked: [], questions: 0, has_policy: false, app_unknown: false,
+    }
+}
+
+priv fn task_named(key: str, title: str) -> vstack.contracts.TaskRef { vstack.contracts.TaskRef { key: key.clone(), title: title.clone() } }
+
+priv fn being_done(key: str) -> vstack.contracts.LiveAttempt {
+    vstack.contracts.LiveAttempt { key: "$key-A1", task: key.clone(), kind: .Implementation, status: .Active, thread_id: .None, started_at: "", liveness: .Some(.Some(.Running)) }
+}
+
+test "whoever goes on reads what was left for it, who does what and where the accepted work is" {
+    let found = an_empty_board()
+    assert coordinate_text(found).contains("No notes of the whole project: ")
+    found.notes = [sheet_note(.Limit, "nothing is published", .None)]
+    found.handover = .Some("HV-003 waits for HV-002.\n\nI asked which blue.")
+    found.handover_at = .Some("2026-01-02T03:04:05.006Z")
+    found.answers = [said_at(1, "Which blue?"), said_at(2, "HV-002 is read")]
+    found.summary.live_attempts = [being_done("HV-002")]
+    found.doing = [task_named("HV-002", "Paint")]
+    let landed = vstack.work.Landing { root: "C:/w/havana", commit: .Some("0123456789abcdef"), branch: .Some("feat/wall"), trunk: .Some("main"), in_trunk: true, pushed: .Some(false) }
+    found.accepted = [Accepted { task: task_named("HV-001", "Wall"), landings: [landed.clone()] }, Accepted { task: task_named("HV-000", "Study"), landings: [] }]
+    let text = coordinate_text(found)
+    assert text.contains("started clean, 2026-01-02 03:04 UTC. What it promises is yours to do:\n  HV-003 waits for HV-002.\n  I asked which blue.\n")
+    assert text.contains("(UTC):\n  2026-01-02 03:01  Which blue?\n  2026-01-02 03:02  HV-002 is read\n")
+    assert text.contains("  HV-002-A1 implementation: running  Paint\n")
+    assert text.contains("  HV-001  Wall: feat/wall 012345678, in main, not pushed\n  HV-000  Study")
+    assert !text.contains("No notes of the whole project")
+    landed.in_trunk = false
+    assert landing_text(landed) == "feat/wall 012345678, NOT in main"
+    landed.commit = .None
+    assert landing_text(landed).starts_with("feat/wall not found in the repository")
+}
+
+test "the most crowded board still fits, and what is left out is said" {
+    let long = "ñ".repeat(400)
+    let found = an_empty_board()
+    found.handover = .Some("h".repeat(vstack.store.HANDOVER_MOST))
+    for i in 0..60 {
+        found.notes.push(sheet_note(if i < 3 { .Limit } else { .Decision }, "note $i ${"n".repeat(120)}", .None))
+        let task = task_named("HV-$i", long)
+        found.summary.live_attempts.push(being_done(task.key))
+        found.doing.push(task.clone())
+        found.in_review.push(task.clone())
+        found.blocked.push(task.clone())
+        found.summary.ready.push(task.clone())
+        found.topics.push(vstack.contracts.Topic { key: task.key.clone(), title: long.clone(), status: .Todo, notes: [] })
+        found.accepted.push(Accepted { task, landings: [] })
+        found.said.push(said_at(1, "said $i $long$long"))
+        found.answers.push(said_at(2, "answer $i $long$long$long"))
+    }
+    let text = coordinate_text(found)
+    let size = text.len()
+    assert size <= COORDINATE_MOST
+    for part in ["note 0 ", "note 2 ", "said 59 ", "answer 59 ", "messages before these, in the chat)", "Other project notes (vstack note list): ", " more (vstack note list)", " more (vstack status)", " more (vstack task list --status done)"] { assert text.contains(part) }
+}
+
+test "a long answer keeps how it ends" {
+    let cut = without_middle("start ${"é".repeat(2000)} shall I?")
+    assert cut.starts_with("start é") && cut.ends_with("é shall I?") && cut.contains(" bytes more in the chat) …") && cut.len() < 900
+    assert without_middle("short") == "short"
+}
+
+test "before starting clean it is said what has to be noted, and what was left the last time" {
+    let empty = BeforeClean { since: "2026-01-02T03:04:05.006Z", behind: [], said: [], size: 0, topics: [], doing: [task_named("HV-002", "Paint")] }
+    let text = before_clean_text(empty)
+    assert text.contains("There are no notes of the whole project. Note now") && text.contains("add --no-rules")
+    assert text.contains("Being done, with its assignment on the board. Note only what was said of it after you handed it out:\n  HV-002  Paint")
+    assert text.contains("--checked --handover \"…\"") && !text.contains("Your last handover")
+    empty.size = 10
+    empty.handover = .Some("one\ntwo")
+    empty.handover_at = .Some("2026-01-02T03:04:05.006Z")
+    let again = before_clean_text(empty)
+    assert !again.contains("There are no notes") && again.contains("Carry over what still waits:\n  one\n  two\n")
+}

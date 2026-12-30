@@ -89,6 +89,7 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
             notes: if note_changed { vstack.store.project_notes(project.id)? } else { [] },
             topics: if note_changed { vstack.store.open_topics(project.id)? } else { [] },
             said: new_said,
+            doing: if board_changed { vstack.store.tasks_being_done(project.id)? } else { [] },
             cleans: own.clean,
             taken: .None,
         }
@@ -116,6 +117,11 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         notes: vstack.store.project_notes(project.id)?,
         topics: vstack.store.open_topics(project.id)?,
         said: said_before(own),
+        answers: answers_before(own),
+        handover: own.handover.clone(),
+        handover_at: own.handover_at.clone(),
+        doing: vstack.store.tasks_being_done(project.id)?,
+        accepted: accepted_lately(cli, project)?,
         cleans: own.clean,
         taken,
     })
@@ -128,13 +134,39 @@ priv fn waiting_for(project: vstack.contracts.Project, thread: str) -> Vec<str> 
     [attempt.key.clone() for attempt in vstack.store.live_attempts(project.id)? if attempt.coordinator_thread_id == .Some(thread.clone())]
 }
 
-/// What the person said before the chat was cleaned (after the prior distillation watermark), and in the one it took the project from.
+/// How many answers back are looked at, of which only those that fit are shown.
+priv const ANSWERS_BACK: i64 = 8
+/// Of the tasks that are only named, git is not asked anything.
+priv const ACCEPTED_LOOKED_AT: u64 = 12
+
+/// How the last turns ended in the chat that started clean, or in the one it took the project from.
+priv fn answers_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Work } {
+    let from = if own.cleaned_at is .Some(_) { own.thread_id.clone() } else { own.before.clone() }
+    let .Some(thread) = from else { return [] }
+    let found: Option<Vec<vstack.sources.SaidMessage>> = try vstack.sources.read_answers(vstack.sources.t3_state_path(), thread, ANSWERS_BACK)
+    found ?? []
+}
+
+/// What was closed in the last day, with where its code is.
+priv fn accepted_lately(cli: Cli, project: vstack.contracts.Project) -> Vec<Accepted> needs { Work } fails { vstack.contracts.VstackError } {
+    let since = vstack.domain.iso_text(std.sys.Clock.wall().ns / 1_000_000 - DAY_MS)
+    let all = vstack.work.repositories_of(project)?
+    let default_branch = project_config(cli, project).default_branch
+    let out: Vec<Accepted> = []
+    for task in vstack.store.tasks_done_since(project.id, since)? {
+        let landings = if out.len() < ACCEPTED_LOOKED_AT { vstack.work.landings(all, vstack.store.list_attempts(project.id, task.key)?, default_branch) } else { [] }
+        out.push(Accepted { task: task.clone(), landings })
+    }
+    out
+}
+
+/// What the person said since it was last noted, up to now: also what they wrote while the chat was starting clean. And in
+/// the chat it took the project from.
 priv fn said_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage> needs { Work } {
     let out: Vec<vstack.sources.SaidMessage> = []
     if own.before is .Some(other) { for one in said_in(other, "", own.since ?? "") { out.push(one.clone()) } }
-    if own.thread_id is .Some(thread) && own.cleaned_at is .Some(at) {
-        let after = own.distilled_at ?? ""
-        for one in said_in(thread, after, at) { out.push(one.clone()) }
+    if own.thread_id is .Some(thread) && own.cleaned_at is .Some(_) {
+        for one in said_in(thread, own.distilled_at ?? "", "") { out.push(one.clone()) }
     }
     out
 }
@@ -166,9 +198,11 @@ priv fn clean_chat(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
     if own.thread_id != .Some(thread.clone()) { fail vstack.contracts.VstackError { code: "not_coordinator", message: "this chat does not coordinate ${project.prefix}: vstack coordinate" } }
     let since = own.cleaned_at ?? own.since ?? ""
     let behind = vstack.store.topics_behind(project.id, own.cleaned_at)?
+    let notes = vstack.store.project_notes(project.id)?
     if !a.flag("checked") {
         let text = before_clean_text(BeforeClean {
-            since: since.clone(), behind: behind.clone(), said: said_in(thread, since, ""), size: vstack.store.notes_size(vstack.store.project_notes(project.id)?), topics: vstack.store.open_topics(project.id)?
+            since: since.clone(), behind: behind.clone(), said: said_in(thread, since, ""), size: vstack.store.notes_size(notes), topics: vstack.store.open_topics(project.id)?,
+            doing: vstack.store.tasks_being_done(project.id)?, handover: own.handover.clone(), handover_at: own.handover_at.clone(),
         })
         vstack.store.mark_looked(project.id)?
         emit(cli, CleanView { ready: false, behind, arguments: .None, text: text.clone() }, text)
@@ -179,10 +213,14 @@ priv fn clean_chat(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
     if behind.len() > 0 {
         fail vstack.contracts.VstackError { code: "sheet_behind", message: "what was talked about ${std.text.join([topic.key.clone() for topic in behind], ", ")} is not on its sheet: vstack note add --task <KEY> --kind decision|discarded|open --text \"…\" --why \"…\"" }
     }
-    vstack.store.mark_cleaned(project.id)?
+    if notes.is_empty() && !a.flag("no-rules") {
+        fail vstack.contracts.VstackError { code: "no_rules", message: "there are no notes of the whole project, so the rules of the person would be lost: $STANDING_RULES. Note each one with vstack note add --kind limit|decision --text \"…\" --why \"…\"; if they never said any, add --no-rules" }
+    }
+    let .Some(handover) = filled(a.text("handover")) else { fail vstack.contracts.VstackError { code: "no_handover", message: "missing --handover \"…\": $HANDOVER_SAYS" } }
+    vstack.store.mark_cleaned(project.id, handover)?
     let call = CleanCall {
         threadId: thread,
-        message: "Your chat starts clean here; the person still sees all of it. Call the run tool of the vstack MCP server with {\"commands\":[[\"coordinate\"]]} and go on from its notes. If nothing is waiting for you, say so in one line.",
+        message: "Your chat starts clean here; the person still sees all of it. Call the run tool of the vstack MCP server with {\"commands\":[[\"coordinate\"]]} and go on from its handover and its notes. If nothing is waiting for you, say so in one line.",
         mode: "queue",
         freshContext: true,
     }
