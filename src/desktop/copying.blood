@@ -12,6 +12,8 @@ priv const PASTE: str = "paste-lines"
 priv const SHOWN_NS: u64 = 700_000_000u64
 /// What the menu does, and what ends the selection.
 priv const COPY_IT: str = "copy-selected"
+priv const OPEN_IT: str = "open-named"
+priv const COPY_PLACE: str = "copy-named"
 priv const LET_GO: str = "copy-let-go"
 
 /// How near the edge of its area a drag moves it, how often, and by how much of a turn of the wheel.
@@ -20,8 +22,13 @@ priv const ROLL_NS: u64 = 30_000_000u64
 priv const ROLL: i32 = 60i32
 
 /// The menu of the right button, at a point of the window.
-@derive(Copy, Eq, Show)
-struct Menu { x: f32, y: f32 }
+@derive(Eq, Show)
+struct Menu {
+    x: f32
+    y: f32
+    /// The path or the address that is there.
+    named: Option<vstack.page.places.Found> = .None
+}
 
 /// What a turn of the window asks for after following the mouse.
 @derive(Copy, Eq, Show)
@@ -101,7 +108,7 @@ fn Copying.draw(c: Copying, mut v: ui.View<vstack.page.Msg>, dark: bool) {
 
 priv const MENU_W: f32 = 200.0
 
-fn menu_height(sp: vstack.kit.theme.Space) -> f32 { sp.pressed(sp.control_small) + 2.0 * sp.inline + 2.0 }
+fn Menu.height(m: Menu, sp: vstack.kit.theme.Space) -> f32 { (if m.named is .Some(_) { 3.0 } else { 1.0 }) * sp.pressed(sp.control_small) + 2.0 * sp.inline + 2.0 }
 
 /// Where the menu goes to be whole inside the window.
 fn Menu.corner(m: Menu, w: f32, h: f32, tall: f32) -> (f32, f32) { (m.x.min(w - MENU_W - 4.0).max(4.0), m.y.min(h - tall - 4.0).max(4.0)) }
@@ -110,19 +117,25 @@ fn Menu.corner(m: Menu, w: f32, h: f32, tall: f32) -> (f32, f32) { (m.x.min(w - 
 fn Copying.draw_menu(c: Copying, mut v: ui.View<vstack.page.Msg>, t: vstack.kit.theme.Theme) {
     let .Some(menu) = c.menu else { return }
     let sp = t.space
-    let tall = menu_height(sp)
+    let tall = menu.height(sp)
     let (x, y) = menu.corner(v.width(), v.height(), tall)
     v.stack("copy-menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
         vstack.page.at(mut v, x, y) { mut v =>
-            vstack.page.floating(mut v, "menu", t, MENU_W, tall, sp.inline, 0.0) { mut v => menu_row(mut v, "copy", "Copy", vstack.kit.icon.COPY, COPY_IT, t) }
+            vstack.page.floating(mut v, "menu", t, MENU_W, tall, sp.inline, 0.0) { mut v =>
+                menu_row(mut v, "Copy", vstack.kit.icon.COPY, COPY_IT, t)
+                if menu.named is .Some(own) {
+                    menu_row(mut v, own.act(), vstack.kit.icon.EXTERNAL_LINK, OPEN_IT, t)
+                    menu_row(mut v, if own.kind is .Some(_) { "Copy path" } else { "Copy link" }, vstack.kit.icon.COPY, COPY_PLACE, t)
+                }
+            }
         }
     }
 }
 
-priv fn menu_row(mut v: ui.View<vstack.page.Msg>, key: str, text: str, mark: str, href: str, t: vstack.kit.theme.Theme) {
+priv fn menu_row(mut v: ui.View<vstack.page.Msg>, text: str, mark: str, href: str, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let h = sp.pressed(sp.control_small)
-    vstack.kit.controls.pressable(mut v, key, text, MENU_W - 2.0 * sp.inline - 2.0, h, vstack.kit.controls.Skin.ghost(t, t.popover, t.shape.control_at(h)), .Link("$href"), 0u8) { mut v =>
+    vstack.kit.controls.pressable(mut v, href, text, MENU_W - 2.0 * sp.inline - 2.0, h, vstack.kit.controls.Skin.ghost(t, t.popover, t.shape.control_at(h)), .Link("$href"), 0u8) { mut v =>
         vstack.kit.controls.gap_w(mut v, "lead", sp.item_pad_x)
         vstack.kit.controls.glyph(mut v, "icon", mark, 16.0, t.quiet)
         vstack.kit.controls.gap_w(mut v, "gap", sp.items)
@@ -141,7 +154,7 @@ priv fn marks(mut v: ui.View<vstack.page.Msg>, key: str, list: Vec<ui.Rect>, dar
                     v.spacer("top", .Fixed(1.0), .Fixed(r.y))
                     v.row("line", ui.Box { w: .Fill, h: .Fixed(r.h) }) { mut v =>
                         v.spacer("left", .Fixed(r.x), .Fixed(1.0))
-                        v.stack("mark", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { bg: .Some(ink.with_alpha(0.3)), radius: 2.0 }) }) { mut _v => }
+                        v.stack("mark", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { bg: .Some(ink.with_alpha(0.3)), radius: 2.0, blocks_input: false }) }) { mut _v => }
                     }
                 }
             }
@@ -184,19 +197,22 @@ priv fn Copying.gather(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: u
 }
 
 /// The text of the right button's menu: what is selected if the point is on it, or the paragraph there.
-priv fn Copying.open_menu(mut c: Copying, bytes: [u8], x: f32, y: f32) {
+priv fn Copying.open_menu(mut c: Copying, s: vstack.page.State, bytes: [u8], x: f32, y: f32) {
     let on_it = false
     if c.selected is .Some(own) { for r in own.marks { if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { on_it = true } } }
     if !on_it {
         if c.text.under(bytes, x, y) is .None { return }
         c.selected = vstack.words.Selection.at(c.text, bytes, x, y, .Paragraph)
     }
-    if c.selected is .Some(_) { c.menu = .Some(Menu { x, y }) }
+    if c.selected is .None { return }
+    let named: Option<vstack.page.places.Found> = if c.text.said_at(bytes, x, y) is .Some((text, at)) { vstack.page.places.found_at(s, text, at) } else { .None }
+    c.menu = .Some(Menu { x, y, named })
 }
 
 /// Follows the mouse. `owned` says that the page has what the pointer took, as the thumb of a scroll bar, and `redrawn`
 /// that there is a new frame since the last turn.
-fn Copying.hear(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.WindowInfo, hand: Hand, owned: bool, redrawn: bool, sp: vstack.kit.theme.Space, now_ns: u64) -> Turn {
+fn Copying.hear(mut c: Copying, s: vstack.page.State, scene: ui.Scene<vstack.page.Msg>, info: ui.WindowInfo, hand: Hand, owned: bool, redrawn: bool, now_ns: u64) -> Turn {
+    let sp = s.theme().space
     let turn = Turn {}
     let (x, y) = (hand.x.to_f32() / info.scale, hand.y.to_f32() / info.scale)
     let (to_x, to_y) = (hand.to_x.to_f32() / info.scale, hand.to_y.to_f32() / info.scale)
@@ -209,7 +225,7 @@ fn Copying.hear(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.Windo
         c.fresh = true
         c.on_menu = c.menu is .Some(_)
         if c.menu is .Some(menu) {
-            let tall = menu_height(sp)
+            let tall = menu.height(sp)
             let (left, top) = menu.corner(info.w, info.h, tall)
             if x < left || x >= left + MENU_W || y < top || y >= top + tall { c.menu = .None; turn.draws = true }
         } else {
@@ -237,7 +253,7 @@ fn Copying.hear(mut c: Copying, scene: ui.Scene<vstack.page.Msg>, info: ui.Windo
         c.menus = hand.menus
         c.gather(scene, info)
         c.menu = .None
-        c.open_menu(bytes, to_x, to_y)
+        c.open_menu(s, bytes, to_x, to_y)
         turn.draws = true
     }
     if turn.ends && c.selected is .Some(own) && own.is_empty() { c.selected = .None }

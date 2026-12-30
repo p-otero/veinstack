@@ -934,6 +934,34 @@ const CASES = {
     await until("the choice of another tab", () => page.evaluate("document.documentElement.dataset.scheme === 'light'"), 3000)
     same((await kept())["vstack-board.theme"], "liquid", "a choice this page does not have")
   },
+  "a path of a question opens on the PC, and one that is not there is only text": async (open, server, shot) => {
+    const question = server.board.inbox.questions.find((own) => own.key === "TDW-Q1")
+    question.context = "The videos are in C:\\Invented\\harbour\\out 1, and not in C:\\Invented\\old any more."
+    const there = "C:\\Invented\\harbour\\out 1"
+    server.rules["/api/places"] = async (request) => {
+      let text = ""
+      for await (const part of request) text += part
+      return [200, { places: JSON.parse(text).paths.map((path) => ({ path, kind: path === there ? "folder" : "none" })) }]
+    }
+    server.rules["/api/places/open"] = async (request) => {
+      let text = ""
+      for await (const part of request) text += part
+      opened.push(JSON.parse(text).path)
+      return [200, { path: there, kind: "folder" }]
+    }
+    const opened = []
+    const page = await open({ query: "?project=TDW&view=inbox" })
+    const links = () => page.evaluate("[...document.querySelectorAll('#access button')].map((own) => own.ariaLabel).filter((own) => own.includes('Invented'))")
+    await until("the link", async () => (await links()).length > 0, 3000)
+    same(await links(), [`Open folder: ${there}`], "the links")
+    await shot(page, "path")
+    const asks = () => server.heard.filter((own) => own.path === "/api/places").length
+    const asked = asks(), read = reads(server)
+    await hit(page, "Open folder")
+    await until("the folder to open", () => opened.length === 1, 2000)
+    same(opened, [there], "what opened")
+    same([asks(), reads(server) - read < 3], [asked, true], "it asks once, and opening does not read the board again")
+  },
   "answers a question, sends its message again and finds it in the history": async (open, server, shot) => {
     const page = await open({ query: "?project=TDW&view=inbox" })
     await shows(page, "Keep the price it was sold at")

@@ -33,6 +33,25 @@ Un solo `vstack.exe` con cuatro caras sobre los mismos datos. Lo decidido por Pa
   existe. Quien no lo use no paga su memoria.
 - **Los datos se quedan en el PC.** No hay nube propia: si el PC está apagado o suspendido, el móvil no entra.
 
+## Seleccionar texto y abrir rutas
+
+- **Todo texto se selecciona y se copia.** En la web lo hace el navegador, sobre la capa de texto de `web/page/text.js`. En la
+  ventana lo hace VeinStack, porque `pkg/ui` solo selecciona dentro de un campo: `desktop/frame` oye el ratón,
+  `words/select` pasa de un punto a letras, palabras o párrafos, y `desktop/copying` guarda la selección y su menú.
+- **Una ruta de Windows, un `file://` o una dirección web dentro de un texto es un enlace** (`view/text/links` los encuentra y
+  `page/parts/places` los dibuja y los abre). Una ruta solo lo es cuando el servidor contesta que existe. Si lleva
+  espacios se proponen varias lecturas y vale la más larga que exista.
+- **Nunca se ejecuta nada.** Una carpeta se abre en el Explorador; un archivo se enseña marcado en la suya.
+- **Son texto normal, a propósito**, las rutas de red y las unidades de red, porque solo mirarlas puede mandar a otro equipo la
+  contraseña cifrada de Windows, y esos textos los escriben agentes. También todas las rutas desde el móvil.
+- Las rutas de una opción de una pregunta, que es un botón entero, y las de los adjuntos se abren en la ventana con el menú del
+  botón derecho.
+
+| Ruta | Qué hace |
+|---|---|
+| `POST /api/places` `{paths}` | Dice de cada una, hasta 64, si es `folder`, `file` o `none`. Solo desde la página del PC |
+| `POST /api/places/open` `{path}` | Vuelve a mirar qué es y la abre |
+
 ## Versiones nuevas
 
 1. El servidor en segundo plano y la ventana preguntan a GitHub una vez al día, entre los dos. Lo que encuentran queda en

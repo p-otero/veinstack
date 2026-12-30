@@ -8,6 +8,8 @@ pub fn height(text: str, kind: vstack.kit.theme.Type, face: u8, room: f32) -> f3
 
 /// The node with the whole text of a paragraph, beside the lines it is painted in.
 pub const WHOLE: str = "all"
+/// As many lines as the text takes.
+pub const ALL: u64 = 0xFFFFFFFFu64
 
 /// Every line of `text` in `room`. Assistive tools read it as the one text it is.
 pub fn draw<M>(mut v: ui.View<M>, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32) {
@@ -20,6 +22,100 @@ pub fn draw<M>(mut v: ui.View<M>, key: str, text: str, kind: vstack.kit.theme.Ty
             for i in 0..lines.len() {
                 let line = lines[i]
                 vstack.kit.controls.line(mut v, "line$i", text[line.from..line.to], kind.size, face, ink, kind.line)
+            }
+        }
+    }
+}
+
+/// The bytes `from` to `to` of a text, that do something when they are pressed.
+pub struct Link<M> {
+    pub from: u64
+    pub to: u64
+    pub name: str
+    pub msg: M
+}
+
+/// Part of a line: `link` is its place in the list of them.
+@derive(Copy, Eq, Show)
+priv struct Stretch {
+    from: u64
+    to: u64
+    link: Option<u64> = .None
+}
+
+/// A line cut where its links begin and end.
+priv fn stretches<M>(from: u64, to: u64, links: Vec<Link<M>>) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let at = from
+    for i in 0..links.len() {
+        let (first, last) = (std.num.max<u64>(links[i].from, at), std.num.min<u64>(links[i].to, to))
+        if first >= last { continue }
+        if first > at { out.push(Stretch { from: at, to: first }) }
+        out.push(Stretch { from: first, to: last, link: .Some(i) })
+        at = last
+    }
+    if at < to || out.is_empty() { out.push(Stretch { from: at, to }) }
+    move out
+}
+
+priv fn cut(line: str, kind: vstack.kit.theme.Type, face: u8, room: f32) -> str {
+    let longer = "$line…"
+    if vstack.kit.metrics.width(longer, kind.size, face) <= room { longer } else { vstack.kit.metrics.fit(longer, kind.size, face, room) }
+}
+
+/// As [[draw]], in at most `most` lines and with links over it. One that the last line cuts is only text.
+pub fn linked<M: std.Storable + vstack.kit.Hears>(mut v: ui.View<M>, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32, most: u64, links: Vec<Link<M>>, t: vstack.kit.theme.Theme) {
+    let lines = vstack.kit.metrics.lines(text, kind.size, face, room)
+    let count = std.num.min<u64>(lines.len(), most)
+    if links.is_empty() && count == lines.len() { draw(mut v, key, text, kind, face, ink, room); return }
+    let end = if count == lines.len() { text.len } else { lines[count - 1u64].from }
+    let seen: Vec<Vec<Stretch>> = [stretches(lines[i].from, lines[i].to, links) for i in 0..count]
+    v.stack(key, ui.Box { w: .Fixed(room), h: .Fixed(count.to_f32() * kind.line) }) { mut v =>
+        v.text_box(WHOLE, text, .Fill, .Fill, v.style(vstack.kit.controls.ink_style(1.0, face, ui.Color.clear())))
+        v.col("lines", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            for i in 0..count {
+                let line = lines[i]
+                if i + 1u64 == count && count < lines.len() {
+                    vstack.kit.controls.line(mut v, "line$i", cut("${text[line.from..line.to]}", kind, face, room), kind.size, face, ink, kind.line)
+                    continue
+                }
+                v.row("line$i", ui.Box { w: .Fill, h: .Fixed(kind.line) }) { mut v =>
+                    for n in 0..seen[i].len() {
+                        let own = seen[i][n]
+                        let live = own.link is .Some(which) && links[which].to <= end
+                        words(mut v, "part$n", text, line.from, own, kind, face, if live { t.link } else { ink })
+                    }
+                }
+            }
+        }
+        for i in 0..count {
+            for own in seen[i] {
+                let .Some(which) = own.link else { continue }
+                if links[which].to > end { continue }
+                let left = vstack.kit.metrics.width(text[lines[i].from..own.from], kind.size, face)
+                let w = vstack.kit.metrics.width(text[lines[i].from..own.to], kind.size, face) - left
+                spot(mut v, "link$which-$i", links[which], left, i.to_f32() * kind.line, w, kind, t)
+            }
+        }
+    }
+}
+
+/// Part of a line, as wide as it is in the whole of it.
+priv fn words<M>(mut v: ui.View<M>, key: str, text: str, start: u64, own: Stretch, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color) {
+    let w = vstack.kit.metrics.width(text[start..own.to], kind.size, face) - vstack.kit.metrics.width(text[start..own.from], kind.size, face)
+    v.text_box(key, text[own.from..own.to], .Fixed(w), .Fixed(kind.line), v.style(vstack.kit.controls.ink_style(kind.size, face, ink)))
+}
+
+/// What is pressed over the words of a link.
+priv fn spot<M: std.Storable + vstack.kit.Hears>(mut v: ui.View<M>, key: str, own: Link<M>, x: f32, y: f32, w: f32, kind: vstack.kit.theme.Type, t: vstack.kit.theme.Theme) {
+    v.col(key, ui.Box { w: .Fixed(x + w), h: .Fixed(y + kind.line), pad: ui.Insets { left: x, right: 0.0, top: y, bottom: 0.0 } }) { mut v =>
+        let over = v.hover_within(v.scope_id().child("open"))
+        let skin = vstack.kit.controls.Skin { fill: ui.Color.clear(), hover: ui.Color.clear(), radius: 4.0, place: t.place }
+        vstack.kit.controls.pressable(mut v, "open", own.name, w, kind.line, skin, vstack.kit.Hears.again(own.msg), 0u8) { mut v =>
+            v.col("under", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                vstack.kit.controls.gap_h(mut v, "above", (kind.line / 2.0 + kind.size * 0.55).round())
+                v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(if over { t.link } else { vstack.kit.controls.faded(t.link, 0.45) }) }) })
             }
         }
     }

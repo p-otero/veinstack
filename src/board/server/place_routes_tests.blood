@@ -1,0 +1,62 @@
+namespace vstack.board
+
+priv const SEEN: str = "C:\\Invented\\out"
+priv const SEEN_FILE: str = "C:\\Invented\\out\\a.txt"
+
+/// A computer with one folder and one file in it, whose Explorer opens the folder only.
+priv layer Explorer.Invented: Explorer {
+    fn kind(path: str) -> vstack.contracts.PlaceKind { if path == SEEN { .Folder } else if path == SEEN_FILE { .File } else { .None } }
+    fn show(_path: str, kind: vstack.contracts.PlaceKind) -> bool { kind is .Folder }
+}
+
+priv fn place_answer(ask: Ask) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide { BoardSource.Memory(memory("/h")), Errands.Direct, Explorer.Invented, PhoneAccess.Never, OpenWindow.None, vstack.update.Updates.Never("0.9.0"), PrivateAccess.OwnersPhone(false), Services.Idle, Trials.Idle } {
+        let reply = respond(ask, site("/h"))
+        "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
+    }
+}
+
+priv fn asked_for(path: str) -> str { std.json.encode(PlaceAsked { path: path.clone() }) }
+
+test "the page asks which paths exist and opens one of them" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let body = std.json.encode(PlacesAsked { paths: [SEEN, SEEN_FILE, "C:\\gone"] })
+        assert place_answer(post(PLACES_API, body)) == r##"200 {"places":[{"path":"C:\\Invented\\out","kind":"folder"},{"path":"C:\\Invented\\out\\a.txt","kind":"file"},{"path":"C:\\gone","kind":"none"}]}"##
+        assert place_answer(post(PLACES_OPEN, asked_for(SEEN))) == r##"200 {"path":"C:\\Invented\\out","kind":"folder"}"##
+        assert place_answer(post(PLACES_OPEN, asked_for(SEEN_FILE))).starts_with("500 ")
+        assert place_answer(post(PLACES_OPEN, asked_for("C:\\gone"))) == r##"404 {"error":"it is not there any more: C:\\gone"}"##
+        for own in ["{}", r##"{"paths":"C:\\"}"##, "[]"] { assert place_answer(post(PLACES_API, own)).starts_with("400 ") }
+        assert place_answer(post(PLACES_API, std.json.encode(PlacesAsked { paths: ["C:\\x" for _ in 0..65] }))).starts_with("400 ")
+        assert place_answer(get(PLACES_API)).starts_with("405 ")
+    }
+}
+
+test "neither a phone nor another page learns what files there are" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        for path in [PLACES_API, PLACES_OPEN] {
+            let own = post(path, if path == PLACES_API { std.json.encode(PlacesAsked { paths: [SEEN] }) } else { asked_for(SEEN) })
+            assert place_answer(from_phone(own)) == r##"403 {"error":"the files of the computer are opened on the computer"}"##
+            let alone = Ask { method: own.method.clone(), target: own.target.clone(), headers: [item.clone() for item in own.headers if item.name != "x-vstack-board-token"], body: own.body.clone() }
+            assert place_answer(alone).starts_with("403 ")
+        }
+    }
+}
+
+test "only a plain path of this computer is looked at" {
+    for path in ["C:\\", "c:\\Users", SEEN_FILE, "D:\\Año 1\\día.txt"] { assert is_local_path(path) }
+    for path in ["", "C:", "C:x", "C:/x", "\\\\server\\share", "\\\\?\\C:\\x", "\\\\.\\C:", "C:\\a\\..\\b", "C:\\.", "C:\\a:stream", "C:\\*", "C:\\a\\\\b", "C:\\a\nb", "1:\\x", "/etc/x"] { assert !is_local_path(path) }
+    assert is_own_drive(3) && is_own_drive(2) && !is_own_drive(4) && !is_own_drive(1) && !is_own_drive(0) && !is_own_drive(5)
+}
+
+test "Windows says what is at a path" {
+    if !is_windows() { return }
+    provide { WindowsProcesses } {
+        let windows = "C:\\Windows"
+        provide { Explorer.Windows } {
+            assert Explorer.kind(windows) is .Folder
+            assert Explorer.kind("$windows\\explorer.exe") is .File
+            assert Explorer.kind("$windows\\no-such-thing") is .None
+            assert Explorer.kind("\\\\localhost\\c$\\Windows") is .None
+        }
+    }
+}

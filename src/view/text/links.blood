@@ -1,0 +1,151 @@
+/// Where a text names a web address, or a file or folder of this computer. Nothing here looks at the disk: a path with
+/// spaces may end in several places, and whoever knows which of them exist takes the longest.
+namespace vstack.view
+
+/// A place that a text may name: the bytes `from` to `to`, and the address or the path that they say.
+@derive(Eq, Show)
+pub struct Named {
+    pub from: u64
+    pub to: u64
+    pub place: str
+}
+
+@derive(Eq, Show)
+pub enum Mention {
+    Web(Named)
+    /// Every way to read a path, the longest first.
+    Path(Vec<Named>)
+}
+
+/// The most spaces that a path is followed over, and the most ways to read one.
+priv const SPACES: u64 = 6u64
+priv const WAYS: u64 = 10u64
+
+priv fn in_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 128u8 }
+
+priv fn is_slash(c: u8) -> bool { c == '/' || c == 92u8 }
+
+/// No name of Windows has these.
+priv fn ends_path(c: u8) -> bool { c < 32u8 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || c == ':' || c == '`' }
+
+priv fn starts_with(bytes: [u8], at: u64, word: str) -> bool {
+    let own: [u8] = word
+    at + own.len() <= bytes.len() && std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(bytes[at..at + own.len()]), word)
+}
+
+/// The end of `text[from..to]` without the signs of the sentence around it.
+priv fn sentence_end(text: str, from: u64, to: u64) -> u64 {
+    let end = to
+    loop {
+        let before = end
+        for sign in [" ", ".", ",", ";", "!", "…"] { if end > from && text[from..end].ends_with(sign) { end -= sign.len } }
+        if end == before { return end }
+    }
+}
+
+/// What closes something that may have been opened before the path; a name can have it too.
+priv fn closing(text: str, from: u64, to: u64) -> Option<u64> {
+    for sign in [")", "]", "}", "'", "»", "”", "’"] { if text[from..to].ends_with(sign) { return .Some(sign.len) } }
+    .None
+}
+
+/// A path as Windows writes it.
+priv fn path_of(text: str) -> str {
+    let out = text.replace("/", "\\")
+    while out.contains("\\\\") { out = out.replace("\\\\", "\\") }
+    if out.len > 3u64 && out.ends_with("\\") { "${out[..out.len - 1u64]}" } else { out }
+}
+
+/// Whether a path has a drive and no step back.
+priv fn is_path(path: str) -> bool {
+    if path.len < 3u64 || !(path.byte(1u64) == ':' && path.byte(2u64) == 92u8) { return false }
+    for part in path.split("\\") { if part == ".." || part == "." { return false } }
+    true
+}
+
+/// The ways to read a path whose text begins at `from` and whose drive is at `drive`.
+priv fn ways(text: str, from: u64, drive: u64) -> Vec<Named> {
+    let bytes: [u8] = text
+    let encoded = drive != from
+    let ends: Vec<u64> = []
+    let at = drive + 2u64
+    let spaces: u64 = 0u64
+    while at < bytes.len() && !ends_path(bytes[at]) {
+        if bytes[at] == ' ' {
+            if encoded || spaces == SPACES { break }
+            spaces += 1u64
+            ends.push(at)
+        }
+        at += 1u64
+    }
+    // Between quotes it is all of it.
+    if from > 0u64 && at < bytes.len() && bytes[at] == bytes[from - 1u64] && (bytes[at] == '"' || bytes[at] == '`') { ends = [] }
+    ends.push(at)
+    let out: Vec<Named> = []
+    let i = ends.len()
+    while i > 0u64 {
+        i -= 1u64
+        let end = sentence_end(text, drive, ends[i])
+        loop {
+            let said = "${text[drive..end]}"
+            let path = path_of(if encoded { vstack.domain.decode_uri_component(said) ?? "" } else { said })
+            if out.len() < WAYS && is_path(path) && !out.any({ own => own.to == end }) { out.push(Named { from, to: end, place: move path }) }
+            let .Some(sign) = closing(text, drive, end) else { break }
+            end = sentence_end(text, drive, end - sign)
+        }
+    }
+    move out
+}
+
+/// The end of a web address: a bracket that it did not open is of the sentence.
+priv fn web_end(text: str, from: u64) -> u64 {
+    let bytes: [u8] = text
+    let at = from
+    while at < bytes.len() && bytes[at] > 32u8 && bytes[at] < 127u8 && bytes[at] != '<' && bytes[at] != '>' && bytes[at] != '"' && bytes[at] != '`' && bytes[at] != '|' && bytes[at] != 92u8 { at += 1u64 }
+    loop {
+        if at == from { return at }
+        let last = bytes[at - 1u64]
+        let opened: i64 = 0
+        for c in bytes[from..at] { if c == '(' || c == '[' { opened += 1 }; if c == ')' || c == ']' { opened -= 1 } }
+        let sign = last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == 39u8 || last == '*' || last == '_'
+        if !sign && !((last == ')' || last == ']') && opened < 0) { return at }
+        at -= 1u64
+    }
+}
+
+/// The places that a text names, in its order.
+pub fn mentions(text: str) -> Vec<Mention> {
+    let bytes: [u8] = text
+    let out: Vec<Mention> = []
+    let at: u64 = 0u64
+    while at + 3u64 < bytes.len() + 1u64 {
+        if at > 0u64 && in_word(bytes[at - 1u64]) { at += 1u64; continue }
+        let web = if starts_with(bytes, at, "https://") { 8u64 } else if starts_with(bytes, at, "http://") { 7u64 } else { 0u64 }
+        if web > 0u64 {
+            let end = web_end(text, at)
+            if end > at + web { out.push(.Web(Named { from: at, to: end, place: "${text[at..end]}" })) }
+            at = std.num.max<u64>(end, at + web)
+            continue
+        }
+        let drive = if starts_with(bytes, at, "file:///") { at + 8u64 } else { at }
+        if drive + 2u64 < bytes.len() && std.text.is_ascii_alpha(bytes[drive]) && bytes[drive + 1u64] == ':' && is_slash(bytes[drive + 2u64]) && !(at > 0u64 && is_slash(bytes[at - 1u64])) && !(drive + 3u64 < bytes.len() && bytes[drive + 2u64] == '/' && bytes[drive + 3u64] == '/') {
+            let list = ways(text, at, drive)
+            if !list.is_empty() {
+                let end = list[0u64].from
+                // The shortest one goes on being the least that is of the path.
+                for own in list { end = own.to }
+                out.push(.Path(move list))
+                at = end
+                continue
+            }
+        }
+        at += 1u64
+    }
+    move out
+}
+
+/// Whether a text can name a place at all, which is quick to know.
+pub fn may_mention(bytes: [u8]) -> bool {
+    for i in 1u64..bytes.len() { if bytes[i - 1u64] == ':' && is_slash(bytes[i]) { return true } }
+    false
+}

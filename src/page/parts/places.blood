@@ -1,0 +1,127 @@
+/// The paths and addresses that the texts of the page name. What is not there stays plain text, so the server is asked
+/// first; a phone is not told, and there no path is a link.
+namespace vstack.page.places
+
+@derive(Copy, Eq, Show)
+priv struct Known {
+    kind: vstack.contracts.PlaceKind
+    at_ms: i64
+}
+
+pub struct State {
+    known: std.Map<str, Known> = std.Map.new()
+    /// A question is on its way.
+    asking: bool = false
+    /// The server does not say.
+    shut: bool = false
+    /// Not before then, as the last question had no answer.
+    rests_until_ms: i64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Shows a file or a folder in Explorer.
+    Open(str)
+    /// The server's answer to an `Ask.Call` whose key began with `places:`, without that start.
+    Answered(str, i64, str)
+}
+
+/// These calls change nothing of the board.
+pub const API: str = "/api/places"
+/// A folder may appear or go while its name is in view.
+priv const FRESH_MS: i64 = 60_000
+priv const MOST_KNOWN: u64 = 2000u64
+
+@derive(std.Json)
+priv struct Asked { paths: Vec<str> }
+
+@derive(std.Json)
+priv struct Opened { path: str }
+
+@derive(std.Json)
+priv struct Complaint { @std.Json(omit_empty: true) error: Option<str> = .None }
+
+/// Asks for the paths in view that nobody has looked at lately.
+pub fn look(mut s: vstack.page.State, paths: Vec<str>) {
+    if !s.live || s.places.asking || s.places.shut || paths.is_empty() || s.now_ms < s.places.rests_until_ms { return }
+    let list: Vec<str> = []
+    for path in paths {
+        if s.places.known.get_cloned_str(path) is .Some(own) && s.now_ms - own.at_ms < FRESH_MS && own.at_ms <= s.now_ms { continue }
+        if list.len() < vstack.contracts.MOST_PLACES && !list.contains(path) { list.push("$path") }
+    }
+    if list.is_empty() { return }
+    s.places.asking = true
+    s.asks.push(.Call { key: "places:look", method: "POST", path: "$API", body: std.json.encode(Asked { paths: move list }) })
+}
+
+priv fn looked(mut s: vstack.page.State, status: i64, body: str) {
+    s.places.asking = false
+    if status == 403 { s.places.shut = true }
+    let answer: Option<vstack.contracts.Places> = if status == 200 { (try std.json.decode<vstack.contracts.Places>(body)).ok() } else { .None }
+    let .Some(found) = answer else { s.places.rests_until_ms = s.now_ms + FRESH_MS; return }
+    if s.places.known.len() > MOST_KNOWN { s.places.known.clear() }
+    for own in found.places { let _ = s.places.known.insert("${own.path}", Known { kind: own.kind, at_ms: s.now_ms }) }
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg) {
+    match move msg {
+        .Open(path) => s.asks.push(.Call { key: "places:open:$path", method: "POST", path: "$API/open", body: std.json.encode(Opened { path }) }),
+        .Answered(key, status, body) => {
+            if key == "look" { looked(mut s, status, body); return }
+            if status == 200 { return }
+            let path = "${key["open:".len..]}"
+            let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 })
+            let said = (try std.json.decode<Complaint>(body)).ok() ?? Complaint {}
+            s.asks.push(.Say(said.error ?? "$path did not open"))
+        }
+    }
+}
+
+/// A place that a text names and that can be opened.
+@derive(Eq, Show)
+pub struct Found {
+    pub from: u64
+    pub to: u64
+    pub place: str
+    /// None for a web address.
+    pub kind: Option<vstack.contracts.PlaceKind> = .None
+}
+
+pub fn Found.msg(own: Found) -> vstack.page.Msg { if own.kind is .Some(_) { .Place(.Open("${own.place}")) } else { .Link("${own.place}") } }
+
+/// What a press does.
+pub fn Found.act(own: Found) -> str {
+    match own.kind { .Some(.File) => "Show in folder", .Some(_) => "Open folder", .None => "Open link" }
+}
+
+/// The places of a text that can be opened, in its order. Of the ways to read a path, the longest that exists.
+pub fn found(s: vstack.page.State, text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if !vstack.view.may_mention(text) { return out }
+    for own in vstack.view.mentions(text) {
+        match own {
+            .Web(at) => out.push(Found { from: at.from, to: at.to, place: "${at.place}" }),
+            .Path(ways) => {
+                for at in ways {
+                    let kind = if s.places.known.get_cloned_str(at.place) is .Some(own) { own.kind } else { vstack.contracts.PlaceKind.None }
+                    if kind is .None { continue }
+                    out.push(Found { from: at.from, to: at.to, place: "${at.place}", kind: .Some(kind) })
+                    break
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// The place that the letter at a byte of a text belongs to.
+pub fn found_at(s: vstack.page.State, text: str, at: u64) -> Option<Found> {
+    for own in found(s, text) { if at >= own.from && at <= own.to { return .Some(own.clone()) } }
+    .None
+}
+
+/// A text over as many lines as `most` where what it names can be pressed. `t` has the place that it scrolls in.
+pub fn prose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32, t: vstack.kit.theme.Theme, most: u64 = vstack.kit.prose.ALL) {
+    let links: Vec<vstack.kit.prose.Link<vstack.page.Msg>> = [vstack.kit.prose.Link { from: own.from, to: own.to, name: "${own.act()}: ${own.place}", msg: own.msg() } for own in found(s, text)]
+    vstack.kit.prose.linked(mut v, key, text, kind, face, ink, room, most, links, t)
+}
