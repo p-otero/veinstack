@@ -890,6 +890,44 @@ const CASES = {
     await hit(page, "Stop watching")
     await shows(page, "See what fills this PC", 3000)
   },
+  "little free space is said on every screen and on a phone, and leads to the folder and to the chat": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now(), path = "C:\\Harbour\\maps"
+    const low = {
+      disk: "C", at: now, free: 24 * GB, limit: 50 * GB, lately: "hour", then: { at: now - 3.6e6, free: 62 * GB },
+      grew: { path, bytes: 30 * GB, chat: { task: "TDW-006", title: "Draw the quays", href: "t3code://threads/here/quays", working: true } },
+    }
+    const disk = { low }
+    const tile = (name, gb) => ({ is: "folder", path: `C:\\${name}`, from: 0, name, bytes: gb * GB, kinds: [gb * GB, 0, 0, 0, 0, 0, 0, 0, 0], count: 0, inside: [] })
+    server.rules["/api/disk/low"] = () => [200, { low: disk.low, spare: disk.low ? null : 30 * GB }]
+    server.rules["/api/disk"] = (_request, url) => [200, {
+      disks: [{ name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 500 * GB, free: 24 * GB, limit: 50 * GB, on: true, running: true, reading: null, failed: null, as_of: now,
+      kinds: [380 * GB, 0, 0, 0, 0, 0, 0, 0, 0], folder: { path: url.searchParams.get("folder") ?? "C:\\", from: 0, bytes: 380 * GB, tiles: [tile("Harbour", 300), tile("Ropes", 80)] },
+      lately: "hour", then: low.then, curve: [low.then, { at: now, free: 24 * GB }], moved_since: now - 3.6e6, moved: [{ path, bytes: 30 * GB }], low: disk.low,
+    }]
+    const look = async (page) => {
+      await hide(page, true)
+      await hide(page, false)
+    }
+    for (const [view, mark] of [[{}, "Disk, little space is free"], [PHONE, "Open navigation, little space is free"]]) {
+      disk.low = low
+      const page = await open({ query: "?project=TDW", ...view })
+      await until("the mark over the tasks", () => control(page, mark), 9000)
+      await shot(page, view.touch ? "tasks-phone" : "tasks")
+      disk.low = null
+      await look(page)
+      await until("the mark to go", async () => !(await control(page, mark)), 3000)
+      disk.low = low
+      await look(page)
+      await until("the mark again", () => control(page, mark), 3000)
+      if (view.touch) await hit(page, mark)
+      await hit(page, "Disk, little space is free")
+      await shows(page, "C:\\Harbour\\maps grew 30 GB in that time. TDW-006 is working there, in the chat “Draw the quays”.")
+      assert(await control(page, "Open in T3"), "the way to the chat")
+      await shot(page, view.touch ? "disk-phone" : "disk")
+      await hit(page, "Show the folder")
+      await reaches(page, "?project=TDW&view=disk&folder=C%3A%5CHarbour%5Cmaps")
+    }
+  },
   "the environments of a project have their tabs in the address, and a port changes hands": async (open, server, shot) => {
     const project = inventProject(server)
     const page = await open()
