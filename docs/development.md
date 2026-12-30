@@ -18,7 +18,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node src/web/check/page.mjs FOLDER` | The page as a person would use it, in a Chrome of its own |
 | `node src/web/check/live.mjs FOLDER` | The page against an invented server: polling, cuts, copying, and the board on a phone. With an ffmpeg that has quirc it reads the QR code |
 | `node src/kit/qr/dev/qr.mjs` | The QR codes, read by ffmpeg's quirc |
-| `node src/web/check/coordinate.mjs EXE` | What a coordinator and its agents do, by command and by MCP, with an invented T3 Code: handing out, briefs, reviews, repairs, notes, starting clean, taking over, and one task in two repositories. It ends with how many bytes each of them reads |
+| `node src/web/check/coordinate.mjs EXE` | What a coordinator and its agents do, by command and by MCP, with an invented T3 Code: handing out, briefs, reviews, repairs, notes, starting clean, taking over, one task in two repositories, and the checks of joined branches. It ends with how many bytes each of them reads |
 | `node --no-warnings src/web/check/link.mjs EXE` | The link of a task, with the web board and with a window that is this check itself. `--window` opens the real window for a few seconds |
 | `node --no-warnings src/web/check/phone.mjs EXE` | The way in from the phone, with a fake Tailscale |
 | `node --no-warnings src/web/check/environments.mjs EXE` | The environment of each worktree with an invented shop and a fake Tailscale. It installs Vite from npm |
@@ -34,6 +34,23 @@ Tests set a temporary `VSTACK_HOME` and `LOCALAPPDATA`, and a port. Without a po
 real board may be.
 
 Without `VSTACK_HOME` the data is in `~/.veinstack`.
+
+`vstack check <branch>…` runs all of it over the branches joined to `main`. What it runs is in
+`~/.veinstack/projects/<PREFIX>.yaml`; for this repository, with the `blood.exe` of the version in `package.lock`:
+
+```yaml
+check:
+  env: { BLOOD_CACHE_MAX_GB: "30" }
+  steps:
+    - command: blood pkg fetch && blood check vstack.main
+    - copy: desktop
+      command: blood pkg fetch && blood test --dev --timeout=180 --all-reaching vstack.desktop
+      again: blood test --dev --failed --timeout=600
+    - command: blood test --dev --timeout=180
+      again: blood test --dev --failed --timeout=600
+```
+
+The steps before the first `copy` go first. Then each copy and the rest go at the same time, each in a folder of its own.
 
 ## Rules of the code
 

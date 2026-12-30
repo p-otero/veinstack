@@ -245,6 +245,36 @@ un turno para buscarla.
 - `vstack guide direct|setup|policy` es lo que lee un agente para hacer la tarea en su chat, proponer cómo arranca un
   proyecto o proponer una política. Antes eran skills. `vstack skills link` y `vstack setup` quitan los enlaces viejos.
 
+### Las pruebas fuera del chat
+
+`vstack check feat/a feat/b [--base main]` junta las ramas, pasa todas las comprobaciones del proyecto y, al acabar, manda una
+línea al chat que lo pidió. El coordinador no gasta su conversación en la salida de las pruebas.
+
+- **Juntar no toca nada de nadie.** `git merge-tree` y `commit-tree` trabajan solo en la base de datos del repositorio: ninguna
+  rama, checkout ni índice cambia (`git_join.blood`). Si dos ramas chocan, se dice en la misma respuesta, por archivo y por
+  ramas, y no se ejecuta nada.
+- **Una carpeta por copia, siempre la misma**, en `~/.veinstack/checks/<PROYECTO>/`. Entre una vez y otra solo cambian los
+  archivos distintos, así que lo compilado vale. Por eso hay una comprobación a la vez por proyecto y las demás esperan turno.
+- **Trabaja un proceso suelto** (`vstack.check`), fuera del trabajo con el que T3 Code cierra a un agente. Lo pedido, cada paso
+  y el final son archivos de `checks/<PROYECTO>/<N>/`, cada uno con un solo autor. Si ese proceso muere, la comprobación
+  está perdida (`LOST`) y se dice.
+- **Avisa quien puede.** Primero el propio proceso, y si T3 Code no contesta, `vstack serve` lo vuelve a intentar durante un día.
+  Si quien lo pidió ya no coordina, la línea va a quien coordina ahora.
+- **De Blood entiende la salida**: cuántas pruebas, cuáles fallan, cuáles tardan demasiado y qué nombre está definido dos veces,
+  con el archivo y la rama de cada uno. De otro programa solo toma la primera línea de error o la última.
+- **Lo que falla tiene una segunda oportunidad** si el paso dice cómo (`again`). Solo cuenta si esa vez pasan tantas pruebas
+  como habían fallado, y la línea dice cuáles fueron.
+
+Los comandos están en `check:` de `~/.veinstack/projects/<PREFIJO>.yaml`. Los escribe la persona y nunca se leen de la rama. Una
+versión de VeinStack que no conozca `check:` rechaza el archivo entero, así que se escribe después de actualizar.
+
+### Los topes de lo que llega al chat
+
+- Por MCP, una respuesta de más de 4 KB se corta en una línea y dice en qué archivo está entera (`~/.veinstack/answers`, las 40
+  últimas). `note` y `models` tienen 8 KB y `coordinate`, 16. `brief`, `guide` y `help` no se cortan.
+- El último mensaje de un agente tiene como mucho 900 caracteres. Si no cabe, o lleva más de tres `SHOW:`, lo anota entero con
+  `vstack attempt report` y en el chat deja su primera línea, `GAPS` y cuántas imágenes hay en el tablero.
+
 ### Lo que recuerda el coordinador
 
 Un chat largo cuesta más en cada respuesta y, cuando su proveedor lo resume, se pierden cosas sin avisar. Por eso lo que importa
