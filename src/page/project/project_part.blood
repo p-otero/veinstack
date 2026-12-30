@@ -10,11 +10,11 @@ pub const KINDS: [(vstack.contracts.PartKind, str); 3] = [(.Web, "A web page"), 
 
 /// What stands in the form of a part, in reading order.
 @derive(Copy, Eq, Show)
-priv enum Cell { Line(vstack.page.project_data.Field), Kind, Way }
+priv enum Cell { Line(vstack.page.project_data.Field), Repository, Kind, Way }
 
 /// What kind it is only matters for one that VeinStack did not find.
 priv fn cells(own: vstack.page.project_data.PartDraft, by_hand: bool) -> Vec<Cell> {
-    let out: Vec<Cell> = [.Line(.Name), .Line(.Folder), .Line(.Command)]
+    let out: Vec<Cell> = if own.several { [.Line(.Name), .Repository, .Line(.Folder), .Line(.Command)] } else { [.Line(.Name), .Line(.Folder), .Line(.Command)] }
     if by_hand { out.push(.Kind) }
     if own.kind is .Desktop { return move out }
     out.push(.Way)
@@ -51,7 +51,7 @@ pub fn field_id(own: vstack.page.project_data.PartDraft, window: f32, field: vst
     ui.Id.none()
 }
 
-pub fn step_field_id(field: vstack.page.project_data.Field) -> ui.Id { vstack.kit.entry.line_id(vstack.page.dialog.body_id(), label(field)) }
+pub fn step_field_id(field: vstack.page.project_data.Field) -> ui.Id { vstack.kit.entry.line_id(grid_id(), label(field)) }
 
 /// The part as VeinStack knows it, before what is being written.
 priv fn known(s: vstack.page.State) -> Option<vstack.page.project_data.Part> {
@@ -140,7 +140,8 @@ pub fn buttons(s: vstack.page.State, first: Option<(str, vstack.page.Msg)>, last
 
 priv fn cell(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.page.project_data.PartDraft, old: Option<vstack.page.project_data.Part>, what: Cell, w: f32, t: vstack.kit.theme.Theme) {
     match what {
-        .Line(field) => line(mut v, field, value(own, field), w, t),
+        .Line(field) => line(mut v, field, value(own, field), own.several, w, t),
+        .Repository => repository(mut v, s, own.repository, w, t),
         .Kind => {
             let picked: u64 = 0u64
             for i in 0..KINDS.len { if KINDS[i].0 == own.kind { picked = i } }
@@ -159,13 +160,28 @@ priv fn cell(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.
 
 priv fn turn(s: vstack.page.State, what: vstack.page.project.Pick) -> vstack.page.Msg { .Environments(.Pick(if s.environments.open == .Some(what) { .None } else { .Some(what) })) }
 
-priv fn line(mut v: ui.View<vstack.page.Msg>, field: vstack.page.project_data.Field, value: str, w: f32, t: vstack.kit.theme.Theme) {
-    let own = vstack.kit.entry.Line { name: label(field), hint: hint(field), value: "$value", code: field is .Command || field is .Variable }
+/// The repository where something is, by its name.
+priv fn repository(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: str, w: f32, t: vstack.kit.theme.Theme) {
+    let .Some(setup) = s.environments.setup.data else { return }
+    let names = [one.name.clone() for one in setup.repositories]
+    let keys: Vec<str> = [if one.main { "" } else { one.name.clone() } for one in setup.repositories]
+    let choice = vstack.kit.select.Select { name: "Repository", options: names, picked: keys.find_index({ one => one == own }) ?? 0u64, open: s.environments.open is .Some(.Repository) }
+    vstack.kit.select.draw(mut v, choice, w, t, t.dialog, turn(s, .Repository)) { at => .Environments(.Repository(keys[at].clone())) }
+}
+
+/// `several` is of a project with more than one repository.
+priv fn line(mut v: ui.View<vstack.page.Msg>, field: vstack.page.project_data.Field, value: str, several: bool, w: f32, t: vstack.kit.theme.Theme) {
+    let own = vstack.kit.entry.Line { name: label(field), hint: if several && field is .Folder { "The whole repository" } else { hint(field) }, value: "$value", code: field is .Command || field is .Variable }
     vstack.kit.entry.line(mut v, own, w, t, t.dialog, vstack.page.Msg.Environments(.Confirm), { move text => .Environments(.Write(field, move text)) }) { mut v => vstack.kit.controls.gap_w(mut v, "trail", 0.0) }
 }
 
 priv const EACH_TIME: str = "It runs before each start. VeinStack asks the first time."
 priv const PACKAGES: str = "VeinStack runs it only when the packages are missing or their versions change. Written by you, it runs before each start."
+
+priv fn step_grid(own: vstack.page.project_data.StepDraft, sp: vstack.kit.theme.Space) -> f32 {
+    let lines: f32 = if own.several { 3.0 } else { 2.0 }
+    lines * (vstack.kit.entry.line_height(sp) + sp.group) - sp.group
+}
 
 /// The form of a step.
 pub fn step(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
@@ -179,12 +195,18 @@ pub fn step(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let frame = vstack.page.dialog.Frame {
         title: if own.at is .None { "Add a step" } else { "Edit a step" }
         about: if source is .Some(file) { "VeinStack found it by $file." } else { "A command to run before the app, in every worktree." }
-        body: 2.0 * vstack.kit.entry.line_height(sp) + 2.0 * sp.group + vstack.kit.prose.height(words, TEXT, REGULAR, room), wrong: s.environments.wrong.clone()
+        body: step_grid(own, sp) + sp.group + vstack.kit.prose.height(words, TEXT, REGULAR, room), wrong: s.environments.wrong.clone()
         buttons: buttons(s, first, if own.at is .None { "Add it" } else { "Save" })
     }
     vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t =>
-        line(mut v, .Command, own.command, room, t)
-        line(mut v, .Folder, own.folder, room, t)
+        v.stack("form", ui.Box { w: .Fixed(room), h: .Fixed(step_grid(own, sp)) }) { mut v =>
+            if s.environments.open is .Some(_) { outside(mut v) }
+            v.col("grid", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.group }) { mut v =>
+                line(mut v, .Command, own.command, own.several, room, t)
+                if own.several { repository(mut v, s, own.repository, room, t) }
+                line(mut v, .Folder, own.folder, own.several, room, t)
+            }
+        }
         vstack.kit.prose.draw(mut v, "note", words, TEXT, REGULAR, t.quiet, room)
     }
 }

@@ -45,6 +45,8 @@ pub struct State {
     pub server: str = ""
     /// Looks left for a Docker that was asked to start.
     pub waking: u64 = 0u64
+    /// The branches of each repository, once somebody looks for one.
+    pub branches: Vec<(str, Vec<str>)> = []
     /// The commands are shown under an app that failed.
     pub how: bool = false
     /// The last lines of an app that failed, each after its part.
@@ -74,6 +76,10 @@ pub enum Msg {
     Fresh(bool)
     Server(str)
     StartDocker
+    /// Opens the branches that a repository can start from, or closes them.
+    Turn(str, ui.Id, ui.Id)
+    /// Where a repository starts from now on: a branch, or nothing for its main checkout.
+    From(str, str)
     How
     /// What VeinStack made of the files written by hand has been seen.
     Found
@@ -199,8 +205,8 @@ priv fn begin_log(mut s: vstack.page.State, move run: str) {
     s.pieces.show_log(LOG, vstack.kit.log_viewer.LogStore {})
 }
 
-priv fn inputs(lines: Vec<vstack.page.trial_words.Line>) -> Vec<vstack.kit.log_viewer.LogInput> {
-    [vstack.kit.log_viewer.LogInput { text: own.text.clone(), source: vstack.page.trial_words.source(own), level: if own.app is .None && own.stderr { "error" } else { "" } } for own in lines]
+priv fn inputs(lines: Vec<vstack.page.trial_words.Line>, parts: Vec<vstack.page.trial_words.RunPart>) -> Vec<vstack.kit.log_viewer.LogInput> {
+    [vstack.kit.log_viewer.LogInput { text: own.text.clone(), source: vstack.page.trial_words.source(own, parts), level: if own.app is .None && own.stderr { "error" } else { "" } } for own in lines]
 }
 
 priv fn logged(mut s: vstack.page.State, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
@@ -213,7 +219,8 @@ priv fn logged(mut s: vstack.page.State, body: str, mut cmds: ui.Cmds<vstack.pag
     // An answer that came twice, or late.
     if told.from < s.trial.next || told.next <= s.trial.next { return }
     s.trial.next = told.next
-    vstack.page.pieces.add_lines(mut s, LOG, inputs(told.lines), mut cmds)
+    let parts: Vec<vstack.page.trial_words.RunPart> = if s.trial.view is .Some(view) && view.run is .Some(own) { own.parts.clone() } else { [] }
+    vstack.page.pieces.add_lines(mut s, LOG, inputs(told.lines, parts), mut cmds)
     if told.more { follow(mut s) }
 }
 
@@ -233,10 +240,10 @@ priv fn lines_of(store: vstack.kit.log_viewer.LogStore, most: u64) -> Vec<(str, 
 }
 
 /// The store takes the colours of a terminal out of them.
-priv fn cleaned(lines: Vec<vstack.page.trial_words.Line>) -> Vec<(str, str)> {
+priv fn cleaned(run: vstack.page.trial_words.Run) -> Vec<(str, str)> {
     let store = vstack.kit.log_viewer.LogStore {}
-    store.append(inputs(lines))
-    lines_of(store, lines.len())
+    store.append(inputs(run.tail, run.parts))
+    lines_of(store, run.tail.len())
 }
 
 priv fn news(before: vstack.page.trial_words.Stage, now: vstack.page.trial_words.Stage, view: vstack.page.trial_words.View) -> str {
@@ -244,7 +251,7 @@ priv fn news(before: vstack.page.trial_words.Stage, now: vstack.page.trial_words
     match now {
         .Starting => "The app is starting",
         .Running => if before is .Outdated { "" } else { "The app is running" },
-        .Outdated => "The app runs with older values",
+        .Outdated => if moved(view).is_empty() { "The app runs with older values" } else { "The app would start from somewhere else now" },
         .Failed => "The app did not start. ${why(view)}",
         .Ended => "The app ended. ${why(view)}",
         .Choose => if before is .Accept || before is .Changed || before is .Missing { "The app waits for you to choose a database" } else { "" },
@@ -252,6 +259,9 @@ priv fn news(before: vstack.page.trial_words.Stage, now: vstack.page.trial_words
         _ => "",
     }
 }
+
+/// The repositories that a run is not from any more.
+pub fn moved(view: vstack.page.trial_words.View) -> Vec<str> { if view.run is .Some(run) { run.moved.clone() } else { [] } }
 
 pub fn why(view: vstack.page.trial_words.View) -> str {
     let .Some(run) = view.run else { return "" }
@@ -266,7 +276,7 @@ priv fn take(mut s: vstack.page.State, move view: vstack.page.trial_words.View) 
     let before = stage(s)
     let first = s.trial.view is .None
     s.trial.error = ""
-    s.trial.tail = if view.run is .Some(run) { cleaned(run.tail) } else { [] }
+    s.trial.tail = if view.run is .Some(run) { cleaned(run) } else { [] }
     s.trial.view = .Some(move view)
     if s.trial.waking > 0u64 && !vstack.page.trial_database.waits_for_docker(s) { s.trial.waking = 0u64; s.asks.push(.Say("Docker is running")) }
     let now = stage(s)
@@ -340,6 +350,10 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
         "log" => if good { logged(mut s, body, mut cmds) },
         "env" => if good { s.trial.env_error = ""; keep_env(mut s, body) } else if s.trial.env is .None { s.trial.env_error = vstack.page.env_words.sentence(refusal(status, body).error) },
         "docker" => if !good { s.trial.waking = 0u64; s.trial.wrong = "Docker did not start. ${vstack.page.env_words.sentence(refusal(status, body).error)}" },
+        "branch" => {
+            if !good { refused(mut s, status, body) } else if (try std.json.decode<vstack.page.trial_words.View>(body)).ok() is .Some(view) { take(mut s, view.clone()) }
+            begin_again(mut s, mut cmds)
+        }
         "found" => if good { read_env(mut s) } else { s.trial.wrong = vstack.page.env_words.sentence(refusal(status, body).error) },
         "start" | "stop" | "open" => {
             s.trial.doing = .None
@@ -349,7 +363,38 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut
             else if (try std.json.decode<vstack.page.trial_words.View>(body)).ok() is .Some(view) { take(mut s, view.clone()) }
             begin_again(mut s, mut cmds)
         }
-        _ => {},
+        _ => if what.starts_with(BRANCHES) && good { keep_branches(mut s.trial.branches, what[BRANCHES.len..what.len], body) },
+    }
+}
+
+priv const BRANCHES: str = "branches="
+
+/// Keeps the branches of the repository `name` as the server told them.
+pub fn keep_branches(mut list: Vec<(str, Vec<str>)>, name: str, body: str) {
+    let .Some(told) = (try std.json.decode<vstack.page.trial_words.Branches>(body)).ok() else { return }
+    list = [own.clone() for own in list if own.0 != name]
+    list.push(("$name", told.branches.clone()))
+}
+
+pub fn branches_of(list: Vec<(str, Vec<str>)>, name: str) -> Vec<str> {
+    for own in list { if own.0 == name { return own.1.clone() } }
+    []
+}
+
+@derive(std.Json)
+priv struct Origin { repository: str, branch: Option<str>, usual: bool }
+
+/// Without anything of its own the task follows the project, also when the project changes its mind.
+priv fn start_from(mut s: vstack.page.State, name: str, branch: str) {
+    let .Some(view) = s.trial.view.clone() else { return }
+    for own in view.repositories {
+        if own.name != name { continue }
+        let next: Option<str> = if branch == "" { .None } else { .Some("$branch") }
+        let now: Option<str> = if own.from is .Branch { own.branch.clone() } else { .None }
+        if next == now { return }
+        s.trial.wrong = ""
+        let home = "${s.trial.home}"
+        ask(mut s, "branch", "POST", "$home/try/branch", std.json.encode(Origin { repository: "$name", branch: next.clone(), usual: next == own.usual }))
     }
 }
 
@@ -463,6 +508,13 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             ask(mut s, "docker", "POST", "/api/environments/docker/start", "{}")
             begin_again(mut s, mut cmds)
         }
+        .Turn(name, opener, landing) => {
+            if !s.trial.live { return }
+            vstack.page.picks.turn_to(mut s, vstack.page.git_pickers.list_of(name), opener, landing, mut cmds)
+            let home = "${s.trial.home}"
+            if s.overlay is .Menu { ask(mut s, "$BRANCHES$name", "GET", "$home/try/branches?repository=${vstack.domain.encode_uri_component(name)}", "") }
+        }
+        .From(name, branch) => { vstack.page.picks.shut(mut s, mut cmds); start_from(mut s, name, branch) }
         .How => s.trial.how = !s.trial.how,
         .Found => { let home = "${s.trial.home}"; ask(mut s, "found", "POST", "$home/env/seen", "{}") }
         .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),

@@ -103,6 +103,8 @@ pub struct Setup {
     pub problem: Option<str> = .None
     /// The parts that start as an agent proposed and the person accepted.
     pub accepted: Vec<str> = []
+    /// Those of the project; none for one with only one.
+    pub repositories: Vec<Repository> = []
     pub proposal: Option<Proposal> = .None
     /// The remote server that the shared one is on; none for one in Docker.
     pub remote: Option<str> = .None
@@ -116,6 +118,16 @@ pub struct Setup {
     pub known: bool = false
     /// How it starts now, while what is above is the proposal.
     pub now: Option<Now> = .None
+}
+
+/// A repository of the project.
+@derive(std.Json, Eq, Show)
+pub struct Repository {
+    pub name: str
+    pub main: bool
+    /// The branch it starts from when a task does not change it; none for its main checkout.
+    pub usual: Option<str> = .None
+    pub problem: Option<str> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -147,6 +159,7 @@ pub struct Proposal {
     pub parts: Vec<Part>
     pub problem: Option<str> = .None
     pub compose: Option<vstack.page.project_compose.Card> = .None
+    pub repositories: Vec<Repository> = []
     pub database: Option<Found> = .None
 }
 
@@ -154,7 +167,7 @@ pub struct Proposal {
 pub fn Setup.shown(s: Setup) -> Setup {
     let .Some(own) = s.proposal else { return s.clone() }
     Setup {
-        settings: own.settings.clone(), prepare: own.prepare.clone(), parts: own.parts.clone(), problem: own.problem.clone(), accepted: s.accepted.clone(), proposal: s.proposal.clone(), remote: s.remote.clone(), image: s.image.clone(), service: s.service.clone(), compose: own.compose.clone(), agentsCopy: s.agentsCopy, known: s.known
+        settings: own.settings.clone(), prepare: own.prepare.clone(), parts: own.parts.clone(), problem: own.problem.clone(), accepted: s.accepted.clone(), repositories: own.repositories.clone(), proposal: s.proposal.clone(), remote: s.remote.clone(), image: s.image.clone(), service: s.service.clone(), compose: own.compose.clone(), agentsCopy: s.agentsCopy, known: s.known
         now: .Some(Now { settings: s.settings.clone(), prepare: s.prepare.clone(), parts: s.parts.clone() })
     }
 }
@@ -179,7 +192,37 @@ pub fn Setup.is_proposed_step(s: Setup, step: Step) -> bool {
 
 pub fn Setup.is_proposed_database(s: Setup) -> bool { if s.now is .Some(now) { now.settings.database != s.settings.database } else { false } }
 
-priv fn at_folder(command: str, folder: str) -> str { if folder == "." { "$command" } else { "$command in $folder" } }
+/// How the project calls its main repository; empty for one with no other.
+pub fn Setup.main_name(s: Setup) -> str {
+    for own in s.repositories { if own.main { return own.name.clone() } }
+    ""
+}
+
+/// The branch that some settings give a repository, whatever the case of its name.
+fn told_branch(s: vstack.contracts.TrySettings, name: str) -> Option<str> {
+    let wanted = vstack.domain.js_lower(name)
+    for (own, said) in (s.repositories.clone() ?? Map.new()).entries() { if vstack.domain.js_lower(own) == wanted { return said.branch.clone() } }
+    .None
+}
+
+pub fn Setup.is_proposed_branch(s: Setup, name: str) -> bool { if s.now is .Some(now) { told_branch(now.settings, name) != told_branch(s.settings, name) } else { false } }
+
+/// The settings with the branch that a repository starts from; none for its main checkout.
+pub fn starting_from(s: Setup, name: str, branch: Option<str>) -> vstack.contracts.TrySettings {
+    let out = s.settings.clone()
+    let next: Map<str, vstack.contracts.TryRepository> = Map.new()
+    for (own, said) in (out.repositories.clone() ?? Map.new()).entries() { if vstack.domain.js_lower(own) != vstack.domain.js_lower(name) { next.insert(own.clone(), said.clone()) } }
+    if branch is .Some(_) { next.insert("$name", vstack.contracts.TryRepository { branch: branch.clone() }) }
+    out.repositories = if next.is_empty() { .None } else { .Some(move next) }
+    move out
+}
+
+/// A folder as the server tells it, from what the settings say of it.
+priv fn Setup.folder_id(s: Setup, repository: Option<str>, folder: str) -> str {
+    if repository is .Some(name) && vstack.domain.js_lower(name) != vstack.domain.js_lower(s.main_name()) { vstack.contracts.in_repository(.Some(name.clone()), folder) } else { "$folder" }
+}
+
+priv fn at_folder(command: str, folder: str, main: str) -> str { if folder == "." && main == "" { "$command" } else { "$command in ${folder_words(folder, main)}" } }
 
 /// How the database is reached, in few words.
 priv fn reached(own: vstack.contracts.TryDatabase) -> str {
@@ -193,8 +236,9 @@ priv fn reached(own: vstack.contracts.TryDatabase) -> str {
 pub fn Setup.replaced(s: Setup) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(now) = s.now else { return out }
-    let steps = [at_folder(own.command, own.folder) for own in now.prepare]
-    let kept = [at_folder(own.command, own.folder) for own in s.prepare]
+    let main = s.main_name()
+    let steps = [at_folder(own.command, own.folder, main) for own in now.prepare]
+    let kept = [at_folder(own.command, own.folder, main) for own in s.prepare]
     for own in steps { if !kept.contains(own) { out.push("First: $own") } }
     for old in now.parts {
         let there = false
@@ -202,8 +246,9 @@ pub fn Setup.replaced(s: Setup) -> Vec<str> {
         for part in s.parts { if part.name == old.name { there = true; changes = s.is_proposed(part) } }
         if there && !changes { continue }
         let port = if old.fixedPort is .Some(own) { ", on port $own" } else { "" }
-        out.push("${old.name}: ${at_folder(old.command, old.folder)}$port${if there { "" } else { ". It would no longer start" }}")
+        out.push("${old.name}: ${at_folder(old.command, old.folder, main)}$port${if there { "" } else { ". It would no longer start" }}")
     }
+    for own in s.repositories { if s.is_proposed_branch(own.name) { out.push("${own.name} starts from ${told_branch(now.settings, own.name) ?? "its main checkout"} when a task does not change it") } }
     if s.is_proposed_database() && now.settings.database is .Some(own) {
         out.push("The database: ${reached(own)}")
         let new = s.settings.database.clone() ?? vstack.contracts.TryDatabase {}
@@ -246,9 +291,8 @@ pub fn Environments.starts(e: Environments) -> bool {
     false
 }
 
-pub const WHOLE: str = "The whole project"
-
-pub fn folder_words(folder: str) -> str { if folder == "." { "$WHOLE" } else { "$folder" } }
+/// `main` is how the project calls its main repository, and empty for one with no other.
+pub fn folder_words(folder: str, main: str) -> str { vstack.page.trial_words.place_words(folder, main) }
 
 /// The first option among the arguments that take the port: `--port`.
 priv fn port_option(arguments: str) -> str {
@@ -286,7 +330,9 @@ pub fn Setup.source_words(s: Setup, part: Part) -> str {
     if s.is_proposed(part) { return "Proposed" }
     if s.accepted.contains(part.name) { return "Accepted by you" }
     let .Some(file) = part.source else { return "Added by you" }
-    if s.is_changed(part.name) { "Changed by you" } else if file.starts_with("${part.folder}/") { file[part.folder.len + 1u64..file.len].clone() } else { "$file" }
+    if s.is_changed(part.name) { return "Changed by you" }
+    let (path, folder) = (vstack.contracts.inside(file).path, vstack.contracts.inside(part.folder).path)
+    if path.starts_with("$folder/") { path[folder.len + 1u64..path.len].clone() } else { path }
 }
 
 /// How the port of a part goes in: as VeinStack finds, or in a variable that the person names.
@@ -298,6 +344,9 @@ pub enum Way { Found, Variable }
 pub struct PartDraft {
     pub was: str = ""
     pub name: str = ""
+    /// The one where it is, of a project with `several`; empty for the main one.
+    pub repository: str = ""
+    pub several: bool = false
     pub folder: str = ""
     pub command: str = ""
     pub kind: vstack.contracts.PartKind = .Web
@@ -309,11 +358,24 @@ pub struct PartDraft {
 pub fn PartDraft.of(s: Setup, part: Part) -> PartDraft {
     let own = settings_part(s.settings, part.name)
     let variable: Option<str> = if own is .Some(told) { told.portEnv.clone() } else { .None }
+    let place = vstack.contracts.inside(part.folder)
     PartDraft {
-        was: part.name.clone(), name: part.name.clone(), folder: if part.folder == "." { "" } else { part.folder.clone() }
+        was: part.name.clone(), name: part.name.clone(), repository: place.repository.clone() ?? "", several: s.repositories.len() > 1u64, folder: written(place.path)
         command: part.command.clone(), kind: part.kind, way: if variable is .Some(_) { .Variable } else { .Found }
         variable: variable ?? "", port: if part.fixedPort is .Some(port) { "$port" } else { "" }
     }
+}
+
+/// A folder as it is in its field, where the root is nothing.
+pub fn written(path: str) -> str { if path == "." { "" } else { "$path" } }
+
+priv fn named(repository: str) -> Option<str> { if repository == "" { .None } else { .Some("$repository") } }
+
+/// Says in the settings that a part is in that folder.
+priv fn put_in(mut own: vstack.contracts.TryPart, folder: str) {
+    let place = vstack.contracts.inside(folder)
+    own.repository = place.repository.clone()
+    own.folder = .Some(place.path.clone())
 }
 
 pub fn is_variable(name: str) -> bool {
@@ -374,10 +436,12 @@ pub fn PartDraft.settings(d: PartDraft, s: Setup) -> vstack.contracts.TrySetting
     let out = s.settings.clone()
     let port = if d.port == "" || d.kind is .Desktop { Option<i64>.None } else { port_of(d.port) }
     let variable = if d.way is .Variable && !(d.kind is .Desktop) { Option<str>.Some(d.variable.clone()) } else { Option<str>.None }
-    let folder = folder_of(d.folder)
+    let folder = vstack.contracts.in_repository(named(d.repository), folder_of(d.folder))
     let there = s.part(d.was)
     let .Some(old) = there else {
-        put(mut out, "", [vstack.contracts.TryPart { name: d.name.clone(), kind: .Some(d.kind), folder: .Some(folder), command: .Some(d.command.clone()), port, portEnv: variable }])
+        let new = vstack.contracts.TryPart { name: d.name.clone(), kind: .Some(d.kind), command: .Some(d.command.clone()), port, portEnv: variable }
+        put_in(mut new, folder)
+        put(mut out, "", [move new])
         return move out
     }
     let next = settings_part(out, d.was) ?? vstack.contracts.TryPart { name: d.was.clone() }
@@ -387,10 +451,14 @@ pub fn PartDraft.settings(d: PartDraft, s: Setup) -> vstack.contracts.TrySetting
     next.portEnv = variable
     if d.kind != old.kind { next.kind = .Some(d.kind) }
     // The folder only counts beside a command, and is what a part with another name is known by.
-    if moved || renamed { next.folder = .Some(folder.clone()) }
+    if moved || renamed { put_in(mut next, folder) }
     if moved || d.command != old.command { next.command = .Some(d.command.clone()) }
     let list: Vec<vstack.contracts.TryPart> = []
-    if moved && renamed && old.source is .Some(_) { list.push(vstack.contracts.TryPart { name: d.was.clone(), folder: .Some(old.folder.clone()), skip: .Some(true) }) }
+    if moved && renamed && old.source is .Some(_) {
+        let gone = vstack.contracts.TryPart { name: d.was.clone(), skip: .Some(true) }
+        put_in(mut gone, old.folder)
+        list.push(move gone)
+    }
     list.push(move next)
     put(mut out, d.was, list)
     if renamed { rename(mut out, d.was, d.name) }
@@ -412,7 +480,7 @@ pub fn skip_part(s: Setup, name: str) -> vstack.contracts.TrySettings {
     let out = s.settings.clone()
     let own = settings_part(out, name) ?? vstack.contracts.TryPart { name: "$name" }
     own.skip = .Some(true)
-    if s.part(name) is .Some(part) { own.folder = .Some(part.folder.clone()) }
+    if s.part(name) is .Some(part) { put_in(mut own, part.folder) }
     put(mut out, name, [move own])
     move out
 }
@@ -442,10 +510,13 @@ pub fn Setup.move_part(mut s: Setup, at: u64, down: bool) {
     s.settings.order = .Some([own.name.clone() for own in s.parts])
 }
 
-priv fn step_of(own: Step) -> vstack.contracts.TryStep { vstack.contracts.TryStep { command: own.command.clone(), folder: if own.folder == "." { .None } else { .Some(own.folder.clone()) } } }
+priv fn step_of(own: Step) -> vstack.contracts.TryStep {
+    let place = vstack.contracts.inside(own.folder)
+    vstack.contracts.TryStep { command: own.command.clone(), repository: place.repository.clone(), folder: if place.path == "." { .None } else { .Some(place.path.clone()) } }
+}
 
 priv fn Setup.names(s: Setup, step: Step) -> bool {
-    for own in s.settings.prepare.clone() ?? [] { if own.command == step.command && folder_of(own.folder.clone() ?? "") == step.folder { return true } }
+    for own in s.settings.prepare.clone() ?? [] { if own.command == step.command && s.folder_id(own.repository, folder_of(own.folder.clone() ?? "")) == step.folder { return true } }
     false
 }
 
@@ -489,7 +560,20 @@ pub fn Setup.move_step(mut s: Setup, at: u64, down: bool) {
 pub struct StepDraft {
     pub at: Option<u64> = .None
     pub command: str = ""
+    pub repository: str = ""
+    pub several: bool = false
     pub folder: str = ""
 }
 
-pub fn StepDraft.step(d: StepDraft) -> Step { Step { command: d.command.clone(), folder: folder_of(d.folder) } }
+pub fn StepDraft.of(s: Setup, at: Option<u64>) -> StepDraft {
+    let out = StepDraft { at, several: s.repositories.len() > 1u64 }
+    if at is .Some(i) {
+        let place = vstack.contracts.inside(s.prepare[i].folder)
+        out.command = s.prepare[i].command.clone()
+        out.repository = place.repository.clone() ?? ""
+        out.folder = written(place.path)
+    }
+    move out
+}
+
+pub fn StepDraft.step(d: StepDraft) -> Step { Step { command: d.command.clone(), folder: vstack.contracts.in_repository(named(d.repository), folder_of(d.folder)) } }
