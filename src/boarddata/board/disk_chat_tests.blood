@@ -1,0 +1,56 @@
+namespace vstack.boarddata
+
+priv fn chat_folder(id: str, title: str, folder: str, status: str, at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO orchestration_v2_projection_threads VALUES ($id, $title, NULL, NULL, ${"{\"worktreePath\":\"$folder\"}"})".exec()?
+    let _ = sql"INSERT INTO orchestration_v2_projection_runs VALUES ($id, 1, $status, $at, NULL)".exec()?
+}
+
+priv fn worker(path: str, home: str, t3_state: str) -> str needs { sql.Db, vstack.sqlite.Info, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let low = with_chat(vstack.contracts.DiskLow { disk: "C", at: 1, free: 1, limit: 2, lately: .Hour, grew: .Some(vstack.contracts.DiskGrew { path: path.clone(), bytes: 9 }) }, home, t3_state)
+    let .Some(grew) = low.grew else { return "no folder" }
+    let .Some(chat) = grew.chat else { return "nobody" }
+    "${chat.task ?? "-"}, ${chat.title ?? "-"}, ${chat.href ?? "-"}, ${if chat.working { "at work" } else { "still" }}"
+}
+
+test "a folder that grew is of the attempt or of the chat that works there" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-grew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = dir.path().replace("\\", "/")
+        let win = top.replace("/", "\\")
+        std.sys.Fs.make_dir_all("$top/repo")?
+        std.sys.Fs.write_atomic("$top/environment-id", std.bytes.of_str("here-1").view_of())?
+        let file = "$top/state.sqlite"
+        provide { vstack.sqlite.Open(file, vstack.sqlite.Options {}) } {
+            sql.exec_script("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT); CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT)")?
+            chat_folder("a1", "Harbour map", "$top/trees/a", "running", "2026-01-01T10:00:00.000Z")?
+            chat_folder("old", "An idea", "$top/trees/b", "completed", "2026-01-01T09:00:00.000Z")?
+            chat_folder("busy", "Tide tables", "$top/trees/b", "running", "2026-01-01T08:00:00.000Z")?
+            chat_folder("late", "Another idea", "$top/trees/b", "completed", "2026-01-01T11:00:00.000Z")?
+            chat_folder("in", "Inside", "$top/trees/a/deep/own", "completed", "2026-01-01T11:00:00.000Z")?
+        }
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = new_project("$top/repo")?
+                let task = new_task(project, "Draw the harbour", false)?
+                let attempt = started(project, task)?
+                assert worker("$win\\trees\\a\\out", top, "$top/none/state.sqlite") == "nobody"
+                let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some("$top/trees/a")), thread_id: .Some(.Some("a1")) })?
+                assert worker("$win\\trees\\a\\out", top, file) == "$task, Harbour map, t3code://threads/here-1/a1, at work"
+                assert worker("$win\\Trees\\A", top, file) == "$task, Harbour map, t3code://threads/here-1/a1, at work"
+                // Without T3 Code the task is still known, and that it is live.
+                assert worker("$win\\trees\\a", top, "$top/none/state.sqlite") == "$task, -, -, at work"
+                assert worker("$win\\trees\\a\\deep\\own\\x", top, file) == "-, Inside, t3code://threads/here-1/in, still"
+                // Of several chats in one folder, the one at work.
+                assert worker("$win\\trees\\b\\target", top, file) == "-, Tide tables, t3code://threads/here-1/busy, at work"
+                // A folder that only has them inside is of nobody.
+                assert worker("$win\\trees", top, file) == "nobody" && worker("$win\\trees\\ab", top, file) == "nobody"
+                // In the folder of the project only who is there now counts.
+                let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some("$top/repo")) })?
+                assert worker("$win\\repo\\out", top, file).starts_with("$task, ")
+                let _ = vstack.store.finish_attempt(project, attempt.key, vstack.store.FinishAttemptInput { status: "cancelled" })?
+                assert worker("$win\\repo\\out", top, file) == "nobody"
+            }
+        }
+    }
+}

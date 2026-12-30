@@ -425,6 +425,19 @@ al mirarlo: suma el repositorio, sus worktrees y las carpetas de sus chats de T3
 pregunta cada 15 segundos, y cada 2 mientras dura la primera pasada. La ventana contesta ella misma con los ficheros del
 motor; quien vigila es siempre `vstack serve`.
 
+**Poco espacio.** Por debajo de 50 GB libres (`vstack disk watch --warn-under <GB>`, 0 para nunca) todas las pantallas
+llevan un triángulo en «Disk», y en el móvil también en el botón del menú. La página pregunta a `/api/disk/low` cada
+30 segundos y al volver a verse. Se dice en voz alta una vez, y otra solo después de haber recuperado 10 GB.
+
+- Lo libre se pregunta a Windows, así que avisa aunque nadie vigile el disco. Entonces no sabe qué carpeta creció. Un
+  disco más pequeño que el límite no avisa nunca.
+- El tiempo que explica es el más corto, de una hora, un día o una semana, en el que se empezó con espacio de sobra.
+- La carpeta es la más profunda que explica más de la mitad de lo perdido, o la que más creció por sí misma si ninguna llega.
+- De quién es lo dice `vstack.boarddata`: el intento o el chat de T3 Code cuyo worktree la contiene, el más interior; entre
+  varios chats en la misma carpeta, el que trabaja y después el último que habló. Un chat sin worktree propio no se
+  puede reconocer por la carpeta. El motor no sabe nada de tareas.
+- `vstack disk` y `vstack status` dicen lo mismo en una línea.
+
 Medido el 2026-12-30 con el servidor de verdad y un disco inventado de 1,3 millones de carpetas: 43 ms el primer informe y
 4 ms los siguientes, 20 KB cada uno; entre 31 y 62 ms una carpeta con miles dentro. En Chrome, de pulsar «Disk» a ver el
 mapa pasan 30–43 ms. Calcular `split` cuesta 113–130 ms y 21 MB.

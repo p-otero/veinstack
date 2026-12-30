@@ -50,16 +50,16 @@ pub fn now_of(own: vstack.contracts.DiskReport) -> i64 { if own.curve.is_empty()
 pub fn drop(own: vstack.contracts.DiskReport) -> Option<i64> { if own.then is .Some(point) { .Some(point.free - own.free) } else { .None } }
 
 /// How long the history has of what was asked: a history that has just begun does not go so far back.
-priv fn reach(own: vstack.contracts.DiskReport) -> (i64, bool) {
-    let .Some(point) = own.then else { return (0, false) }
-    let ms = now_of(own) - point.at
-    (ms, ms * 10 >= span(own.lately) * 8)
+priv fn reach(then: Option<vstack.contracts.DiskPoint>, now: i64, lately: vstack.contracts.DiskLately) -> (i64, bool) {
+    let .Some(point) = then else { return (0, false) }
+    let ms = now - point.at
+    (ms, ms * 10 >= span(lately) * 8)
 }
 
 /// `−18 GB since yesterday`.
 pub fn pace(own: vstack.contracts.DiskReport, short: bool) -> str {
     let .Some(less) = drop(own) else { return "" }
-    let (ms, whole) = reach(own)
+    let (ms, whole) = reach(own.then, now_of(own), own.lately)
     if ms < MINUTE { return "" }
     let change = if !is_change(less) { "no change" } else if less > 0 { "−${round_size(less)}" } else { "+${round_size(0 - less)}" }
     if short { return "$change, ${if !whole { length(ms) } else { match own.lately { .Hour => "1 h", .Day => "1 day", .Week => "1 week" } }}" }
@@ -67,32 +67,58 @@ pub fn pace(own: vstack.contracts.DiskReport, short: bool) -> str {
     match own.lately { .Hour => "$change in the last hour", .Day => "$change since yesterday", .Week => "$change in the last week" }
 }
 
+/// How long the title of a chat may be in a sentence.
+priv const TITLE: f32 = 380.0
+
 /// `an hour ago`.
-priv fn ago(own: vstack.contracts.DiskReport) -> str {
-    let (ms, whole) = reach(own)
+priv fn ago(own: vstack.contracts.DiskLow) -> str {
+    let (ms, whole) = reach(own.then, own.at, own.lately)
     if !whole { return "${length(ms)} ago" }
     match own.lately { .Hour => "an hour ago", .Day => "a day ago", .Week => "a week ago" }
 }
 
-pub fn low_title(own: vstack.contracts.DiskReport, short: bool) -> str {
+/// What is no longer free, when it is worth saying.
+priv fn lost(own: vstack.contracts.DiskLow) -> Option<i64> {
+    let .Some(point) = own.then else { return .None }
+    let less = point.free - own.free
+    if less.to_f64() < GB { .None } else { .Some(less) }
+}
+
+pub fn low_title(own: vstack.contracts.DiskLow, short: bool) -> str {
     let free = round_size(own.free)
-    let .Some(less) = drop(own) else { return "$free free" }
-    if less.to_f64() < GB { return "$free free" }
+    let .Some(less) = lost(own) else { return "$free free" }
     let before = round_size(own.free + less)
     if short { "$free free, $before ${ago(own)}" } else { "$free free, and it was $before ${ago(own)}" }
 }
 
-/// The folder deepest inside that explains more than half of what is no longer free, with what it grew.
-pub fn culprit(own: vstack.contracts.DiskReport) -> Option<(str, i64)> {
-    let less = drop(own) ?? 0
-    if less.to_f64() < GB { return .None }
-    let found: Option<(str, i64)> = .None
-    let deepest: u64 = 0u64
-    for row in own.moved {
-        let grew = grown(own, row.path)
-        if grew * 2 > less && row.path.len() > deepest { found = .Some((row.path.clone(), grew)); deepest = row.path.len() }
+priv fn grew_text(own: vstack.contracts.DiskLow, grew: vstack.contracts.DiskGrew) -> str { "${tail(grew.path)} grew ${round_size(grew.bytes)} in ${if lost(own) is .Some(_) { "that time" } else { "the last ${span_word(own.lately)}" }}." }
+
+/// Who works in the folder that grew.
+priv fn owner_text(own: vstack.contracts.DiskChat) -> str {
+    let chat = if own.title is .Some(title) { "the chat “${vstack.kit.metrics.fit(title, 14.0, vstack.kit.metrics.REGULAR, TITLE)}”" } else { "" }
+    // The title of a chat often begins with its task.
+    let task = own.task.clone() ?? ""
+    if task == "" || chat.contains(task) {
+        if chat == "" { return "" }
+        return if own.working { "The ${chat[4..]} is working there." } else { "It belongs to $chat." }
     }
-    found
+    let inside = if chat == "" { "" } else { ", in $chat" }
+    if own.working { "$task is working there$inside." } else { "It belongs to $task$inside." }
+}
+
+pub fn low_text(own: vstack.contracts.DiskLow) -> str {
+    if own.grew is .Some(grew) {
+        let owner = if grew.chat is .Some(chat) { owner_text(chat) } else { "" }
+        return if owner == "" { grew_text(own, grew) } else { "${grew_text(own, grew)} $owner" }
+    }
+    if lost(own) is .Some(_) { return "No single folder explains it. What moved is below." }
+    "VeinStack warns under ${size(own.limit)}."
+}
+
+/// The same from another screen: `24 GB free in C. sam\\notes grew 30 GB in the last hour.`
+pub fn low_tip(own: vstack.contracts.DiskLow) -> str {
+    let free = "${round_size(own.free)} free in ${own.disk}."
+    if own.grew is .Some(grew) { "$free ${tail(grew.path)} grew ${round_size(grew.bytes)} in the last ${span_word(own.lately)}." } else { free }
 }
 
 /// What a folder grew with everything inside, as far as the changes in the report say.
@@ -104,12 +130,6 @@ pub fn grown(own: vstack.contracts.DiskReport, path: str) -> i64 {
 
 /// Whether `path` is that folder or something inside it.
 pub fn is_in(folder: str, path: str) -> bool { path == folder || path.starts_with(if folder.ends_with("\\") { "$folder" } else { "$folder\\" }) }
-
-pub fn low_text(own: vstack.contracts.DiskReport) -> str {
-    if culprit(own) is .Some((path, grew)) { return "${tail(path)} grew ${round_size(grew)} in that time." }
-    if (drop(own) ?? 0).to_f64() >= GB { return "No single folder explains it. What moved is below." }
-    "VeinStack warns under ${size(own.limit)}."
-}
 
 pub fn steps(path: str) -> Vec<str> { [step.clone() for step in path.split("\\") if step != ""] }
 

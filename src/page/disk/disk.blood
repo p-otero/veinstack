@@ -23,6 +23,14 @@ pub struct State {
     /// The last question about the folders and about the projects: the answer to any other comes late.
     ask: u64 = 0u64
     projects_ask: u64 = 0u64
+    /// Whoever draws the page wants to be told of little free space once the board is in, on any screen.
+    pub curious: bool = false
+    /// The last warning, none while enough is free.
+    pub low: Option<vstack.contracts.DiskLow> = .None
+    asking: bool = false
+    looks: u64 = 0u64
+    /// It has been said aloud, and is not again until a good part comes back.
+    told: bool = false
 }
 
 /// How the space is split. A narrow page also has there what moved.
@@ -35,6 +43,10 @@ pub enum Msg {
     Opened
     Look
     Poll(u64)
+    /// Whether little is free now, on whatever screen, where that is asked for.
+    Glance
+    /// The one planned as that number, unless another came before.
+    Due(u64)
     /// Goes into a folder, without so many of its biggest ones.
     Enter(str, i64)
     Disk(str)
@@ -50,11 +62,14 @@ priv const API: str = "/api/disk"
 /// The engine looks at what changed every fifteen seconds; the first time it says how far it is more often.
 priv const POLL_MS: i64 = 15_000
 priv const READING_MS: i64 = 2_000
+priv const WARNING_MS: i64 = 30_000
+/// With this much over the limit again, the next time is news.
+priv const RECOVERED: i64 = 10_737_418_240
 
-pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Poll(_) || msg is .Look }
+pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Poll(_) || msg is .Look || msg is .Glance || msg is .Due(_) }
 
-/// Little is free.
-pub fn State.is_low(d: State) -> bool { if d.report is .Some(own) { own.total > 0 && own.free < own.limit } else { false } }
+/// Little is free in the disk in view.
+pub fn State.is_low(d: State) -> bool { if d.report is .Some(own) { own.low is .Some(_) } else { false } }
 
 /// What was picked, or else what the server chose.
 pub fn State.lately_now(d: State) -> vstack.contracts.DiskLately { d.lately ?? (if d.report is .Some(own) { own.lately } else { .Day }) }
@@ -86,6 +101,43 @@ priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     cmds.after(std.time.millis(if reading { READING_MS } else { POLL_MS }), .Disk(.Poll(s.disk.turn)))
 }
 
+/// The board is in.
+pub fn loaded(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if !s.disk.curious { return }
+    s.disk.curious = false
+    glance(mut s)
+    plan(mut s, mut cmds)
+}
+
+priv fn plan(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.disk.looks += 1u64
+    cmds.after(std.time.millis(WARNING_MS), .Disk(.Due(s.disk.looks)))
+}
+
+priv fn glance(mut s: vstack.page.State) {
+    if !s.live || s.hidden || s.disk.asking || s.away_since is .Some(_) { return }
+    s.disk.asking = true
+    s.asks.push(.Call { key: "disk:low", method: "GET", path: "$API/low", body: "" })
+}
+
+/// Says it once, whatever the screen.
+priv fn tell(mut s: vstack.page.State) {
+    if s.disk.told { return }
+    let .Some(own) = s.disk.low else { return }
+    s.disk.told = true
+    s.asks.push(.Say("Little space is free. ${vstack.page.disk_words.low_tip(own)}"))
+}
+
+/// What the screen has just read is newer than the last warning.
+priv fn agree(mut s: vstack.page.State) {
+    let .Some(own) = s.disk.report else { return }
+    let was: Option<vstack.contracts.DiskLow> = s.disk.low.clone()
+    let same = if was is .Some(last) { last.disk == own.disk } else { true }
+    if own.low is .None && !same { return }
+    s.disk.low = own.low.clone()
+    tell(mut s)
+}
+
 @derive(std.Json)
 priv struct Watch { on: bool }
 
@@ -99,6 +151,16 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
             let got = vstack.page.project.fetched<vstack.contracts.DiskReport>(move old, status, body)
             s.disk.error = got.error.clone()
             s.disk.report = got.data.clone()
+            if s.disk.error is .None { agree(mut s) }
+        }
+        "low" => {
+            s.disk.asking = false
+            let read: Option<vstack.contracts.DiskWarning> = try std.json.decode<vstack.contracts.DiskWarning>(body)
+            if status != 200 { return }
+            let .Some(own) = read else { return }
+            s.disk.low = own.low.clone()
+            if (own.spare ?? 0) >= RECOVERED { s.disk.told = false }
+            tell(mut s)
         }
         "projects" => {
             if ask != "${s.disk.projects_ask}" { return }
@@ -135,6 +197,8 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             arm(s, mut cmds)
             if !s.hidden && s.detail.task == "" { read(mut s) }
         }
+        .Glance => if s.disk.looks > 0u64 { glance(mut s) },
+        .Due(at) => if at == s.disk.looks { glance(mut s); plan(mut s, mut cmds) },
         .Enter(folder, from) => {
             s.disk.folder = move folder
             s.disk.from = from

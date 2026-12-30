@@ -17,6 +17,15 @@ priv fn disk_folder(path: str) -> vstack.contracts.DiskFolder {
     vstack.contracts.DiskFolder { path: "$path", from: 0, bytes: 600 * DISK_GB, tiles }
 }
 
+/// Why there is little: the folder that grew is of a task.
+priv fn low_of(free: i64) -> vstack.contracts.DiskLow {
+    vstack.contracts.DiskLow {
+        disk: "C", at: DISK_NOW, free: free * DISK_GB, limit: 50 * DISK_GB, lately: .Hour
+        then: .Some(vstack.contracts.DiskPoint { at: DISK_NOW - 3_600_000, free: (free + 38) * DISK_GB })
+        grew: .Some(vstack.contracts.DiskGrew { path: "$SAM_NOTES", bytes: 30 * DISK_GB, chat: .Some(vstack.contracts.DiskChat { task: .Some("TDW-006"), title: .Some("Hold a berth"), href: .Some("t3code://threads/here/berth"), working: true }) })
+    }
+}
+
 /// A disk that is watched and has been read, with `free` GB left of 1000.
 priv fn disk_report(free: i64) -> vstack.contracts.DiskReport {
     let low = free < 50
@@ -28,6 +37,7 @@ priv fn disk_report(free: i64) -> vstack.contracts.DiskReport {
         then: .Some(vstack.contracts.DiskPoint { at: DISK_NOW - (if low { 3_600_000 } else { 86_400_000 }), free: before * DISK_GB })
         curve: [vstack.contracts.DiskPoint { at: DISK_NOW - (if low { 3_600_000 } else { 86_400_000 }), free: before * DISK_GB }, vstack.contracts.DiskPoint { at: DISK_NOW, free: free * DISK_GB }]
         moved_since: .Some(DISK_NOW - 3_600_000), moved: [vstack.contracts.DiskChange { path: "$SAM_NOTES", bytes: 30 * DISK_GB }, vstack.contracts.DiskChange { path: "C:\\Windows", bytes: 0 - 2 * DISK_GB }]
+        low: if low { .Some(low_of(free)) } else { .None }
     }
 }
 
@@ -97,11 +107,43 @@ test "with little free it says why and leads to the folder" {
         assert d.s.disk.is_low() && d.words().contains("sam\\notes grew 30 GB in that time.")
         assert d.words().contains(if width > 1000.0 { "24 GB free, and it was 62 GB an hour ago" } else { "24 GB free, 62 GB an hour ago" })
         if width > 1000.0 { assert d.words().contains("Disk, little space is free") } else { assert d.s.disk.view_now(true) is .Moved }
-        assert d.click(disk_place().child("warning").child("show").child("hit"))
+        let place = if width > 1000.0 { disk_place().child("warning") } else { disk_place().child("warning").child("actions") }
+        assert d.click(place.child("show").child("hit"))
         assert d.only_call().1 == "/api/disk?folder=C%3A%5CUsers%5Csam%5Cnotes"
         assert d.s.disk.view_now(true) is .Folders
     }
     assert !Desk.disk(1440.0, disk_report(50)).s.disk.is_low()
+}
+
+test "the warning says who works in the folder and leads there" {
+    for width in [1440.0f32, 800.0f32, 390.0f32] {
+        let d = Desk.disk(width, disk_report(24))
+        assert d.words().contains("sam\\notes grew 30 GB in that time. TDW-006 is working there, in the chat “Hold a berth”.")
+        let place = if width > 1000.0 { disk_place().child("warning") } else { disk_place().child("warning").child("actions") }
+        let chat = place.child("chat").child("hit")
+        assert d.name(chat) == "Open in T3" && d.click(chat)
+        assert d.s.take_effects() == [vstack.page.Effect.OpenLink("t3code://threads/here/berth")]
+        // Nobody known works there.
+        let alone = disk_report(24)
+        alone.low = .Some(vstack.contracts.DiskLow { grew: .Some(vstack.contracts.DiskGrew { path: "$SAM_NOTES", bytes: 30 * DISK_GB }), ..low_of(24) })
+        let other = Desk.disk(width, alone)
+        assert other.w.rect_of(chat) is .None && !other.words().contains("working there")
+    }
+}
+
+priv fn said(task: Option<str>, title: Option<str>, working: bool) -> str {
+    vstack.page.disk_words.low_text(vstack.contracts.DiskLow { then: .None, grew: .Some(vstack.contracts.DiskGrew { path: "C:\\a", bytes: 30 * DISK_GB, chat: .Some(vstack.contracts.DiskChat { task: task.clone(), title: title.clone(), working }) }), ..low_of(24) })
+}
+
+test "what is known of the one that works there is what is said" {
+    assert said(.Some("T-1"), .None, true) == "C:\\a grew 30 GB in the last hour. T-1 is working there."
+    assert said(.None, .Some("Ideas"), true) == "C:\\a grew 30 GB in the last hour. The chat “Ideas” is working there."
+    assert said(.None, .Some("Ideas"), false) == "C:\\a grew 30 GB in the last hour. It belongs to the chat “Ideas”."
+    assert said(.Some("T-1"), .Some("Ideas"), false) == "C:\\a grew 30 GB in the last hour. It belongs to T-1, in the chat “Ideas”."
+    assert said(.Some("T-1"), .Some("T-1 · Ideas"), true) == "C:\\a grew 30 GB in the last hour. The chat “T-1 · Ideas” is working there."
+    assert said(.None, .None, true) == "C:\\a grew 30 GB in the last hour."
+    assert vstack.page.disk_words.low_text(vstack.contracts.DiskLow { grew: .None, ..low_of(24) }) == "No single folder explains it. What moved is below."
+    assert vstack.page.disk_words.low_text(vstack.contracts.DiskLow { grew: .None, then: .None, ..low_of(24) }) == "VeinStack warns under 50 GB."
 }
 
 test "it is off until somebody turns it on, and says how far the first pass is" {

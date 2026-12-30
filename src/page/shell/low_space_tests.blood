@@ -1,0 +1,93 @@
+/// Little free space, as every screen says it.
+namespace vstack.page.tests
+
+/// A page that asks for the warning, as those of the browser and of the window do.
+fn Desk.warned(width: f32) -> Desk {
+    let d = Desk { w: ui.Scene.open<vstack.page.Msg>(4096u64, width, 900.0), s: vstack.page.State.open(.Some("TDW")), sh: ui.FakeShell {} }
+    d.w.prefer(.Instant)
+    d.s.disk.curious = true
+    d.send(.Load(board()))
+    move d
+}
+
+/// What was asked for of the warning, and what was said aloud of it.
+fn Desk.low_asks(mut d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for ask in d.s.take_asks() {
+        if ask is .Call { key, path, .. } && key == "disk:low" { out.push("$path") }
+        if ask is .Say(text) && text.starts_with("Little space") { out.push("$text") }
+    }
+    out
+}
+
+fn Desk.warn(mut d: Desk, low: Option<vstack.contracts.DiskLow>, spare: Option<i64>) { d.send(.Answered("disk:low", 200, std.json.encode(vstack.contracts.DiskWarning { low: low.clone(), spare }))) }
+
+priv const LOW_NAME: str = "Disk, little space is free"
+priv const LOW_MENU: str = "Open navigation, little space is free"
+
+test "every screen shows that little space is free until it is back" {
+    for (width, rail) in [(1440.0f32, false), (1440.0f32, true), (390.0f32, false)] {
+        let d = Desk.warned(width)
+        if rail { d.send(.Rail) }
+        let mark = if width > 1000.0 { LOW_NAME } else { LOW_MENU }
+        assert d.low_asks() == ["/api/disk/low"] && !d.words().contains(mark)
+        d.warn(.Some(low_of(24)), .None)
+        assert d.low_asks() == ["Little space is free. 24 GB free in C. Users\\sam\\notes grew 30 GB in the last hour."]
+        for screen in [vstack.page.Screen.Tasks, .Inbox, .Git, .Environments, .Memory, .Policies, .Models, .Telemetry, .Disk] {
+            d.send(.Go(screen))
+            assert d.words().contains(mark)
+        }
+        if width < 1000.0 {
+            d.send(.Open(.Drawer, vstack.page.side_id(), ui.Id.none()))
+            assert d.words().contains(LOW_NAME)
+        }
+        d.warn(.None, .Some(20 * DISK_GB))
+        assert !d.words().contains("little space")
+    }
+}
+
+test "the warning is asked for every half a minute, and said again only after space came back" {
+    let d = Desk.warned(1440.0)
+    let _ = d.low_asks()
+    d.warn(.Some(low_of(24)), .None)
+    assert d.low_asks().len() == 1u64
+    d.wait(29_000u64)
+    assert d.low_asks().is_empty()
+    d.wait(1_000u64)
+    assert d.low_asks() == ["/api/disk/low"]
+    // While one is on its way there is no other.
+    d.wait(30_000u64)
+    assert d.low_asks().is_empty()
+    // It comes and goes around the limit: the mark follows it, but it is not said again.
+    d.warn(.None, .Some(DISK_GB))
+    assert !d.words().contains(LOW_NAME)
+    d.warn(.Some(low_of(49)), .None)
+    assert d.words().contains(LOW_NAME) && d.low_asks().is_empty()
+    d.warn(.None, .Some(10 * DISK_GB))
+    d.warn(.Some(low_of(48)), .None)
+    assert d.low_asks().len() == 1u64
+    // An answer that fails leaves what was known.
+    d.send(.Answered("disk:low", 503, "{}"))
+    assert d.words().contains(LOW_NAME)
+    d.send(.Seen(false))
+    d.wait(30_000u64)
+    assert d.low_asks().is_empty()
+    d.send(.Seen(true))
+    assert d.low_asks() == ["/api/disk/low"]
+}
+
+test "what the screen reads is the last warning too" {
+    let d = Desk.disk(1440.0, disk_report(24))
+    assert d.words().contains(LOW_NAME)
+    d.send(.Disk(.Look))
+    d.told_disk("/api/disk", disk_report(312))
+    d.send(.Go(.Tasks))
+    assert !d.words().contains(LOW_NAME)
+    // Another disk with enough says nothing of the one that has little.
+    d.warn(.Some(low_of(24)), .None)
+    let other = disk_report(312)
+    other.disk = "D"
+    d.send(.Go(.Disk))
+    d.told_disk("/api/disk", other)
+    assert d.words().contains(LOW_NAME)
+}

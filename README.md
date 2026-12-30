@@ -68,7 +68,8 @@ not use the installer, run `vstack setup --undo`, which stops the board and unli
 - **Telemetry**: tokens, cost and time by model, project and task.
 - **Browser and phone**: the same interface as a web page. The phone comes in through your own Tailscale and nobody else's.
 - **Disk**: what fills the PC, as a map of folders you can enter and by project, and what grew in the last hour, day or
-  week. It is off until you turn it on, and only reads. Also from the terminal: `vstack disk`.
+  week. It is off until you turn it on, and only reads. With under 50 GB free every screen says so, and Disk names the
+  folder that grew and the chat at work there. Also from the terminal: `vstack disk`.
 - **Local**: the data stays in SQLite on your PC. It reads [T3 Code](https://github.com/pingdotgg/t3code) and Pi, and
   never writes to their files.
 

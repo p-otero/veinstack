@@ -1,0 +1,130 @@
+namespace vstack.disk
+
+priv const GIB: u64 = 1_073_741_824
+
+priv fn grown_most(given: Vec<(str, i64)>, less: i64) -> str {
+    let .Some((path, bytes)) = grew_most(explain(rows(given)), "T:\\", less * MB.to_i64()) else { return "nothing" }
+    "$path ${bytes / MB.to_i64()}"
+}
+
+test "the folder that is named is the deepest that explains more than half" {
+    let work: Vec<(str, i64)> = [("T:\\", 40_000), ("T:\\work", 39_000), ("T:\\work\\a", 30_000), ("T:\\work\\a\\out", 14_000), ("T:\\work\\a\\logs", 13_000), ("T:\\work\\b", 9_000)]
+    assert grown_most(work, 40_000) == "T:\\work\\a 30000"
+    // Free space that fell for other reasons too does not make it less clear which one grew.
+    assert grown_most(work, 0) == "T:\\work\\a 30000"
+    // When none explains half, it is the one that grew the most by itself.
+    assert grown_most([("T:\\", 20_000), ("T:\\one", 9_000), ("T:\\one\\deep", 8_000), ("T:\\two", 7_000)], 60_000) == "T:\\one\\deep 8000"
+    assert grown_most([("T:\\", -500), ("T:\\gone", -500)], 0) == "nothing"
+    assert grown_most([("T:\\", 700)], 700) == "nothing"
+}
+
+/// What the history of an invented disk knows: what was free at each moment and what grew by hours.
+priv fn remembered(home: str, free: Vec<(i64, u64)>, hours: Vec<(i64, Vec<(str, i64)>)>, now: i64) needs { vstack.sqlite.Sys, std.sys.Fs } fails { std.sys.IoError, sql.Error } {
+    std.sys.Fs.make_dir_all(disk_dir(home))?
+    provide { vstack.sqlite.Open(history_file(home), vstack.sqlite.Options {}) } {
+        sql.exec_script(HISTORY_TABLES)?
+        for (at, gib) in free { keep_all("T", at, .Some(Space { total: 1_000 * GIB, free: gib * GIB }), [])? }
+        for (start, folders) in hours { keep_all("T", now, .None, [("hour", start, [(path.clone(), gib * GIB.to_i64()) for (path, gib) in folders])])? }
+    }
+}
+
+priv fn warned(home: str, total: u64, free: u64, now: i64) -> str needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
+    provide { Invented(Space { total: total * GIB, free: free * GIB }) } {
+        let warning = warning_of(home, now)
+        let .Some(low) = warning.low else { return "${(warning.spare ?? return "nothing to say") / GIB.to_i64()} to spare" }
+        let then = if low.then is .Some(point) { "${point.free / GIB.to_i64()}" } else { "?" }
+        let grew = if low.grew is .Some(own) { "${own.path} ${own.bytes / GIB.to_i64()}" } else { "?" }
+        "${low.disk} ${low.free / GIB.to_i64()} of ${low.limit / GIB.to_i64()}, $then in ${low.lately.text()}, $grew"
+    }
+}
+
+test "little space is said with the folder that took it, and no longer once it is back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vslow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let now = 480_000 * HOUR_MS + 1_800_000
+        // Nobody has watched it: what is free is known all the same.
+        let blind = temp.join("blind")?
+        assert warned(blind, 1_000, 24, now) == "T 24 of 50, ? in hour, ?"
+        let home = temp.join("home")?
+        remembered(home, [(now - 3_000_000, 62), (now, 24)], [(now - 1_800_000, [("T:\\", 38), ("T:\\work", 36), ("T:\\work\\a", 30)])], now)?
+        assert warned(home, 1_000, 24, now) == "T 24 of 50, 62 in hour, T:\\work\\a 30"
+        assert warned(home, 1_000, 50, now) == "0 to spare" && warned(home, 1_000, 90, now) == "40 to spare"
+        // A disk no bigger than the limit always has less.
+        assert warned(home, 40, 24, now) == "nothing to say"
+        set_limit(home, 20 * GIB)?
+        assert warned(home, 1_000, 24, now) == "4 to spare"
+        set_limit(home, 0)?
+        assert warned(home, 1_000, 0, now) == "0 to spare"
+        set_limit(home, 80 * GIB)?
+        assert warned(home, 1_000, 70, now) == "T 70 of 80, 62 in hour, T:\\work\\a 30"
+    } }
+}
+
+test "space that went slowly is told from when there was enough" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsslow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let now = 480_000 * HOUR_MS + 1_800_000
+        let home = temp.join("home")?
+        remembered(home, [(now - 20 * HOUR_MS, 90), (now - 3_000_000, 31), (now, 30)], [(now - 1_800_000, [("T:\\", 1), ("T:\\small", 1)]), (now - 15 * HOUR_MS - 1_800_000, [("T:\\", 55), ("T:\\films", 55)])], now)?
+        assert warned(home, 1_000, 30, now) == "T 30 of 50, 90 in day, T:\\films 55"
+    } }
+}
+
+/// [[OnlyFolder]] whose free space is what a file says, in GB.
+priv layer Filling(root: str, said: str): DiskSystem needs { DiskSystem, std.sys.Fs } {
+    fn disks() -> Vec<Disk> { [Disk { name: "T", root: root.clone() }] }
+    fn space(_root: str) -> Option<Space> {
+        let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(said)
+        let .Ok(bytes) = read else { return .None }
+        let free: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(bytes.view_of()))
+        .Some(Space { total: 1_000 * GIB, free: (free ?? 0) * GIB })
+    }
+    ..
+}
+
+priv fn says(said: str, free: u64) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(said, std.bytes.of_str("$free").view_of())? }
+
+priv fn blamed(home: str) -> str needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let .Some(low) = warning_of(home, now_ms()).low else { return "enough" }
+    if low.grew is .Some(own) { "${own.path} ${own.bytes / MB.to_i64()}" } else { "nobody" }
+}
+
+priv fn fill_story(home: str, root: str, said: str) -> str needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    turn(home, true)?
+    if wait_for({ => once(home, root, 1024 * 1024) }) is .None { return "the first pass did not end" }
+    if blamed(home) != "enough" { return "it warns with 90 GB free" }
+    file("$root/trees/lumen/out/big", 180 * 1024)?
+    says(said, 20)?
+    let where = "$root\\trees\\lumen\\out 180"
+    if wait_for({ => some_if(blamed(home) == where) }) is .None { return "it does not name the folder: ${blamed(home)}" }
+    says(said, 90)?
+    if blamed(home) != "enough" { return "it still warns" }
+    ""
+}
+
+test "a folder that grows while a disk fills is the one that the warning names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfill")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.join("tree")?}".replace("/", "\\")
+        let (home, said) = (temp.join("home")?, temp.join("free")?)
+        std.sys.Fs.make_dir_all("$root/trees/lumen/out")?
+        file("$root/trees/lumen/small", 1024)?
+        says(said, 90)?
+        let stopping = quiet()
+        defer std.sync.Channel.release(move stopping)
+        let told = "nothing"
+        provide { Filling(root, said) } {
+            scope {
+                let watch = fork { watch(home, stopping, FAST) }
+                let story: Result<str, std.sys.IoError> = try fill_story(home, root, said)
+                stopping.close()
+                let _ = std.tasks.Task.join(move watch)
+                told = match story { .Ok(text) => text, .Err(e) => "$e" }
+            }
+        }
+        assert told == ""
+    } }
+}
