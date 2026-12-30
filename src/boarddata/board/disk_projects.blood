@@ -1,0 +1,91 @@
+/// Whose the folders of the disk are: the projects of VeinStack and those of T3 Code, each one with its worktrees.
+namespace vstack.boarddata
+
+/// A project with the folders it has on the disk.
+priv struct DiskOwner {
+    name: str,
+    root: str,
+    worktrees: Vec<str>,
+    in_use: u64,
+}
+
+priv fn disk_failed(message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "disk_failed", message: message.clone() } }
+
+priv fn read_disk(home: str, ask: vstack.board.DiskAsk) -> vstack.contracts.DiskReport needs { vstack.disk.DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    try {
+        vstack.disk.report_of(home, vstack.disk.DiskAsk { disk: ask.disk.clone(), folder: ask.folder.clone(), from: ask.from, lately: ask.lately }, now_ms())?
+    } catch { vstack.disk.DiskError { message } => fail disk_failed(message) }
+}
+
+priv fn write_disk_watch(home: str, on: bool) needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    try { vstack.disk.turn(home, on)? } catch { e => fail disk_failed("$e") }
+}
+
+/// The worktrees that git keeps written down in a repository, without running it.
+priv fn worktrees_of(repo: str) -> Vec<str> needs { std.sys.Fs } {
+    let list = "$repo/.git/worktrees"
+    let read: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(list)
+    let .Ok(entries) = read else { return [] }
+    let out: Vec<str> = []
+    for entry in entries {
+        let written: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("$list/${entry.name}/gitdir")
+        let .Ok(bytes) = written else { continue }
+        let path = std.text.from_utf8_lossy(bytes.view_of()).trim().replace("\\", "/")
+        if !path.ends_with("/.git") { continue }
+        let folder = path[..path.len() - 5].clone()
+        if std.sys.Fs.exists(folder) ?? false { out.push(folder) }
+    }
+    out
+}
+
+priv fn folder_name(path: str) -> str {
+    let own = path.replace("\\", "/")
+    while own.ends_with("/") { own = own[..own.len() - 1].clone() }
+    own[(own.rfind("/") ?? return own.clone()) + 1..].clone()
+}
+
+priv fn owner(name: str, root: str, busy: Vec<str>) -> DiskOwner needs { std.sys.Fs } {
+    let worktrees = worktrees_of(root)
+    let in_use = 0u64
+    for worktree in worktrees { if busy.any({ folder => vstack.disk.is_within(worktree, folder) }) { in_use += 1 } }
+    DiskOwner { name: name.clone(), root: root.clone(), worktrees, in_use }
+}
+
+/// The projects with a folder of their own. One of T3 Code that is part of another, or that has another inside, is
+/// not told apart.
+priv fn disk_owners(t3_state: str) -> Vec<DiskOwner> needs { sql.Db, vstack.sqlite.Info, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let busy = vstack.sources.chat_folders(t3_state)
+    let projects = vstack.store.list_projects()?
+    for project in projects {
+        for attempt in vstack.store.live_attempts(project.id)? { if attempt.worktree is .Some(folder) { busy.push(folder.clone()) } }
+    }
+    let out: Vec<DiskOwner> = [owner(project.name, project.root_path, busy) for project in projects]
+    for root in vstack.sources.t3_workspace_roots(t3_state) {
+        let is_known = out.any({ own => vstack.disk.is_within(own.root, root) || vstack.disk.is_within(root, own.root) || own.worktrees.any({ tree => vstack.disk.is_within(tree, root) }) })
+        if !is_known { out.push(owner(folder_name(root), root, busy)) }
+    }
+    out
+}
+
+/// What each project has on the disk, and what is of none.
+priv fn disk_projects(home: str, owners: Vec<DiskOwner>, lately: vstack.contracts.DiskLately) -> vstack.contracts.DiskProjects needs { vstack.disk.DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let groups: Vec<Vec<str>> = []
+    for own in owners {
+        let folders: Vec<str> = [own.root.clone()]
+        for worktree in own.worktrees { folders.push(worktree.clone()) }
+        groups.push(folders)
+    }
+    let shares = try { vstack.disk.shares_of(home, groups, lately, now_ms())? } catch { vstack.disk.DiskError { message } => fail disk_failed(message) }
+    let out: Vec<vstack.contracts.DiskProject> = []
+    for i in 0..owners.len() {
+        let .Some(share) = shares.groups[i] else { continue }
+        if share.bytes == 0 { continue }
+        out.push(vstack.contracts.DiskProject {
+            name: .Some(owners[i].name.clone()), path: owners[i].root.replace("/", "\\"), worktrees: owners[i].worktrees.len().to_i64(), in_use: owners[i].in_use.to_i64()
+            bytes: share.bytes.to_i64(), kinds: share.shown(), moved: share.moved
+        })
+    }
+    out.sort_by({ a, b => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { .Equal } })
+    if shares.loose.bytes > 0 { out.push(vstack.contracts.DiskProject { name: .None, path: "", worktrees: 0, in_use: 0, bytes: shares.loose.bytes.to_i64(), kinds: shares.loose.shown(), moved: shares.loose.moved }) }
+    vstack.contracts.DiskProjects { lately, projects: out }
+}

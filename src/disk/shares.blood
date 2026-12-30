@@ -1,0 +1,126 @@
+/// How much of the disk each group of folders has, such as those of a project.
+namespace vstack.disk
+
+@derive(Copy)
+pub struct Share {
+    pub bytes: u64,
+    pub kinds: [u64; 9],
+    /// What it grew, or shrank if it is less than 0, as far as the history tells.
+    pub moved: i64,
+}
+
+pub fn Share.none() -> Share { Share { bytes: 0, kinds: [0u64; 9], moved: 0 } }
+
+priv fn Share.add(mut share: Share, weight: Weight) {
+    share.bytes += weight.bytes
+    for kind in 0..KINDS { share.kinds[kind] += weight.kinds[kind] }
+}
+
+pub struct Shares {
+    /// None for a group with no folder that is known.
+    pub groups: Vec<Option<Share>>,
+    /// Temporary files and caches that are of no group.
+    pub loose: Share,
+}
+
+/// Finds many folders. Each folder on the way is listed once, however many of them are inside.
+priv struct Finder {
+    found: Map<str, u32>,
+    listed: Set<str>,
+}
+
+priv fn Finder.find(mut finder: Finder, mut tree: Tree, steps: Vec<str>) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (here, path) = (0u32, "")
+    for step in steps {
+        if !finder.listed.contains(path) {
+            finder.listed.insert(path.clone())
+            for child in tree.children(here)? { finder.found.insert("$path\\${std.text.ascii_lower_str(tree.name(tree.folder(child)?)?)}", child) }
+        }
+        path = "$path\\${std.text.ascii_lower_str(step)}"
+        here = finder.found.lookup(path) ?? return .None
+    }
+    .Some(here)
+}
+
+/// Whether `path` is that folder or something inside it.
+pub fn is_within(folder: str, path: str) -> bool {
+    let top = std.text.ascii_lower_str(plain(folder))
+    let own = std.text.ascii_lower_str(plain(path))
+    own == top || own.starts_with("$top\\")
+}
+
+/// The folders that are not inside another one of the list.
+priv fn outermost(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..paths.len() {
+        let covered = false
+        for j in 0..paths.len() { if i != j && is_within(paths[j], paths[i]) && (j < i || !is_within(paths[i], paths[j])) { covered = true } }
+        if !covered { out.push(paths[i].clone()) }
+    }
+    out
+}
+
+priv fn add_shares(mut tree: Tree, own: Makeup, root: str, groups: Vec<Vec<str>>, mut out: Shares) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let finder = Finder { found: Map.new(), listed: Set.new() }
+    let loose = tile_at(mut tree, own, 0, "", "", .None)?.weight
+    for i in 0..groups.len() {
+        for path in groups[i] {
+            let steps = steps_to(root, path) ?? continue
+            let at = finder.find(mut tree, steps)? ?? continue
+            let weight = tile_at(mut tree, own, at, "", "", .None)?.weight
+            let share = out.groups[i] ?? Share.none()
+            share.add(weight)
+            out.groups[i] = .Some(share)
+            loose = loose.less(weight)
+        }
+    }
+    for kind in 0..KINDS { if !is_loose(kind) { loose.kinds[kind] = 0 } }
+    loose.bytes = loose.kinds[Kind.Temp.at()] + loose.kinds[Kind.Caches.at()]
+    out.loose.add(loose)
+}
+
+priv fn is_loose(kind: u64) -> bool { kind == Kind.Temp.at() || kind == Kind.Caches.at() }
+
+priv fn sort_along(known: Map<str, Means>, steps: Vec<str>) -> Sort {
+    let sort = Sort.top()
+    for name in steps { sort = step(sort, means_of(known, name)) }
+    sort
+}
+
+/// What each group of folders has, and what it grew lately.
+pub fn shares_of(home: str, groups: Vec<Vec<str>>, lately: vstack.contracts.DiskLately, now: i64) -> Shares needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    let apart: Vec<Vec<str>> = [outermost(paths) for paths in groups]
+    let out = Shares { groups: [Option<Share>.None for _ in groups], loose: Share.none() }
+    for disk in DiskSystem.disks() {
+        for _ in 0..TRIES {
+            let tree = open_settled(home, disk.name) ?? break
+            let next = Shares { groups: [share for share in out.groups], loose: out.loose }
+            let read: Result<(), std.sys.IoError> = try add_shares(mut tree, Makeup.of(home, disk.name), disk.root, apart, mut next)
+            let settled = is_same(mut tree)
+            Tree.close(move tree)
+            if !settled { continue }
+            if read is .Err(e) { fail not_known("what is known of ${disk.root} cannot be read: $e") }
+            out = next
+            break
+        }
+    }
+    let known = meanings()
+    let (span, _) = span_of(lately)
+    for one in moved_of(home, span, now)? {
+        for row in one.folders {
+            let owner = owner_of(apart, row.path)
+            if owner is .Some(i) {
+                if out.groups[i] is .Some(share) { out.groups[i] = .Some(Share { moved: share.moved + row.rest, ..share }) }
+            } else if steps_to(one.disk.root, row.path) is .Some(steps) && is_loose(sort_along(known, steps).kind_at()) { out.loose.moved += row.rest }
+        }
+    }
+    out
+}
+
+priv fn owner_of(groups: Vec<Vec<str>>, path: str) -> Option<u64> {
+    for i in 0..groups.len() { if groups[i].any({ folder => is_within(folder, path) }) { return .Some(i) } }
+    .None
+}
+
+/// A share as the page gets its kinds.
+pub fn Share.shown(share: Share) -> Vec<i64> { shown_kinds(share.kinds) }
