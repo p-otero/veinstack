@@ -8,6 +8,8 @@ priv struct Pair {
     before: Taken,
     after: Taken,
     difference: Option<Difference>,
+    /// The one of before came out the same twice, or the same as the one of now.
+    steady: bool = true,
 }
 
 @derive(Eq, Show)
@@ -16,6 +18,8 @@ pub struct Album {
     pub sheets: Vec<Sheet>,
     /// Why there is no sheet although something changed.
     pub sheet_trouble: Option<str>,
+    /// How many of before are from an earlier run.
+    pub reused: u64 = 0,
 }
 
 priv fn decoded(png: Vec<u8>) -> Option<image.Image> { (try image.decode(png.view_of(), image.Caps { max_pixels: image.MAX_RASTER_PIXELS })).ok() }
@@ -49,31 +53,71 @@ priv fn take_pair(browser: str, before: Version, after: Version, shot: Shot) -> 
     crossed = paired(second.before, first.after)
     if crossed.is_settled() { return crossed }
     // One that got there once can be got to.
-    paired(if second.before is .Picture { .. } { second.before } else { first.before }, if second.after is .Picture { .. } { second.after } else { first.after })
+    let out = paired(if second.before is .Picture { .. } { second.before } else { first.before }, if second.after is .Picture { .. } { second.after } else { first.after })
+    out.steady = paired(first.before, second.before).is_settled()
+    out
+}
+
+/// How far apart they are; one that is missing is as far as it gets.
+priv fn Pair.distance(pair: Pair) -> f64 { if pair.difference is .Some(found) { if found.zones.is_empty() { 0.0 } else { found.share } } else { 1.0 } }
+
+/// The same when the picture of before is there already, from a page that was told `date_ms`. With that date everything
+/// is as it was, but for what the app wrote down with the clock of the computer: it is of now, and "2 minutes ago" says so.
+/// That comes out the same when the page has the date of now too.
+priv fn take_beside(browser: str, before: Taken, date_ms: i64, after: Version, shot: Shot) -> Pair needs { Wire } {
+    let then = Version { date_ms, ..after.clone() }
+    let first = paired(before, take(browser, then, shot))
+    if first.is_settled() { return first }
+    let now = paired(before, take(browser, after, shot))
+    if now.is_settled() || paired(first.after, now.after).is_settled() { return now }
+    let again = paired(before, take(browser, then, shot))
+    let best = if now.distance() < first.distance() { now } else { first }
+    if again.distance() < best.distance() { again } else { best }
+}
+
+/// What came of a screen, and what of it is left for the next runs.
+priv struct Done {
+    outcome: Outcome,
+    kept: Option<KeptShot>,
+    reused: bool,
 }
 
 priv fn keep_picture(path: str, taken: Taken) needs { std.sys.Fs } fails { std.sys.IoError } { if taken is .Picture { png } { std.sys.Fs.write(path, png)? } }
 
-/// `folder` has to be empty: the pictures go there, in `before` and `after`.
-pub fn photograph(browser: Browser, folder: str, shots: Vec<Shot>, before: Version, after: Version) -> Album needs { Wire, std.sys.Fs, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+/// `folder` has to be empty: the pictures go there, in `before` and `after`. `kept` has those of before from earlier runs,
+/// and gets the new ones; when it has the whole list, nobody needs `before`.
+pub fn photograph(browser: Browser, folder: str, shots: Vec<Shot>, before: Option<Version>, after: Version, kept: Option<Kept>) -> Album needs { Wire, std.sys.Fs, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
     for side in ["before", "after"] { try { std.sys.Fs.make_dir_all("$folder/$side")? } catch { e => fail failed("no_pictures", "$folder cannot be written: $e") } }
     let address = browser.address.clone()
     // An app that has just started answers its first page slowly.
-    for side in [before.clone(), after.clone()] { let _ = take(address, side, Shot { steps: [], ..shots[0].clone() }) }
-    let outcomes = std.tasks.for_n_bounded(shots.len(), HANDS, |at: u64| -> Result<Outcome, std.sys.IoError> {
+    let sides = [after.clone()].to_vec()
+    if before is .Some(own) { sides.push(own.clone()) }
+    for side in sides { let _ = take(address, side, Shot { steps: [], ..shots[0].clone() }) }
+    let outcomes = std.tasks.for_n_bounded(shots.len(), HANDS, |at: u64| -> Result<Done, std.sys.IoError> {
         let shot = shots[at].clone()
-        let pair = take_pair(address, before, after, shot)
+        let old: Option<Taken> = if kept is .Some(all) { all.find(shot) } else { .None }
+        let told = if kept is .Some(all) { all.page_date(shot) } else { after.date_ms }
+        let gone = Taken.Missing { trouble: trouble("the picture of before is gone; take them again") }
+        let pair = if old is .Some(taken) { take_beside(address, taken, told, after, shot) } else if before is .Some(version) { take_pair(address, version, after, shot) } else { take_beside(address, gone, told, after, shot) }
         try {
             keep_picture("$folder/before/${shot.id}.png", pair.before)?
             keep_picture("$folder/after/${shot.id}.png", pair.after)?
-            outcome_of(shot, pair.before, pair.after, pair.difference)
+            let left: Option<KeptShot> = if kept is .Some(all) && old is .None && pair.steady { all.keep(shot, pair.before)? } else { .None }
+            Done { outcome: outcome_of(shot, pair.before, pair.after, pair.difference), kept: left, reused: old is .Some(_) }
         }
     })
     let all: Vec<Outcome> = []
-    for one in outcomes { match one { .Ok(own) => all.push(own.clone()), .Err(e) => fail failed("no_pictures", "a picture cannot be written in $folder: $e") } }
+    let left: Vec<KeptShot> = []
+    let reused: u64 = 0
+    for one in outcomes { match one { .Ok(own) => {
+        all.push(own.outcome.clone())
+        if own.kept is .Some(new) { left.push(new.clone()) }
+        if own.reused { reused += 1 }
+    }, .Err(e) => fail failed("no_pictures", "a picture cannot be written in $folder: $e") } }
+    if kept is .Some(own) { try { own.save(left)? } catch { e => fail failed("no_pictures", "the pictures of before cannot be kept: $e") } }
     let drawn: Result<Vec<Sheet>, Trouble> = try draw_sheets(address, folder, all)
     match drawn {
-        .Ok(sheets) => Album { outcomes: all, sheets: sheets.clone(), sheet_trouble: .None },
-        .Err(e) => Album { outcomes: all, sheets: [], sheet_trouble: .Some(e.why.clone()) },
+        .Ok(sheets) => Album { outcomes: all, sheets: sheets.clone(), sheet_trouble: .None, reused },
+        .Err(e) => Album { outcomes: all, sheets: [], sheet_trouble: .Some(e.why.clone()), reused },
     }
 }

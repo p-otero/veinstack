@@ -7,12 +7,18 @@ priv struct ShotsRecord {
     /// The commits of the two versions.
     before: str,
     after: str,
+    /// How the one of before is called, and how many of its commits the task does not have.
+    onto: str,
+    behind: i64,
     /// Files of the worktree that were in no commit.
     uncommitted: i64,
     takenAt: i64,
     /// How long it took from the start of the two apps until the sheet.
     seconds: u64,
     startSeconds: u64,
+    /// When the first pictures of before were taken, and how many of them are from an earlier run.
+    beforeTakenAt: i64,
+    reused: u64,
     /// The pictures are in `before` and `after`, each with the id of its screen.
     folder: str,
     screens: Vec<vstack.shots.Outcome>,
@@ -35,28 +41,30 @@ priv fn shots_input(argv: Vec<str>) -> Input needs { std.sys.Fs, std.sys.Stdio }
 priv struct ShotsWish {
     choice: vstack.board.DatabaseChoice,
     screens: Vec<vstack.shots.Shot>,
+    /// The pictures of before are taken again whatever there is.
+    fresh: bool,
 }
 
 priv fn shots_wish(input: Input) -> ShotsWish fails { vstack.contracts.VstackError } {
     let screens = vstack.shots.shots_of(vstack.shots.read_list(vstack.sources.read_yaml(input.text)?)?)
     let said = input.args.text("database") ?? "empty"
     let choice = vstack.contracts.parse<vstack.board.DatabaseChoice>(said)
-    if choice is .Some(found) && found.is_own() { return ShotsWish { choice: found, screens } }
+    if choice is .Some(found) && found.is_own() { return ShotsWish { choice: found, screens, fresh: input.args.flag("fresh") } }
     fail shots_refused("usage", "--database is empty or copy, not '$said': pictures are never taken with the shared one")
 }
 
 priv fn accept_words(task: str) -> str { "vstack shots accept $task, in a terminal" }
 
-/// The commands of either version that the person has not accepted, asked for when there is somebody to answer.
-priv fn check_commands(cli: Cli, home: str, sides: vstack.boarddata.PictureSides) needs { System } fails { vstack.contracts.VstackError } {
+/// The commands of those versions that the person has not accepted, asked for when there is somebody to answer.
+priv fn check_commands(cli: Cli, home: str, task: str, plans: Vec<vstack.board.TrialPlan>) needs { System } fails { vstack.contracts.VstackError } {
     let new: Vec<vstack.board.AcceptedCommand> = []
-    for plan in sides.both() { for one in vstack.board.commands_to_accept(home, plan) { if !new.contains(one) { new.push(one.clone()) } } }
+    for plan in plans { for one in vstack.board.commands_to_accept(home, plan) { if !new.contains(one) { new.push(one.clone()) } } }
     if new.is_empty() { return }
     let person = !cli.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
-    if !person { fail shots_refused("command_not_accepted", "vstack runs no command that the person has not accepted, and the two versions need:\n${commands_text(new)}Ask them to read and accept them with ${accept_words(sides.task)}") }
-    let question = "To take the pictures of ${sides.task}, vstack has to run these commands, which you have not accepted before:\n${commands_text(new)}They run with your permissions. Accept them? [y/N] "
+    if !person { fail shots_refused("command_not_accepted", "vstack runs no command that the person has not accepted, and these pictures need:\n${commands_text(new)}Ask them to read and accept them with ${accept_words(task)}") }
+    let question = "To take the pictures of $task, vstack has to run these commands, which you have not accepted before:\n${commands_text(new)}They run with your permissions. Accept them? [y/N] "
     if !person_accepts(question) { fail shots_refused("not_accepted", "not accepted; nothing was started") }
-    for plan in sides.both() { vstack.board.accept_commands(home, plan)? }
+    for plan in plans { vstack.board.accept_commands(home, plan)? }
 }
 
 /// Until the app of a version answers.
@@ -69,20 +77,31 @@ priv fn await_side(home: str, plan: vstack.board.TrialPlan, side: str) -> str ne
     vstack.board.pictures_address(home, plan.task) ?? fail shots_refused("not_a_page", "the app of $side has no address to open")
 }
 
-/// Both versions on and the pictures taken. Whoever calls it turns them off, whatever happens here.
-priv fn take_sides(caller: vstack.board.Caller, sides: vstack.boarddata.PictureSides, wish: ShotsWish, folder: str) -> ShotsRecord needs { System } fails { vstack.contracts.VstackError } {
+/// The pictures of before that earlier runs left. A copy has what the shared database had that day, so it is of no use
+/// to another run; and another browser, or another vstack, may draw the same page another way.
+priv fn kept_before(caller: vstack.board.Caller, sides: vstack.boarddata.PictureSides, wish: ShotsWish) -> Option<vstack.shots.Kept> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(print) = sides.print else { return .None }
+    if !(wish.choice is .Empty) { return .None }
+    let browser = vstack.board.code_stamp(vstack.shots.installed_browser() ?? "") ?? ""
+    let root = vstack.board.child_path(vstack.boarddata.pictures_dir(caller.home, sides.project), "kept").replace("\\", "/")
+    .Some(vstack.shots.read_kept(root, "$print\n$browser\n${vstack.board.code_stamp(caller.program) ?? ""}", vstack.board.now_ms(), wish.fresh))
+}
+
+/// The versions in `on` started and the pictures taken. Whoever calls it turns them off, whatever happens here.
+priv fn take_sides(caller: vstack.board.Caller, sides: vstack.boarddata.PictureSides, on: Vec<vstack.board.TrialPlan>, kept: Option<vstack.shots.Kept>, wish: ShotsWish, folder: str) -> ShotsRecord needs { System } fails { vstack.contracts.VstackError } {
     let started = std.sys.Clock.now()
-    let date = vstack.board.now_ms()
-    provide { vstack.board.Keepers.Processes(caller) } { for plan in sides.both() { vstack.board.start_for_pictures(caller, plan, wish.choice, date)? } }
-    let before = vstack.shots.Version { address: await_side(caller.home, sides.before, "before")?, date_ms: date }
-    let after = vstack.shots.Version { address: await_side(caller.home, sides.after, "now")?, date_ms: date }
+    let now = vstack.board.now_ms()
+    let date = if kept is .Some(own) { own.date_ms } else { now }
+    provide { vstack.board.Keepers.Processes(caller) } { for plan in on { vstack.board.start_for_pictures(caller, plan, wish.choice, date)? } }
+    let before: Option<vstack.shots.Version> = if on.len() < 2 { .None } else { .Some(vstack.shots.Version { address: await_side(caller.home, sides.before, sides.onto)?, date_ms: now }) }
+    let after = vstack.shots.Version { address: await_side(caller.home, sides.after, "now")?, date_ms: now }
     let ready = (std.sys.Clock.now() - started) / 1_000_000_000
     let browser = vstack.shots.Browser.open("$folder/browser")?
-    let taken: Result<vstack.shots.Album, vstack.contracts.VstackError> = provide { tls.Unaudited } { try vstack.shots.photograph(browser, folder, wish.screens, before, after) }
+    let taken: Result<vstack.shots.Album, vstack.contracts.VstackError> = provide { tls.Unaudited } { try vstack.shots.photograph(browser, folder, wish.screens, before, after, kept) }
     vstack.shots.Browser.close(move browser)
     let album = match move taken { .Ok(found) => found, .Err(e) => fail e }
     ShotsRecord {
-        task: sides.task.clone(), before: sides.base.clone(), after: sides.head.clone(), uncommitted: sides.uncommitted, takenAt: date,
+        task: sides.task.clone(), before: sides.base.clone(), after: sides.head.clone(), onto: sides.onto.clone(), behind: sides.behind, uncommitted: sides.uncommitted, takenAt: now, beforeTakenAt: date, reused: album.reused,
         seconds: (std.sys.Clock.now() - started) / 1_000_000_000, startSeconds: ready, folder: folder.clone(), screens: album.outcomes.clone(), sheets: album.sheets.clone(), sheetProblem: album.sheet_trouble.clone(),
     }
 }
@@ -91,13 +110,15 @@ priv fn take_sides(caller: vstack.board.Caller, sides: vstack.boarddata.PictureS
 priv fn run_shots(cli: Cli, caller: vstack.board.Caller, asked: vstack.boarddata.PictureTask, wish: ShotsWish, folder: str) -> ShotsRecord needs { Work } fails { vstack.contracts.VstackError } {
     let home = caller.home.clone()
     let sides = vstack.boarddata.picture_sides(home, asked)?
-    check_commands(cli, home, sides)?
+    let kept = kept_before(caller, sides, wish)
+    let on = if kept is .Some(own) && own.count(wish.screens) == wish.screens.len() { [sides.after.clone()].to_vec() } else { sides.both() }
+    check_commands(cli, home, sides.task, on)?
     try {
         if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
         std.sys.Fs.make_dir_all(folder)?
     } catch { e => fail shots_refused("no_pictures", "$folder cannot be written: $e") }
-    let taken: Result<ShotsRecord, vstack.contracts.VstackError> = try take_sides(caller, sides, wish, folder)
-    for plan in sides.both() {
+    let taken: Result<ShotsRecord, vstack.contracts.VstackError> = try take_sides(caller, sides, on, kept, wish, folder)
+    for plan in on {
         let ended: Result<(), vstack.contracts.VstackError> = try vstack.board.end_pictures(caller, plan)
         if ended is .Err(e) { write_err("vstack: ${e.message}\n") }
     }
@@ -107,8 +128,10 @@ priv fn run_shots(cli: Cli, caller: vstack.board.Caller, asked: vstack.boarddata
 priv fn commit_words(sha: str) -> str { "${sha[0..8]}" }
 
 priv fn shots_text(record: ShotsRecord) -> str {
-    let lines = vstack.shots.album_lines(vstack.shots.Album { outcomes: record.screens.clone(), sheets: record.sheets.clone(), sheet_trouble: record.sheetProblem.clone() }, record.seconds)
-    lines.push("Before is ${commit_words(record.before)} and now is ${commit_words(record.after)}; ${record.startSeconds} s went in starting both. A screen at its size: vstack shots show ${record.task} \"<its name>\"")
+    let lines = vstack.shots.album_lines(vstack.shots.Album { outcomes: record.screens.clone(), sheets: record.sheets.clone(), sheet_trouble: record.sheetProblem.clone(), reused: record.reused }, record.seconds)
+    lines.push("Before is ${record.onto} at ${commit_words(record.before)} and now is ${commit_words(record.after)}; ${record.startSeconds} s went in starting. A screen at its size: vstack shots show ${record.task} \"<its name>\"")
+    if record.reused > 0 { lines.push("${plural(record.reused, "picture")} of before ${if record.reused == 1 { "is" } else { "are" }} from ${vstack.domain.iso_text(record.beforeTakenAt)}, as ${record.onto} has not moved; --fresh takes them again.") }
+    if record.behind > 0 { lines.push("The task does not have ${plural(record.behind.to_u64(), "commit")} of ${record.onto}, so what they brought is seen here as taken away; bring ${record.onto} into the branch to see only the task.") }
     if record.uncommitted > 0 { lines.push("${plural(record.uncommitted.to_u64(), "file")} of the worktree ${if record.uncommitted == 1 { "is" } else { "are" }} in no commit, so the pictures do not have ${if record.uncommitted == 1 { "it" } else { "them" }}.") }
     std.text.join(lines, "\n")
 }
@@ -118,7 +141,7 @@ priv fn shots_folder(home: str, project: str, task: str) -> str { vstack.board.c
 priv fn take_shots(cli: Cli, input: Input) needs { Work } fails { vstack.contracts.VstackError } {
     let wish = shots_wish(input)?
     let caller = board_caller(cli, .None)
-    let asked = vstack.boarddata.picture_task(caller.home, vstack.domain.js_upper(input.args.positionals[0]), input.args.text("from"))?
+    let asked = vstack.boarddata.picture_task(caller.home, vstack.domain.js_upper(input.args.positionals[0]), input.args.text("base"))?
     let folder = shots_folder(caller.home, asked.project, asked.task)
     let lock = shots_lock(caller.home, asked.project)?
     let record = try { std.sys.Fs.with_lock(lock, .Exclusive, { => run_shots(cli, caller, asked, wish, folder)? })? } catch {
@@ -136,13 +159,13 @@ priv fn shots_lock(home: str, project: str) -> str needs { std.sys.Fs } fails { 
     vstack.board.child_path(dir, "lock")
 }
 
-priv fn accept_sides(cli: Cli, home: str, asked: vstack.boarddata.PictureTask) needs { Work } fails { vstack.contracts.VstackError } { check_commands(cli, home, vstack.boarddata.picture_sides(home, asked)?)? }
+priv fn accept_sides(cli: Cli, home: str, asked: vstack.boarddata.PictureTask) needs { Work } fails { vstack.contracts.VstackError } { check_commands(cli, home, asked.task, vstack.boarddata.picture_sides(home, asked)?.both())? }
 
 /// Only a person can answer, at a terminal.
 priv fn accept_shots(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
     if a.positionals.is_empty() { fail shots_refused("usage", "vstack shots accept needs a task") }
     let home = board_caller(cli, .None).home
-    let asked = vstack.boarddata.picture_task(home, vstack.domain.js_upper(a.positionals[0]), a.text("from"))?
+    let asked = vstack.boarddata.picture_task(home, vstack.domain.js_upper(a.positionals[0]), a.text("base"))?
     let lock = shots_lock(home, asked.project)?
     try { std.sys.Fs.with_lock(lock, .Exclusive, { => accept_sides(cli, home, asked)? })? } catch {
         vstack.contracts.VstackError { code, message } => fail shots_refused(code, message),

@@ -101,12 +101,20 @@ VeinStack da a cada worktree su dirección y su `.env` sin que dos se pisen, y s
 
 ## Las capturas de una tarea
 
-`vstack shots <tarea> <lista>` arranca la rama y el commit del que salió, captura en las dos cada pantalla de la lista y las
-compara. El agente recibe un resumen y una hoja con lo que cambió, y no abre ningún navegador. `vstack help shots` dice cómo
+`vstack shots <tarea> <lista>` compara la rama de la tarea con aquella a la que se va a unir (P): captura en las dos cada
+pantalla de la lista y dice qué cambia. El agente recibe un resumen y una hoja con lo que cambió, y no abre ningún navegador. `vstack help shots` dice cómo
 se escribe la lista.
 
 - **Dos worktrees propios** por repositorio, en `~/.veinstack/shots/<prefijo>`: `before` y `after`. Conservan lo que git ignora,
   como los paquetes instalados. No salen en «Environments» ni en «Changes», y al ponerlos en un commit no corre ningún hook.
+- **«Antes» es la rama de destino, como está ahora:** `defaultBranch` en la configuración del proyecto o, si no lo dice, la
+  principal. `landing_branch` es el único sitio que lo lee; `--base` elige otra. Si a la tarea le faltan commits de esa rama,
+  el resumen avisa: lo que trajeron parece quitado.
+- **«Antes» se captura una vez (P).** Mientras no se mueva, valen sus capturas para cualquier tarea del proyecto, y esa versión
+  ni se arranca. Están en `kept`, de las tres últimas que se usaron. Se repiten si cambian las órdenes, las variables, otro
+  repositorio de la app, el navegador o `vstack`; con `--database copy` o con `--fresh`; y si otro repositorio que usa la app tiene
+  cambios sin commit. Los datos de la versión nueva llevan la fecha de aquellas, y cada página, la de su captura. Una
+  pantalla que no sale igual dos veces no se guarda.
 - **Solo órdenes que la persona aceptó**, y nunca con la base común: cada versión hace la suya, vacía o copiada, y se borra al
   acabar. Sin saber qué base usa el proyecto no arranca. `vstack shots accept` es de la persona, en una terminal.
 - **`vstack.shots` no sabe de tareas ni de git.** Recibe dos direcciones y una lista, y devuelve capturas y hojas. Maneja un

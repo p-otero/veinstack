@@ -1,0 +1,119 @@
+/// The pictures of the version of before, left for the next runs: they are the same as long as nothing that makes them is
+/// another. Whoever calls says what makes them, in a key.
+namespace vstack.shots
+
+/// A branch that others work on moves; the ones it had before are soon of no use.
+priv const MOST_KEPT: u64 = 3
+priv const KEPT_RECORD: str = "kept.json"
+
+/// A picture, or what there was where the steps did not get.
+@derive(std.Json, Eq, Show)
+priv struct KeptShot {
+    /// What was asked for, whatever its name in the list; it names the file.
+    id: str,
+    /// By the clock of the computer, which is what the page was told.
+    takenAt: i64,
+    why: Option<str>,
+    there: Option<str>,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct KeptRecord {
+    date: i64,
+    usedAt: i64,
+    shots: Vec<KeptShot>,
+}
+
+@derive(Eq, Show)
+pub struct Kept {
+    priv root: str,
+    priv folder: str,
+    /// The date for the data of both apps: that of the first pictures, so that new ones can stand beside them.
+    pub date_ms: i64,
+    priv now_ms: i64,
+    priv shots: Vec<KeptShot>,
+}
+
+priv fn hex_of(text: str) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, std.crypto.sha256(std.bytes.of_str(text)), 32)
+    out
+}
+
+priv fn kept_id(shot: Shot) -> str {
+    let words: Vec<str> = [shot.open.clone(), "${shot.size.width}x${shot.size.height}", "${shot.size.touch}", vstack.contracts.Literal.text(shot.theme)]
+    for step in shot.steps {
+        let (kind, said) = match step { .Press { name } => ("press", name.clone()), .Type { text } => ("type", text.clone()), .Key { name } => ("key", name.clone()), .Wait { text } => ("wait", text.clone()), .Scroll { by } => ("scroll", "$by") }
+        words.push(kind)
+        words.push(said)
+    }
+    "${hex_of(std.json.encode(words))[0..24]}"
+}
+
+priv fn read_record(folder: str) -> Option<KeptRecord> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$folder/$KEPT_RECORD")
+    let .Some(own) = text else { return .None }
+    let read: Result<KeptRecord, std.json.Bad> = try std.json.decode<KeptRecord>(own)
+    read.ok()
+}
+
+/// Those of `key` in `root`, or none yet. `fresh`: what there is does not count.
+pub fn read_kept(root: str, key: str, now_ms: i64, fresh: bool) -> Kept needs { std.sys.Fs } {
+    let folder = "$root/${hex_of(key)[0..24]}"
+    let out = Kept { root: root.clone(), folder: folder.clone(), date_ms: now_ms, now_ms, shots: [] }
+    if !fresh && read_record(folder) is .Some(record) {
+        out.date_ms = record.date
+        out.shots = record.shots.clone()
+    }
+    out
+}
+
+pub fn Kept.find(kept: Kept, shot: Shot) -> Option<Taken> needs { std.sys.Fs } {
+    let id = kept_id(shot)
+    let .Some(own) = kept.shots.find({ one => one.id == id }) else { return .None }
+    if own.why is .Some(why) { return .Some(.Missing { trouble: Trouble { why, there: own.there.clone() ?? "" } }) }
+    let png: Option<Vec<u8>> = try std.sys.Fs.read("${kept.folder}/$id.png")
+    if png is .Some(bytes) { .Some(.Picture { png: bytes }) } else { .None }
+}
+
+/// The date that the page had in the picture that is here.
+pub fn Kept.page_date(kept: Kept, shot: Shot) -> i64 {
+    let id = kept_id(shot)
+    if kept.shots.find({ one => one.id == id }) is .Some(own) { own.takenAt } else { kept.now_ms }
+}
+
+/// How many of the list are here, so that nobody has to take them again.
+pub fn Kept.count(kept: Kept, shots: Vec<Shot>) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    for shot in shots { if kept.find(shot) is .Some(_) { count += 1 } }
+    count
+}
+
+/// Leaves one for the next runs. What the browser or the computer could not do says nothing of the app.
+pub fn Kept.keep(kept: Kept, shot: Shot, taken: Taken) -> Option<KeptShot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = kept_id(shot)
+    match taken {
+        .Picture { png } => {
+            std.sys.Fs.make_dir_all(kept.folder)?
+            std.sys.Fs.write("${kept.folder}/$id.png", png)?
+            .Some(KeptShot { id, takenAt: kept.now_ms, why: .None, there: .None })
+        },
+        .Missing { trouble } => if trouble.there.is_empty() { .None } else { .Some(KeptShot { id, takenAt: kept.now_ms, why: .Some(trouble.why.clone()), there: .Some(trouble.there.clone()) }) },
+    }
+}
+
+/// Notes them with those that were here, and drops what no run has used for the longest.
+pub fn Kept.save(kept: Kept, new: Vec<KeptShot>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = [one.clone() for one in kept.shots if !new.any({ own => own.id == one.id })]
+    for own in new { if !all.any({ one => one.id == own.id }) { all.push(own.clone()) } }
+    if all.is_empty() { return }
+    std.sys.Fs.make_dir_all(kept.folder)?
+    std.sys.Fs.write_atomic("${kept.folder}/$KEPT_RECORD", std.bytes.of_str(std.json.encode(KeptRecord { date: kept.date_ms, usedAt: kept.now_ms, shots: all })))?
+    let used: Vec<(i64, str)> = []
+    for entry in std.sys.Fs.list(kept.root)? {
+        let folder = "${kept.root}/${entry.name}"
+        if entry.kind is .Dir && folder != kept.folder { used.push((if read_record(folder) is .Some(record) { record.usedAt } else { 0 }, folder)) }
+    }
+    used.sort_by { a, b => b.0.cmp(a.0) }
+    for i in MOST_KEPT - 1..used.len() { std.sys.Fs.remove_tree(used[i].1)? }
+}
