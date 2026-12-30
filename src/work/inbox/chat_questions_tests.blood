@@ -1,0 +1,55 @@
+namespace vstack.work
+
+test "what a message asks is found in any language, and what only looks like it is not" {
+    for (message, words) in [
+        ("The quay is done.\n\nShall I paint it?", "Shall I paint it?"),
+        ("Está hecho. **¿Lo pinto ya?** Yo esperaría a mañana.", "¿Lo pinto ya?"),
+        ("1. **¿Te vale el muelle?**\n2. Si prefieres otro color, ¿cuál?", "¿cuál?"),
+        ("- Le mur est prêt. Je le peins ?", "Je le peins ?"),
+        ("壁は完成です。塗りますか？", "壁は完成です。塗りますか?"),
+        ("See https://example.test/a?b=1 first. Is it right (the blue one)?", "Is it right (the blue one)?"),
+    ] { assert asks_in(message) == .Some(words.clone()) }
+    for message in [
+        "The quay is done.", "## Why blue?\nIt is cheaper.", "| Name | Free? |\n|---|---|", "> Is it blue?\nYes, it is.", "```\nwhat?\n```\nThat is the output.",
+        "Run `ls ?` there.", "They said “is it blue?” and it is.", "Open https://example.test/find?q=blue now.", "?",
+    ] { assert asks_in(message) is .None }
+    assert (asks_in("${"blue ".repeat(200)}?") ?? "").len() < 200
+}
+
+/// A turn of the coordinator that began and ended so many minutes from now, with its last words.
+priv fn turn_ends(state: str, run: str, began: i64, ended: i64, text: str) needs { vstack.sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    change(state, "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at) VALUES ('$run', '$THREAD', 2, 'completed', '${minutes_ago(0 - began)}', '${minutes_ago(0 - ended)}')")?
+    change(state, "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, updated_at, payload_json) VALUES ('$run', '$THREAD', '$run', 'assistant', '${minutes_ago(0 - ended)}', '', '{\"text\":\"$text\"}')")?
+}
+
+test "what is asked only in the chat counts, unless it goes to the inbox before the person writes" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-asked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        turn_ends(state, "before", -9, -8, "Shall I start?")?
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                note_chat_questions(state, project, THREAD)?
+                assert vstack.store.chat_questions(THREAD)?.is_empty()
+
+                turn_ends(state, "one", 1, 2, "Done. Shall I paint it?")?
+                for _ in 0..2 { note_chat_questions(state, project, THREAD)? }
+                assert [(own.words.clone(), own.state) for own in vstack.store.chat_questions(THREAD)?] == [("Shall I paint it?", .Open)]
+                assert unanswered(state, THREAD)? == .Some("“Shall I paint it?”")
+                provide { Later(3 * 60_000) } { let _ = asked(project, THREAD, "Paint it?")? }
+                note_chat_questions(state, project, THREAD)?
+                assert vstack.store.chat_questions(THREAD)?.is_empty() && vstack.store.count_waiting_for(THREAD)? == 1
+
+                turn_ends(state, "two", 4, 5, "T-Q1 waits for you: do you see it?")?
+                turn_ends(state, "three", 6, 7, "And the door?")?
+                provide { Later(8 * 60_000) } { person_writes(state, "blue")? }
+                provide { Later(9 * 60_000) } { let _ = asked(project, THREAD, "The door?")? }
+                note_chat_questions(state, project, THREAD)?
+                assert [(own.words.clone(), own.state) for own in vstack.store.chat_questions(THREAD)?] == [("And the door?", .Missed)]
+            }
+        }
+    }
+}

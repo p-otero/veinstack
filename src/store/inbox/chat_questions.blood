@@ -1,0 +1,69 @@
+/// What a coordinator asked the person in its chat without putting it in the inbox, where only the chat has it.
+namespace vstack.store
+
+@derive(Eq, Show)
+pub struct ChatQuestion {
+    pub id: str,
+    pub words: str,
+    pub state: vstack.contracts.ChatQuestionState,
+    /// Whether its coordinator was told.
+    pub told: bool,
+    /// When the turn that asked it began, and when it ended.
+    pub asked_at: str,
+    pub ended_at: str,
+}
+
+@derive(sql.Row)
+priv struct ChatQuestionRow {
+    priv id: str,
+    priv words: str,
+    priv state: Word<vstack.contracts.ChatQuestionState>,
+    priv told: i64,
+    priv asked_at: str,
+    priv ended_at: str,
+}
+
+/// Those of `thread` that were not put in the inbox later, the last first.
+pub fn chat_questions(thread: str) -> Vec<ChatQuestion> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<ChatQuestionRow>(sql"SELECT id, words, state, told, asked_at, ended_at FROM chat_questions WHERE thread_id = $thread AND state <> 'asked' ORDER BY ended_at DESC, id DESC")?
+    [ChatQuestion { id: row.id.clone(), words: row.words.clone(), state: row.state.value, told: row.told != 0, asked_at: row.asked_at.clone(), ended_at: row.ended_at.clone() } for row in found]
+}
+
+/// Up to which end of a turn the chat that coordinates was read. From now on when it never was: what it asked before
+/// anybody looked is not counted.
+pub fn chat_read_until(project_id: str) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    if one_cell(sql"SELECT chat_read_at AS cell FROM coordinators WHERE project_id = $project_id")? is .Some(at) { return at.clone() }
+    let now = now_text()
+    exec(sql"UPDATE coordinators SET chat_read_at = $now WHERE project_id = $project_id AND chat_read_at IS NULL")?
+    now
+}
+
+/// One turn of the coordinator was read; `words` is what it asked the person, none when it asked nothing.
+pub fn note_turn_read(project_id: str, thread: str, run_id: str, asked_at: str, ended_at: str, words: Option<str>) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } {
+        if words is .Some(text) {
+            exec(sql"INSERT OR IGNORE INTO chat_questions (id, machine_id, project_id, thread_id, run_id, words, state, asked_at, ended_at)
+                VALUES (${Records.fresh_id()?}, ${Records.machine()}, $project_id, $thread, $run_id, $text, 'open', $asked_at, $ended_at)")?
+        }
+        exec(sql"UPDATE coordinators SET chat_read_at = $ended_at WHERE project_id = $project_id AND (chat_read_at IS NULL OR chat_read_at < $ended_at)")?
+    } }?
+}
+
+pub fn settle_chat_question(id: str, state: vstack.contracts.ChatQuestionState) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE chat_questions SET state = ${state.text()} WHERE id = $id")?
+}
+
+/// Its coordinator knows of every one there is.
+pub fn mark_chat_questions_told(thread: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE chat_questions SET told = 1 WHERE thread_id = $thread AND told = 0")?
+}
+
+/// When `thread` first put a question in the inbox from `at` on, whatever became of it.
+pub fn first_question_from(thread: str, at: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    one_cell(sql"SELECT asked_at AS cell FROM questions WHERE thread_id = $thread AND asked_at >= $at ORDER BY asked_at LIMIT 1")?
+}
+
+/// How many questions wait for the person in what `thread` coordinates.
+pub fn count_waiting_for(thread: str) -> i64 needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    one<Found>(sql"SELECT COUNT(*) AS found FROM questions q JOIN coordinators c ON c.project_id = q.project_id WHERE c.thread_id = $thread AND q.state = 'waiting'")?.map({ move row => row.found }) ?? 0
+}

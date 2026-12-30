@@ -1,0 +1,98 @@
+/// Finds what a coordinator asks the person only in its chat. The person may never see it there, and nothing else would notice
+/// that the rule of the inbox was forgotten.
+namespace vstack.work
+
+priv const WORDS_MOST: u64 = 160
+
+/// The text without what is between two marks, which is a quote, a command or a name and not its own words.
+priv fn without_between(text: str, open: str, close: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = rest.find(open) ?? break
+        let from = "${rest[at + open.len()..]}"
+        let end = from.find(close) ?? break
+        out.push(rest[..at])
+        rest = "${from[end + close.len()..]}"
+    }
+    out.push(rest)
+    out
+}
+
+/// `text` without any of `marks` at its start or its end.
+priv fn without_around(text: str, marks: Vec<str>) -> str {
+    let out = text.clone()
+    loop {
+        let before = out.len()
+        for mark in marks {
+            if out.starts_with(mark) { out = "${out[mark.len()..]}" }
+            if out.ends_with(mark) { out = "${out[..out.len() - mark.len()]}" }
+        }
+        if out.len() == before { return out }
+    }
+}
+
+/// Whether `word` ends a question: a mark inside an address or a pattern does not.
+priv fn ends_question(word: str) -> bool { without_around(word, ["*", "_", ")", "]", ".", ",", ";", ":", "!"]).ends_with("?") }
+
+priv fn ends_sentence(word: str) -> bool {
+    let bare = without_around(word, ["*", "_", ")", "]"])
+    [".", "!", "?", ":", "…"][..].any({ mark => bare.ends_with(mark) })
+}
+
+/// The last question of a line, from where its sentence begins.
+priv fn question_in(line: str) -> Option<str> {
+    let bare = line.clone()
+    for (open, close) in [("`", "`"), ("“", "”"), ("«", "»"), ("\"", "\"")] { bare = without_between(bare, open, close) }
+    let words = std.text.split_whitespace(bare.replace("？", "? ").replace("؟", "? "))
+    let end = words.len()
+    while end > 0 && (words[end - 1].contains("://") || !ends_question(words[end - 1])) { end -= 1 }
+    if end == 0 { return .None }
+    let start = end - 1
+    while start > 0 && !ends_sentence(words[start - 1]) { start -= 1 }
+    let found = std.text.join(words[start..end].to_vec(), " ")
+    // In Spanish the question may begin after the start of its sentence.
+    let parts = found.split("¿")
+    if parts.len() > 1 { found = "¿${parts[parts.len() - 1]}" }
+    let text = without_around(found, ["*", "_", "-", "(", " "])
+    if text.len() < 2 { return .None }
+    if text.len() <= WORDS_MOST { return .Some(text) }
+    // What is asked is at its end.
+    let from = text.len() - WORDS_MOST
+    while !text.is_char_boundary(from) { from += 1 }
+    .Some("…${text[from..]}")
+}
+
+/// What a message asks whoever reads it, its last question; none when it asks nothing. A question in a title, a table, a
+/// quote or code is part of what it explains. It goes by the marks, so it is the same in any language that has them.
+pub fn asks_in(message: str) -> Option<str> {
+    let found: Option<str> = .None
+    let code = false
+    for raw in message.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("```") { code = !code; continue }
+        if code || line.starts_with("#") || line.starts_with("|") || line.starts_with(">") { continue }
+        if question_in(line) is .Some(words) { found = .Some(words.clone()) }
+    }
+    found
+}
+
+/// Reads the turns of the coordinator of a project that ended since the last time, and what became of what it had asked.
+/// One asked in the inbox too, even later, is fine unless the person had already written by then.
+pub fn note_chat_questions(t3_state: str, project_id: str, thread: str) needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let prefix = vstack.store.get_project(project_id)?.prefix.clone()
+    for turn in vstack.sources.read_ended_turns(t3_state, thread, vstack.store.chat_read_until(project_id)?)? {
+        // One that names a question of the inbox only reminds of it.
+        let words: Option<str> = if turn.text.contains("$prefix-Q") { .None } else { asks_in(turn.text) }
+        vstack.store.note_turn_read(project_id, thread, turn.run_id, turn.asked_at, turn.ended_at, words)?
+    }
+    for own in vstack.store.chat_questions(thread)? {
+        if !(own.state is .Open) { continue }
+        let written = vstack.sources.read_said(t3_state, thread, own.ended_at, "")?
+        let answered: Option<str> = if written.is_empty() { .None } else { .Some(written[0].at.clone()) }
+        let asked = vstack.store.first_question_from(thread, own.asked_at)?
+        if asked is .Some(at) && (answered is .None || answered is .Some(later) && at <= later) {
+            vstack.store.settle_chat_question(own.id, .Asked)?
+        } else if answered is .Some(_) { vstack.store.settle_chat_question(own.id, .Missed)? }
+    }
+}

@@ -1,4 +1,4 @@
-/// Keeps the chat of a coordinator short: what it is told once it is long, and the first message of its empty context.
+/// Keeps the chat of a coordinator short: what each answer tells it, and the first message of its empty context.
 namespace vstack
 
 /// What the first message says before what `vstack coordinate` says.
@@ -80,11 +80,9 @@ priv fn clear_chats(cli: Cli, stopping: std.sync.Channel<bool>) needs { Clearer 
     }
 }
 
-/// `CONTEXT 186k tokens of 150k: …`, for the chat that coordinates once it holds too much; none for any other.
-priv fn context_line(thread: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info, std.sys.Clock, std.sys.Env, std.sys.Fs, vstack.sqlite.Sys, vstack.store.Records } fails { vstack.contracts.VstackError } {
-    let .Some(project_id) = vstack.store.project_coordinated_by(thread)? else { return .None }
+/// `CONTEXT 186k tokens of 150k: …`, for the chat that coordinates once it holds too much.
+priv fn context_line(t3_state: str, thread: str, project_id: str) -> Option<str> needs { vstack.store.Store, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
     if !(vstack.store.seat(project_id)?.clean is .Whole) { return .None }
-    let t3_state = vstack.sources.t3_state_path()
     let chat = vstack.sources.read_activity(t3_state, thread)?
     let last = vstack.store.last_clear(thread)?
     if last is .Some(own) && own.kind is .Clear && (own.state is .Waiting | .Sending) { return .Some("CONTEXT: this chat starts clean when your turn ends. End it, unless the person has just written.") }
@@ -95,31 +93,65 @@ priv fn context_line(thread: str) -> Option<str> needs { sql.Db, vstack.sqlite.I
     .Some("CONTEXT ${tokens / 1000}k tokens of ${vstack.work.CONTEXT_MOST / 1000}k, and each call reads them all again. $what: vstack coordinate clean, also with agents at work.$before")
 }
 
-/// In the environment of a command whose caller adds the note itself.
-priv const NOTE_IS_OURS: str = "VSTACK_CONTEXT_SAID"
-
-/// Commands whose answer already says it, or that nobody reads.
-priv fn says_no_context(argv: Vec<str>) -> bool {
-    argv.is_empty() || argv[0] == "mcp" || argv[0] == "serve" || argv[0] == "app" || argv[0] == "run" || (argv[0] == "coordinate" && argv.contains("clean"))
+/// What it asked the person only in the chat, said once.
+priv fn missed_line(asked: Vec<vstack.store.ChatQuestion>) -> Option<str> {
+    let fresh = [own.clone() for own in asked if !own.told]
+    if fresh.is_empty() { return .None }
+    let more = if fresh.len() > 1 { " (and ${fresh.len() - 1} more before)" } else { "" }
+    let what = if fresh[0].state is .Open { "It is not in their inbox: put it there now with vstack question ask, unless it asks them nothing." } else { "They answered there, but it never was in their inbox. The next one goes through vstack question ask first." }
+    .Some("NOT IN THE INBOX: you asked the person “${fresh[0].words}” only in the chat$more. $what")
 }
 
-/// The same as an answer has it. It never makes a command fail.
-priv fn context_note() -> str needs { System } {
+/// The end of every answer to a chat that coordinates.
+priv fn inbox_line(waiting: i64) -> str {
+    let wait = if waiting == 0 { "none waits" } else if waiting == 1 { "1 waits" } else { "$waiting wait" }
+    "Questions: only with question ask; $wait in the inbox"
+}
+
+/// What the chat that coordinates has to know of itself, none for any other. What T3 Code cannot tell is left out.
+priv fn coordinator_lines(thread: str, cleaning: bool) -> Vec<str> needs { vstack.store.Store, std.sys.Env, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    let .Some(project_id) = vstack.store.project_coordinated_by(thread)? else { return [] }
+    let t3_state = vstack.sources.t3_state_path()
+    let out: Vec<str> = []
+    let read: Result<(), vstack.contracts.VstackError> = try vstack.work.note_chat_questions(t3_state, project_id, thread)
+    if !cleaning {
+        let long: Option<Option<str>> = try context_line(t3_state, thread, project_id)
+        if long is .Some(.Some(line)) { out.push(line.clone()) }
+    }
+    if read is .Ok(_) && missed_line(vstack.store.chat_questions(thread)?) is .Some(line) {
+        out.push(line.clone())
+        vstack.store.mark_chat_questions_told(thread)?
+    }
+    out.push(inbox_line(vstack.store.count_waiting_for(thread)?))
+    out
+}
+
+/// In the environment of a command whose caller adds those lines itself.
+priv const NOTE_IS_OURS: str = "VSTACK_NOTE_SAID"
+
+/// Commands that hold their terminal or this very channel, so nobody reads the end of their answer.
+priv fn answers_nobody(argv: Vec<str>) -> bool { argv.is_empty() || argv[0] == "mcp" || argv[0] == "serve" || argv[0] == "app" || argv[0] == "run" }
+
+/// Its own answer says when the chat starts clean.
+priv fn is_cleaning(argv: Vec<str>) -> bool { argv.len() > 1 && argv[0] == "coordinate" && argv.contains("clean") }
+
+/// The same lines as an answer has them. They never make a command fail.
+priv fn coordinator_note(cleaning: bool) -> str needs { System } {
     let thread = own_thread() ?? ""
     let home = vstack.sources.vstack_home()
     let file = vstack.store.db_path(home)
     if thread.is_empty() || !vstack.sources.path_exists(file) { return "" }
     let machine: Option<str> = try vstack.store.machine_id(home)
-    let found: Option<str> = try {
-        provide { vstack.sqlite.Open(file, vstack.store.connection()), vstack.store.Records.Live(machine ?? "") } { context_line(thread)? }
-    } catch { _ => .None }
-    if found is .Some(line) { "$line\n" } else { "" }
+    let found: Vec<str> = try {
+        provide { vstack.sqlite.Open(file, vstack.store.connection()), vstack.store.Records.Live(machine ?? "") } { coordinator_lines(thread, cleaning)? }
+    } catch { _ => [] }
+    std.text.join(["$line\n" for line in found], "")
 }
 
 /// Runs one command line and adds what the coordinator has to know of its own chat. It goes to stderr, so what reads
 /// the output of a command still gets only that.
 priv fn run_and_note(argv: Vec<str>) -> u8 needs { System } {
     let code = run(argv)
-    if !says_no_context(argv) && std.sys.Env.var(NOTE_IS_OURS) is .None { write_err(context_note()) }
+    if !answers_nobody(argv) && std.sys.Env.var(NOTE_IS_OURS) is .None { write_err(coordinator_note(is_cleaning(argv))) }
     code
 }

@@ -99,8 +99,11 @@ const byMcp = async (chat, calls) => {
   calls.forEach((params, id) => server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "run", arguments: params } })}\n`))
   await until("the answers by MCP", () => out.split("\n").filter((line) => line.includes('"result"')).length > calls.length, 15_000)
   server.stdin.end()
-  return out.trim().split("\n").map((line) => JSON.parse(line)).sort((a, b) => a.id - b.id).slice(1).map((said) => said.result.content[0].text)
+  return out.trim().split("\n").map((line) => JSON.parse(line)).sort((a, b) => a.id - b.id).slice(1).map((said) => said.result.content.map((own) => own.text).join("\n"))
 }
+/** The end of every answer to a coordinator. */
+const INBOX = /^Questions: only with question ask; (none waits|1 waits|\d+ wait) in the inbox$/
+const inbox = (said, waits, what) => { const lines = said.trimEnd().split("\n"); assert(INBOX.test(lines.at(-1)) && lines.at(-1).includes(`; ${waits} in the inbox`) && lines.filter((line) => INBOX.test(line)).length === 1, what, said) }
 /** Longer than the server takes to look, so that what it did not do by then it does not do. */
 const aWhile = () => sleep(4500)
 const HANDOVER = "The wall waits for its agent.\n\nI asked nothing."
@@ -110,7 +113,7 @@ const longChat = async (chat) => {
   const { did, told, by, prefix } = chat, wall = `${prefix}-001`
   did(["task", "add", "--title", "Paint the wall", "--goal", "It is blue", "--acceptance", "It is blue"])
   chat.turn(149_000)
-  same(told(["status"]), "", "a chat that is not long hears nothing")
+  same(told(["status"]), "Questions: only with question ask; none waits in the inbox\n", "a chat that is not long hears only where its questions go")
   did(["note", "add", "--kind", "limit", "--text", "Never publish", "--why", "it is not reviewed", "--said", "no publiques nada"])
   did(["delegate", wall, "--to", "harbour:gull-5", "--why", "clear"])
   by("chat:painter", ["brief", `${wall}-A1`])
@@ -120,11 +123,15 @@ const longChat = async (chat) => {
   same(by("chat:painter", ["status"]).stderr, "", "an agent hears nothing of the chat that coordinates")
   const [one, several, elsewhere] = await byMcp(chat, [{ commands: [["status"]] }, { commands: [["status"], ["note", "list"], ["nope"]] }, { commands: [["status"], ["note", "list"]], folder: chat.app }])
   for (const said of [one, several, elsewhere]) same(said.split("CONTEXT 186k").length, 2, "by MCP it is said once in each call")
+  for (const said of [one, several, elsewhere]) inbox(said, "none waits", "and each call ends with where its questions go")
+
+  assert(JSON.parse((await byMcp(chat, [{ commands: [["status", "--json"]] }]))[0].split("\nCONTEXT")[0]), "by MCP too")
 
   has(did(["coordinate", "clean"]), "--language <the one the person writes in>")
   chat.refused(clean, "missing --language")
   did(["question", "ask", "--title", "Which blue?", "--option", "Sky", "--option", "Sea", "--recommend", "1"])
   has(told(["status"]), `as soon as the person answers ${prefix}-Q1`)
+  inbox(told(["status"]), "1 waits", "it counts those that wait")
   chat.refused([...clean, "--language", "Spanish"], `you asked ${prefix}-Q1`)
   did(["question", "withdraw", `${prefix}-Q1`, "--reason", "any will do"])
   const before = chat.context()
@@ -153,7 +160,7 @@ const longChat = async (chat) => {
   assert(Buffer.byteLength(first) <= 16_384, "the first message fits in 16 KB", `${Buffer.byteLength(first)} bytes`)
   has(first, "write to them only in Spanish", `You coordinate ${chat.name} (${prefix})`, "The wall waits for its agent.", "Never publish", `${wall}-A1 implementation`, "Written while it waited")
   t3((db) => chat.holds(21_000, db))
-  same(told(["status"]), "", "a clean chat is not told it is long")
+  assert(!told(["status"]).includes("CONTEXT"), "a clean chat is not told it is long")
   did(["coordinate", "--since", first.match(/--since (\d+)/)[1]])
   chat.ends()
 
@@ -188,6 +195,27 @@ const stories = {
     same(chat.context(), "old-quay", "with T3 Code closed it waits")
     rmSync(join(dir, "closed-quay"))
   },
+  async "what it asks only in the chat is said once, counted on the board and never lost by starting clean"() {
+    const chat = chatOf("mole", "ML", true), memory = async () => (await (await fetch(`http://127.0.0.1:${port}/api/memory?project=ML`)).json()).coordinator
+    const ends = (text) => { const run = t3((db) => db.prepare("SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = 'chat:mole' AND status = 'running'").get().run_id); t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'chat:mole', ?, 'assistant', ?, '', ?)").run(`a-${run}`, run, new Date().toISOString(), JSON.stringify({ text }))); chat.ends() }
+    chat.turn(170_000); ends("## Why blue?\nIt is cheaper.\n\n**¿Pinto ya el muelle?** Yo esperaría.")
+    chat.turn(171_000, "agent", "the painter ended")
+    const first = chat.told(["status"])
+    has(first, "NOT IN THE INBOX: you asked the person “¿Pinto ya el muelle?” only in the chat", "put it there now with vstack question ask", "as soon as the person answers “¿Pinto ya el muelle?”")
+    inbox(first, "none waits", "and the line of the inbox is still the last")
+    assert(!chat.told(["status"]).includes("NOT IN THE INBOX"), "it is said once")
+    const open = await memory()
+    same([open.asked_in_chat, open.last_asked.words, open.last_asked.open], [1, "¿Pinto ya el muelle?", true], "the board counts it")
+    chat.did(["coordinate", "clean"]); await sleep(20)
+    chat.refused([...clean, "--no-rules", "--language", "Spanish"], "you asked “¿Pinto ya el muelle?”")
+    chat.did(["question", "ask", "--title", "Paint the quay now?", "--option", "Yes", "--option", "Later", "--recommend", "2"])
+    same((await memory()).asked_in_chat, 0, "once in the inbox it no longer counts")
+    ends("ML-Q1 te espera en la bandeja. ¿Lo ves?")
+    chat.turn(172_000); ends("Hecho. ¿Y la puerta?")
+    await sleep(20); chat.turn(173_000, "user", "de azul")
+    has(chat.told(["status"]), "“¿Y la puerta?” only in the chat. They answered there, but it never was in their inbox")
+    same([(await memory()).asked_in_chat, (await memory()).last_asked.open], [1, false], "one the person answered there still counts")
+  },
   async "a chat nobody writes to is asked to start clean, and then does"() {
     const chat = chatOf("isle", "IS", false), small = chatOf("cove", "CV", true)
     chat.turn(120_000); chat.ends(51); small.turn(40_000); small.ends(51)
@@ -201,8 +229,8 @@ const stories = {
 }
 
 let failed = 0
+const port = await freePort()
 try {
-  const port = await freePort()
   chatOf("first", "FT", true)
   execFileSync(exe, ["serve", "--background", "--port", String(port)], { cwd: dir, env, stdio: "ignore" })
   // Each has its own project, and most of what they do is wait.

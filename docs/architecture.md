@@ -329,6 +329,17 @@ mismo chat: la persona lo sigue viendo entero y los agentes que trabajan lo sigu
 - Si T3 Code está cerrado, espera. Si no se sabe si un envío llegó, lo busca en el chat antes de repetirlo.
 - Sin un `vstack serve` que lo haga (`serve.autoStart: false`), `--checked` imprime la llamada de T3 Code, como antes.
 
+**Las preguntas van al Inbox.** Un chat resumido olvidó esa norma y nadie lo notó, así que ahora se comprueba.
+
+- **Cada respuesta de `vstack` al coordinador acaba** con `Questions: only with question ask; N wait in the inbox`. Va por stderr o, por
+  MCP, en un texto aparte.
+- **VeinStack lee cómo acaba cada turno del coordinador** en la base de T3 Code (`src/work/inbox/chat_questions.blood`). Si pregunta algo
+  y no lo puso en el Inbox, la siguiente respuesta se lo dice una vez y «Memory» lo cuenta. Si lo pone antes de que la persona escriba,
+  deja de contar. Mientras nadie la conteste, el chat tampoco se vacía.
+- **Se conoce por los signos**, así que vale para cualquier idioma que los use. No cuentan los títulos, las tablas, las citas ni el
+  código, y nombrar una del Inbox (`APP-Q3`) es solo recordarla. Una pregunta retórica en un párrafo sí cuenta. Las que abre
+  el propio T3 Code con botones no se leen.
+
 «Memory» (`src/page/memory`) lo enseña y no deja editarlo: se cambia hablando con el coordinador. Las rutas están en
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
 `asked`.

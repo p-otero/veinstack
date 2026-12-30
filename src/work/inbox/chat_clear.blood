@@ -41,10 +41,13 @@ pub fn lasting_hold(chat: vstack.sources.ChatActivity, question: Option<str>) ->
 }
 
 /// The question this chat asked last, while the person has not written to it since. An older one that they left waiting
-/// is on the board, where a clean chat finds it.
+/// is on the board, where a clean chat finds it. One it asked only in the chat goes by its words.
 pub fn unanswered(t3_state: str, thread: str) -> Option<str> needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
     let said = vstack.sources.read_said(t3_state, thread, "", "")?
-    vstack.store.question_asked_since(thread, if said.is_empty() { "" } else { said[said.len() - 1].at.clone() })?
+    let on_board = vstack.store.question_asked_since(thread, if said.is_empty() { "" } else { said[said.len() - 1].at.clone() })?
+    if on_board is .Some(_) { return on_board }
+    for own in vstack.store.chat_questions(thread)? { if own.state is .Open { return .Some("“${own.words}”") } }
+    .None
 }
 
 /// Whether nobody has written to the chat for long enough, and its context is worth emptying. What VeinStack itself sent
@@ -62,11 +65,14 @@ priv fn idle_text(tokens: i64) -> str {
     "[VeinStack] Nobody has written here for ${IDLE_MS / 60_000} minutes and this chat holds ${tokens / 1000}k tokens, which every answer reads again. Start it clean now: vstack coordinate clean, note what is missing, and what it says next. Start no other work."
 }
 
-/// Asks each coordinator that nobody writes to that it starts clean, once until somebody does.
-priv fn ask_idle_chats(t3_state: str, now: i64) needs { Clearing } fails { vstack.contracts.VstackError } {
+/// Reads what each coordinator asked only in its chat, and asks those that nobody writes to that they start clean, once
+/// until somebody does.
+priv fn look_at_chats(t3_state: str, now: i64) needs { Clearing } fails { vstack.contracts.VstackError } {
     for project in vstack.store.list_projects()? {
         let seat = vstack.store.seat(project.id)?
         let .Some(thread) = seat.thread_id else { continue }
+        // Without T3 Code there is nothing to read.
+        let _ = try note_chat_questions(t3_state, project.id, thread)
         if !(seat.clean is .Whole) { continue }
         let last = vstack.store.last_clear(thread)?
         if last is .Some(own) && (own.state is .Waiting | .Sending) { continue }
@@ -95,6 +101,7 @@ priv fn may_send(t3_state: str, clear: vstack.store.ChatClear) -> bool needs { v
         vstack.store.mark_clear(clear.id, .Failed, .Some("the chat is gone"), .None)?
         return false
     }
+    note_chat_questions(t3_state, clear.project_id, clear.thread_id)?
     hold_of(chat, unanswered(t3_state, clear.thread_id)?) is .None
 }
 
@@ -143,7 +150,7 @@ pub fn ClearWatch.step(mut watch: ClearWatch, t3_state: str) -> i64 needs { Clea
     let now = now_ms()
     if now - watch.idle_at >= IDLE_ASK_MS {
         watch.idle_at = now
-        ask_idle_chats(t3_state, now)?
+        look_at_chats(t3_state, now)?
     }
     let waiting = vstack.store.open_clears()?
     let wrong: Option<vstack.contracts.VstackError> = .None

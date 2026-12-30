@@ -122,6 +122,48 @@ pub fn read_answers(file: str, thread: str, most: i64) -> Vec<SaidMessage> needs
     }?
 }
 
+/// A turn of a chat that ended, with the last its agent said in it.
+@derive(Eq, Show)
+pub struct EndedTurn {
+    pub run_id: str,
+    pub asked_at: str,
+    pub ended_at: str,
+    pub text: str,
+}
+
+@derive(sql.Row)
+priv struct EndedTurnRow {
+    priv run_id: Cell,
+    priv requested_at: Cell,
+    priv completed_at: Cell,
+}
+
+priv fn turn_rows(thread: str, after: str) -> Vec<EndedTurn> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if !has_table("orchestration_v2_projection_runs")? || !has_table("orchestration_v2_projection_messages")? { return [] }
+    let out: Vec<EndedTurn> = []
+    for turn in source_rows<EndedTurnRow>(sql"SELECT run_id, requested_at, completed_at FROM orchestration_v2_projection_runs
+        WHERE thread_id = $thread AND status = 'completed' AND completed_at > $after ORDER BY completed_at")? {
+        let (.Some(run_id), .Some(asked_at), .Some(ended_at)) = (id_of(turn.run_id), time_of(turn.requested_at), time_of(turn.completed_at)) else { continue }
+        let last = source_rows<SaidRow>(sql"SELECT created_at, payload_json FROM orchestration_v2_projection_messages
+            WHERE thread_id = $thread AND run_id = $run_id AND role = 'assistant' ORDER BY created_at DESC, message_id DESC LIMIT 1")?
+        let text = if last.is_empty() { "" } else if object_of(last[0].payload_json) is .Some(payload) { vstack.domain.text_field(payload, "text") ?? "" } else { "" }
+        out.push(EndedTurn { run_id, asked_at, ended_at, text })
+    }
+    out
+}
+
+/// The turns of `thread` that ended after `after`, the oldest first.
+pub fn read_ended_turns(file: str, thread: str, after: str) -> Vec<EndedTurn> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(turn_rows(thread, after)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
+
 /// How many messages back a report is looked for: a chat may say something else after it, such as that a process ended.
 priv const LAST_MESSAGES: i64 = 5
 
