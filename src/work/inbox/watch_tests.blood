@@ -79,6 +79,53 @@ test "where an agent works and what it runs on is written down without anybody s
     }
 }
 
+priv fn message_in(thread: str, turn: str, at: str, characters: u64) -> str {
+    "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, payload_json) VALUES ('m-$turn-$at', '$thread', '$turn', 'assistant', '$at', '{\"text\":\"${"ñ".repeat(characters)}\\n\"}')"
+}
+
+test "how long the last message of each agent was is measured, and counted for its model" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let later = vstack.domain.iso_text(now_ms() + 60_000)
+        let rows: Vec<str> = []
+        for row in chat_of("long", "completed", minutes_ago(2), .Some(minutes_ago(1))) { rows.push(row.clone()) }
+        for row in chat_of("short", "completed", minutes_ago(2), .Some(minutes_ago(1))) { rows.push(row.clone()) }
+        for row in chat_of("busy", "running", minutes_ago(2), .None) { rows.push(row.clone()) }
+        for row in [message_in("long", "run-long", minutes_ago(2), 5), message_in("long", "run-long", minutes_ago(1), 901), message_in("short", "run-short", minutes_ago(2), 5_000), message_in("short", "run-short", minutes_ago(1), 900), message_in("busy", "run-busy", minutes_ago(1), 5_000)] { rows.push(row.clone()) }
+        let state = t3_state(dir.path(), rows)?
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let long = at_work(project, "long")?
+                let short = at_work(project, "short")?
+                let busy = at_work(project, "busy")?
+                let gone = at_work(project, "gone")?
+                let old = at_work(project, "long")?
+                let _ = sql"UPDATE attempts SET status = 'succeeded', ended_at = '2026-01-02T00:00:00.000Z', started_at = '2026-01-01T00:00:00.000Z' WHERE id = ${old.id}".exec()?
+                // A review ends before it says its last words.
+                let _ = vstack.store.finish_attempt(project, short.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                let _ = try note_last_messages(at(dir.path(), "none.sqlite"))
+                assert vstack.store.message_records(900)?.is_empty()
+                note_last_messages(state)?
+                assert [vstack.store.get_attempt(project, key)?.last_message_chars for key in [long.key.clone(), short.key.clone(), busy.key.clone(), gone.key.clone(), old.key.clone()]] == [.Some(901), .Some(900), .None, .None, .None]
+                let model = vstack.store.message_records(900)?
+                assert model.len() == 1 && (model[0].measured, model[0].over) == (2, 1)
+                // The same chat goes on with another attempt: what it says then is not of the first.
+                provide { vstack.sqlite.Open(state, vstack.sqlite.Options {}) } {
+                    let _ = sql.exec("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at) VALUES ('again', 'long', 2, 'completed', '$later', '$later')", [])?
+                    let _ = sql.exec(message_in("long", "again", later, 7), [])?
+                }
+                let _ = vstack.store.finish_attempt(project, long.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                let second = at_work(project, "long")?
+                note_last_messages(state)?
+                assert vstack.store.get_attempt(project, second.key)?.last_message_chars == .Some(7)
+                assert vstack.store.get_attempt(project, long.key)?.last_message_chars == .Some(901)
+            }
+        }
+    }
+}
+
 test "a coordinator at work, without quota or asking the person is left alone" {
     provide { std.sys.Host, vstack.sqlite.Sys } {
         let dir = std.r#test.TempDir.with_prefix("vstack-watch")?

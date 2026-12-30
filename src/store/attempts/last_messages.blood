@@ -1,0 +1,43 @@
+/// How long the last message of each agent was, which every later step of whoever reads it pays for.
+namespace vstack.store
+
+/// An attempt whose last message is still to be measured.
+@derive(sql.Row, Show)
+pub struct Unmeasured {
+    pub id: str,
+    pub thread_id: str,
+    pub started_at: str,
+    /// When the same chat started with another attempt.
+    pub next_at: Option<str>,
+    pub last_message_chars: Option<i64>,
+}
+
+/// Those at work, and those that ended after `since` and were not measured: a review ends before its last message.
+pub fn unmeasured_attempts(since: str) -> Vec<Unmeasured> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<Unmeasured>(sql"SELECT a.id, a.thread_id, a.started_at, a.last_message_chars,
+            (SELECT MIN(n.started_at) FROM attempts n WHERE n.thread_id = a.thread_id AND n.started_at > a.started_at) AS next_at
+        FROM attempts a WHERE a.thread_id IS NOT NULL AND a.mechanism <> 'direct'
+            AND (a.status IN ('dispatching','active','unknown') OR (a.last_message_chars IS NULL AND a.ended_at >= $since))
+        ORDER BY a.started_at")?
+}
+
+pub fn set_last_message(id: str, characters: i64) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE attempts SET last_message_chars = $characters WHERE id = $id")?
+}
+
+@derive(sql.Row)
+priv struct MessageRecordRow {
+    priv provider: str,
+    priv model: str,
+    priv measured: i64,
+    priv over: i64,
+}
+
+/// How many of the measured last messages of each model had more than `most` characters.
+pub fn message_records(most: i64) -> Vec<vstack.contracts.MessageRecord> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = rows<MessageRecordRow>(sql"SELECT provider_instance_id AS provider, COALESCE(model, executed_model) AS model,
+            COUNT(*) AS measured, SUM(last_message_chars > $most) AS over
+        FROM attempts WHERE last_message_chars IS NOT NULL AND provider_instance_id IS NOT NULL AND COALESCE(model, executed_model) IS NOT NULL
+        GROUP BY 1, 2 ORDER BY 1, 2")?
+    [vstack.contracts.MessageRecord { provider: row.provider.clone(), model: row.model.clone(), measured: row.measured, over: row.over } for row in found]
+}

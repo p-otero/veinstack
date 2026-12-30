@@ -149,6 +149,52 @@ pub fn read_agent(file: str, thread: str, since: str) -> Option<SaidByAgent> nee
     }?
 }
 
+/// Turns of a chat: those asked for from `from` on and, when it is not empty, before `until`.
+pub struct TurnsAsked {
+    pub thread: str,
+    pub from: str,
+    pub until: str = "",
+}
+
+@derive(sql.Row)
+priv struct LastTurnRow {
+    priv run_id: Cell,
+    priv status: Cell,
+}
+
+priv fn length_row(asked: TurnsAsked) -> Option<i64> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let turns: Vec<LastTurnRow> = source_rows(sql"SELECT run_id, status FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${asked.thread} AND requested_at >= ${asked.from} AND (${asked.until} = '' OR requested_at < ${asked.until}) ORDER BY requested_at DESC, ordinal DESC LIMIT 1")?
+    if turns.is_empty() || id_of(turns[0].status) != .Some("completed") { return .None }
+    let .Some(turn) = id_of(turns[0].run_id) else { return .None }
+    let rows: Vec<SaidRow> = source_rows(sql"SELECT created_at, payload_json FROM orchestration_v2_projection_messages
+        WHERE thread_id = ${asked.thread} AND role = 'assistant' AND run_id = $turn ORDER BY created_at DESC, message_id DESC LIMIT 1")?
+    if rows.is_empty() { return .None }
+    let .Some(payload) = object_of(rows[0].payload_json) else { return .None }
+    let .Some(text) = vstack.domain.text_field(payload, "text") else { return .None }
+    .Some(vstack.domain.utf16_len(vstack.domain.js_trim(text)).to_i64())
+}
+
+priv fn length_rows(asked: Vec<TurnsAsked>) -> Vec<Option<i64>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if !has_table("orchestration_v2_projection_runs")? || !has_table("orchestration_v2_projection_messages")? { return [] }
+    let out: Vec<Option<i64>> = []
+    for one in asked { out.push(length_row(one)?) }
+    out
+}
+
+/// How many characters the agent of each chat ended its last turn with; none while that turn goes on, or if it failed or
+/// said nothing.
+pub fn read_last_lengths(file: str, asked: Vec<TurnsAsked>) -> Vec<Option<i64>> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(length_rows(asked)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}
+
 /// Of a quoted answer, what is kept of its start and of its end, where what was asked usually is.
 priv const QUOTE_START: u64 = 90
 priv const QUOTE_END: u64 = 90

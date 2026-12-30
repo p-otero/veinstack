@@ -52,7 +52,7 @@ priv fn pulse_of(attempt: vstack.contracts.Attempt, verdict: Option<vstack.contr
     (liveness_of(attempt, verdict, activity, now_ms), activity, evidence)
 }
 
-priv fn attempt_view(attempt: vstack.contracts.Attempt, task_profile: Option<str>, recorded: RecordedUsage, verdict: Option<vstack.contracts.AttemptLivenessView>, now_ms: i64, thread_href: Option<str>) -> vstack.contracts.AttemptView needs { std.sys.Clock } {
+priv fn attempt_view(attempt: vstack.contracts.Attempt, task_profile: Option<str>, recorded: RecordedUsage, verdict: Option<vstack.contracts.AttemptLivenessView>, now_ms: i64, thread_href: Option<str>, messages: Vec<vstack.contracts.MessageRecord>) -> vstack.contracts.AttemptView needs { std.sys.Clock } {
     let configured = configured_agent(attempt)
     let fallbacks = attempt_fallbacks(attempt)
     let (liveness, activity, evidence) = pulse_of(attempt, verdict, recorded.last_activity_at, now_ms)
@@ -80,7 +80,15 @@ priv fn attempt_view(attempt: vstack.contracts.Attempt, task_profile: Option<str
         checks: check_views(attempt.checks),
         commits: if attempt.commits.is_empty() { .None } else { .Some(attempt.commits.clone()) },
         blocker: blocker_of(attempt),
+        longMessage: long_message_of(attempt, configured, messages),
     }
+}
+
+priv fn long_message_of(attempt: vstack.contracts.Attempt, agent: vstack.contracts.AgentRef, messages: Vec<vstack.contracts.MessageRecord>) -> Option<vstack.contracts.LongMessageView> {
+    let most = vstack.domain.MESSAGE_MOST.to_i64()
+    let characters = attempt.last_message_chars ?? 0
+    if characters <= most { return .None }
+    .Some(vstack.contracts.LongMessageView { characters, most, model: messages.find({ record => record.provider == agent.provider && record.model == agent.model }) })
 }
 
 /// One project as the page needs it, read from the store, its config and T3.
@@ -93,6 +101,8 @@ struct ProjectBoard {
     notices: Map<str, vstack.contracts.TaskNoticeView>,
     /// Task places by key.
     places: Map<str, u64>,
+    /// How long the last messages of each model were.
+    messages: Vec<vstack.contracts.MessageRecord>,
     /// The attachments whose file is not there.
     missing: Set<str>,
     repositories: vstack.work.Repositories,
@@ -115,6 +125,8 @@ fn ProjectBoard.mark(board: ProjectBoard, records: ProjectRecords, now_ms: i64) 
             out.push("${attempt.key} $liveness $activity $evidence\n")
         }
     }
+    // Only the ones that go over are on the page.
+    for own in board.messages { if own.over > 0 { out.push("${own.provider} ${own.model} ${own.over} ${own.measured}\n") } }
     out.push(std.text.join(board.missing.items(), "\n"))
     if board.every.len() > 1 { for own in board.every { out.push("\n${own.name} ${own.path}") } }
     out
@@ -162,6 +174,7 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
         verdicts: liveness_verdicts(project.id, t3_state, now_ms)?,
         notices: latest_notice_views(project.id)?,
         places,
+        messages: vstack.store.message_records(vstack.domain.MESSAGE_MOST.to_i64())?,
         missing: missing_files(records),
         every: repositories.among(Located.repositories(project.root_path, false)),
         repositories,
@@ -320,6 +333,7 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
                 board.verdicts.lookup(attempt.key),
                 now_ms,
                 thread_href_of(attempt, board.project, board.config.t3_deep_links),
+                board.messages,
             ))
             if records.records.attachments.get_view(attempt.id) is .Some(rows) {
                 for view in attachment_views(rows.clone(), attempt.key, board.missing, base, mut remaining) { attachments.push(view.clone()) }
