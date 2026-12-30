@@ -1,0 +1,221 @@
+/// The list of screens an agent writes: where each one is and what a person does to get there.
+namespace vstack.shots
+
+/// What a person does on a page, by the names they see there.
+@derive(Eq, Show)
+pub enum Step {
+    Press { name: str },
+    Type { text: str },
+    Key { name: str },
+    Wait { text: str },
+    /// In pixels, down.
+    Scroll { by: i64 },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Size {
+    pub name: str,
+    pub width: u32,
+    pub height: u32,
+    /// Used with a finger, as a phone.
+    pub touch: bool,
+}
+
+@derive(std.Json, Eq, Copy, Show)
+pub enum Theme {
+    @std.Json(rename: "light") Light,
+    @std.Json(rename: "dark") Dark,
+}
+
+impl vstack.contracts.Literal for Theme {
+    fn all() -> Vec<Self> { [.Light, .Dark] }
+    fn text(x: Self) -> str { match x { .Light => "light", .Dark => "dark" } }
+}
+
+/// What a picture is of.
+@derive(Eq, Show)
+pub enum Source {
+    /// A route of the app, with what is done there; `phone` is what is done instead with a finger.
+    Page { open: str, steps: Vec<Step>, phone: Option<Vec<Step>> },
+}
+
+@derive(Eq, Show)
+pub struct Screen {
+    pub name: str,
+    pub source: Source,
+    pub sizes: Vec<Size>,
+    pub themes: Vec<Theme>,
+}
+
+/// One picture of each version.
+@derive(Eq, Show)
+pub struct Shot {
+    /// Names its files.
+    pub id: str,
+    pub screen: str,
+    pub open: str,
+    pub steps: Vec<Step>,
+    pub size: Size,
+    pub theme: Theme,
+}
+
+priv const MOST_SHOTS: u64 = 400
+/// Narrower than this is a phone.
+priv const PHONE_WIDTH: u32 = 600
+
+pub fn Size.desktop() -> Size { Size { name: "desktop", width: 1440, height: 900, touch: false } }
+
+pub fn Size.phone() -> Size { Size { name: "phone", width: 390, height: 844, touch: true } }
+
+priv fn wrong(message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "bad_list", message: message.clone() } }
+
+priv fn keys_of(value: std.json.Value) -> Vec<str> {
+    let .Object { keys, .. } = value else { return [] }
+    [keys[i].clone() for i in 0..keys.len()]
+}
+
+priv fn check_keys(value: std.json.Value, known: Vec<str>, where: str) fails { vstack.contracts.VstackError } {
+    if !value.is_object() { fail wrong("$where is not a set of keys (${std.text.join(known, ", ")})") }
+    for key in keys_of(value) { if !known.contains(key) { fail wrong("$where: unknown key '$key' (one of ${std.text.join(known, ", ")})") } }
+}
+
+priv fn items_of(value: std.json.Value, where: str) -> Vec<std.json.Value> fails { vstack.contracts.VstackError } {
+    if !value.is_array() { fail wrong("$where is not a list") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..value.len() { out.push((try value.at(i)).ok() ?? .Null) }
+    out
+}
+
+priv fn number_of(text: str) -> Option<i64> { try std.num.parse_i64(text) }
+
+priv fn read_step(value: std.json.Value, where: str) -> Step fails { vstack.contracts.VstackError } {
+    let .Some(line) = value.as_str() else {
+        let key = if value.is_object() && keys_of(value).len() == 1 { keys_of(value)[0].clone() } else { "" }
+        fail wrong("$where: a step is a text; ${if key.is_empty() { "write it as press Save" } else { "put quotes around the one that starts with '$key'" }}")
+    }
+    let text = line.trim().clone()
+    let cut: Option<u64> = try std.text.find(text, " ")
+    let verb = if cut is .Some(at) { "${text[0..at]}" } else { text.clone() }
+    let rest = if cut is .Some(at) { "${text[at..]}".trim().clone() } else { "" }
+    if rest.is_empty() { fail wrong("$where: '$text' says nothing after '$verb'") }
+    match verb {
+        "press" => .Press { name: rest },
+        "type" => .Type { text: rest },
+        "wait" => .Wait { text: rest },
+        "key" => if key_of(rest) is .Some(_) { .Key { name: rest } } else { fail wrong("$where: no key is called '$rest'") },
+        "scroll" => .Scroll { by: number_of(rest) ?? fail wrong("$where: scroll takes a number of pixels, not '$rest'") },
+        _ => fail wrong("$where: no step is called '$verb' (press, type, key, wait, scroll)"),
+    }
+}
+
+priv fn read_steps(value: Option<std.json.Value>, where: str) -> Option<Vec<Step>> fails { vstack.contracts.VstackError } {
+    let .Some(given) = value else { return .None }
+    let out: Vec<Step> = []
+    for item in items_of(given, where)? { out.push(read_step(item, where)?) }
+    .Some(out)
+}
+
+priv fn read_size(text: str) -> Option<Size> {
+    if text == "desktop" { return .Some(Size.desktop()) }
+    if text == "phone" { return .Some(Size.phone()) }
+    let sides = text.split("x")
+    if sides.len() != 2 { return .None }
+    let (width, height) = (number_of(sides[0]) ?? 0, number_of(sides[1]) ?? 0)
+    if width < 200 || height < 200 || width > 3840 || height > 2400 { return .None }
+    .Some(Size { name: text.clone(), width: width.to_u32(), height: height.to_u32(), touch: width.to_u32() < PHONE_WIDTH })
+}
+
+priv fn read_sizes(value: std.json.Value, where: str) -> Vec<Size> fails { vstack.contracts.VstackError } {
+    let out: Vec<Size> = []
+    for item in items_of(value, "$where: sizes")? {
+        let said = item.as_str() ?? ""
+        let size = read_size(said) ?? fail wrong("$where: a size is desktop, phone or such as 1024x768, not '$said'")
+        if !out.contains(size) { out.push(size) }
+    }
+    if out.is_empty() { fail wrong("$where: sizes is empty") }
+    out
+}
+
+priv fn read_themes(value: std.json.Value, where: str) -> Vec<Theme> fails { vstack.contracts.VstackError } {
+    let out: Vec<Theme> = []
+    for item in items_of(value, "$where: themes")? {
+        let said = item.as_str() ?? ""
+        let theme = vstack.contracts.parse<Theme>(said) ?? fail wrong("$where: a theme is light or dark, not '$said'")
+        if !out.contains(theme) { out.push(theme) }
+    }
+    if out.is_empty() { fail wrong("$where: themes is empty") }
+    out
+}
+
+priv fn field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = (try value.get(key)).ok() ?? .Null
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn read_screen(value: std.json.Value, at: u64, sizes: Vec<Size>, themes: Vec<Theme>) -> Screen fails { vstack.contracts.VstackError } {
+    let where = "screen ${at + 1}"
+    // Pictures that a program takes of itself will go here, beside the routes.
+    check_keys(value, ["name", "open", "do", "phone", "sizes", "themes"], where)?
+    let name = if field(value, "name") is .Some(said) { (said.as_str() ?? "").trim().clone() } else { "" }
+    if name.is_empty() { fail wrong("$where has no name") }
+    let open = if field(value, "open") is .Some(said) { said.as_str() ?? "" } else { "" }
+    if !open.starts_with("/") || open.starts_with("//") { fail wrong("'$name': open is a route of the app that starts with /, such as /settings") }
+    let steps = read_steps(field(value, "do"), "'$name'")? ?? []
+    let phone = read_steps(field(value, "phone"), "'$name'")?
+    Screen {
+        name: name.clone(),
+        source: .Page { open, steps, phone },
+        sizes: if field(value, "sizes") is .Some(own) { read_sizes(own, "'$name'")? } else { sizes.clone() },
+        themes: if field(value, "themes") is .Some(own) { read_themes(own, "'$name'")? } else { themes.clone() },
+    }
+}
+
+/// Reads a list, or says what is wrong with it in the words of whoever wrote it.
+pub fn read_list(value: std.json.Value) -> Vec<Screen> fails { vstack.contracts.VstackError } {
+    check_keys(value, ["screens", "sizes", "themes"], "the list")?
+    let sizes: Vec<Size> = [Size.desktop(), Size.phone()]
+    if field(value, "sizes") is .Some(own) { sizes = read_sizes(own, "the list")? }
+    let themes: Vec<Theme> = [.Dark, .Light]
+    if field(value, "themes") is .Some(own) { themes = read_themes(own, "the list")? }
+    let out: Vec<Screen> = []
+    let given = field(value, "screens") ?? fail wrong("the list has no screens")
+    for item in items_of(given, "screens")? {
+        let screen = read_screen(item, out.len(), sizes, themes)?
+        for old in out { if std.text.eq_ignore_ascii_case(old.name, screen.name) { fail wrong("two screens are called '${screen.name}'") } }
+        out.push(screen)
+    }
+    if out.is_empty() { fail wrong("the list has no screens") }
+    let count = shots_of(out).len()
+    if count > MOST_SHOTS { fail wrong("the list asks for $count screens in each version, and vstack takes up to $MOST_SHOTS") }
+    out
+}
+
+/// A name as part of a file's.
+priv fn slug(text: str) -> str {
+    let out = ""
+    let raw: [u8] = std.text.ascii_lower_str(text)
+    for c in raw {
+        if std.text.is_ascii_digit(c) || c >= 'a' && c <= 'z' { out.push(std.text.from_utf8_lossy([c])) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    let cut = std.num.min(out.len(), 40u64)
+    out = "${out[0..cut]}"
+    while out.ends_with("-") { out = "${out[0..out.len() - 1]}" }
+    out
+}
+
+/// The number of a screen keeps apart two names that make the same file.
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Every picture of the list, in its order.
+pub fn shots_of(screens: Vec<Screen>) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for i in 0..screens.len() {
+        let screen = screens[i].clone()
+        let .Page { open, steps, phone } = screen.source.clone()
+        for size in screen.sizes {
+            let own = if size.touch { phone.clone() ?? steps.clone() } else { steps.clone() }
+            for theme in screen.themes { out.push(Shot { id: "${two_digits(i + 1)}-${slug(screen.name)}-${size.name}-${vstack.contracts.Literal.text(theme)}", screen: screen.name.clone(), open: open.clone(), steps: own.clone(), size: size.clone(), theme }) }
+        }
+    }
+    out
+}

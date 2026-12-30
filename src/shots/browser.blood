@@ -1,0 +1,81 @@
+/// The Chrome or the Edge of this computer, without a window and with a profile of its own.
+namespace vstack.shots
+
+priv const START_NS: u64 = 20_000_000_000
+/// A browser that was closed takes a while to let go of its files when the computer is busy.
+priv const LEAVE_NS: u64 = 20_000_000_000
+
+/// Whoever ends takes the browser with it: Windows closes everything that a child started so has started.
+pub struct Browser {
+    priv child: std.sys.IoChild,
+    priv profile: str,
+    /// Of its DevTools.
+    priv address: str,
+}
+
+priv fn failed(code: str, message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: code.clone(), message: message.clone() } }
+
+/// `VSTACK_BROWSER` names another program.
+priv fn installed_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let tried: Vec<str> = []
+    if std.sys.Env.var("VSTACK_BROWSER") is .Some(own) && !own.is_empty() { return .Some(own) }
+    let folders: Vec<str> = [std.sys.Env.var(name) ?? "" for name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]]
+    for program in ["Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"] {
+        for folder in folders { if !folder.is_empty() { tried.push("$folder/$program") } }
+    }
+    for path in ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/microsoft-edge"] { tried.push(path.clone()) }
+    for path in tried { if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) } }
+    .None
+}
+
+/// Chrome writes there the port it took and the path of its DevTools.
+priv fn address_in(profile: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("$profile/DevToolsActivePort")
+    let .Ok(bytes) = read else { return .None }
+    let lines = std.text.from_utf8_lossy(bytes).lines()
+    if lines.len() < 2 || lines[1].trim().is_empty() { return .None }
+    .Some("ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}")
+}
+
+priv fn drop_folder(path: str) needs { std.sys.Clock, std.sys.Fs } {
+    let until = after(LEAVE_NS)
+    while std.sys.Fs.exists(path) ?? false {
+        let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+        if gone is .Ok(_) || std.sys.Clock.now() >= until { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// `profile` is a folder nobody else uses; what a run before left there goes first.
+pub fn Browser.open(profile: str) -> Browser needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    let program = installed_browser() ?? fail failed("no_browser", "vstack takes the pictures with Chrome or Edge, and neither is installed")
+    drop_folder(profile)
+    try { std.sys.Fs.make_dir_all(profile)? } catch { e => fail failed("no_browser", "$profile cannot be written: $e") }
+    let command = std.sys.command(program)
+    command.args = [
+        "--headless=new", "--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--force-color-profile=srgb", "--mute-audio",
+        "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-background-networking", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "about:blank",
+    ]
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Err(e) => fail failed("no_browser", "$program could not be started: $e"),
+        .Ok(child) => {
+            let until = after(START_NS)
+            loop {
+                if address_in(profile) is .Some(address) { return Browser { child: move child, profile: profile.clone(), address } }
+                if std.sys.Clock.now() >= until { break }
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            child.abort()
+            drop_folder(profile)
+            fail failed("no_browser", "$program did not start in 20 seconds")
+        }
+    }
+}
+
+/// Answers once nothing of it is left.
+pub fn Browser.close(move browser: Browser) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let Browser { child, profile, .. } = move browser
+    child.abort()
+    drop_folder(profile)
+}

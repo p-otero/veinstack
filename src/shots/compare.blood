@@ -1,0 +1,127 @@
+/// What differs between two pictures of the same screen, and where.
+namespace vstack.shots
+
+/// In pixels of the picture.
+@derive(std.Json, Eq, Copy, Show)
+pub struct Zone {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+@derive(Eq, Show)
+priv struct Difference {
+    /// How many of its pixels, from 0 to 1.
+    share: f64,
+    /// The biggest first; none when the pictures are the same.
+    zones: Vec<Zone>,
+}
+
+/// A browser may round a mixed colour by one from one time to the next; a person who changes a colour moves it more.
+priv const TOLERANCE: i32 = 2
+priv const CELL: u32 = 12
+/// Cells this near are one change.
+priv const REACH: i64 = 2
+/// With more, one frame around everything says it better.
+priv const MOST_ZONES: u64 = 8
+
+/// The cells of a picture and which of them changed.
+priv struct Grid {
+    wide: i64,
+    high: i64,
+    hot: Vec<bool>,
+}
+
+priv fn Grid.is_hot(grid: Grid, x: i64, y: i64) -> bool { x >= 0 && y >= 0 && x < grid.wide && y < grid.high && grid.hot[(y * grid.wide + x).to_u64()] }
+
+priv fn differs(before: [u8], after: [u8], at: u64) -> bool {
+    for channel in 0u64..4 {
+        let gap = before[at + channel].to_i32() - after[at + channel].to_i32()
+        if gap > TOLERANCE || gap < -TOLERANCE { return true }
+    }
+    false
+}
+
+priv fn around(a: Zone, b: Zone) -> Zone {
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    Zone { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+priv fn touch(a: Zone, b: Zone) -> bool { a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h }
+
+/// Takes out of the grid everything joined to that cell, and says what it filled.
+priv fn Grid.take_group(mut grid: Grid, x: i64, y: i64) -> (i64, i64, i64, i64) {
+    let (left, top, right, bottom) = (x, y, x, y)
+    let todo: Vec<(i64, i64)> = [(x, y)]
+    grid.hot[(y * grid.wide + x).to_u64()] = false
+    loop {
+        let .Ok(cell) = try todo.pop() else { break }
+        let (cx, cy) = cell
+        left = std.num.min(left, cx)
+        right = std.num.max(right, cx)
+        top = std.num.min(top, cy)
+        bottom = std.num.max(bottom, cy)
+        for ny in cy - REACH..cy + REACH + 1 {
+            for nx in cx - REACH..cx + REACH + 1 {
+                if !grid.is_hot(nx, ny) { continue }
+                grid.hot[(ny * grid.wide + nx).to_u64()] = false
+                todo.push((nx, ny))
+            }
+        }
+    }
+    (left, top, right, bottom)
+}
+
+/// One inside or over another is the same change.
+priv fn joined(zones: Vec<Zone>) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    for zone in zones {
+        let own = zone
+        loop {
+            let near: Option<u64> = .None
+            for i in 0..out.len() { if touch(out[i], own) { near = .Some(i) } }
+            let .Some(at) = near else { break }
+            own = around(own, out[at])
+            let _: Result<Zone, std.NotFound> = try out.remove_copy(at)
+        }
+        out.push(own)
+    }
+    out
+}
+
+priv fn compare(before: view image.Image, after: view image.Image) -> Difference {
+    let whole = Zone { x: 0, y: 0, w: after.w, h: after.h }
+    if before.w != after.w || before.h != after.h { return Difference { share: 1.0, zones: [whole] } }
+    let (old, new) = (before.pixels.view_of(), after.pixels.view_of())
+    let wide = after.w.to_u64()
+    let grid = Grid { wide: ((after.w + CELL - 1) / CELL).to_i64(), high: ((after.h + CELL - 1) / CELL).to_i64(), hot: [] }
+    grid.hot = [false for _ in 0..grid.wide * grid.high]
+    let count: u64 = 0
+    for y in 0..after.h.to_u64() {
+        let from = y * wide * 4
+        if old[from..from + wide * 4] == new[from..from + wide * 4] { continue }
+        for x in 0..wide {
+            if !differs(old, new, from + x * 4) { continue }
+            count += 1
+            grid.hot[(y / CELL.to_u64()) * grid.wide.to_u64() + x / CELL.to_u64()] = true
+        }
+    }
+    let zones: Vec<Zone> = []
+    for y in 0..grid.high {
+        for x in 0..grid.wide {
+            if !grid.is_hot(x, y) { continue }
+            let (left, top, right, bottom) = grid.take_group(x, y)
+            let (from_x, from_y) = (left.to_u32() * CELL, top.to_u32() * CELL)
+            zones.push(Zone { x: from_x, y: from_y, w: std.num.min((right.to_u32() + 1) * CELL, after.w) - from_x, h: std.num.min((bottom.to_u32() + 1) * CELL, after.h) - from_y })
+        }
+    }
+    zones = joined(zones)
+    if zones.len() > MOST_ZONES {
+        let all = zones[0]
+        for zone in zones { all = around(all, zone) }
+        zones = [all]
+    }
+    zones.sort_by { a, b => (b.w * b.h).cmp(a.w * a.h) }
+    Difference { share: count.to_f64() / (wide * after.h.to_u64()).to_f64(), zones }
+}

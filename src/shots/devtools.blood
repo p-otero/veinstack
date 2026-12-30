@@ -1,0 +1,139 @@
+/// A page of the browser, driven by its DevTools protocol. Each one has a connection of its own.
+namespace vstack.shots
+
+pub bundle Wire = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+
+/// Why something could not be done with the browser, in words for whoever wrote the list.
+@derive(Eq, Show)
+priv struct Trouble {
+    why: str,
+    /// What was found instead.
+    there: str = "",
+}
+
+priv const ANSWER_NS: u64 = 30_000_000_000
+priv const LOOK_NS: u64 = 50_000_000
+/// A page with no news of the network for this long is not loading.
+priv const QUIET_NS: u64 = 350_000_000
+/// A request open for longer is a channel that never ends, not an answer on its way.
+priv const CHANNEL_NS: u64 = 5_000_000_000
+priv const QUIET_LIMIT_NS: u64 = 9_000_000_000
+/// A picture of a big screen in one message.
+priv const BIGGEST: u64 = 96 * 1024 * 1024
+
+/// A request the page still waits for.
+priv struct Pending {
+    id: str,
+    since: u64,
+}
+
+pub struct Talk {
+    line: http.WsConn,
+    last: u64 = 0,
+    /// The page these words are for; empty for the browser itself.
+    session: str = "",
+    pending: Vec<Pending> = [],
+    /// When the network last said something.
+    heard: u64 = 0,
+    /// What the server answered for the page.
+    status: i64 = 200,
+}
+
+priv fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+priv fn after(ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ns }
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+priv fn text_at(value: std.json.Value, key: str) -> str { part_at(value, key).as_str() ?? "" }
+
+priv fn part_at(value: std.json.Value, key: str) -> std.json.Value { (try value.get(key)).ok() ?? .Null }
+
+priv fn dial(address: str) -> Talk needs { Wire } fails { Trouble } {
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: BIGGEST, max_message_bytes: BIGGEST } }
+    let none: Vec<(str, str)> = []
+    let line = try { http.WsConn.connect(address, none, .None, config)? } catch { e => fail trouble("the browser did not take the connection: $e") }
+    Talk { line: move line, heard: std.sys.Clock.now() }
+}
+
+pub fn Talk.hang_up(move talk: Talk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Talk { line, .. } = move talk
+    line.abort()
+}
+
+/// Notes what the network of the page is doing.
+pub fn Talk.hear(mut talk: Talk, message: std.json.Value) needs { std.sys.Clock } {
+    let method = text_at(message, "method")
+    if !method.starts_with("Network.") { return }
+    let given = part_at(message, "params")
+    let id = text_at(given, "requestId")
+    let kind = text_at(given, "type")
+    match method {
+        "Network.requestWillBeSent" => {
+            if kind == "EventSource" || kind == "WebSocket" { return }
+            talk.pending.retain({ one => one.id != id })
+            talk.pending.push(Pending { id, since: std.sys.Clock.now() })
+        },
+        "Network.responseReceived" => {
+            if kind == "Document" { talk.status = part_at(part_at(given, "response"), "status").as_i64() ?? 200 }
+        },
+        "Network.loadingFinished" | "Network.loadingFailed" => talk.pending.retain({ one => one.id != id }),
+        _ => return,
+    }
+    talk.heard = std.sys.Clock.now()
+}
+
+/// The next message, none when there is none before `until`.
+pub fn Talk.next(mut talk: Talk, until: u64) -> Option<std.json.Value> needs { Wire } fails { Trouble } {
+    loop {
+        let event: Option<http.WsEvent> = try { talk.line.next_event(until)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => return .None,
+            e => fail trouble("the browser went away: $e"),
+        }
+        match move event {
+            .Some(.Message(.Text(text))) => return .Some((try { std.json.Value.parse(text)? } catch { _ => fail trouble("the browser said something that is not JSON") })),
+            .Some(.Closed(_)) | .None => fail trouble("the browser closed"),
+            _ => (),
+        }
+    }
+}
+
+/// Asks the browser for something and waits for its answer. `given` is JSON.
+pub fn Talk.ask(mut talk: Talk, method: str, given: str) -> std.json.Value needs { Wire } fails { Trouble } {
+    talk.last += 1
+    let id = talk.last
+    let session = if talk.session.is_empty() { "" } else { ",\"sessionId\":${quoted(talk.session)}" }
+    try { talk.line.send_text("{\"id\":$id,\"method\":\"$method\",\"params\":$given$session}", after(ANSWER_NS))? } catch { e => fail trouble("the browser went away: $e") }
+    let until = after(ANSWER_NS)
+    loop {
+        let .Some(message) = talk.next(until)? else { fail trouble("the browser did not answer $method") }
+        if part_at(message, "id").as_u64() != .Some(id) {
+            talk.hear(message)
+            continue
+        }
+        let error = part_at(message, "error")
+        if !error.is_null() { fail trouble("$method: ${text_at(error, "message")}") }
+        return part_at(message, "result")
+    }
+}
+
+/// What an expression of the page gives.
+pub fn Talk.evaluate(mut talk: Talk, expression: str) -> std.json.Value needs { Wire } fails { Trouble } {
+    let answer = talk.ask("Runtime.evaluate", "{\"expression\":${quoted(expression)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}")?
+    let details = part_at(answer, "exceptionDetails")
+    if !details.is_null() { fail trouble("the page failed: ${text_at(part_at(details, "exception"), "description")}") }
+    part_at(part_at(answer, "result"), "value")
+}
+
+pub fn Talk.is_quiet(talk: Talk) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for one in talk.pending { if now - one.since < CHANNEL_NS { return false } }
+    now - talk.heard > QUIET_NS
+}
+
+/// Waits until the page is not loading anything and has drawn what it had.
+pub fn Talk.await_quiet(mut talk: Talk) needs { Wire } fails { Trouble } {
+    let limit = after(QUIET_LIMIT_NS)
+    while !talk.is_quiet() && std.sys.Clock.now() < limit { if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) } }
+    let _ = talk.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))")?
+}

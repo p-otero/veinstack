@@ -1,0 +1,90 @@
+/// One screen in one version of the app: opened, brought to where the list says and photographed.
+namespace vstack.shots
+
+priv const LOAD_NS: u64 = 30_000_000_000
+priv const BETWEEN_NS: u64 = 120_000_000
+/// Looks until two pictures in a row are the same; something that never stops is taken as it is.
+priv const MOST_LOOKS: u64 = 20
+
+/// A picture, or why there is none.
+@derive(Eq)
+priv enum Taken {
+    Picture { png: Vec<u8> },
+    Missing { trouble: Trouble },
+}
+
+/// A version that is running, and the date that its pages see.
+@derive(Eq)
+pub struct Version {
+    /// Without the last bar.
+    pub address: str,
+    pub date_ms: i64,
+}
+
+pub fn Talk.open_page(mut talk: Talk, address: str, size: Size, theme: Theme, before: str) needs { Wire } fails { Trouble } {
+    let context = text_at(talk.ask("Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId")
+    let target = text_at(talk.ask("Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(context)},\"width\":${size.width},\"height\":${size.height}}")?, "targetId")
+    talk.session = text_at(talk.ask("Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}")?, "sessionId")
+    let _ = talk.ask("Page.enable", "{}")?
+    let _ = talk.ask("Network.enable", "{}")?
+    let _ = talk.ask("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")?
+    let _ = talk.ask("Emulation.setDeviceMetricsOverride", "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":1,\"mobile\":${size.touch}}")?
+    if size.touch { let _ = talk.ask("Emulation.setTouchEmulationEnabled", "{\"enabled\":true,\"maxTouchPoints\":2}")? }
+    let _ = talk.ask("Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${vstack.contracts.Literal.text(theme)}\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}")?
+    if !before.is_empty() { let _ = talk.ask("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(before)}}")? }
+    let went = talk.ask("Page.navigate", "{\"url\":${quoted(address)}}")?
+    let error = text_at(went, "errorText")
+    if !error.is_empty() { fail trouble("the page did not open: $error") }
+    let until = after(LOAD_NS)
+    loop {
+        // While one page gives way to another there is nobody to answer.
+        let state: Result<std.json.Value, Trouble> = try talk.evaluate("document.readyState")
+        if state is .Ok(said) && said.as_str() == .Some("complete") { break }
+        if std.sys.Clock.now() >= until { fail trouble("the page was still loading after 30 seconds") }
+        if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) }
+    }
+    if talk.status >= 400 { fail trouble("the server answered ${talk.status}") }
+}
+
+/// The picture as the browser sends it.
+pub fn Talk.look(mut talk: Talk) -> str needs { Wire } fails { Trouble } {
+    let _ = talk.evaluate(HOLD_STILL)?
+    text_at(talk.ask("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?, "data")
+}
+
+/// The picture of a page that has stopped moving.
+pub fn Talk.still_picture(mut talk: Talk) -> Vec<u8> needs { Wire } fails { Trouble } {
+    talk.await_quiet()?
+    let last = talk.look()?
+    for _ in 0..MOST_LOOKS {
+        let until = after(BETWEEN_NS)
+        while std.sys.Clock.now() < until { if talk.next(until)? is .Some(message) { talk.hear(message) } }
+        let next = talk.look()?
+        let same = next == last
+        last = next
+        if same && talk.is_quiet() { break }
+    }
+    try { std.enc.base64_decode_vec_with(last, .Standard, .Strict)? } catch { _ => fail trouble("the browser gave a picture that cannot be read") }
+}
+
+pub fn Talk.walk(mut talk: Talk, version: Version, shot: Shot) -> Vec<u8> needs { Wire } fails { Trouble } {
+    talk.open_page("${version.address}${shot.open}", shot.size, shot.theme, still_date(version.date_ms))?
+    for step in shot.steps {
+        talk.await_quiet()?
+        talk.do_step(step, shot.size)?
+    }
+    talk.still_picture()?
+}
+
+/// `browser` is the address of its DevTools.
+priv fn take(browser: str, version: Version, shot: Shot) -> Taken needs { Wire } {
+    let dialed: Result<Talk, Trouble> = try dial(browser)
+    match move dialed {
+        .Err(trouble) => .Missing { trouble },
+        .Ok(talk) => {
+            let taken: Result<Vec<u8>, Trouble> = try talk.walk(version, shot)
+            talk.hang_up()
+            match move taken { .Ok(png) => .Picture { png }, .Err(trouble) => .Missing { trouble } }
+        }
+    }
+}

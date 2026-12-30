@@ -1,0 +1,140 @@
+/// Doing on a page what the list says, by the names the browser gives to what is there.
+namespace vstack.shots
+
+priv const FIND_NS: u64 = 3_000_000_000
+priv const WAIT_NS: u64 = 8_000_000_000
+/// With the computer busy the time goes by in a few looks, and in one version only.
+priv const FEWEST_LOOKS: u64 = 20
+/// How many names of the page are told when one is not found.
+priv const MOST_NAMES: u64 = 10
+priv const LONGEST_NAME: u64 = 48
+
+/// What a person presses, as the accessibility tree calls it.
+priv const PRESSED: [str; 19] = ["button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "checkbox", "radio", "switch", "combobox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell", "PopUpButton", "DisclosureTriangle"]
+
+@derive(Copy)
+priv struct Place {
+    x: f64,
+    y: f64,
+    /// Nothing covers it.
+    reached: bool,
+    /// It is something to press, not only a text.
+    pressed: bool,
+}
+
+priv fn is_pressed(role: str) -> bool { PRESSED.any({ own => own == role }) }
+
+pub fn Talk.place_of(mut talk: Talk, node: std.json.Value) -> Option<Place> needs { Wire } {
+    let .Some(id) = part_at(node, "backendDOMNodeId").as_i64() else { return .None }
+    // It may have gone since it was found.
+    let resolved: Result<std.json.Value, Trouble> = try talk.ask("DOM.resolveNode", "{\"backendNodeId\":$id}")
+    let .Ok(there) = resolved else { return .None }
+    let object = text_at(part_at(there, "object"), "objectId")
+    let called: Result<std.json.Value, Trouble> = try talk.ask("Runtime.callFunctionOn", "{\"objectId\":${quoted(object)},\"functionDeclaration\":${quoted(PLACE_OF)},\"returnByValue\":true}")
+    let .Ok(answer) = called else { return .None }
+    let place = part_at(part_at(answer, "result"), "value")
+    let (x, y) = (part_at(place, "x").as_f64(), part_at(place, "y").as_f64())
+    if x is .None || y is .None { return .None }
+    .Some(Place { x: x ?? 0.0, y: y ?? 0.0, reached: part_at(place, "reached").as_bool() ?? false, pressed: is_pressed(text_at(part_at(node, "role"), "value")) })
+}
+
+/// The best of what has exactly that name: something to press before a text, and what nothing covers before the rest.
+pub fn Talk.find(mut talk: Talk, name: str) -> Option<Place> needs { Wire } fails { Trouble } {
+    let root = text_at(part_at(talk.ask("Runtime.evaluate", "{\"expression\":\"document\"}")?, "result"), "objectId")
+    let nodes = part_at(talk.ask("Accessibility.queryAXTree", "{\"objectId\":${quoted(root)},\"accessibleName\":${quoted(name)}}")?, "nodes")
+    let best: Option<Place> = .None
+    let worth: u64 = 0
+    for i in 0..nodes.len() {
+        let node = (try nodes.at(i)).ok() ?? .Null
+        if part_at(node, "ignored").as_bool() == .Some(true) { continue }
+        let .Some(place) = talk.place_of(node) else { continue }
+        let own: u64 = if place.reached && place.pressed { 4 } else if place.reached { 3 } else if place.pressed { 2 } else { 1 }
+        if own > worth {
+            worth = own
+            best = .Some(place)
+        }
+        if own == 4 { break }
+    }
+    best
+}
+
+priv fn short_name(text: str) -> str {
+    if text.len() <= LONGEST_NAME { return text.clone() }
+    "${text[0..text.floor_char_boundary(LONGEST_NAME)]}…"
+}
+
+/// The names of what can be pressed: those that look like the wanted one, or the first of them all.
+pub fn Talk.names_there(mut talk: Talk, wanted: str) -> str needs { Wire } {
+    let asked: Result<std.json.Value, Trouble> = try talk.ask("Accessibility.getFullAXTree", "{}")
+    let .Ok(tree) = asked else { return "the page does not answer" }
+    let nodes = part_at(tree, "nodes")
+    let (like, other): (Vec<str>, Vec<str>) = ([], [])
+    let key = std.text.ascii_lower_str(wanted)
+    for i in 0..nodes.len() {
+        let node = (try nodes.at(i)).ok() ?? .Null
+        let name = short_name(text_at(part_at(node, "name"), "value").trim())
+        if name.is_empty() || part_at(node, "ignored").as_bool() == .Some(true) || !is_pressed(text_at(part_at(node, "role"), "value")) || like.contains(name) || other.contains(name) { continue }
+        let own = std.text.ascii_lower_str(name)
+        if own.contains(key) || key.contains(own) { like.push(name) } else { other.push(name) }
+    }
+    let count = like.len() + other.len()
+    if count == 0 { return "there is nothing to press" }
+    let shown: Vec<str> = []
+    for name in if like.is_empty() { other } else { like } { if shown.len() < MOST_NAMES { shown.push(name.clone()) } }
+    "there is ${std.text.join(shown, ", ")}${if count > shown.len() { " and ${count - shown.len()} more" } else { "" }}"
+}
+
+pub fn Talk.await_name(mut talk: Talk, name: str) -> Place needs { Wire } fails { Trouble } {
+    let until = after(FIND_NS)
+    let looks: u64 = 0
+    loop {
+        let found = talk.find(name)?
+        looks += 1
+        let over = looks >= FEWEST_LOOKS && std.sys.Clock.now() >= until
+        if found is .Some(place) && (place.reached || over) { return place }
+        if over { fail Trouble { why: "nothing is called \"$name\"", there: talk.names_there(name) } }
+        if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) }
+    }
+}
+
+pub fn Talk.press(mut talk: Talk, name: str, touch: bool) needs { Wire } fails { Trouble } {
+    let place = talk.await_name(name)?
+    let at = "\"x\":${place.x},\"y\":${place.y}"
+    if touch {
+        let _ = talk.ask("Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"touchPoints\":[{$at}]}")?
+        let _ = talk.ask("Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[]}")?
+        return
+    }
+    let _ = talk.ask("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$at,\"button\":\"none\"}")?
+    let _ = talk.ask("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",$at,\"button\":\"left\",\"clickCount\":1}")?
+    let _ = talk.ask("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",$at,\"button\":\"left\",\"clickCount\":1}")?
+}
+
+pub fn Talk.await_text(mut talk: Talk, text: str) needs { Wire } fails { Trouble } {
+    let until = after(WAIT_NS)
+    let looks: u64 = 0
+    loop {
+        if talk.evaluate("document.body.innerText.includes(${quoted(text)})")?.as_bool() == .Some(true) { return }
+        looks += 1
+        if looks >= FEWEST_LOOKS && std.sys.Clock.now() >= until { fail Trouble { why: "the text \"$text\" did not come", there: talk.names_there(text) } }
+        if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) }
+    }
+}
+
+pub fn Talk.strike(mut talk: Talk, name: str) needs { Wire } fails { Trouble } {
+    let .Some(own) = key_of(name) else { fail trouble("no key is called \"$name\"") }
+    let same = "\"key\":${quoted(own.key)},\"code\":\"${own.code}\",\"windowsVirtualKeyCode\":${own.number},\"modifiers\":${own.held}"
+    let text = if own.text.is_empty() { "\"type\":\"rawKeyDown\"" } else { "\"type\":\"keyDown\",\"text\":${quoted(own.text)}" }
+    let _ = talk.ask("Input.dispatchKeyEvent", "{$text,$same}")?
+    let _ = talk.ask("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$same}")?
+}
+
+pub fn Talk.do_step(mut talk: Talk, step: Step, size: Size) needs { Wire } fails { Trouble } {
+    match step {
+        .Press { name } => talk.press(name, size.touch)?,
+        .Type { text } => { let _ = talk.ask("Input.insertText", "{\"text\":${quoted(text)}}")? },
+        .Key { name } => talk.strike(name)?,
+        .Wait { text } => talk.await_text(text)?,
+        .Scroll { by } => { let _ = talk.ask("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":${size.width / 2},\"y\":${size.height / 2},\"deltaX\":0,\"deltaY\":$by}")? },
+    }
+}

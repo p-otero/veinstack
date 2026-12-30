@@ -1,0 +1,58 @@
+namespace vstack.shots
+
+priv const HARBOUR: str = r##"<!doctype html><meta name="viewport" content="width=device-width"><title>Harbour</title>
+<style>.wheel{width:20px;height:20px;border:3px solid;border-right-color:transparent;border-radius:50%;animation:turn 1s linear infinite}@keyframes turn{to{rotate:1turn}}</style>
+<h1>Harbour</h1><p id="now"></p><div class="wheel"></div>
+<button onclick="list.textContent = 'A new boat'">New boat</button> EXTRA <input aria-label="Find a boat" id="wanted"><p id="list">Alba, Brisa</p>
+<script>
+now.textContent = new Date().toISOString()
+let last
+wanted.oninput = () => { last = Date.now(); const wait = () => Date.now() - last >= 200 ? list.textContent = 'Only ' + wanted.value : setTimeout(wait, 50); wait() }
+</script>"##
+
+priv fn harbour(folder: str, extra: str) -> Version needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/index.html", std.bytes.of_str(HARBOUR.replace("EXTRA", extra)))?
+    let path = folder.replace("\\", "/")
+    Version { address: "file://${if path.starts_with("/") { "" } else { "/" }}$path", date_ms: 1_900_000_000_000 }
+}
+
+priv fn desk(name: str, steps: Vec<Step>) -> Screen { Screen { name: name.clone(), source: .Page { open: "/index.html", steps: steps.clone(), phone: .None }, sizes: [Size { name: "small", width: 480, height: 360, touch: false }], themes: [.Dark] } }
+
+priv fn state_of(album: Album, screen: str) -> (State, str) {
+    for one in album.outcomes { if one.screen == screen { return (one.state, "${one.why ?? ""}; ${one.there ?? ""}") } }
+    (.Same, "it is not there")
+}
+
+test "two versions are walked by the names on the screen and only what changed is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        // Whoever builds this may have no browser.
+        if installed_browser() is .None { return }
+        let dir = std.r#test.TempDir.with_prefix("vstack-shots")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let before = harbour("${dir.path()}/old", "")?
+        let after = harbour("${dir.path()}/new", "<button onclick=\"list.textContent = 'Sent'\">Export</button>")?
+        let screens: Vec<Screen> = [
+            desk("Harbour", []),
+            desk("Find", [.Press { name: "Find a boat" }, .Type { text: "Alba" }, .Wait { text: "Only Alba" }]),
+            desk("Export", [.Press { name: "Export" }, .Wait { text: "Sent" }]),
+            desk("Print", [.Press { name: "Print" }]),
+        ]
+        let shots = shots_of(screens)
+        let profile = "${dir.path()}/browser"
+        let browser = Browser.open(profile)?
+        let changed: Result<Album, vstack.contracts.VstackError> = try photograph(browser, "${dir.path()}/changed", shots, before, after)
+        let same: Result<Album, vstack.contracts.VstackError> = try photograph(browser, "${dir.path()}/same", [shots[0].clone(), shots[1].clone()], before, before)
+        browser.close()
+        assert !std.sys.Fs.exists(profile)?
+        let .Ok(album) = changed else { assert false; return }
+        assert (state_of(album, "Harbour").0, state_of(album, "Find").0, state_of(album, "Export").0) == (State.Changed, State.Changed, State.New)
+        assert state_of(album, "Export").1.starts_with("nothing is called \"Export\"; there is New boat, Find a boat")
+        assert state_of(album, "Print") == (State.Failed, "nothing is called \"Print\"; there is New boat, Export, Find a boat")
+        assert album.sheets.len() == 1 && album.sheets[0].tokens < SHEET_TOKENS
+        assert std.sys.Fs.exists("${dir.path()}/changed/before/01-harbour-small-dark.png")? && !std.sys.Fs.exists("${dir.path()}/changed/before/03-export-small-dark.png")?
+        let .Ok(calm) = same else { assert false; return }
+        assert [state_of(calm, name) for name in ["Harbour", "Find"]] == [(State.Same, "; "), (State.Same, "; ")]
+        assert calm.sheets.is_empty()
+    }
+}

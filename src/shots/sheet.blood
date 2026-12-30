@@ -1,0 +1,152 @@
+/// One picture of everything that changed, for an agent to look at once.
+namespace vstack.shots
+
+@derive(std.Json, Eq, Show)
+pub struct Sheet {
+    pub path: str,
+    pub width: u32,
+    pub height: u32,
+    /// About what a model pays to look at it.
+    pub tokens: u64,
+}
+
+/// Models take a pixel for every 750th of a token, and no side over this without shrinking it.
+priv const WIDE: u32 = 1568
+priv const PIXELS_PER_TOKEN: u64 = 750
+pub const SHEET_TOKENS: u64 = 5000
+priv const EDGE: u32 = 16
+priv const BETWEEN: u32 = 22
+priv const SIDE_GAP: u32 = 6
+priv const TITLE: u32 = 22
+priv const NARROWEST: u32 = 210
+priv const WIDEST: u32 = 760
+
+/// One screen in the sheet, with its two sides or only the one of now.
+@derive(Eq, Show)
+pub struct Cell {
+    outcome: Outcome,
+    x: u32,
+    y: u32,
+    /// Of each picture.
+    w: u32,
+    h: u32,
+    both: bool,
+    /// Which sheet it is in.
+    page: u64,
+}
+
+pub fn Cell.width(cell: Cell) -> u32 { std.num.max(NARROWEST, if cell.both { cell.w * 2 + SIDE_GAP } else { cell.w }) }
+
+priv fn is_shown(own: Outcome) -> bool { own.state == .Changed || own.state == .New }
+
+/// One theme is enough to see what changed; a screen that changes only in another one goes with that.
+priv fn chosen(outcomes: Vec<Outcome>) -> Vec<Outcome> {
+    let out: Vec<Outcome> = []
+    for own in outcomes {
+        if !is_shown(own) { continue }
+        let there = false
+        for old in out { if old.screen == own.screen && old.size == own.size { there = true } }
+        if !there { out.push(own.clone()) }
+    }
+    // Sizes together, so that a row wastes no height.
+    let sorted = out.filter({ own => !own.size.touch })
+    for own in out { if own.size.touch { sorted.push(own.clone()) } }
+    sorted
+}
+
+priv fn cell_of(outcome: Outcome) -> Cell {
+    let (width, height) = (outcome.size.width, outcome.size.height)
+    let h: u32 = if height > width { 300 } else { 196 }
+    let both = outcome.state == .Changed
+    let w = std.num.min(std.num.max(width * h / height, 1), WIDEST)
+    Cell { outcome: outcome.clone(), x: 0, y: 0, w, h: std.num.min(h, std.num.max(w * height / width, 1)), both, page: 0 }
+}
+
+/// How tall a sheet can be without passing its tokens.
+priv fn tallest() -> u32 { (SHEET_TOKENS * PIXELS_PER_TOKEN / WIDE.to_u64()).to_u32() }
+
+/// Rows from left to right, and another sheet when one is full.
+priv fn placed(outcomes: Vec<Outcome>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let (x, y, tall, page) = (EDGE, EDGE, 0u32, 0u64)
+    for outcome in chosen(outcomes) {
+        let cell = cell_of(outcome)
+        if x > EDGE && x + cell.width() > WIDE - EDGE {
+            y += tall + TITLE + BETWEEN
+            x = EDGE
+            tall = 0
+        }
+        if y > EDGE && y + TITLE + cell.h + EDGE > tallest() {
+            page += 1
+            x = EDGE
+            y = EDGE
+            tall = 0
+        }
+        cell.x = x
+        cell.y = y
+        cell.page = page
+        x += cell.width() + BETWEEN
+        tall = std.num.max(tall, cell.h)
+        out.push(cell)
+    }
+    out
+}
+
+priv fn page_height(cells: Vec<Cell>) -> u32 {
+    let end: u32 = 0
+    for cell in cells { end = std.num.max(end, cell.y + TITLE + cell.h) }
+    end + EDGE
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
+
+priv fn picture_tag(cell: Cell, side: str, x: u32) -> str { "<img src=\"$side/${cell.outcome.id}.png\" style=\"left:${x}px;top:${cell.y + TITLE}px;width:${cell.w}px;height:${cell.h}px\">" }
+
+priv fn scaled(pixels: u32, scale: f64) -> i64 { (pixels.to_f64() * scale).to_i64() }
+
+priv fn cell_tag(cell: Cell) -> str {
+    let own = cell.outcome.clone()
+    let out = "<p style=\"left:${cell.x}px;top:${cell.y}px;width:${cell.width()}px\">${escaped(own.screen)} <i>${own.size.name} · ${if own.state == .New { "new" } else { "before, now" }}${if own.theme == .Light { " · light" } else { "" }}</i></p>"
+    let now = if cell.both { cell.x + cell.w + SIDE_GAP } else { cell.x }
+    if cell.both { out.push(picture_tag(cell, "before", cell.x)) }
+    out.push(picture_tag(cell, "after", now))
+    let scale = cell.w.to_f64() / own.size.width.to_f64()
+    for zone in own.zones {
+        // Around the change and not over it, but always inside the picture.
+        let left = std.num.max(scaled(zone.x, scale) - 3, 0)
+        let top = std.num.max(scaled(zone.y, scale) - 3, 0)
+        let right = std.num.min(scaled(zone.x + zone.w, scale) + 3, cell.w.to_i64())
+        let bottom = std.num.min(scaled(zone.y + zone.h, scale) + 3, cell.h.to_i64())
+        out.push("<b style=\"left:${now.to_i64() + left}px;top:${(cell.y + TITLE).to_i64() + top}px;width:${right - left}px;height:${bottom - top}px\"></b>")
+    }
+    out
+}
+
+/// A page with the sheet; its pictures are beside it.
+priv fn sheet_page(cells: Vec<Cell>) -> str {
+    let out = "<!doctype html><meta charset=\"utf-8\"><style>html{background:#161616}p,img,b{position:absolute;margin:0;box-sizing:border-box}p{font:14px 'Segoe UI',sans-serif;color:#ebebeb;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}i{font-style:normal;font-size:12px;color:#969696}b{border:2px solid #e53935}</style>"
+    for cell in cells { out.push(cell_tag(cell)) }
+    out
+}
+
+/// Draws the sheets in `folder`, none when nothing changed.
+priv fn draw_sheets(browser: str, folder: str, outcomes: Vec<Outcome>) -> Vec<Sheet> needs { Wire, std.sys.Fs } fails { Trouble } {
+    let cells = placed(outcomes)
+    let out: Vec<Sheet> = []
+    loop {
+        let page = out.len()
+        let own = cells.filter({ cell => cell.page == page })
+        if own.is_empty() { return out }
+        let height = page_height(own)
+        let html = "$folder/sheet.html"
+        try { std.sys.Fs.write(html, std.bytes.of_str(sheet_page(own)))? } catch { e => fail trouble("$html cannot be written: $e") }
+        let size = Size { name: "sheet", width: WIDE, height, touch: false }
+        let slashed = html.replace("\\", "/").replace("%", "%25").replace(" ", "%20").replace("#", "%23")
+        let taken = take(browser, Version { address: "file://${if slashed.starts_with("/") { "" } else { "/" }}", date_ms: 0 }, Shot { id: "sheet", screen: "sheet", open: slashed, steps: [], size, theme: .Dark })
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(html)
+        let .Picture { png } = taken else { fail trouble("the sheet could not be drawn") }
+        let path = if page == 0 { "$folder/sheet.png" } else { "$folder/sheet-${page + 1}.png" }
+        try { std.sys.Fs.write(path, png)? } catch { e => fail trouble("$path cannot be written: $e") }
+        out.push(Sheet { path, width: WIDE, height, tokens: (WIDE.to_u64() * height.to_u64() + PIXELS_PER_TOKEN - 1) / PIXELS_PER_TOKEN })
+    }
+}
