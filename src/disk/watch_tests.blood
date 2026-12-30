@@ -216,3 +216,43 @@ test "who runs from a folder or is in it is known" {
         assert found.held && found.programs.len() == 1 && found.programs[0].ends_with("waits.exe")
     } }
 }
+
+/// A tree with a folder for each of these, all inside the first one: its number, what it counts and what another one does.
+priv fn drawn_tree(dir: str, given: Vec<(u64, u64, u64)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let names: Vec<u8> = []
+    let folders: Vec<u8> = []
+    let all = 0u64
+    for (_, own, _) in given { all += own }
+    for at in 0..given.len() {
+        let (id, own, shared) = given[at]
+        let name = names.len().to_u32()
+        push_stored_name(mut names, std.bytes.of_str("f$id").view_of())
+        push_folder(mut folders, Folder { id, total: if at == 0 { all } else { own }, own, shared: shared_units(shared), parent: if at == 0 { NOBODY } else { 0 }, files: 1, name, first: NOBODY, next: NOBODY })
+    }
+    std.sys.Fs.write_atomic(part(dir, "names"), names.view_of())?
+    let tree = std.sys.Fs.open(part(dir, "tree"), .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move tree)
+    let ids = std.sys.Fs.open(part(dir, "ids"), .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move ids)
+    let _ = std.sys.Fs.write_at(tree, HEADER_BYTES, folders.view_of())?
+    let slots = write_ids(tree, ids, given.len())?
+    let _ = std.sys.Fs.write_at(tree, 0, encode_header(Header { count: given.len(), names: names.len(), slots }).view_of())?
+}
+
+test "between two passes, a file counted by another of its names has not moved" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("vsdisk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let mb = 1_048_576u64
+        let (before, now) = (temp.join("before")?, temp.join("now")?)
+        // 11 and 12 share 1000 MB; 13 has grown, 14 is new and all of it has another name, 15 went away.
+        drawn_tree(before, [(10, 0, 0), (11, 1500 * mb, 0), (12, 200 * mb, 1000 * mb), (13, 300 * mb, 0), (15, 400 * mb, 0)])?
+        drawn_tree(now, [(10, 0, 0), (11, 500 * mb, 1000 * mb), (12, 1200 * mb, 0), (13, 700 * mb, 0), (14, 150 * mb, 0)])?
+        let tree = Tree.open(now, false)?
+        defer Tree.close(move tree)
+        let moved = difference(before, mut tree)?
+        assert ["$i ${moved.folders.lookup(i) ?? 0}" for i in 0..5u32] == ["0 157286400", "1 0", "2 0", "3 419430400", "4 157286400"]
+        assert ["${one.path} ${one.bytes}" for one in moved.gone] == ["f10\\f15 -419430400"]
+    }
+}

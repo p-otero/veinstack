@@ -179,18 +179,48 @@ priv fn finish_pass(place: Place, disk: Disk, dir: str, before: Option<str>, mov
     left
 }
 
+/// A folder that the two trees do not agree about, by its place in each one.
+@derive(Copy)
+priv struct Differs {
+    now: Option<u32>,
+    before: Option<u32>,
+    bytes: i64,
+}
+
 /// What each big folder has now that it did not have, and which are no longer there.
+///
+/// Which of its names counts a file is decided by who gets there first, so it may be another one in each pass. That is
+/// not a change: it goes away when every name is counted, and what is said is the smaller of the two.
 priv fn difference(before: str, mut tree: Tree) -> Moved needs { std.sys.Fs } fails { std.sys.IoError } {
     let old = Tree.open(before, false)?
     defer Tree.close(move old)
+    let differ = differing(mut old, mut tree)?
+    let (here, there): (Set<u32>, Set<u32>) = (Set.new(), Set.new())
+    for one in differ {
+        if one.now is .Some(at) { here.insert(at) }
+        if one.before is .Some(at) { there.insert(at) }
+    }
+    let now_names = other_names(mut tree, here)?
+    let old_names = other_names(mut old, there)?
     let moved = Moved.new()
+    for one in differ {
+        let more = (if one.now is .Some(at) { now_names.lookup(at) ?? 0 } else { 0 }) - (if one.before is .Some(at) { old_names.lookup(at) ?? 0 } else { 0 })
+        let bytes = nearer_to_nothing(one.bytes, one.bytes + more)
+        if one.now is .Some(at) { add_to(mut moved.folders, at, bytes) } else if one.before is .Some(at) { moved.gone.push(Gone { at: NOBODY, path: old.path(at)?, bytes }) }
+    }
+    moved
+}
+
+priv fn differing(mut old: Tree, mut tree: Tree) -> Vec<Differs> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Differs> = []
     let at = 0u64
     while at < tree.head.count {
         let run = tree.run(at)?
         for i in 0..run.len() {
             if run[i].id == 0 || run[i].total.to_i64() < WORTH_SAYING { continue }
-            let had: u64 = if old.find(run[i].id)? is .Some(known) { old.folder(known)?.total } else { 0 }
-            add_to(mut moved.folders, (at + i).to_u32(), run[i].total.to_i64() - had.to_i64())
+            let known = old.find(run[i].id)?
+            let had: u64 = if known is .Some(place) { old.folder(place)?.total } else { 0 }
+            if had != run[i].total { out.push(Differs { now: .Some((at + i).to_u32()), before: known, bytes: run[i].total.to_i64() - had.to_i64() }) }
         }
         at += run.len()
         old.forget()
@@ -200,17 +230,41 @@ priv fn difference(before: str, mut tree: Tree) -> Moved needs { std.sys.Fs } fa
         let run = old.run(at)?
         for i in 0..run.len() {
             if run[i].id == 0 || run[i].total.to_i64() < WORTH_SAYING { continue }
-            if tree.find(run[i].id)? is .Some(known) {
-                let now = tree.folder(known)?.total.to_i64()
-                if now < WORTH_SAYING { add_to(mut moved.folders, known, now - run[i].total.to_i64()) }
-            } else {
-                moved.gone.push(Gone { at: NOBODY, path: old.path((at + i).to_u32())?, bytes: 0 - run[i].total.to_i64() })
+            let known = tree.find(run[i].id)?
+            let has: i64 = if known is .Some(place) { tree.folder(place)?.total.to_i64() } else { 0 }
+            if known is .None || has < WORTH_SAYING { out.push(Differs { now: known, before: .Some((at + i).to_u32()), bytes: has - run[i].total.to_i64() }) }
+        }
+        at += run.len()
+        tree.forget()
+    }
+    out
+}
+
+/// What the files inside each of these folders take that is counted by another name.
+priv fn other_names(mut tree: Tree, wanted: Set<u32>) -> Map<u32, i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<u32, i64> = Map.new()
+    let at = 0u64
+    while at < tree.head.count {
+        let run = tree.run(at)?
+        for i in 0..run.len() {
+            if run[i].id == 0 || run[i].shared == 0 { continue }
+            let here = (at + i).to_u32()
+            while here != NOBODY {
+                if wanted.contains(here) { add_to(mut out, here, run[i].shared_bytes().to_i64()) }
+                here = tree.folder(here)?.parent
             }
         }
         at += run.len()
         tree.forget()
     }
-    moved
+    out
+}
+
+/// The smaller of two changes, and none when one grows and the other shrinks.
+priv fn nearer_to_nothing(a: i64, b: i64) -> i64 {
+    if a > 0 && b > 0 { return std.num.min(a, b) }
+    if a < 0 && b < 0 { return std.num.max(a, b) }
+    0
 }
 
 /// One round, and what it asked for. `false` when this disk cannot be watched now.
