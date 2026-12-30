@@ -1,0 +1,201 @@
+/// An attachment that is text, over the page of its task: a Markdown text as it is meant to be read, a patch as a
+/// diff, and anything else as code with its colours and the number of each line.
+namespace vstack.page.reader
+
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MARK: f32 = 15.0
+
+/// The area that scrolls, and the diff of a patch.
+pub const NAME: str = "task-reader"
+
+@derive(Copy, Eq, Show)
+pub enum Form { Prose, Patch, Code }
+
+pub struct Paper {
+    pub own: vstack.contracts.AttachmentView
+    pub form: Form
+    pub waits: bool = true
+    pub text: str = ""
+    /// Why there is nothing to read.
+    pub error: str = ""
+    pub sheet: vstack.page.paper.Sheet = vstack.page.paper.Sheet {}
+}
+
+/// How an attachment is read, by the ending of its file; none when it is not text.
+pub fn form_of(own: vstack.contracts.AttachmentView) -> Option<Form> {
+    let .Some(ending) = own.text else { return .None }
+    .Some(match ending {
+        "md" | "markdown" | "mdx" => .Prose,
+        "patch" | "diff" => .Patch,
+        _ => .Code,
+    })
+}
+
+pub fn mark_of(form: Option<Form>, ending: str) -> str {
+    let .Some(own) = form else { return vstack.kit.icon.FILE }
+    match own {
+        .Prose => vstack.kit.icon.FILE_TEXT,
+        .Patch => vstack.kit.icon.FILE_DIFF,
+        .Code => match ending { "txt" | "text" | "log" | "csv" | "tsv" => vstack.kit.icon.FILE_TEXT, "json" | "jsonc" | "json5" | "jsonl" | "ndjson" => vstack.kit.icon.FILE_JSON, _ => vstack.kit.icon.FILE_CODE },
+    }
+}
+
+/// Opens an attachment of the task in view and asks for its text.
+pub fn open(mut s: vstack.page.State, id: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(board) = s.board else { return }
+    let at = vstack.page.detail.index_of(s, s.detail.task) ?? return
+    for own in board.tasks[at].attachments ?? [] {
+        if own.id != id { continue }
+        let form = form_of(own) ?? return
+        s.asks.push(.Call { key: "task:text:$id", method: "GET", path: "${own.href ?? own.src}", body: "" })
+        s.detail.paper = .Some(Paper { own: own.clone(), form })
+        s.overlay = .Reader
+        s.pieces.scroll(NAME, vstack.kit.scroller.Offset {})
+        cmds.focus(first_id())
+        return
+    }
+}
+
+pub fn answered(mut s: vstack.page.State, id: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(paper) = move s.detail.paper else { s.detail.paper = .None; return }
+    if paper.own.id != id || !paper.waits { s.detail.paper = .Some(move paper); return }
+    paper.waits = false
+    if status != 200 { paper.error = vstack.page.project.refusal(status, body).error } else if body.contains("\0") { paper.error = "The file is not text." } else if vstack.domain.js_trim(body) == "" { paper.error = "The file is empty." } else {
+        paper.text = "$body"
+        if paper.form is .Patch {
+            s.pieces.show_diff(NAME, vstack.page.diff.Source.of(id, paper.own.name, body))
+            // Words that only call themselves a patch are still there to read.
+            if s.pieces.diff(NAME) is .Some(at) && s.pieces.diffs[at].1.doc.files.is_empty() { paper.form = .Code }
+        }
+    }
+    s.detail.paper = .Some(move paper)
+    settle(mut s)
+    if s.detail.paper is .Some(own) && own.error == "" && !(own.form is .Patch) { cmds.focus(vstack.page.detail.reader_id().child("page").child(NAME)) }
+}
+
+pub fn dropped(mut s: vstack.page.State) {
+    s.detail.paper = .None
+    s.pieces.empty_diff(NAME)
+}
+
+pub fn copy(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(paper) = s.detail.paper else { return }
+    let text = "${paper.text}"
+    vstack.page.pieces.on(mut s, .Copy(move text), mut cmds)
+}
+
+/// Lays the text again when the window, or how close things are, changed.
+pub fn settle(mut s: vstack.page.State) {
+    let sp = s.theme().space
+    let maximized = s.dialog_maximized
+    let window = s.width
+    if window <= 0.0 { return }
+    let w = width(window, maximized, sp)
+    if s.detail.paper is .Some(own) { if own.text == "" || own.form is .Patch || own.sheet.fits(w, sp) { return } } else { return }
+    match move s.detail.paper {
+        .Some(paper) => {
+            let sheet = laid(paper, w, sp)
+            s.detail.paper = .Some(Paper { sheet: move sheet, ..move paper })
+        }
+        .None => s.detail.paper = .None,
+    }
+}
+
+priv fn laid(paper: Paper, w: f32, sp: vstack.kit.theme.Space) -> vstack.page.paper.Sheet {
+    if paper.form is .Prose { vstack.page.paper.markdown(paper.text, w, sp.surface_pad, sp) } else { vstack.page.paper.code(paper.text, paper.own.text ?? "", w, sp) }
+}
+
+/// How wide the inside of the box is.
+priv fn width(window: f32, maximized: bool, sp: vstack.kit.theme.Space) -> f32 {
+    let wide = if window < vstack.page.dialog.SHEET { window } else if maximized { vstack.page.dialog.maximized_width(window, sp) } else { vstack.page.dialog.WIDEST.min(window - 2.0 * sp.floating_offset) }
+    (wide - 2.0).max(1.0)
+}
+
+priv fn first_id() -> ui.Id { vstack.page.detail.reader_id().child("head").child("original").child("hit") }
+
+pub fn ends() -> vstack.kit.place.Ends { vstack.kit.place.Ends { first: first_id(), before: vstack.page.detail.reader_id().child("head").child("close").child("hit") } }
+
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    let .Some(paper) = s.detail.paper else { return }
+    let sp = t.space
+    let (window, tall) = (v.width(), v.height() - t.strip)
+    let sheet = window < vstack.page.dialog.SHEET
+    let maximized = !sheet && s.dialog_maximized
+    let w = width(window, maximized, sp)
+    let h = (tall - t.dialog_top() - (if sheet { 0.0 } else { sp.floating_offset })).max(1.0)
+    let round = t.shape.floating_at(h)
+    let radii = if sheet { ui.CornerRadii.new(round, round, 0.0, 0.0) } else { ui.CornerRadii.new(round, round, round, round) }
+    let style = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(t.dialog), border_w: 1.0, border: .Some(t.floating_edge()), radii: .Some(radii)
+        pad: ui.Insets.all(1.0), clip_children: true
+        ..t.floating()
+    })
+    // Clear of the round corners, as the viewer of pictures.
+    let safe = (round * 0.65).ceil()
+    let side = sp.pressed(sp.control_small)
+    let (pad_x, pad_y) = (safe.max(if sheet { 12.0 } else { 14.0 }), safe.max(if sheet { 8.0 } else { 10.0 }))
+    let head_h = side + 2.0 * pad_y
+    let left = (h - 2.0 - head_h - 1.0).max(1.0)
+    v.stack("reader", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        vstack.page.at(mut v, ((window - w - 2.0) / 2.0).round(), t.dialog_top()) { mut v =>
+            v.col("box", ui.Box { w: .Fixed(w + 2.0), h: .Fixed(h), style }) { mut v =>
+                v.describe_dialog()
+                if !sheet { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
+                head(mut v, s, paper, w, head_h, pad_x, side, sheet, maximized, t)
+                v.rect("edge", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.edge_on(t.dialog)) }) })
+                v.decorative()
+                v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(left) }) { mut v => page(mut v, s, paper, w, left, sheet, t) }
+            }
+        }
+    }
+}
+
+priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, paper: Paper, w: f32, h: f32, pad: f32, side: f32, sheet: bool, maximized: bool, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let base = t.dialog
+    let gap = if sheet { 4.0 } else { sp.items }
+    let skin = vstack.kit.controls.Skin.ghost(t, base, t.shape.control_at(side))
+    let ready = paper.text != ""
+    let count = if ready && !sheet && paper.form is .Code && paper.sheet.count > 0u64 { (if paper.sheet.count == 1u64 { "1 line" } else { "${paper.sheet.count} lines" }) } else { "" }
+    let count_w = if count == "" { 0.0 } else { vstack.kit.metrics.width(count, SMALL.size, REGULAR) + gap }
+    let buttons = 2u64 + (if ready { 1u64 } else { 0u64 }) + (if sheet { 0u64 } else { 1u64 })
+    let room = w - 2.0 * pad - MARK - gap - count_w - buttons.to_f32() * (side + gap)
+    v.row("head", ui.Box { w: .Fixed(w), h: .Fixed(h), gap, align: .Center, pad: ui.Insets { left: pad, right: pad, top: 0.0, bottom: 0.0 } }) { mut v =>
+        vstack.kit.controls.glyph(mut v, "mark", mark_of(.Some(paper.form), paper.own.text ?? ""), MARK, t.quiet)
+        vstack.kit.controls.clipped(mut v, "title", paper.own.name, sp.title_small.size, vstack.kit.metrics.SEMIBOLD, t.ink, sp.title_small.line, room.max(40.0))
+        v.spacer("rest", .Fill, .Fixed(1.0))
+        if count != "" { vstack.kit.controls.line(mut v, "count", count, SMALL.size, REGULAR, t.quiet, SMALL.line) }
+        vstack.kit.controls.icon_button(mut v, "original", "Open original", vstack.kit.icon.EXTERNAL_LINK, side, t.ink, skin, .Link("${paper.own.href ?? paper.own.src}"), 0u8, MARK)
+        if ready {
+            let done = s.pieces.copied == paper.text
+            vstack.kit.controls.icon_button(mut v, "copy", if done { "Copied" } else { "Copy text" }, if done { vstack.kit.icon.CHECK } else { vstack.kit.icon.COPY }, side, if done { t.tint(.Success).solid } else { t.ink }, skin, .Detail(.CopyText), 0u8, MARK)
+        }
+        if !sheet {
+            let (name, mark) = if maximized { ("Restore dialog (M)", vstack.kit.icon.MINIMIZE) } else { ("Maximize dialog (M)", vstack.kit.icon.MAXIMIZE) }
+            vstack.kit.controls.icon_button(mut v, "maximize", name, mark, side, t.ink, skin, .MaximizeDialog, 0u8, MARK)
+        }
+        vstack.kit.controls.icon_button(mut v, "close", "Close (Esc)", vstack.kit.icon.X, side, t.ink, skin, .Close, 0u8, MARK)
+    }
+}
+
+priv fn page(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, paper: Paper, w: f32, h: f32, sheet: bool, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    if paper.waits || paper.error != "" {
+        v.row("state", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: sp.items }) { mut v =>
+            if paper.waits { vstack.page.marks.spinner(mut v, "wait", 16.0, t.quiet, t.dialog, t) }
+            vstack.kit.prose.draw(mut v, "text", if paper.waits { "Loading the file" } else { paper.error }, TEXT, REGULAR, t.quiet, vstack.kit.metrics.width(if paper.waits { "Loading the file" } else { paper.error }, TEXT.size, REGULAR).ceil().min(w - 2.0 * sp.surface_pad))
+        }
+        return
+    }
+    let own = t.scrolling(vstack.kit.place.Place {})
+    if paper.form is .Patch {
+        let pad = if sheet { sp.items } else { sp.group }
+        v.col("patch", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(pad) }) { mut v => vstack.page.diff.draw(mut v, s, NAME, own, w - 2.0 * pad, h - 2.0 * pad, sheet, .Own) }
+        return
+    }
+    if paper.sheet.fits(w, sp) { vstack.page.paper.draw(mut v, s, NAME, paper.own.name, paper.sheet, h, own, t.dialog); return }
+    let now = laid(paper, w, sp)
+    vstack.page.paper.draw(mut v, s, NAME, paper.own.name, now, h, own, t.dialog)
+}

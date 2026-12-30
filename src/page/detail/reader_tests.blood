@@ -1,0 +1,123 @@
+/// The attachments that are text, opened over the page of their task.
+namespace vstack.page.tests
+
+priv fn written(id: str, name: str, ending: str) -> str {
+    "{\"id\":\"$id\",\"attempt\":\"TDW-006-A1\",\"name\":\"$name\",\"kind\":\"file\",\"src\":\"/artifacts/$id\",\"href\":\"/artifacts/$id\",\"alt\":\"$name\"${if ending == "" { "" } else { ",\"text\":\"$ending\"" }}}"
+}
+
+/// A task in review whose attempt left these files, in view.
+priv fn Desk.with_files(width: f32, files: Vec<str>) -> Desk {
+    let d = Desk.open(width, 900.0)
+    d.s.touch = width < 640.0
+    let list = std.text.join(files, ",")
+    d.send(.Load(board_of([task("TDW-006", "Hold a berth", "review", ",\"awaitingApproval\":true,\"attachments\":[$list]").replace("\"attempts\":[]", "\"attempts\":[${attempt("TDW-006-A1", "succeeded", "")}]")])))
+    d.send(.Task("TDW-006"))
+    let _ = d.s.take_effects()
+    let _ = d.s.take_asks()
+    move d
+}
+
+priv fn tile(id: str) -> ui.Id { vstack.page.detail_sheet.hit_id(vstack.page.detail.body_home(), "file-$id") }
+
+priv fn reader_part(key: str) -> ui.Id { vstack.page.detail.reader_id().child("head").child(key).child("hit") }
+
+priv fn paper_id() -> ui.Id { vstack.page.detail.reader_id().child("page").child(vstack.page.reader.NAME) }
+
+test "a file that is text opens here, with its lines numbered, and gives the keyboard back" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.with_files(width, [written("K1", "Tide table", "ts"), written("Z1", "All of it", "")])
+        assert d.click(tile("K1"))
+        assert d.s.overlay is .Reader && d.s.take_effects().is_empty()
+        assert d.s.take_asks() == [vstack.page.Ask.Call { key: "task:text:K1", method: "GET", path: "/artifacts/K1", body: "" }]
+        assert d.w.rect_of(vstack.page.detail.reader_id().child("page").child("state").child("wait")) is .Some(_)
+        assert d.w.rect_of(reader_part("copy")) is .None
+        let source = "export const tide = 4\n\nexport const reef = '${"a".repeat(400)}'\n"
+        d.send(.Answered("task:text:K1", 200, source.clone()))
+        let .Some(paper) = d.s.detail.paper else { assert false; return }
+        assert paper.sheet.count == 3u64
+        assert paper.sheet.height() > 5.0 * 16.0
+        assert d.w.rect_of(paper_id()) is .Some(_)
+        assert d.click(reader_part("copy"))
+        assert d.s.take_asks() == [vstack.page.Ask.Copy(source)]
+        assert d.click(reader_part("original"))
+        assert d.s.take_effects() == [vstack.page.Effect.OpenLink("/artifacts/K1")]
+        d.key(.Escape, ui.Mods {})
+        assert d.s.overlay is .None && d.s.detail.paper is .None && d.w.focused() == tile("K1")
+        // Any other file is the browser's, as before.
+        assert d.click(tile("Z1"))
+        assert d.s.overlay is .None && d.s.take_effects() == [vstack.page.Effect.OpenLink("/artifacts/Z1")]
+    }
+}
+
+test "a long file moves with the keys and draws only what is in sight" {
+    let d = Desk.with_files(1440.0, [written("K1", "Tide log", "log")])
+    d.click(tile("K1"))
+    let lines: Vec<str> = ["line $i of the tide" for i in 0u64..20000u64]
+    d.send(.Answered("task:text:K1", 200, std.text.join(lines, "\n")))
+    assert d.w.focused() == paper_id()
+    d.key(.PageDown, ui.Mods {})
+    assert d.s.pieces.offset(vstack.page.reader.NAME).y > 400.0
+    d.key(.End, ui.Mods {})
+    let shown: u64 = 0u64
+    for i in 0u64..20002u64 { if d.w.rect_of(paper_id().child("across").child("rows").child("line$i")) is .Some(_) { shown += 1u64 } }
+    assert shown > 20u64 && shown < 90u64
+    assert d.w.rect_of(paper_id().child("across").child("rows").child("line20000")) is .Some(_)
+}
+
+test "Markdown is set as Markdown and its links open" {
+    let d = Desk.with_files(1440.0, [written("M1", "Report", "md")])
+    d.click(tile("M1"))
+    d.send(.Answered("task:text:M1", 200, "# Tide report\n\nSee [the map](https://example.com/map).\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"))
+    let .Some(paper) = d.s.detail.paper else { assert false; return }
+    assert paper.form is .Prose && paper.sheet.count == 0u64
+    let rows = paper_id().child("across").child("rows")
+    let .Some(title) = d.w.rect_of(rows.child("line1").child("band0").child("words").child("piece0").child("text")) else { assert false; return }
+    assert title.h == 30.0
+    let link = rows.child("line3").child("band0").child("words").child("piece1").child("hit")
+    assert d.name(link) == "the map, https://example.com/map"
+    assert d.click(link)
+    assert d.s.take_effects() == [vstack.page.Effect.OpenLink("https://example.com/map")]
+}
+
+test "a patch opens as a diff, and one that is only called so as text" {
+    let d = Desk.with_files(1440.0, [written("P1", "The fix", "patch"), written("P2", "Notes", "diff")])
+    d.click(tile("P1"))
+    d.send(.Answered("task:text:P1", 200, "diff --git a/tide.ts b/tide.ts\n--- a/tide.ts\n+++ b/tide.ts\n@@ -1 +1 @@\n-const tide = 1\n+const tide = 2\n"))
+    let .Some(at) = d.s.pieces.diff(vstack.page.reader.NAME) else { assert false; return }
+    assert d.s.pieces.diffs[at].1.doc.files.len() == 1u64
+    assert d.s.detail.paper is .Some(paper) && paper.form is .Patch
+    d.key(.Escape, ui.Mods {})
+    assert d.s.pieces.diffs[at].1.doc.files.is_empty()
+    d.click(tile("P2"))
+    d.send(.Answered("task:text:P2", 200, "nothing changed\n"))
+    assert d.s.detail.paper is .Some(own) && own.form is .Code && own.sheet.count == 1u64
+}
+
+test "a file that cannot be read says why" {
+    let d = Desk.with_files(390.0, [written("K1", "Tide table", "ts")])
+    let answers: Vec<(i64, str, str)> = [(404, "{\"error\":\"attachment 'K1' cannot be read\"}", "Attachment 'K1' cannot be read."), (0, "The board's server does not answer.", "The board's server does not answer."), (200, "", "The file is empty."), (200, "a\0b", "The file is not text.")]
+    for (status, body, why) in answers {
+        d.click(tile("K1"))
+        d.send(.Answered("task:text:K1", status, body.clone()))
+        let .Some(paper) = d.s.detail.paper else { assert false; return }
+        assert paper.error == why
+        d.key(.Escape, ui.Mods {})
+    }
+    // An answer that comes when the file is closed opens nothing.
+    d.send(.Answered("task:text:K1", 200, "late"))
+    assert d.s.overlay is .None && d.s.detail.paper is .None
+}
+
+test "the text is laid again when the box changes its width" {
+    let d = Desk.with_files(1440.0, [written("K1", "Tide table", "txt")])
+    d.click(tile("K1"))
+    d.send(.Answered("task:text:K1", 200, "${"wide ".repeat(300)}"))
+    let .Some(before) = d.s.detail.paper else { assert false; return }
+    let tall = before.sheet.height()
+    d.s.fit(700.0)
+    assert d.s.detail.paper is .Some(narrow) && narrow.sheet.height() > tall
+    d.s.fit(1440.0)
+    d.send(.MaximizeDialog)
+    assert d.s.dialog_maximized
+    assert d.s.detail.paper is .Some(wide) && wide.sheet.height() < tall
+}
