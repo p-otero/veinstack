@@ -1,0 +1,209 @@
+/// What a person writes over a review before deciding. A note stays open, and can change or go away, until a decision
+/// takes it. It never touches the task: the page would think that somebody else changed it.
+namespace vstack.store
+
+pub struct NewReviewNote {
+    pub spot: vstack.contracts.NoteSpot,
+    pub colour: vstack.contracts.NoteColour = .Red,
+    pub text: str,
+    /// The attempt that was in view.
+    pub attempt: Option<str> = .None,
+}
+
+/// As many as anybody reads in one go.
+pub const MOST_REVIEW_NOTES: i64 = 50
+priv const LONGEST_NOTE: u64 = 4000
+priv const LONGEST_PLACE: u64 = 1000
+/// What is kept of the line of a diff.
+priv const LONGEST_CODE: u64 = 240
+
+@derive(sql.Row)
+priv struct ReviewNoteRow {
+    priv id: str,
+    priv task_id: str,
+    priv attempt_key: Option<str>,
+    priv target: Word<vstack.contracts.NoteTarget>,
+    priv place: str,
+    priv name: str,
+    priv line: Option<i64>,
+    priv side: Option<Word<vstack.contracts.NoteSide>>,
+    priv code: Option<str>,
+    priv position_ms: Option<i64>,
+    priv frame: Option<i64>,
+    priv tool: Option<Word<vstack.contracts.NoteTool>>,
+    priv x: Option<f64>,
+    priv y: Option<f64>,
+    priv x2: Option<f64>,
+    priv y2: Option<f64>,
+    priv colour: Word<vstack.contracts.NoteColour>,
+    priv text: str,
+    priv picture: Option<str>,
+}
+
+priv fn review_note(row: ReviewNoteRow) -> vstack.contracts.ReviewNote {
+    let mark: Option<vstack.contracts.NoteMark> = .None
+    if known(row.tool) is .Some(tool) && row.x is .Some(x) && row.y is .Some(y) {
+        mark = .Some(vstack.contracts.NoteMark { tool, x, y, x2: row.x2 ?? x, y2: row.y2 ?? y })
+    }
+    vstack.contracts.ReviewNote {
+        id: row.id.clone(),
+        spot: vstack.contracts.NoteSpot {
+            target: row.target.value, place: row.place.clone(), name: row.name.clone(), line: row.line, side: known(row.side), code: row.code.clone()
+            positionMs: row.position_ms, frame: row.frame, mark
+        },
+        colour: row.colour.value,
+        text: row.text.clone(),
+        attempt: row.attempt_key.clone(),
+        picture: row.picture.clone(),
+    }
+}
+
+/// The notes `n` of tasks `t`, as `filter` keeps them and in the order they were made.
+priv fn review_note_rows(filter: sql.Query) -> Vec<ReviewNoteRow> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<ReviewNoteRow>(sql"SELECT n.id, n.task_id, n.attempt_key, n.target, n.place, n.name, n.line, n.side, n.code, n.position_ms, n.frame, n.tool, n.x, n.y, n.x2, n.y2, n.colour, n.text, n.picture
+        FROM review_notes n JOIN tasks t ON t.id = n.task_id WHERE $filter ORDER BY n.task_id, n.rowid")?
+}
+
+priv fn open_notes(task_id: str) -> Vec<vstack.contracts.ReviewNote> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [review_note(row) for row in review_note_rows(sql"n.task_id = $task_id AND n.sent_event_id IS NULL")?]
+}
+
+/// The notes of a task that no decision has taken yet.
+pub fn list_review_notes(project_id: str, ref_text: str) -> Vec<vstack.contracts.ReviewNote> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    open_notes(find_task_row(project_id, ref_text)?.id)?
+}
+
+/// The notes that went with a decision, by its event.
+pub fn notes_of_decision(event_id: str) -> Vec<vstack.contracts.ReviewNote> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [review_note(row) for row in review_note_rows(sql"n.sent_event_id = $event_id")?]
+}
+
+/// The open notes of the tasks `t` of `scope`, by task id.
+priv fn board_notes(scope: sql.Query) -> Map<str, Vec<vstack.contracts.ReviewNote>> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, Vec<vstack.contracts.ReviewNote>> = Map.new()
+    for row in review_note_rows(sql"$scope AND n.sent_event_id IS NULL")? { gather(mut out, row.task_id, review_note(row)) }
+    out
+}
+
+priv fn note_text(text: str) -> str fails { vstack.contracts.VstackError } {
+    let own = vstack.domain.text("note", .Some(text.clone()))?
+    if own.len() > LONGEST_NOTE { fail rejection("invalid_value", "a note has at most $LONGEST_NOTE bytes") }
+    own
+}
+
+priv fn cut_code(code: Option<str>) -> Option<str> {
+    let .Some(text) = code else { return .None }
+    let end = std.num.min(text.len(), LONGEST_CODE)
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    .Some(text[..end].clone())
+}
+
+/// A mark within its picture, whichever way it was dragged.
+priv fn checked_mark(mark: vstack.contracts.NoteMark) -> vstack.contracts.NoteMark fails { vstack.contracts.VstackError } {
+    for at in [mark.x, mark.y, mark.x2, mark.y2] { if !(at >= 0.0 && at <= 1.0) { fail rejection("invalid_value", "a mark is at $at, outside its picture") } }
+    match mark.tool {
+        .Pin => vstack.contracts.NoteMark { tool: .Pin, x: mark.x, y: mark.y, x2: mark.x, y2: mark.y },
+        .Rect => vstack.contracts.NoteMark { tool: .Rect, x: std.num.min(mark.x, mark.x2), y: std.num.min(mark.y, mark.y2), x2: std.num.max(mark.x, mark.x2), y2: std.num.max(mark.y, mark.y2) },
+        .Arrow => mark,
+    }
+}
+
+priv fn checked_spot(task_id: str, spot: vstack.contracts.NoteSpot) -> vstack.contracts.NoteSpot needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let place = vstack.domain.text("place of a note", .Some(spot.place.clone()))?
+    let name = vstack.domain.text("name of the place", .Some(spot.name.clone()))?
+    if place.len() > LONGEST_PLACE * 4 || name.len() > LONGEST_PLACE { fail rejection("invalid_value", "the place of a note is too long") }
+    let out = vstack.contracts.NoteSpot { target: spot.target, place, name }
+    match spot.target {
+        .Review => {},
+        .Diff => {
+            if (spot.line ?? 0) < 1 { fail rejection("invalid_value", "a note on the changes needs its line") }
+            out.line = spot.line
+            out.side = .Some(spot.side ?? .New)
+            out.code = cut_code(spot.code)
+        }
+        .Media => {
+            let .Some(mark) = spot.mark else { fail rejection("invalid_value", "a note on a picture needs its mark") }
+            if number(sql"SELECT COUNT(*) FROM attempt_attachments x JOIN attempts a ON a.id = x.attempt_id WHERE x.id = ${out.place} AND a.task_id = $task_id")? == 0 {
+                fail rejection("not_found", "attachment '${out.place}' is not of this task")
+            }
+            out.mark = .Some(checked_mark(mark)?)
+            if (spot.positionMs ?? 0) < 0 || (spot.frame ?? 0) < 0 { fail rejection("invalid_value", "a video has no moment before its start") }
+            out.positionMs = spot.positionMs
+            out.frame = spot.frame
+        }
+    }
+    out
+}
+
+/// Writes a note on a task that waits for a decision.
+pub fn add_review_note(project_id: str, ref_text: str, input: NewReviewNote) -> vstack.contracts.ReviewNote needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { insert_review_note(project_id, ref_text, input)? } }?
+}
+
+priv fn insert_review_note(project_id: str, ref_text: str, input: NewReviewNote) -> vstack.contracts.ReviewNote needs { Store } fails { vstack.contracts.VstackError } {
+    let row = find_task_row(project_id, ref_text)?
+    if !(row.status.value is .Review) { fail rejection("illegal_transition", "${row.key} is ${row.status.value.text()}; notes go on a task in review") }
+    if number(sql"SELECT COUNT(*) FROM review_notes WHERE task_id = ${row.id} AND sent_event_id IS NULL")? >= MOST_REVIEW_NOTES {
+        fail rejection("invalid_value", "${row.key} has $MOST_REVIEW_NOTES notes already; send them or remove some")
+    }
+    let spot = checked_spot(row.id, input.spot)?
+    let text = note_text(input.text)?
+    let id = Records.fresh_id()?
+    let now = now_text()
+    let tool: Option<str> = .None
+    let (x, y, x2, y2): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) = (.None, .None, .None, .None)
+    if spot.mark is .Some(mark) {
+        tool = .Some(mark.tool.text())
+        x = .Some(mark.x)
+        y = .Some(mark.y)
+        x2 = .Some(mark.x2)
+        y2 = .Some(mark.y2)
+    }
+    exec(sql"INSERT INTO review_notes (id, machine_id, task_id, attempt_key, target, place, name, line, side, code, position_ms, frame, tool, x, y, x2, y2, colour, text, created_at, updated_at)
+        VALUES ($id, ${Records.machine()}, ${row.id}, ${input.attempt}, ${spot.target.text()}, ${spot.place}, ${spot.name}, ${spot.line}, ${word_text(spot.side)}, ${spot.code}, ${spot.positionMs}, ${spot.frame},
+            $tool, $x, $y, $x2, $y2, ${input.colour.text()}, $text, $now, $now)")?
+    review_note(review_note_rows(sql"n.id = $id")?[0])
+}
+
+/// The open note `id` of a task, or the refusal that says why there is none.
+priv fn open_note(task: TaskRow, id: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if number(sql"SELECT COUNT(*) FROM review_notes WHERE id = $id AND task_id = ${task.id} AND sent_event_id IS NULL")? == 0 {
+        fail rejection("not_found", "${task.key} has no open note '$id': it was sent or removed")
+    }
+}
+
+pub fn change_review_note(project_id: str, ref_text: str, id: str, text: str) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { rewrite_note(find_task_row(project_id, ref_text)?, id, text)? } }?
+}
+
+priv fn rewrite_note(task: TaskRow, id: str, text: str) needs { Store } fails { vstack.contracts.VstackError } {
+    open_note(task, id)?
+    exec(sql"UPDATE review_notes SET text = ${note_text(text)?}, updated_at = ${now_text()} WHERE id = $id")?
+}
+
+pub fn remove_review_note(project_id: str, ref_text: str, id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { drop_note(find_task_row(project_id, ref_text)?, id)? } }?
+}
+
+priv fn drop_note(task: TaskRow, id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    open_note(task, id)?
+    exec(sql"DELETE FROM review_notes WHERE id = $id")?
+}
+
+/// Gives open notes to a decision, with their last words, and answers them as they went.
+pub fn send_review_notes(project_id: str, ref_text: str, event_id: str, words: Vec<vstack.contracts.NoteWords>) -> Vec<vstack.contracts.ReviewNote> needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { take_notes(find_task_row(project_id, ref_text)?, event_id, words)? } }?
+}
+
+priv fn take_notes(task: TaskRow, event_id: str, words: Vec<vstack.contracts.NoteWords>) -> Vec<vstack.contracts.ReviewNote> needs { Store } fails { vstack.contracts.VstackError } {
+    for own in words {
+        rewrite_note(task, own.id, own.text)?
+        exec(sql"UPDATE review_notes SET sent_event_id = $event_id WHERE id = ${own.id}")?
+    }
+    notes_of_decision(event_id)?
+}
+
+/// Says where the picture with the mark of a note drawn on it is.
+pub fn set_note_picture(id: str, path: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE review_notes SET picture = $path WHERE id = $id")?
+}

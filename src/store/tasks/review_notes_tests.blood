@@ -1,0 +1,72 @@
+namespace vstack.store
+
+priv fn review_spot(place: str) -> vstack.contracts.NoteSpot { vstack.contracts.NoteSpot { target: .Review, place: place.clone(), name: "Checked · $place" } }
+
+priv fn in_review(project_id: str) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    let key = new_task(project_id, "a")?
+    let _ = set_status(project_id, key, "working", TransitionOptions { override: true, reason: .Some("test") })?
+    let _ = set_status(project_id, key, "review", TransitionOptions { override: true, reason: .Some("test") })?
+    key
+}
+
+priv fn written(notes: Vec<vstack.contracts.ReviewNote>) -> str { std.text.join([note.text.clone() for note in notes], ", ") }
+
+test "notes keep their order and their words until a decision takes them" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = in_review(id)?
+        let before = get_task(id, key)?
+        let first = add_review_note(id, key, NewReviewNote { spot: review_spot("it works"), text: "  Only in the dark theme  " })?
+        assert first.text == "Only in the dark theme" && first.colour is .Red && first.spot == review_spot("it works")
+        let line = vstack.contracts.NoteSpot { target: .Diff, place: "src/legend.blood", name: "legend.blood:88", line: .Some(88), code: .Some("ñ".repeat(200)) }
+        let second = add_review_note(id, key, NewReviewNote { spot: line, colour: .Amber, text: "Name it", attempt: .Some("T-001-A1") })?
+        assert second.spot.side == .Some(.New) && second.spot.code == .Some("ñ".repeat(120)) && second.attempt == .Some("T-001-A1")
+        change_review_note(id, key, first.id, "In both themes")?
+        assert written(list_review_notes(id, key)?) == "In both themes, Name it"
+        assert get_task(id, key)? == before
+        assert select_board_records(id)?.notes.lookup(before.id) == .Some(list_review_notes(id, key)?)
+        let event = list_events(id, key)?[0].id
+        let gone = send_review_notes(id, key, event, [vstack.contracts.NoteWords { id: second.id.clone(), text: "Name it well" }])?
+        assert written(gone) == "Name it well" && gone == notes_of_decision(event)?
+        assert written(list_review_notes(id, key)?) == "In both themes"
+        assert refused(try remove_review_note(id, key, second.id)) == "not_found: T-001 has no open note '${second.id}': it was sent or removed"
+        remove_review_note(id, key, first.id)?
+        assert list_review_notes(id, key)?.is_empty()
+        set_note_picture(second.id, "C:/marked.png")?
+        assert notes_of_decision(event)?[0].picture == .Some("C:/marked.png")
+    }
+}
+
+test "a decision takes all its notes or none" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = in_review(id)?
+        let note = add_review_note(id, key, NewReviewNote { spot: review_spot("it works"), text: "as it was" })?
+        let words: Vec<vstack.contracts.NoteWords> = [vstack.contracts.NoteWords { id: note.id.clone(), text: "changed" }, vstack.contracts.NoteWords { id: "gone", text: "x" }]
+        assert refused(try send_review_notes(id, key, list_events(id, key)?[0].id, words)) == "not_found: T-001 has no open note 'gone': it was sent or removed"
+        assert written(list_review_notes(id, key)?) == "as it was"
+    }
+}
+
+test "a note says what it is about, and only on a task in review" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let early = new_task(id, "b")?
+        assert refused(try add_review_note(id, early, NewReviewNote { spot: review_spot("it works"), text: "x" })) == "illegal_transition: T-001 is todo; notes go on a task in review"
+        let key = in_review(id)?
+        assert refused(try add_review_note(id, key, NewReviewNote { spot: review_spot("it works"), text: " " })) == "invalid_value: note must not be empty"
+        assert refused(try add_review_note(id, key, NewReviewNote { spot: vstack.contracts.NoteSpot { target: .Diff, place: "a.blood", name: "a" }, text: "x" })) == "invalid_value: a note on the changes needs its line"
+        let mark = vstack.contracts.NoteMark { tool: .Rect, x: 0.8, y: 0.2, x2: 0.4, y2: 0.6 }
+        let picture = vstack.contracts.NoteSpot { target: .Media, place: "other", name: "home.png", mark: .Some(mark) }
+        assert refused(try add_review_note(id, key, NewReviewNote { spot: picture.clone(), text: "x" })) == "not_found: attachment 'other' is not of this task"
+        let attempt = started(id, key, implementation())?.key
+        let shot = add_attachment(id, attempt, AddAttachmentInput { kind: "screenshot", theme: .Some("dark"), name: "home", path: "home.png", bytes: 3, sha256: "a".repeat(64) })?
+        let _ = finished(id, attempt, "succeeded")?
+        let _ = set_status(id, key, "review", TransitionOptions { override: true, reason: .Some("test") })?
+        picture.place = shot.id.clone()
+        let kept = add_review_note(id, key, NewReviewNote { spot: picture.clone(), text: "x" })?.spot.mark
+        assert kept == .Some(vstack.contracts.NoteMark { tool: .Rect, x: 0.4, y: 0.2, x2: 0.8, y2: 0.6 })
+        picture.mark = .Some(vstack.contracts.NoteMark { x2: 1.5, ..mark })
+        assert refused(try add_review_note(id, key, NewReviewNote { spot: picture.clone(), text: "x" })) == "invalid_value: a mark is at 1.5, outside its picture"
+    }
+}
