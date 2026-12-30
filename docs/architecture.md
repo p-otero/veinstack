@@ -117,6 +117,21 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 - El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono de T3 Code. La flecha enseña todos
   los que trabajaron en ella, cada uno con el icono de su proveedor.
 
+### El enlace de una tarea
+
+`http://localhost:<puerto>/open/<TAREA>/<pestaña>` abre la tarea en la ventana o, si no hay ninguna abierta, en la web, con la
+pestaña `review`, `try`, `changes` o `details`. Lo dan `vstack task show` y `vstack task deliver`, y así también el servidor MCP.
+
+- Es un enlace web porque T3 Code no abre otra cosa: descarta sin avisar los que empiezan por un nombre propio, como
+  `vstack://`. Los web los abre en el navegador del sistema o, si la persona lo eligió en sus ajustes, en el suyo.
+- El servidor y la ventana son dos procesos y se hablan por ficheros de `~/.veinstack/window` (`src/board/window`). Cada
+  ventana deja el suyo al abrirse; el servidor escribe al lado qué enseñar y la despierta, y la ventana lo recoge, que es su
+  sí. Si en tres segundos no lo recoge, el navegador va a la web.
+- La tarea se abre sobre lo que la persona tenía a la vista, así que al cerrarla vuelve ahí.
+- Solo mueve la ventana quien sigue el enlace en este PC (`Sec-Fetch-Dest: document`). El móvil, un agente que lee la dirección
+  o una imagen en otra página van a la web o no hacen nada.
+- Sin servidor en marcha el enlace no abre nada. Los comandos que lo dan lo arrancan, salvo que la persona lo haya parado.
+
 ### Lo que el diseño pide y VeinStack no sabe
 
 | En el diseño | Falta |

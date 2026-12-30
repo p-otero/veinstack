@@ -149,6 +149,13 @@ priv fn hear(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.Stat
     while feed.next() is .Some(msg) { let _ = r.send(mut s, Win {}, msg.clone(), vstack.page.on) }
 }
 
+/// Goes to the task that a link asked for, under what the person had open: closing it leads back there.
+priv fn follow_asked(mut r: ui.app.Runner<Win, vstack.page.Msg>, mut s: vstack.page.State, home: str, window: u64) needs { Chrome, Windows, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let .Some(asked) = vstack.board.take_asked_place(home) else { return }
+    for msg in vstack.words.place.Place.of_task(s, asked.task, asked.tab).way(s) { let _ = r.send(mut s, Win {}, msg.clone(), vstack.page.on) }
+    come_forward(window)
+}
+
 /// How long the window sleeps when nobody touches it: an answer has no way to wake it.
 priv fn idle_ms(feed: vstack.words.feed.Feed, choices: Choices, now_ms: i64, most: i64) -> u64 {
     if feed.waits() { return ANSWER_WAIT_MS }
@@ -163,15 +170,15 @@ priv const ANSWER_WAIT_MS: u64 = 16u64
 priv const LAST_WAIT_NS: u64 = 2_000_000_000u64
 
 /// Opens the window until it is closed, and ends the process with it: what still waits for an answer is
-/// not waited for.
-pub fn open(live: bool, project: Option<str>) needs { Board, Screen, vstack.video.VideoDecoder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+/// not waited for. `home` is where the links of its tasks reach it, empty when nothing does.
+pub fn open(live: bool, project: Option<str>, home: str = "") needs { Board, Screen, vstack.board.WindowsProcesses, vstack.video.VideoDecoder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let line = Line.open()
     scope {
         let first = fork { line.carry() }
         let second = fork { line.carry() }
         let third = fork { line.carry() }
         let fourth = fork { line.carry() }
-        show(live, project, line)
+        show(live, project, home, line)
         std.sys.Process.exit(0u8)
         line.asks.close()
         std.tasks.Task.join_ok(move first)
@@ -182,7 +189,7 @@ pub fn open(live: bool, project: Option<str>) needs { Board, Screen, vstack.vide
     line.release()
 }
 
-priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen, vstack.video.VideoDecoder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn show(live: bool, project: Option<str>, home: str, line: Line) needs { Board, Screen, vstack.board.WindowsProcesses, vstack.video.VideoDecoder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let theme_key = option("--theme-key") ?? PERSONALIZE
     let pictures = option("--pictures") ?? "."
     let browser = option("--browser")
@@ -222,6 +229,7 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
                 state.window_buttons = BUTTONS
                 look_ms = LOOK_MS
             }
+            if home != "" { vstack.board.record_window(home, own_handle) }
             r.invalidate(Win {})
         }
         if follow_scale(mut r, mut f) { give_icons(own_handle) }
@@ -235,6 +243,7 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
             if dark != state.system_dark { let _ = r.send(mut state, Win {}, .SystemDark(dark), vstack.page.on) }
             let calm = windows_calm()
             if calm != state.calm { state.calm = calm; r.invalidate(Win {}) }
+            if home != "" { follow_asked(mut r, mut state, home, own_handle) }
             feed.see(!minimized(own_handle))
         }
         for msg in load_pictures(mut r, mut f, pictures, live) { let _ = r.send(mut state, Win {}, msg.clone(), vstack.page.on) }
@@ -279,6 +288,7 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
         let rest = if pictures_out > 0u64 { ANSWER_WAIT_MS } else { idle_ms(feed, choices, now_ms, look_ms.to_i64()) }
         r.set_idle_wait_ms(std.num.min(rest, f.video.rest_ms((r.now_ns() / 1_000_000u64).to_i64()) ?? rest))
     }
+    if home != "" { vstack.board.forget_window(home) }
     let _ = r.with_window(Win {}) { mut own => f.video.release(mut own) }
     let _ = choices.write()
     let until = std.sys.Clock.now() + LAST_WAIT_NS
@@ -288,7 +298,7 @@ priv fn show(live: bool, project: Option<str>, line: Line) needs { Board, Screen
 }
 
 /// The picture of a board, to look at the page without a store. `vstack app` opens the real one.
-pub fn picture() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Screen } {
+pub fn picture() -> u8 needs { vstack.board.WindowsProcesses, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Screen } {
     let picture = option("--board") ?? "src/page/fixtures/board.json"
     if option("--shots") is .Some(list) {
         let good = false

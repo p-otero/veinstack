@@ -1,0 +1,98 @@
+/// The windows of a home that are open, and how the server asks one of them to show a task. They are two processes, so
+/// each window has two files in `<home>/window`: `<pid>.json` says that it is open, and `<pid>.ask` what to show. The
+/// window takes the second one away, which is its yes.
+namespace vstack.board
+
+/// How long a window has to say yes. One that is drawing a large page may take a moment.
+priv const YES_MS: i64 = 3_000
+priv const YES_STEP_MS: i64 = 25
+priv const RECORD_END: str = ".json"
+
+/// The page of a task that a link names. `tab` is empty for its review, which is how the page's own address says it.
+@derive(std.Json, Eq, Show)
+pub struct TaskPlace {
+    pub task: str,
+    pub tab: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+priv struct WindowRecord {
+    who: Born,
+    /// The handle that wakes it, 0 when it has none.
+    window: i64,
+}
+
+pub shareable service OpenWindow {
+    /// Shows it in the window the person opened last. False when none is open or it does not answer.
+    fn show(place: TaskPlace) -> bool
+}
+
+pub layer OpenWindow.None: OpenWindow {
+    fn show(_place: TaskPlace) -> bool { false }
+}
+
+pub layer OpenWindow.Live(home: str): OpenWindow needs { std.sys.Clock, std.sys.Fs, WindowsProcesses } {
+    fn show(place: TaskPlace) -> bool {
+        let .Some(own) = last_window(home) else { return false }
+        let path = ask_file(home, own.who.pid)
+        if (try write_file(path, vstack.contracts.encode(place))) is .Err(_) { return false }
+        wake_window(own.window)
+        let until = now_ms() + YES_MS
+        while now_ms() < until {
+            if !exists(path) { return true }
+            pause_ms(YES_STEP_MS)
+        }
+        let left: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        // It was taken at the last moment.
+        if left is .Err(e) { e.kind is .NotFound } else { false }
+    }
+}
+
+priv fn window_dir(home: str) -> str { child_path(home, "window") }
+
+priv fn window_file(home: str, pid: i64) -> str { child_path(window_dir(home), "$pid$RECORD_END") }
+
+priv fn ask_file(home: str, pid: i64) -> str { child_path(window_dir(home), "$pid.ask") }
+
+/// The newest window that is still open. A window that crashed leaves its record, which goes here.
+priv fn last_window(home: str) -> Option<WindowRecord> needs { std.sys.Fs, WindowsProcesses } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(window_dir(home))
+    let newest: Option<WindowRecord> = .None
+    for entry in listed ?? [] {
+        if !entry.name.ends_with(RECORD_END) { continue }
+        let path = child_path(window_dir(home), entry.name)
+        let found: Option<WindowRecord> = (try std.json.decode<WindowRecord>(read_file(path) ?? "")).ok()
+        let .Some(own) = found else { continue }
+        if !still_lives(own.who) {
+            let _ = try remove_file(path)
+            continue
+        }
+        let at: i64 = match newest { .Some(other) => other.who.at, .None => 0 }
+        if own.who.at > at { newest = .Some(own.clone()) }
+    }
+    newest
+}
+
+/// Says that this process has a window open, whose handle is `window`.
+pub fn record_window(home: str, window: u64) needs { std.sys.Fs, std.sys.Process, WindowsProcesses } {
+    let .Some(who) = born_now(own_pid()) else { return }
+    if (try std.sys.Fs.make_dir_all(window_dir(home))) is .Err(_) { return }
+    let _ = try write_file(window_file(home, who.pid), vstack.contracts.encode(WindowRecord { who, window: window.to_i64() }))
+}
+
+/// What a link asked this window to show since the last time.
+pub fn take_asked_place(home: str) -> Option<TaskPlace> needs { std.sys.Fs, std.sys.Process } {
+    let path = ask_file(home, own_pid())
+    let .Some(text) = read_file(path) else { return .None }
+    let taken: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    if taken is .Err(_) { return .None }
+    (try std.json.decode<TaskPlace>(text)).ok()
+}
+
+pub fn forget_window(home: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try remove_file(window_file(home, own_pid()))
+    let _ = try remove_file(ask_file(home, own_pid()))
+}
+
+/// Where the link of a task leads: this home's server, which shows it in the window or on the web board.
+pub fn task_link(home: str, task: str, tab: str) -> str needs { std.sys.Fs } { "${board_url(recorded_port(home))}$OPEN_PATH$task/$tab" }

@@ -103,4 +103,4 @@ This step is mandatory and finishes every mockup task. The person must see every
 
 3. Mention `.mockups/gallery.html` so the person can browse all variants together, and offer `vstack mockup open <name>` for live interactive testing.
 4. Count the embedded images in your reply: the count must match the total in the `gallery` summary line.
-5. When relaying another agent's mockups, preserve every image in your reply — never collapse screenshots into prose.
+5. When relaying another agent's mockups, preserve every image in your reply — never collapse screenshots into prose. A VeinStack coordinator does not: it gives the count, the link to the task's review, where they all are, and at most three that decide something.
