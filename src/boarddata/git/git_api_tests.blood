@@ -89,6 +89,43 @@ test "a repository outside the folder is read when the project named it, and no 
     }
 }
 
+priv fn repos_in(places: GitPlaces) -> Vec<vstack.contracts.GitRepo> needs { GitReads } fails { vstack.contracts.VstackError } {
+    let .Repos(list) = git_answer(places, .Repos { project: "T", refresh: true })? else { fail missing("no repositories") }
+    list
+}
+
+test "the repositories of a project are its own, by name once there are several" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-listed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (root, site, gone) = (at_path(dir.path(), "app"), at_path(dir.path(), "site"), at_path(dir.path(), "gone"))
+        for repo in [root.clone(), site.clone(), gone.clone()] { let _ = feature_branch(repo)? }
+        let _ = git(root, ["worktree", "add", "-q", "-b", "feat/pay", at_path(root, "trees/pay")])?
+        let places = GitPlaces { home: dir.path().clone(), t3_state: at_path(dir.path(), "absent.sqlite") }
+        let fake = std.sync.Shared.new_mutex(GhState { installed: false })
+        defer std.sync.Shared.release_mutex(move fake)
+        let cache = LocationCache.new(LOCATION_TTL_MS)
+        defer LocationCache.release(move cache)
+        provide { FakeGh(fake), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { Located.Cached(cache), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+                provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                    let project = new_project(root)?
+                    let alone = repos_in(places)?
+                    assert [(own.id.clone(), own.name.clone(), own.outside, own.missing) for own in alone] == [(".", Option<str>.None, Option<bool>.None, Option<bool>.None)]
+                    let _ = vstack.store.add_repository(project, vstack.store.AddRepositoryInput { path: site.clone(), name: "pages" })?
+                    let _ = vstack.store.add_repository(project, vstack.store.AddRepositoryInput { path: gone.clone(), name: "sounds" })?
+                    std.sys.Fs.rename(gone, at_path(dir.path(), "moved"))?
+                    let every = repos_in(places)?
+                    assert [(own.id.clone(), own.name.clone() ?? "", own.outside, own.missing) for own in every] == [
+                        (".", "app", Option<bool>.None, Option<bool>.None), ("../site", "pages", Option<bool>.Some(true), Option<bool>.None), ("../gone", "sounds", Option<bool>.Some(true), Option<bool>.Some(true))
+                    ]
+                    assert every[1].branch == .Some("main") && every[2].branch is .None
+                }
+            }
+        }
+    }
+}
+
 test "a read names what is missing" {
     provide { std.sys.Host, std.tasks.PoolTasks, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let fake = std.sync.Shared.new_mutex(GhState { installed: false })

@@ -250,6 +250,10 @@ con `vstack project repo add`. Un repositorio es de un solo proyecto, y uno regi
   dice que no está preparado; `TaskView.places` ya lleva dónde está cada parte, para arrancarlas juntas.
 - `GET /api/tasks/<KEY>/branch?repo=` da la rama en cada repositorio, y `repos` los que tocó. Uno de fuera solo se lee si el proyecto lo
   nombró o un intento suyo trabajó en él.
+- En la página, nada de esto se ve con un solo repositorio. Con varios, `TaskView.repositories` lleva los nombres para tarjetas, tabla,
+  backlog y filtro; Git los da con su nombre, si son de fuera (`outside`) y si ya no están (`missing`), y el elegido va junto al título.
+- `vstack.page.changes` guarda una `Part` por repositorio de la tarea abierta. Cada una se lee aparte: si una falla, se dice encima de los
+  cambios de las demás. Una nota en una línea dice `repositorio: ruta`, porque dos repositorios pueden tener la misma ruta.
 
 ## Las políticas y los modelos
 
