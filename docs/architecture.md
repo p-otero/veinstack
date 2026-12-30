@@ -322,6 +322,55 @@ Cada diez minutos, y al acabar un intento, se leen los turnos de T3 Code y las s
   cada pasada.
 - Lo que el proveedor no cuenta queda en «desconocido», nunca en cero.
 
+## Dónde está el espacio del disco
+
+`vstack disk`, `disk map` y `disk moved` contestan con lo que ya sabe un motor (`vstack.disk`) que lleva `vstack serve`,
+y nunca leen el disco para contestar. Está apagado hasta que la persona lo enciende con `vstack disk watch on`. No borra nada.
+
+1. **Una pasada completa**, con dos tareas y la prioridad más baja: cualquier otro programa va antes. Lista cada carpeta
+   por su número de NTFS, sin abrir ficheros, y cuenta lo que ocupan de verdad en el disco.
+2. **Un fichero con varios nombres cuenta una vez**, y un enlace o una unión no se sigue nunca.
+3. **Después, solo lo que cambió.** Cada 15 segundos lee el diario de cambios de NTFS, vuelve a listar solo las carpetas
+   tocadas y sube la diferencia por las que las contienen. Lee el diario también durante la pasada.
+4. **Se repite la pasada** cada semana, si se perdió un trozo del diario o si las carpetas y el espacio libre se separan
+   más de 2 GB. Mientras, sigue valiendo lo de antes, con su hora. Al acabar compara las dos, y así el historial sabe
+   también lo que cambió sin que nadie mirara.
+
+Nada de esto necesita ser administrador. Lo que depende de Windows está en `platform/windows.blood`; Linux y macOS serán
+otra capa de `DiskSystem`: listar, seguir los cambios, el espacio libre y quién usa una carpeta.
+
+Lo guarda en `~/.veinstack/disk`, que se puede borrar entero con el motor apagado:
+
+- El árbol son tres ficheros por disco, unos 80 MB para un millón de carpetas. Van fuera de la base para no engordar sus
+  copias, y se escriben según se lee, así que la memoria no crece con el número de carpetas.
+- `history.db`: el espacio libre, y cada carpeta que cambió 100 MB o más, por horas durante 49 horas y por días
+  durante 90 días.
+
+Medido el 2026-12-30 en C: (1,9 TB, 9,7 millones de ficheros, 1,06 millones de carpetas), solo leyendo y con otros
+agentes trabajando. El prototipo en C solo sirvió para comparar:
+
+| Qué | Antes, en Python | Prototipo en C | Motor en Blood |
+|---|---|---|---|
+| Pasada con prioridad normal y 4 tareas | 204 s | 103 s. Junto al motor: 78 y 58 s | 102 y 63 s |
+| Pasada como la hace `vstack serve` | — | 323 s | 209 s. Con el PC al 100 % por otros programas, 17 min |
+| Procesador de una pasada | — | 119–166 s | 114–150 s |
+| Memoria máxima | — | 42–49 MB | 22 MB, y 35 MB reservados |
+| Seguir los cambios | — | 0,6 % de un núcleo | 0,33 % de un núcleo, con 47.000 cambios en 76 s |
+| Ponerse al día | — | 2,5 s con 100.000 cambios | 0,1 s con 155.401 de crear; 2,0 s con 86.032 de borrar |
+| Contestar `disk map` | — | — | 70–80 ms |
+
+El Python y los 103 y 323 s del prototipo son de horas antes, con otro estado del disco. De tú a tú, uno detrás del
+otro, solo se midieron los 78 y 58 s de C y los 102 y 63 s de Blood: Blood tarda entre un 8 y un 31 % más y usa la mitad
+de memoria.
+
+Lo que no sabe:
+
+- Al volver a leer una carpeta no se ve cuál de los nombres de un fichero es el contado. Lo compartido queda como estaba
+  hasta la pasada siguiente.
+- NTFS solo apunta el tamaño de un fichero cuando se cierra: uno que crece abierto se ve al cerrarlo.
+- El diario de un disco con mucho movimiento guarda pocos minutos. Si `vstack serve` está parado más que eso, hay otra pasada.
+- Las carpetas sin permiso, y lo que el disco guarda para sí, salen aparte en `vstack disk`, no se esconden.
+
 ## Cambios grandes
 
 La lista de ficheros llega entera y el parche de cada uno se pide al verlo, sin el tope de 2 MB o 300 ficheros

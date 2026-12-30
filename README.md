@@ -66,6 +66,8 @@ not use the installer, run `vstack setup --undo`, which stops the board and unli
   leave for you.
 - **Telemetry**: tokens, cost and time by model, project and task.
 - **Browser and phone**: the same interface as a web page. The phone comes in through your own Tailscale and nobody else's.
+- **Disk**: where the space of the PC went, folder by folder, and what grew in the last hour, day or week. It is off until
+  you turn it on, and only reads. For now, from the terminal: `vstack disk`.
 - **Local**: the data stays in SQLite on your PC. It reads [T3 Code](https://github.com/pingdotgg/t3code) and Pi, and
   never writes to their files.
 
@@ -78,6 +80,7 @@ Every package lives in `src`. Dependencies go one way, from the bottom of this t
 | `contracts`, `domain` | Types and JSON shared by all, and rules without disk, database or processes |
 | `sqlite`, `store` | SQLite through the one Windows ships, migrations and all the SQL |
 | `diff`, `git`, `sources` | Diffs, git read in the process, T3 Code, Pi, prices and configuration |
+| `disk` | Where the space of a disk is: one pass, then only what changes |
 | `work`, `usage` | Attempts, review and delivery; consumption, statistics and policy |
 | `boarddata`, `board` | What the board shows, its HTTP server and the way in from the phone |
 | `kit` | Components that know nothing of the rest: theme, controls, log viewer |
