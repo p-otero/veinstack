@@ -1,0 +1,80 @@
+namespace vstack.sources
+
+/// `main` with a file of three lines, and a branch for each of `changes`: its name, a file and what it says there.
+priv fn branched(repo: str, changes: Vec<(str, str, str)>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = commit(init(repo)?, "lamp.txt", "one\ntwo\nthree\n")?
+    for (branch, file, text) in changes {
+        let _ = git(repo, ["checkout", "-q", "-b", branch.clone(), "main"])?
+        let _ = commit(repo, file, text)?
+    }
+    let _ = git(repo, ["checkout", "-q", "main"])?
+}
+
+priv fn side(repo: str, name: str) -> JoinSide needs { Git } { join_side(repo, name) ?? JoinSide { name: "none", sha: "" } }
+
+priv fn sides(repo: str, names: Vec<str>) -> Vec<JoinSide> needs { Git } { [side(repo, name) for name in names] }
+
+test "branches are joined without a change to any branch, checkout or index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Git.Direct(read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-join")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let repo = "${dir.path()}/repo"
+            branched(repo, [("feat/a", "a ñ.txt", "a\n"), ("feat/b", "b.txt", "b\n")])?
+            put(repo, "loose.txt", "x")?
+            let refs = git(repo, ["for-each-ref"])?
+            let base = side(repo, "main")
+            let joined = join_branches(repo, base, sides(repo, ["feat/a", "feat/b"]))?
+            assert joined.clashes == []
+            assert joined.changed == [BranchFiles { name: "feat/a", files: ["a ñ.txt"] }, BranchFiles { name: "feat/b", files: ["b.txt"] }]
+            assert git(repo, ["for-each-ref"])? == refs
+            assert git(repo, ["status", "--porcelain"])? == "?? loose.txt"
+            assert join_side(repo, "feat/none") is .None
+            assert join_side(repo, "--all") is .None
+            let copy = "${dir.path()}/copy"
+            lay_out(repo, joined.commit, copy, read_only_env())?
+            assert path_exists("$copy/a ñ.txt") && path_exists("$copy/b.txt") && !path_exists("$copy/loose.txt")
+            assert git(repo, ["worktree", "list"])?.split("\n").len() == 1
+        }
+    }
+}
+
+test "a clash names the file and the branches, and the ones after it are still looked at" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Git.Direct(read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-clash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let repo = "${dir.path()}/repo"
+            branched(repo, [("feat/a", "lamp.txt", "one\nA\nthree\n"), ("feat/b", "lamp.txt", "one\nB\nthree\n"), ("feat/c", "lamp.txt", "one\nC\nthree\n"), ("feat/d", "d.txt", "d\n")])?
+            let joined = join_branches(repo, side(repo, "main"), sides(repo, ["feat/d", "feat/a", "feat/b", "feat/c"]))?
+            assert joined.clashes == [JoinClash { file: "lamp.txt", first: ["feat/a"], second: "feat/b" }, JoinClash { file: "lamp.txt", first: ["feat/a", "feat/b"], second: "feat/c" }]
+            let _ = commit(repo, "lamp.txt", "one\nmain\nthree\n")?
+            let behind = join_branches(repo, side(repo, "main"), sides(repo, ["feat/a"]))?
+            assert behind.clashes == [JoinClash { file: "lamp.txt", first: ["main"], second: "feat/a" }]
+        }
+    }
+}
+
+test "a copy used again gets the new files, loses the old ones and keeps what is ignored" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Git.Direct(read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-copy")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let (repo, copy) = ("${dir.path()}/repo", "${dir.path()}/copy")
+            let _ = git(init(repo)?, ["config", "core.autocrlf", "false"])?
+            let first = commit(repo, ".gitignore", "built/\n")?
+            let second = commit(repo, "lamp.txt", "lamp\n")?
+            lay_out(repo, second, copy, read_only_env())?
+            put(copy, "built/out.bin", "built")?
+            put(copy, "stray.txt", "left by a test")?
+            put(copy, ".gitignore", "edited by a test")?
+            let before = std.sys.Fs.stat("$copy/lamp.txt")?.modified.ns
+            lay_out(repo, second, copy, read_only_env())?
+            assert std.sys.Fs.stat("$copy/lamp.txt")?.modified.ns == before
+            assert std.text.from_utf8_lossy(std.sys.Fs.read("$copy/.gitignore")?) == "built/\n"
+            assert path_exists("$copy/built/out.bin") && !path_exists("$copy/stray.txt")
+            lay_out(repo, first, copy, read_only_env())?
+            assert !path_exists("$copy/lamp.txt")
+        }
+    }
+}

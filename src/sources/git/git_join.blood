@@ -1,0 +1,104 @@
+/// Branches joined only in the database of the repository: no checkout, no branch and no index of anybody changes.
+namespace vstack.sources
+
+/// The first `git merge-tree --write-tree` is that of 2.38.
+priv const JOIN_AUTHOR: [str; 6] = ["-c", "user.name=VeinStack", "-c", "user.email=check@veinstack.invalid", "-c", "commit.gpgSign=false"]
+/// What a repository may ask for that has no place in a copy of its files.
+priv const COPY_SETTINGS: [str; 8] = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.sparseCheckout=false", "-c", "core.splitIndex=false"]
+priv const LAY_OUT_NS: u64 = 600_000_000_000
+
+/// A branch and the commit it was at.
+@derive(std.Json, Eq, Show)
+pub struct JoinSide {
+    pub name: str,
+    pub sha: str,
+}
+
+/// The files that a branch changes since it left the base.
+@derive(std.Json, Eq, Show)
+pub struct BranchFiles {
+    pub name: str,
+    pub files: Vec<str>,
+}
+
+/// A file that two sides changed in ways git cannot join.
+@derive(std.Json, Eq, Show)
+pub struct JoinClash {
+    pub file: str,
+    /// Those that were joined before and changed it too; the base when none of them did.
+    pub first: Vec<str>,
+    pub second: str,
+}
+
+@derive(Eq, Show)
+pub struct Joined {
+    /// A commit that no branch has. With clashes it lacks the branches that clash.
+    pub commit: str,
+    pub clashes: Vec<JoinClash>,
+    pub changed: Vec<BranchFiles>,
+}
+
+/// The local branch of that name, else whatever commit it names; none without one.
+pub fn join_side(repo: str, name: str) -> Option<JoinSide> needs { Git } {
+    if !valid_ref(name) { return .None }
+    let own = commit_of(repo, "refs/heads/$name")
+    let .Some(sha) = (if own is .Some(_) { own } else { commit_of(repo, name) }) else { return .None }
+    .Some(JoinSide { name: name.clone(), sha })
+}
+
+/// Which of the branches change `file`; the base when none does.
+pub fn owners_of(file: str, changed: Vec<BranchFiles>, base: str) -> Vec<str> {
+    let out = [own.name.clone() for own in changed if own.files.contains(file)]
+    if out.is_empty() { [base.clone()] } else { out }
+}
+
+/// `sides` joined to `base` one after another. One that clashes is left out, so that the clashes of the others show too.
+pub fn join_branches(repo: str, base: JoinSide, sides: Vec<JoinSide>) -> Joined needs { Git } fails { vstack.contracts.VstackError } {
+    let out = Joined { commit: base.sha.clone(), clashes: [], changed: [] }
+    for side in sides {
+        let own = Git.read(repo, ["diff", "--name-only", "--no-renames", "-z", "${base.sha}...${side.sha}", "--"], GitReadOptions {})?
+        let merged = Git.read(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", out.commit.clone(), side.sha.clone()], GitReadOptions { one_is_ok: true })?
+        let found = nul_fields(merged.stdout)
+        if found.is_empty() { fail git_failed(repo, ["merge-tree"], "it named no tree") }
+        for i in 1..found.len() {
+            if out.clashes.any({ clash => clash.second == side.name && clash.file == found[i] }) { continue }
+            out.clashes.push(JoinClash { file: found[i].clone(), first: owners_of(found[i], out.changed, base.name), second: side.name.clone() })
+        }
+        if found.len() == 1 {
+            let args: Vec<str> = [word.clone() for word in JOIN_AUTHOR]
+            let made: Vec<str> = ["commit-tree", found[0].clone(), "-p", out.commit.clone(), "-p", side.sha.clone(), "-m", "Join ${side.name}"]
+            for word in made { args.push(word.clone()) }
+            out.commit = git_text(repo, args)?
+        }
+        out.changed.push(BranchFiles { name: side.name.clone(), files: nul_fields(own.stdout) })
+    }
+    out
+}
+
+priv fn run_in_copy(env: Vec<str>, folder: str, args: Vec<str>) needs { std.sys.Process } fails { vstack.contracts.VstackError } {
+    let command = std.sys.command("git")
+    for word in COPY_SETTINGS { command.args.push(word.clone()) }
+    for word in args { command.args.push(word.clone()) }
+    command.cwd = folder.clone()
+    command.env = .Some(env.clone())
+    command.timeout_ns = LAY_OUT_NS
+    let done = try { std.sys.Process.run_status(command)? } catch { e => fail git_failed(folder, args, start_error(e)) }
+    if !(done.status is .Code(0)) || done.timed_out { fail git_failed(folder, args, vstack.domain.js_trim(done.stderr).split("\n")[0]) }
+}
+
+/// Leaves in `folder`, which is only for this, the files of `commit` and what is ignored there from before, such as
+/// packages; `own_env` is what git runs with. What did not change keeps its date, so whatever was built from it still holds.
+pub fn lay_out(repo: str, commit: str, folder: str, own_env: Vec<str>) needs { Git, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    let common = git_text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let index = "$folder.index"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        // Only one that was ended while it wrote leaves it.
+        remove_file("$index.lock")?
+    } catch { e => fail vstack_error("check_failed", "$folder cannot be used: $e") }
+    let env = own_env.clone()
+    for own in ["GIT_DIR=$common", "GIT_WORK_TREE=$folder", "GIT_INDEX_FILE=$index"] { env.push(own.clone()) }
+    run_in_copy(env, folder, ["read-tree", "--reset", "-u", commit.clone()])?
+    run_in_copy(env, folder, ["checkout-index", "--force", "--all", "--quiet"])?
+    run_in_copy(env, folder, ["clean", "-ffdq"])?
+}
