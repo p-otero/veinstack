@@ -200,12 +200,12 @@ More in [architecture](docs/architecture.md), [environments per task](docs/envir
 
 ## Build
 
-It needs a Windows x86-64 build of Blood 0.0.27, LLVM with `lld-link`, the Visual Studio Build Tools for C++, Node 24 and
-Python 3.
+It needs a Windows x86-64 build of Blood 0.0.27, LLVM with `lld-link`, the Visual Studio Build Tools for C++ and
+Node 24.
 
 ```powershell
 blood pkg fetch
-python src/pack/pack.py dist/vstack.exe
+blood run vstack.pack.main -- dist/vstack.exe
 dist/vstack.exe app
 ```
 
