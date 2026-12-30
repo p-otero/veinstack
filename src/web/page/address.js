@@ -1,4 +1,4 @@
-const NAMES = ['project', 'view', 'task', 'repo', 'branch', 'commit', 'worktree', 'changes', 'tab', 'check', 'file']
+const NAMES = ['project', 'view', 'task', 'repo', 'branch', 'commit', 'worktree', 'changes', 'tab', 'check', 'file', 'folder']
 /** What the page closes on the way back, and how many addresses it remembers to find where that was opened. */
 const CLOSES = ['task', 'check', 'file'], KEPT = 20
 

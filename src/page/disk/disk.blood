@@ -1,0 +1,172 @@
+/// Disk: what fills this computer, folder by folder and project by project, and what moved. It shows what the engine
+/// keeps and changes only whether the disk is watched. `disk_page` draws it.
+namespace vstack.page.disk
+
+pub struct State {
+    pub report: Option<vstack.contracts.DiskReport> = .None
+    /// Why the last read failed.
+    pub error: Option<str> = .None
+    pub projects: Option<vstack.contracts.DiskProjects> = .None
+    pub projects_error: Option<str> = .None
+    /// Which disk, which folder of it and how many of its biggest ones are left out, as they were asked for.
+    pub disk: str = ""
+    pub folder: str = ""
+    pub from: i64 = 0
+    /// None while the person has not picked: the server chooses.
+    pub lately: Option<vstack.contracts.DiskLately> = .None
+    pub view: Option<View> = .None
+    /// What the person has just asked of the watch, until the server answers.
+    pub turning: Option<bool> = .None
+    /// Why that did not go through.
+    pub wrong: str = ""
+    turn: u64 = 0u64
+    /// The last question about the folders and about the projects: the answer to any other comes late.
+    ask: u64 = 0u64
+    projects_ask: u64 = 0u64
+}
+
+/// How the space is split. A narrow page also has there what moved.
+@derive(Eq, Show, Copy)
+pub enum View { Folders, Projects, Moved }
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The screen comes into view.
+    Opened
+    Look
+    Poll(u64)
+    /// Goes into a folder, without so many of its biggest ones.
+    Enter(str, i64)
+    Disk(str)
+    View(View)
+    Lately(vstack.contracts.DiskLately)
+    Watch(bool)
+    /// The server's answer to an `Ask.Call` whose key began with `disk:`, without that start.
+    Answered(str, i64, str)
+}
+
+pub const PAGE: str = "disk-page"
+priv const API: str = "/api/disk"
+/// The engine looks at what changed every fifteen seconds; the first time it says how far it is more often.
+priv const POLL_MS: i64 = 15_000
+priv const READING_MS: i64 = 2_000
+
+pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Poll(_) || msg is .Look }
+
+/// Little is free.
+pub fn State.is_low(d: State) -> bool { if d.report is .Some(own) { own.total > 0 && own.free < own.limit } else { false } }
+
+/// What was picked, or else what the server chose.
+pub fn State.lately_now(d: State) -> vstack.contracts.DiskLately { d.lately ?? (if d.report is .Some(own) { own.lately } else { .Day }) }
+
+/// What is in view. A narrow page begins with what moved when little is free.
+pub fn State.view_now(d: State, narrow: bool) -> View {
+    let own = d.view ?? (if narrow && d.is_low() { .Moved } else { .Folders })
+    if own is .Moved && !narrow { .Folders } else { own }
+}
+
+priv fn read(mut s: vstack.page.State) {
+    let query = vstack.view.Query.new()
+    if s.disk.folder != "" { query.set("folder", .Some(s.disk.folder.clone())) } else if s.disk.disk != "" { query.set("disk", .Some(s.disk.disk.clone())) }
+    if s.disk.from > 0 { query.set("from", .Some("${s.disk.from}")) }
+    if s.disk.lately is .Some(own) { query.set("lately", .Some(vstack.contracts.Literal.text(own))) }
+    let words = query.text()
+    s.disk.ask += 1u64
+    s.asks.push(.Call { key: "disk:read:${s.disk.ask}", method: "GET", path: if words == "" { "$API" } else { "$API?$words" }, body: "" })
+}
+
+priv fn read_projects(mut s: vstack.page.State) {
+    if !(s.disk.view is .Some(.Projects)) { return }
+    s.disk.projects_ask += 1u64
+    s.asks.push(.Call { key: "disk:projects:${s.disk.projects_ask}", method: "GET", path: "$API/projects?lately=${vstack.contracts.Literal.text(s.disk.lately_now())}", body: "" })
+}
+
+priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let reading = if s.disk.report is .Some(own) { own.on && own.as_of is .None } else { false }
+    cmds.after(std.time.millis(if reading { READING_MS } else { POLL_MS }), .Disk(.Poll(s.disk.turn)))
+}
+
+@derive(std.Json)
+priv struct Watch { on: bool }
+
+priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
+    let cut = key.find(":") ?? key.len()
+    let (what, ask) = (key[..cut].clone(), key[std.num.min(cut + 1u64, key.len())..].clone())
+    match what {
+        "read" => {
+            if ask != "${s.disk.ask}" { return }
+            let old: Option<vstack.contracts.DiskReport> = s.disk.report.clone()
+            let got = vstack.page.project.fetched<vstack.contracts.DiskReport>(move old, status, body)
+            s.disk.error = got.error.clone()
+            s.disk.report = got.data.clone()
+        }
+        "projects" => {
+            if ask != "${s.disk.projects_ask}" { return }
+            let old: Option<vstack.contracts.DiskProjects> = s.disk.projects.clone()
+            let got = vstack.page.project.fetched<vstack.contracts.DiskProjects>(move old, status, body)
+            s.disk.projects_error = got.error.clone()
+            s.disk.projects = got.data.clone()
+        }
+        "watch" => {
+            let got = vstack.page.project.fetched<vstack.contracts.DiskReport>(.None, status, body)
+            let wanted = s.disk.turning ?? false
+            s.disk.turning = .None
+            s.disk.wrong = got.error.clone() ?? ""
+            s.asks.push(.Say(if got.error is .Some(why) { "Not saved. $why" } else if wanted { "VeinStack watches this PC" } else { "VeinStack no longer watches this PC" }))
+            read(mut s)
+        }
+        _ => {}
+    }
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Opened => {
+            s.disk.turn += 1u64
+            s.disk.wrong = ""
+            s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+            read(mut s)
+            read_projects(mut s)
+            arm(s, mut cmds)
+        }
+        .Look => { read(mut s); read_projects(mut s) }
+        .Poll(turn) => {
+            if turn != s.disk.turn || !(s.screen is .Disk) { return }
+            arm(s, mut cmds)
+            if !s.hidden && s.detail.task == "" { read(mut s) }
+        }
+        .Enter(folder, from) => {
+            s.disk.folder = move folder
+            s.disk.from = from
+            s.disk.view = .Some(.Folders)
+            read(mut s)
+        }
+        .Disk(name) => {
+            s.disk.disk = move name
+            s.disk.folder = ""
+            s.disk.from = 0
+            read(mut s)
+        }
+        .View(view) => {
+            s.disk.view = .Some(view)
+            read_projects(mut s)
+        }
+        .Lately(lately) => {
+            s.disk.lately = .Some(lately)
+            read(mut s)
+            read_projects(mut s)
+        }
+        .Watch(on) => {
+            if s.disk.turning is .Some(_) { return }
+            s.disk.turning = .Some(on)
+            s.disk.wrong = ""
+            s.asks.push(.Call { key: "disk:watch", method: "POST", path: "$API/watch", body: std.json.encode(Watch { on }) })
+        }
+        .Answered(key, status, body) => {
+            let waited = s.disk.report is .None || (if s.disk.report is .Some(own) { !own.on } else { false })
+            answered(mut s, key, status, body)
+            // From here on it is asked at the pace of a first pass.
+            if waited && s.disk.report is .Some(own) && own.on && own.as_of is .None { s.disk.turn += 1u64; arm(s, mut cmds) }
+        }
+    }
+}
