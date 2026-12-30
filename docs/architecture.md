@@ -347,6 +347,9 @@ Lo guarda en `~/.veinstack/disk`, que se puede borrar entero con el motor apagad
 
 - El árbol son tres ficheros por disco, unos 80 MB para un millón de carpetas. Van fuera de la base para no engordar sus
   copias, y se escriben según se lee, así que la memoria no crece con el número de carpetas.
+- `split`, junto al árbol: de qué es cada carpeta de 100 MB o más (compilación, paquetes, cachés, worktrees, temporales,
+  programas, WSL y Docker, Windows y lo demás). Lo dice el nombre y el sitio de cada carpeta, y las pequeñas son de lo que
+  diga el suyo. Se calcula al acabar cada pasada y, mientras algo cambia, cada 5 minutos.
 - `history.db`: el espacio libre, y cada carpeta que cambió 100 MB o más, por horas durante 49 horas y por días
   durante 90 días.
 
@@ -366,6 +369,16 @@ agentes trabajando. El prototipo en C solo sirvió para comparar:
 El Python y los 103 y 323 s del prototipo son de horas antes, con otro estado del disco. De tú a tú, uno detrás del
 otro, solo se midieron los 78 y 58 s de C y los 102 y 63 s de Blood: Blood tarda entre un 8 y un 31 % más y usa la mitad
 de memoria.
+
+La pantalla «Disk» pide un solo informe (`/api/disk`) con lo libre, el reparto, una carpeta del mapa con lo que hay dentro
+de las grandes, el historial y lo que se movió. Lo que ocupa cada proyecto va aparte (`/api/disk/projects`) y solo se pide
+al mirarlo: suma el repositorio, sus worktrees y las carpetas de sus chats de T3 Code, cada carpeta una vez. La página
+pregunta cada 15 segundos, y cada 2 mientras dura la primera pasada. La ventana contesta ella misma con los ficheros del
+motor; quien vigila es siempre `vstack serve`.
+
+Medido el 2026-12-30 con el servidor de verdad y un disco inventado de 1,3 millones de carpetas: 43 ms el primer informe y
+4 ms los siguientes, 20 KB cada uno; entre 31 y 62 ms una carpeta con miles dentro. En Chrome, de pulsar «Disk» a ver el
+mapa pasan 30–43 ms. Calcular `split` cuesta 113–130 ms y 21 MB.
 
 Lo que no sabe:
 

@@ -8,7 +8,7 @@ para la web. Están listos para sacarlos algún día a una biblioteca; hoy son u
 | Carpeta | Contiene |
 |---|---|
 | `look` | Tema (colores, esquinas, densidad), medidas de las letras, iconos, colores de un cambio y de una terminal |
-| `parts` | Botón, botón de icono, interruptor, píldora, búsqueda, texto en líneas, desplazamiento, avisos al pasar el ratón ; en `bars`, barra al pie de una pantalla, botón ancho, flecha de anterior o siguiente y marca redonda de visto; en `lists`, filas en una caja con sus columnas; en `entry`, caja de una línea con su nombre y opciones de las que se elige una |
+| `parts` | Botón, botón de icono, interruptor, píldora, búsqueda, texto en líneas, desplazamiento, avisos al pasar el ratón ; en `bars`, barra al pie de una pantalla, botón ancho, flecha de anterior o siguiente y marca redonda de visto; en `lists`, filas en una caja con sus columnas; en `treemap`, dónde va la caja de cada tamaño en un mapa por áreas; en `entry`, caja de una línea con su nombre y opciones de las que se elige una |
 | `qr` | El código QR de un texto: `encode` da sus cuadros y `draw` lo pinta, siempre oscuro sobre claro y con su margen |
 | `log` | `log_viewer`: almacén, índice, visor y barra |
 

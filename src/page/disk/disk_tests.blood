@@ -1,0 +1,205 @@
+/// Disk: what it says of an invented computer, and what it asks for.
+namespace vstack.page.tests
+
+priv const DISK_GB: i64 = 1073741824
+priv const DISK_NOW: i64 = 1_798_628_400_000
+priv const SAM_NOTES: str = "C:\\Users\\sam\\notes"
+
+priv fn bytes_of(kind: u64, bytes: i64) -> Vec<i64> { [if i == kind { bytes } else { 0 } for i in 0u64..9u64] }
+
+priv fn tile(name: str, path: str, gb: i64, kind: u64, move inside: Vec<vstack.contracts.DiskTile>) -> vstack.contracts.DiskTile {
+    vstack.contracts.DiskTile { is: if path == "" { .Unread } else { .Folder }, path: "$path", from: 0, name: "$name", bytes: gb * DISK_GB, kinds: bytes_of(kind, gb * DISK_GB), count: 0, inside }
+}
+
+priv fn disk_folder(path: str) -> vstack.contracts.DiskFolder {
+    let inside: Vec<vstack.contracts.DiskTile> = [tile("notes", SAM_NOTES, 300, 0u64, []), tile("films", "C:\\Users\\sam\\films", 200, 8u64, [])]
+    let tiles: Vec<vstack.contracts.DiskTile> = if path == "C:\\" { [tile("Users\\sam", "C:\\Users\\sam", 500, 8u64, move inside), tile("Windows", "C:\\Windows", 60, 7u64, []), tile("", "", 40, 7u64, [])] } else { move inside }
+    vstack.contracts.DiskFolder { path: "$path", from: 0, bytes: 600 * DISK_GB, tiles }
+}
+
+/// A disk that is watched and has been read, with `free` GB left of 1000.
+priv fn disk_report(free: i64) -> vstack.contracts.DiskReport {
+    let low = free < 50
+    let before = free + 38
+    vstack.contracts.DiskReport {
+        disks: [vstack.contracts.DiskName { name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 1000 * DISK_GB, free: free * DISK_GB, limit: 50 * DISK_GB
+        on: true, running: true, reading: .None, failed: .None, as_of: .Some(DISK_NOW - 4_000), kinds: [30 * DISK_GB, 0, 0, 0, 10 * DISK_GB, 0, 0, 60 * DISK_GB, 500 * DISK_GB], folder: .Some(disk_folder("C:\\"))
+        lately: if low { .Hour } else { .Day }
+        then: .Some(vstack.contracts.DiskPoint { at: DISK_NOW - (if low { 3_600_000 } else { 86_400_000 }), free: before * DISK_GB })
+        curve: [vstack.contracts.DiskPoint { at: DISK_NOW - (if low { 3_600_000 } else { 86_400_000 }), free: before * DISK_GB }, vstack.contracts.DiskPoint { at: DISK_NOW, free: free * DISK_GB }]
+        moved_since: .Some(DISK_NOW - 3_600_000), moved: [vstack.contracts.DiskChange { path: "$SAM_NOTES", bytes: 30 * DISK_GB }, vstack.contracts.DiskChange { path: "C:\\Windows", bytes: 0 - 2 * DISK_GB }]
+    }
+}
+
+/// The same before anybody has watched it, or while it is read for the first time.
+priv fn unread_report(on: bool) -> vstack.contracts.DiskReport {
+    let own = disk_report(312)
+    own.on = on
+    own.running = on
+    own.reading = if on { .Some(vstack.contracts.DiskReading { files: 7_100_000, about: .Some(11_600_000), share: .Some(0.61) }) } else { Option<vstack.contracts.DiskReading>.None }
+    own.as_of = .None
+    own.kinds = []
+    own.folder = .None
+    own.then = .None
+    own.moved = []
+    move own
+}
+
+fn Desk.disk(width: f32, report: vstack.contracts.DiskReport) -> Desk {
+    let d = Desk.open(width, 900.0)
+    d.send(.Go(.Disk))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/disk"
+    d.send(.Answered(key, 200, std.json.encode(report)))
+    move d
+}
+
+fn Desk.told_disk(mut d: Desk, path: str, report: vstack.contracts.DiskReport) {
+    let (key, asked, _) = d.only_call()
+    assert asked == path
+    d.send(.Answered(key, 200, std.json.encode(report)))
+}
+
+priv fn disk_place() -> ui.Id { ui.key("vstack").child("shell").child("column").child("content").child("main").child("down").child("page") }
+
+priv fn disk_map_id() -> ui.Id { disk_place().child("main").child("where").child("map") }
+
+test "it says what is free, what fills it and what moved, and its folders open" {
+    let d = Desk.disk(1440.0, disk_report(312))
+    let words = d.words()
+    for own in ["312 GB", "free of 1 TB", "−38 GB since yesterday", "Up to date, read 4 s ago", "Build output", "30 GB", "What moved in the last day", "Not readable"] { assert words.contains(own) }
+    let group = disk_map_id().child("tile0").child("group")
+    assert d.name(group.child("open").child("hit")) == "Users\\sam, 500 GB, open"
+    let inside = group.child("inner").child("tiles").child("tile0").child("face").child("hit")
+    assert d.name(inside) == "notes, 300 GB, mostly Build output, open"
+    assert d.click(inside)
+    let own = disk_report(312)
+    own.folder = .Some(disk_folder(SAM_NOTES))
+    d.told_disk("/api/disk?folder=C%3A%5CUsers%5Csam%5Cnotes", own)
+    // Each step of the path goes back to it.
+    let head = disk_place().child("main").child("where").child("head")
+    assert d.name(head.child("crumb1").child("hit")) == "Users"
+    assert d.click(head.child("crumb2").child("hit"))
+    d.told_disk("/api/disk?folder=C%3A%5CUsers%5Csam", own)
+    assert d.click(head.child("crumb0").child("hit"))
+    assert d.only_call().1 == "/api/disk?folder=C%3A%5C"
+}
+
+test "what no folder has is no button" {
+    let d = Desk.disk(1440.0, disk_report(312))
+    let unread = disk_map_id().child("tile2").child("face")
+    assert d.w.rect_of(unread) is .Some(_) && d.w.rect_of(unread.child("hit")) is .None
+}
+
+test "with little free it says why and leads to the folder" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.disk(width, disk_report(24))
+        assert d.s.disk.is_low() && d.words().contains("sam\\notes grew 30 GB in that time.")
+        assert d.words().contains(if width > 1000.0 { "24 GB free, and it was 62 GB an hour ago" } else { "24 GB free, 62 GB an hour ago" })
+        if width > 1000.0 { assert d.words().contains("Disk, little space is free") } else { assert d.s.disk.view_now(true) is .Moved }
+        assert d.click(disk_place().child("warning").child("show").child("hit"))
+        assert d.only_call().1 == "/api/disk?folder=C%3A%5CUsers%5Csam%5Cnotes"
+        assert d.s.disk.view_now(true) is .Folders
+    }
+    assert !Desk.disk(1440.0, disk_report(50)).s.disk.is_low()
+}
+
+test "it is off until somebody turns it on, and says how far the first pass is" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.disk(width, unread_report(false))
+        assert d.words().contains("See what fills this PC") && d.words().contains("Not watched") && !d.words().contains("Build output")
+        let place = if width > 1000.0 { disk_place().child("main").child("where") } else { disk_place().child("invited") }
+        let button = place.child("invite").child("words").child("watch").child("hit")
+        assert d.name(button) == "Watch this PC"
+        assert d.click(button)
+        assert d.name(button) == "Turning on…"
+        let (key, path, body) = d.only_call()
+        assert path == "/api/disk/watch" && body == "{\"on\":true}"
+        // A second press waits for the first one.
+        let _ = d.click(button)
+        assert d.asked_calls().is_empty()
+        d.send(.Answered(key, 500, "{\"error\":\"the file is in use\"}"))
+        assert d.words().contains("The file is in use") && d.name(button) == "Watch this PC"
+        let _ = d.asked_calls()
+        assert d.click(button)
+        d.send(.Answered(d.only_call().0, 200, std.json.encode(unread_report(true))))
+        d.told_disk("/api/disk", unread_report(true))
+        assert d.words().contains(if width > 1000.0 { "7.1 of about 11.6 million files" } else { "Reading, 61 %" })
+    }
+}
+
+test "the first pass is asked for every two seconds and what is known every fifteen" {
+    let d = Desk.disk(1440.0, unread_report(true))
+    d.wait(2_000u64)
+    d.told_disk("/api/disk", disk_report(312))
+    let _ = d.asked_calls()
+    d.wait(2_000u64)
+    d.told_disk("/api/disk", disk_report(312))
+    d.wait(14_000u64)
+    assert d.asked_calls().is_empty()
+    d.wait(1_000u64)
+    assert d.only_call().1 == "/api/disk"
+    d.send(.Go(.Tasks))
+    d.wait(30_000u64)
+    assert d.asked_calls().is_empty()
+}
+
+test "the projects are asked for when they are looked at, and each one opens where it is" {
+    let some = vstack.contracts.DiskProjects { lately: .Day, projects: [
+        vstack.contracts.DiskProject { name: .Some("Harbour"), path: "C:\\Code\\harbour", worktrees: 12, in_use: 2, bytes: 90 * DISK_GB, kinds: bytes_of(0u64, 90 * DISK_GB), moved: 3 * DISK_GB }
+        vstack.contracts.DiskProject { name: .None, path: "", worktrees: 0, in_use: 0, bytes: 40 * DISK_GB, kinds: bytes_of(4u64, 40 * DISK_GB), moved: 0 }
+    ] }
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.disk(width, disk_report(312))
+        d.send(.Disk(.View(.Projects)))
+        let (key, path, _) = d.only_call()
+        assert path == "/api/disk/projects?lately=day"
+        d.send(.Answered(key, 200, std.json.encode(some)))
+        for own in ["Harbour", "12 worktrees, 2 in use", "+3 GB", "Of no project", "same"] { assert d.words().contains(own) }
+        let row = if width > 1000.0 { disk_place().child("main").child("where").child("project0").child("hit") } else { disk_place().child("projects").child("row").index(0u64).child("line").child("hit") }
+        assert d.click(row)
+        assert d.only_call().1 == "/api/disk?folder=C%3A%5CCode%5Charbour"
+    }
+}
+
+test "another time is asked of the folders and of the projects" {
+    let d = Desk.disk(1440.0, disk_report(312))
+    d.send(.Disk(.Lately(.Week)))
+    assert d.only_call().1 == "/api/disk?lately=week"
+    // An answer to what is no longer asked changes nothing.
+    d.send(.Disk(.Lately(.Hour)))
+    let late = disk_report(24)
+    d.send(.Answered("disk:read:2", 200, std.json.encode(late)))
+    assert !d.s.disk.is_low()
+}
+
+test "a disk that does not answer says so and can be asked again" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Go(.Disk))
+    d.send(.Answered(d.only_call().0, 503, "{\"error\":\"nobody is there\"}"))
+    assert d.words().contains("The disk could not be read") && d.words().contains("Nobody is there")
+    assert d.click(disk_place().child("failed").child("action").child("retry").child("hit"))
+    d.told_disk("/api/disk", disk_report(312))
+    assert !d.words().contains("Nobody is there") && d.words().contains("312 GB")
+}
+
+test "every control of Disk has a name" {
+    for width in [1440.0f32, 800.0f32, 390.0f32] {
+        for report in [disk_report(312), disk_report(24), unread_report(true), unread_report(false)] {
+            let d = Desk.disk(width, report)
+            let (all, nameless) = controls_in(d.s, width, 900.0)
+            assert all > 3u64 && nameless == 0u64
+        }
+    }
+}
+
+test "sizes, times and marks are said short" {
+    assert vstack.page.disk_words.size(312 * DISK_GB) == "312 GB" && vstack.page.disk_words.size(DISK_GB * 114 / 10) == "11.4 GB" && vstack.page.disk_words.size(700 * 1048576) == "700 MB" && vstack.page.disk_words.size(9) == "under 1 MB"
+    assert vstack.page.disk_words.whole(1907 * DISK_GB) == "1.9 TB"
+    assert vstack.page.disk_words.moved(0 - 5 * DISK_GB) == "−5 GB" && vstack.page.disk_words.moved(12) == "no change"
+    assert vstack.page.disk_words.length(4_000) == "4 s" && vstack.page.disk_words.length(720_000) == "12 min" && vstack.page.disk_words.length(260_000_000) == "3 days"
+    assert vstack.page.disk_words.place("C:\\Users\\sam\\.t3\\scratch\\notes") == ".t3\\scratch" && vstack.page.disk_words.place("C:\\Code") == "C:"
+    assert vstack.page.disk_words.marks(312 * DISK_GB, 336 * DISK_GB, false) == [310 * DISK_GB, 320 * DISK_GB, 330 * DISK_GB, 340 * DISK_GB]
+    assert vstack.page.disk_words.marks(24 * DISK_GB, 75 * DISK_GB, true) == [0, 25 * DISK_GB, 50 * DISK_GB, 75 * DISK_GB]
+    assert vstack.page.disk_words.is_in("C:\\Code", "C:\\Code\\a") && !vstack.page.disk_words.is_in("C:\\Code", "C:\\Codes")
+}

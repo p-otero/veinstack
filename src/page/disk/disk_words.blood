@@ -1,0 +1,208 @@
+/// How the Disk screen says sizes, times and what moved.
+namespace vstack.page.disk_words
+
+pub const KINDS: [str; 9] = ["Build output", "node_modules", "Caches", "Worktree files", "Temp", "Programs, games", "WSL and Docker", "Windows", "Your files"]
+
+priv const GB: f64 = 1073741824.0
+priv const MB: f64 = 1048576.0
+pub const MINUTE: i64 = 60_000
+pub const HOUR: i64 = 3_600_000
+pub const DAY: i64 = 86_400_000
+
+/// `11.4`, `312` or `9`: a decimal only where it says something.
+priv fn figure(value: f64) -> str {
+    let tenths = (value * 10.0).round().to_i64()
+    if value >= 100.0 || tenths % 10 == 0 { "${value.round().to_i64()}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+pub fn size(bytes: i64) -> str {
+    let value = bytes.to_f64()
+    if value >= 0.95 * GB { "${figure(value / GB)} GB" } else if value >= MB { "${(value / MB).round().to_i64()} MB" } else if bytes > 0 { "under 1 MB" } else { "0" }
+}
+
+/// The size of a whole disk: `1.9 TB`.
+pub fn whole(bytes: i64) -> str { if bytes.to_f64() >= 1000.0 * GB { "${figure(bytes.to_f64() / 1024.0 / GB)} TB" } else { size(bytes) } }
+
+/// The same without decimals, for a sentence.
+pub fn round_size(bytes: i64) -> str { if bytes.to_f64() >= 10.0 * GB { "${(bytes.to_f64() / GB).round().to_i64()} GB" } else { size(bytes) } }
+
+/// Whether it would be said as a change.
+pub fn is_change(bytes: i64) -> bool { bytes.to_f64().abs() >= MB }
+
+pub fn moved(bytes: i64) -> str { if !is_change(bytes) { "no change" } else if bytes > 0 { "+${size(bytes)}" } else { "−${size(0 - bytes)}" } }
+
+/// `4 s`, `12 min`, `3 h`, `2 days`.
+pub fn length(ms: i64) -> str {
+    if ms < MINUTE { return "${std.num.max(ms, 0) / 1000} s" }
+    if ms < HOUR { return "${ms / MINUTE} min" }
+    if ms < 2 * DAY { return "${ms / HOUR} h" }
+    "${ms / DAY} days"
+}
+
+pub fn span(lately: vstack.contracts.DiskLately) -> i64 { match lately { .Hour => HOUR, .Day => DAY, .Week => 7 * DAY } }
+
+pub fn span_word(lately: vstack.contracts.DiskLately) -> str { match lately { .Hour => "hour", .Day => "day", .Week => "week" } }
+
+/// The moment of the report: its last free space is the one of then.
+pub fn now_of(own: vstack.contracts.DiskReport) -> i64 { if own.curve.is_empty() { 0 } else { own.curve[own.curve.len() - 1u64].at } }
+
+/// What was free then less what is free now, none while the history says nothing.
+pub fn drop(own: vstack.contracts.DiskReport) -> Option<i64> { if own.then is .Some(point) { .Some(point.free - own.free) } else { .None } }
+
+/// How long the history has of what was asked: a history that has just begun does not go so far back.
+priv fn reach(own: vstack.contracts.DiskReport) -> (i64, bool) {
+    let .Some(point) = own.then else { return (0, false) }
+    let ms = now_of(own) - point.at
+    (ms, ms * 10 >= span(own.lately) * 8)
+}
+
+/// `−18 GB since yesterday`.
+pub fn pace(own: vstack.contracts.DiskReport, short: bool) -> str {
+    let .Some(less) = drop(own) else { return "" }
+    let (ms, whole) = reach(own)
+    if ms < MINUTE { return "" }
+    let change = if !is_change(less) { "no change" } else if less > 0 { "−${round_size(less)}" } else { "+${round_size(0 - less)}" }
+    if short { return "$change, ${if !whole { length(ms) } else { match own.lately { .Hour => "1 h", .Day => "1 day", .Week => "1 week" } }}" }
+    if !whole { return "$change in ${length(ms)}" }
+    match own.lately { .Hour => "$change in the last hour", .Day => "$change since yesterday", .Week => "$change in the last week" }
+}
+
+/// `an hour ago`.
+priv fn ago(own: vstack.contracts.DiskReport) -> str {
+    let (ms, whole) = reach(own)
+    if !whole { return "${length(ms)} ago" }
+    match own.lately { .Hour => "an hour ago", .Day => "a day ago", .Week => "a week ago" }
+}
+
+pub fn low_title(own: vstack.contracts.DiskReport, short: bool) -> str {
+    let free = round_size(own.free)
+    let .Some(less) = drop(own) else { return "$free free" }
+    if less.to_f64() < GB { return "$free free" }
+    let before = round_size(own.free + less)
+    if short { "$free free, $before ${ago(own)}" } else { "$free free, and it was $before ${ago(own)}" }
+}
+
+/// The folder deepest inside that explains more than half of what is no longer free, with what it grew.
+pub fn culprit(own: vstack.contracts.DiskReport) -> Option<(str, i64)> {
+    let less = drop(own) ?? 0
+    if less.to_f64() < GB { return .None }
+    let found: Option<(str, i64)> = .None
+    let deepest: u64 = 0u64
+    for row in own.moved {
+        let grew = grown(own, row.path)
+        if grew * 2 > less && row.path.len() > deepest { found = .Some((row.path.clone(), grew)); deepest = row.path.len() }
+    }
+    found
+}
+
+/// What a folder grew with everything inside, as far as the changes in the report say.
+pub fn grown(own: vstack.contracts.DiskReport, path: str) -> i64 {
+    let sum: i64 = 0
+    for row in own.moved { if is_in(path, row.path) { sum += row.bytes } }
+    sum
+}
+
+/// Whether `path` is that folder or something inside it.
+pub fn is_in(folder: str, path: str) -> bool { path == folder || path.starts_with(if folder.ends_with("\\") { "$folder" } else { "$folder\\" }) }
+
+pub fn low_text(own: vstack.contracts.DiskReport) -> str {
+    if culprit(own) is .Some((path, grew)) { return "${tail(path)} grew ${round_size(grew)} in that time." }
+    if (drop(own) ?? 0).to_f64() >= GB { return "No single folder explains it. What moved is below." }
+    "VeinStack warns under ${size(own.limit)}."
+}
+
+pub fn steps(path: str) -> Vec<str> { [step.clone() for step in path.split("\\") if step != ""] }
+
+/// The end of a path, which is what tells it apart.
+pub fn tail(path: str) -> str {
+    let all = steps(path)
+    let from = if all.len() > 3u64 { all.len() - 3u64 } else { 0u64 }
+    std.text.join([all[i].clone() for i in from..all.len()], "\\")
+}
+
+pub fn last(path: str) -> str {
+    let all = steps(path)
+    if all.is_empty() { "" } else { all[all.len() - 1u64].clone() }
+}
+
+/// Where a folder is, without the drive and, deep inside, without the folder of the person.
+pub fn place(path: str) -> str {
+    let all = steps(path)
+    if all.len() < 2u64 { return "" }
+    let from: u64 = if all.len() > 4u64 && all[1u64] == "Users" { 3u64 } else { 1u64 }
+    let words = std.text.join([all[i].clone() for i in from..all.len() - 1u64], "\\")
+    if words == "" { all[0u64].clone() } else { words }
+}
+
+/// A path without its bar at the end, except the root of a disk.
+pub fn join(root: str, all: Vec<str>, count: u64) -> str {
+    if count == 0u64 { return "$root" }
+    let words = std.text.join([all[i].clone() for i in 0u64..count], "\\")
+    if root.ends_with("\\") { "$root$words" } else { "$root\\$words" }
+}
+
+pub fn tile_name(tile: vstack.contracts.DiskTile) -> str {
+    match tile.is {
+        .Folder => tile.name.clone(),
+        .Rest => "${tile.name}, the rest",
+        .Files => "Files here",
+        .More => if tile.count == 0 { "The rest" } else { "${tile.count} more" },
+        .Unread => "Not readable",
+    }
+}
+
+/// The kind that most of it is.
+pub fn most(kinds: Vec<i64>) -> u64 {
+    let best: u64 = 8u64
+    let bytes: i64 = 0
+    for i in 0..kinds.len() { if kinds[i] > bytes { best = i; bytes = kinds[i] } }
+    best
+}
+
+pub fn about(own: vstack.contracts.DiskProject) -> str {
+    if own.name is .None { return "Temp and shared caches" }
+    if own.worktrees == 0 { return "One folder" }
+    let trees = if own.worktrees == 1 { "1 worktree" } else { "${own.worktrees} worktrees" }
+    "$trees, ${if own.in_use == 0 { "none" } else { "${own.in_use}" }} in use"
+}
+
+/// `7.1 of about 11.6 million files`.
+pub fn read_so_far(own: vstack.contracts.DiskReading) -> str {
+    let .Some(about) = own.about else { return "${vstack.view.format_count(own.files)} files so far" }
+    if about < 1_000_000 { return "${vstack.view.format_count(own.files)} of about ${vstack.view.format_count(round_to(about, 1000))} files" }
+    "${figure(own.files.to_f64() / 1000000.0)} of about ${figure(about.to_f64() / 1000000.0)} million files"
+}
+
+priv fn round_to(count: i64, step: i64) -> i64 { (count + step / 2) / step * step }
+
+/// How the disk is: a word for the dot beside it, whether it is busy, and what to say, whole and in short.
+pub struct Standing {
+    pub tone: vstack.kit.theme.Tone
+    pub busy: bool
+    pub text: str
+    pub short: str
+}
+
+pub fn standing(own: vstack.contracts.DiskReport) -> Standing {
+    let age = if own.as_of is .Some(at) { length(now_of(own) - at) } else { "" }
+    if own.failed is .Some(_) && own.on { return Standing { tone: .Destructive, busy: false, text: if age == "" { "The disk could not be read" } else { "The disk could not be read again, this is from $age ago" }, short: "Could not be read" } }
+    if !own.on { return Standing { tone: .Neutral, busy: false, text: if age == "" { "Not watched" } else { "Not watched, this is from $age ago" }, short: if age == "" { "Not watched" } else { "From $age ago" } } }
+    if !own.running { return Standing { tone: .Warning, busy: false, text: if age == "" { "Waiting for VeinStack in the background" } else { "Not watched now, this is from $age ago" }, short: if age == "" { "Waiting" } else { "From $age ago" } } }
+    if own.as_of is .None {
+        let share = if own.reading is .Some(now) { now.share } else { Option<f64>.None }
+        return Standing { tone: .Neutral, busy: true, text: "Reading the disk for the first time, in the background", short: if share is .Some(part) { "Reading, ${(part * 100.0).round().to_i64()} %" } else { "Reading" } }
+    }
+    if own.reading is .Some(_) { return Standing { tone: .Neutral, busy: true, text: "Reading the disk again, this is from $age ago", short: "Reading again" } }
+    Standing { tone: .Success, busy: false, text: "Up to date, read $age ago", short: "Read $age ago" }
+}
+
+/// Four round marks that hold the free space of a time, in bytes. With `floor` they begin at nothing.
+pub fn marks(low: i64, high: i64, floor: bool) -> Vec<i64> {
+    let steps: [f64; 15] = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0]
+    let (least, most) = (if floor { 0.0 } else { low.to_f64() / GB }, high.to_f64() / GB)
+    for step in steps {
+        let start = (least / step).floor() * step
+        if start + 3.0 * step >= most { return [((start + i.to_f64() * step) * GB).to_i64() for i in 0i64..4] }
+    }
+    [((most / 3.0) * i.to_f64() * GB).to_i64() for i in 0i64..4]
+}

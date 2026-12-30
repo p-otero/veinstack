@@ -1,0 +1,33 @@
+namespace vstack.boarddata
+
+/// What git writes in a repository for a worktree of it.
+priv fn note_worktree(repo: str, name: str, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$repo/.git/worktrees/$name")?
+    std.sys.Fs.write_atomic("$repo/.git/worktrees/$name/gitdir", std.bytes.of_str("$folder/.git\n").view_of())?
+}
+
+test "a project has its folder and its worktrees, and one of T3 Code counts only when it is another" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-owners")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = dir.path().replace("\\", "/")
+        for folder in ["repo", "trees/a", "trees/b", "lab"] { std.sys.Fs.make_dir_all("$top/$folder")? }
+        note_worktree("$top/repo", "a", "$top/trees/a")?
+        note_worktree("$top/repo", "b", "$top/trees/b")?
+        note_worktree("$top/repo", "gone", "$top/trees/gone")?
+        let file = "$top/state.sqlite"
+        provide { vstack.sqlite.Open(file, vstack.sqlite.Options {}) } {
+            sql.exec_script("CREATE TABLE projection_projects (workspace_root TEXT, deleted_at TEXT); CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT)")?
+            for root in ["repo", "trees/a", "repo/docs", "lab", ""] { let _ = sql"INSERT INTO projection_projects VALUES (${"$top/$root"}, NULL)".exec()? }
+            let _ = sql"INSERT INTO orchestration_v2_projection_threads VALUES ('t', NULL, NULL, ${"{\"worktreePath\":\"$top/trees/b\"}"})".exec()?
+        }
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let _ = new_project("$top/repo")?
+                let owners = disk_owners(file)?
+                assert ["${own.name} ${own.worktrees.len()} ${own.in_use}" for own in owners] == ["demo 2 1", "lab 0 0"]
+                provide { vstack.disk.WindowsDisk } { provide { vstack.disk.DiskSystem.Windows } { assert disk_projects("$top/home", owners, .Day)?.projects.is_empty() } }
+            }
+        }
+    }
+}

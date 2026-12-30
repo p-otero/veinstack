@@ -12,6 +12,8 @@ pub struct Pace {
     pub keep_ms: i64 = 300_000,
     /// The same when a folder has just changed enough to be told.
     pub keep_soon_ms: i64 = 60_000,
+    /// How often it works out again what the folders are made of, while they change.
+    pub split_ms: i64 = 300_000,
     /// How long it waits to read again a disk that failed or whose journal was lost.
     pub retry_ms: i64 = 600_000,
 }
@@ -32,6 +34,9 @@ priv struct Watching {
     kept_at: i64,
     /// Something worth saying is not in the history yet.
     has_news: bool = false,
+    /// The folders are not the ones of the last split.
+    is_split_old: bool = false,
+    split_at: i64,
     read_at: i64,
     /// A reason to read the whole disk again.
     again: bool = false,
@@ -119,7 +124,7 @@ priv fn begin(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> Option
         if usable(dir) is .Some(head) {
             let now = now_ms()
             write_state(home, disk.name, DiskState { doing: "watching", at: now, since: now })
-            return .Some(Watching { disk: disk.clone(), place: DiskSystem.open(disk.root)?, dir: dir.clone(), at: head.journal, left: Unsettled.none(), ledger: recalled(home, disk.name, now), kept_at: 0, read_at: head.scanned_at })
+            return .Some(Watching { disk: disk.clone(), place: DiskSystem.open(disk.root)?, dir: dir.clone(), at: head.journal, left: Unsettled.none(), ledger: recalled(home, disk.name, now), kept_at: 0, is_split_old: !(std.sys.Fs.exists(part(dir, "split")) ?? false), split_at: 0, read_at: head.scanned_at })
         }
     }
     read_whole(home, disk, stopping)?
@@ -145,7 +150,7 @@ priv fn read_whole(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> O
     std.sys.Fs.make_dir_all(dir)?
     write_state(home, disk.name, DiskState { doing: "reading", at: now, since: now })
     let made = full_pass(PassRequest { root: disk.root.clone(), dir: dir.clone() }, stopping, now) { progress =>
-        write_state(home, disk.name, DiskState { doing: "reading", at: now_ms(), since: now, files: progress.files, folders: progress.folders })
+        write_state(home, disk.name, DiskState { doing: "reading", at: now_ms(), since: now, files: progress.files, folders: progress.folders, bytes: progress.bytes })
         is_on(home)
     }?
     let .Some(meanwhile) = move made else {
@@ -160,7 +165,7 @@ priv fn read_whole(home: str, disk: Disk, stopping: std.sync.Channel<bool>) -> O
     std.sys.Fs.write_atomic(part(own_dir(home, disk.name), "current"), std.bytes.of_str("$now").view_of())?
     remove_others(home, disk.name, dir)
     write_state(home, disk.name, DiskState { doing: "watching", at: now_ms(), since: now_ms() })
-    .Some(Watching { disk: disk.clone(), place, dir, at: at ?? JournalAt { list: 0, next: 0 }, left, ledger, kept_at: 0, read_at: now })
+    .Some(Watching { disk: disk.clone(), place, dir, at: at ?? JournalAt { list: 0, next: 0 }, left, ledger, kept_at: 0, split_at: now, read_at: now })
 }
 
 /// Puts in the new tree what changed while it was read, and in the ledger what is different from the tree of before:
@@ -175,6 +180,7 @@ priv fn finish_pass(place: Place, disk: Disk, dir: str, before: Option<str>, mov
     tree.head.apart = (space.total - space.free).to_i64() - tree.folder(0)?.total.to_i64()
     tree.head.as_of = now_ms()
     tree.publish()?
+    keep_split(dir, mut tree)?
     if before is .Some(old) { if usable(old) is .Some(_) { ledger.add(difference(old, mut tree)?) } }
     left
 }
@@ -282,6 +288,7 @@ priv fn Watching.go_round(mut w: Watching, home: str, stopping: std.sync.Channel
         let kept: Result<(), DiskError> = try w.keep(home, now)
         if kept is .Err(why) { write_state(home, w.disk.name, DiskState { doing: "watching", at: now, since: now, why: .Some(why.message.clone()) }) }
     }
+    if w.is_split_old && now - w.split_at >= pace.split_ms { w.split(now) }
     let patience = if w.at.list == 0 { DRIFT_MS } else { pace.retry_ms }
     if !w.again || now - w.read_at < patience { return true }
     let read: Result<Option<Watching>, str> = read_or_say(home, w.disk, stopping)
@@ -329,7 +336,19 @@ priv fn Watching.round(mut w: Watching, now: i64) needs { DiskSystem, std.sys.Fs
     tree.publish()?
     w.at = at
     if moved.is_worth_saying() { w.has_news = true }
+    if !moved.folders.is_empty() || !moved.gone.is_empty() { w.is_split_old = true }
     w.ledger.add(moved)
+}
+
+/// Without it the screen says how big everything is, but not of what kind.
+priv fn Watching.split(mut w: Watching, now: i64) needs { std.sys.Fs } {
+    w.split_at = now
+    let made: Result<(), std.sys.IoError> = try {
+        let tree = Tree.open(w.dir, false)?
+        defer Tree.close(move tree)
+        keep_split(w.dir, mut tree)?
+    }
+    if made is .Ok(_) { w.is_split_old = false }
 }
 
 /// Writes in the history what is free and what has grown until now.
