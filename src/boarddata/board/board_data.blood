@@ -33,6 +33,9 @@ pub struct BoardOptions {
     pub artifact_base: Option<str> = .None,
     /// What a server's sync schedule last did; a snapshot has no schedule.
     pub sync: vstack.usage.SyncReport = vstack.usage.SyncReport { running: false, error: .None, skipped: .None },
+    /// Whether to wait for git and GitHub the first time they are asked about a project, which takes seconds. A page that
+    /// does not is given without the place of the code, and `read_codes` brings it for the next one.
+    pub waits: bool = true,
 }
 
 /// What a board is read with.
@@ -104,15 +107,22 @@ priv fn jobs_of(sizes: Vec<u64>) -> Vec<Job> {
     out
 }
 
+/// How many tasks each project has to ask git and GitHub about: none in one of `unread`.
+priv fn sizes_of(boards: Vec<OpenBoard>, unread: Set<str>) -> Vec<u64> {
+    [if unread.contains(open.board.project.id) { 0 } else { open.records.with(|records: ProjectRecords| -> u64 { records.records.tasks.len() }) } for open in boards]
+}
+
 /// Git and GitHub answers for every task, by project and task place.
 priv fn codes_of(boards: Vec<OpenBoard>, sizes: Vec<u64>) -> Vec<Map<u64, TaskCode>> needs { Located, vstack.sources.Git, std.sys.Fs, std.tasks.Tasks } {
     let places: Vec<u64> = [at for at in 0..boards.len()]
-    let contexts = std.tasks.par_map_dynamic(places.view_of(), 1, |at: u64| -> LocationContext {
-        location_context(boards[at].board.project.root_path, boards[at].board.project.remote_url, boards[at].board.config)
+    let contexts = std.tasks.par_map_dynamic(places.view_of(), 1, |at: u64| -> Option<LocationContext> {
+        if sizes[at] == 0 { return .None }
+        .Some(location_context(boards[at].board.project.root_path, boards[at].board.project.remote_url, boards[at].board.config))
     })
     let jobs = jobs_of(sizes)
     let found = std.tasks.par_map_dynamic(jobs.view_of(), 1, |job: Job| -> TaskCode {
-        boards[job.board].records.with(|records: ProjectRecords| -> TaskCode { task_code(boards[job.board].board, records, job.task, contexts[job.board]) })
+        let .Some(context) = contexts[job.board] else { return TaskCode {} }
+        boards[job.board].records.with(|records: ProjectRecords| -> TaskCode { task_code(boards[job.board].board, records, job.task, context) })
     })
     let out: Vec<Map<u64, TaskCode>> = [Map.new() for _size in sizes]
     for at in 0..jobs.len() { out[jobs[at].board].insert(jobs[at].task, found[at].clone()) }
@@ -131,9 +141,8 @@ priv fn project_views(open: OpenBoard, codes: Map<u64, TaskCode>, now_ms: i64, b
     })
 }
 
-priv fn all_views(boards: Vec<OpenBoard>, now_ms: i64, base: Option<str>) -> Vec<vstack.contracts.TaskView> needs { std.sys.Clock, std.sys.Fs, Located, vstack.sources.Git, std.tasks.Tasks } {
-    let sizes: Vec<u64> = [open.records.with(|records: ProjectRecords| -> u64 { records.records.tasks.len() }) for open in boards]
-    let codes = codes_of(boards, sizes)
+priv fn all_views(boards: Vec<OpenBoard>, unread: Set<str>, now_ms: i64, base: Option<str>) -> Vec<vstack.contracts.TaskView> needs { std.sys.Clock, std.sys.Fs, Located, vstack.sources.Git, std.tasks.Tasks } {
+    let codes = codes_of(boards, sizes_of(boards, unread))
     let out: Vec<vstack.contracts.TaskView> = []
     for at in 0..boards.len() {
         let (views, _) = project_views(boards[at], codes[at], now_ms, base, MAX_THUMBNAILS_BYTES)
@@ -142,16 +151,30 @@ priv fn all_views(boards: Vec<OpenBoard>, now_ms: i64, base: Option<str>) -> Vec
     out
 }
 
-/// One task of the selected project as the whole page has it.
+/// Asks git and GitHub what the pages given so far went without.
+fn read_codes(cache: BoardCache, options: BoardOptions) needs { BoardReads } fails { vstack.contracts.VstackError } {
+    let waiting = cache.waiting()
+    if waiting.is_empty() { return }
+    let projects = [project.clone() for project in vstack.store.list_projects()? if waiting.contains(project.id)]
+    let boards = open_boards(cache, projects, options, snapshot_ms(options.at)?, vstack.store.generation()?)?
+    let _ = codes_of(boards, sizes_of(boards, Set.new()))
+    close_boards(move boards)
+    cache.keep_located(waiting)
+}
+
+/// One task of the selected project as the whole page has it: without the place of its code while the page lacks it.
 fn one_view(cache: BoardCache, options: BoardOptions, key: str) -> Option<vstack.contracts.TaskView> needs { BoardReads } fails { vstack.contracts.VstackError } {
     let page = open_page(cache, options)?
     let out: Option<vstack.contracts.TaskView> = .None
     for open in page.boards {
         let .Some(at) = open.board.places.lookup(key) else { continue }
-        let context = location_context(open.board.project.root_path, open.board.project.remote_url, open.board.config)
+        let context: Option<LocationContext> = if page.unread.contains(open.board.project.id) { .None } else {
+            .Some(location_context(open.board.project.root_path, open.board.project.remote_url, open.board.config))
+        }
         let left = MAX_THUMBNAILS_BYTES
         out = .Some(open.records.with(|records: ProjectRecords| -> vstack.contracts.TaskView {
-            task_view(open.board, records, at, task_code(open.board, records, at, context), page.now_ms, options.artifact_base, mut left)
+            let code = if context is .Some(ctx) { task_code(open.board, records, at, ctx) } else { TaskCode {} }
+            task_view(open.board, records, at, code, page.now_ms, options.artifact_base, mut left)
         }))
     }
     page.close()
@@ -190,6 +213,8 @@ struct OpenPage {
     chats: Map<str, vstack.contracts.BoardChat>,
     time_zone: str,
     boards: Vec<OpenBoard>,
+    /// The projects whose code nobody has looked up yet.
+    unread: Set<str>,
 }
 
 priv fn open_inbox(boards: Vec<OpenBoard>, projects: Vec<vstack.contracts.Project>, options: BoardOptions) -> vstack.contracts.InboxView needs { BoardReads } fails { vstack.contracts.VstackError } {
@@ -216,11 +241,12 @@ fn open_page(cache: BoardCache, options: BoardOptions) -> OpenPage needs { Board
     let selected: Option<vstack.contracts.Project> = if options.project_id is .Some(id) { .Some(located([vstack.store.get_project(id)?], options.t3_state)[0].clone()) } else { .None }
     let included: Vec<vstack.contracts.Project> = if selected is .Some(project) { [project.clone()] } else { projects.clone() }
     let generation = vstack.store.generation()?
+    let unread: Set<str> = if options.waits { Set.new() } else { cache.leave_out([project.id.clone() for project in included]) }
     let boards = open_boards(cache, included, options, now_ms, generation)?
     let inbox: Result<vstack.contracts.InboxView, vstack.contracts.VstackError> = try open_inbox(boards, projects, options)
     let chats: Option<Map<str, vstack.contracts.BoardChat>> = try chats_of(boards, projects, options.t3_state)
     match move inbox {
-        .Ok(inbox) => OpenPage { now_ms, projects, selected, generation, inbox: move inbox, chats: chats ?? Map.new(), time_zone: machine_time_zone(), boards: move boards },
+        .Ok(inbox) => OpenPage { now_ms, projects, selected, generation, inbox: move inbox, chats: chats ?? Map.new(), time_zone: machine_time_zone(), boards: move boards, unread },
         .Err(e) => {
             close_boards(move boards)
             fail e
@@ -241,6 +267,7 @@ fn OpenPage.mark(page: OpenPage, prices: str) -> str needs { Located, std.sys.Cl
     for open in page.boards { for root in open.board.other_roots { roots.push(root.clone()) } }
     let out = "${page.generation}\n${Located.mark(roots)}\n${page.time_zone}\n$prices\n${vstack.contracts.encode(page.inbox)}\n"
     for project in page.projects { if page.chats.lookup(project.id) is .Some(chat) { out.push("${project.prefix} ${vstack.contracts.encode(chat)}\n") } }
+    for open in page.boards { if page.unread.contains(open.board.project.id) { out.push("${open.board.project.prefix} without its code\n") } }
     for open in page.boards { out.push(open.records.with(|own: ProjectRecords| -> str { open.board.mark(own, page.now_ms) })) }
     vstack.board.sha256_hex(out)
 }
@@ -254,15 +281,17 @@ struct BarePage {
     project: Option<str>,
     projects: Vec<BoardProject>,
     time_zone: str,
+    /// Whether the place of the code of some task is still to come.
+    locating: bool,
 }
 
 fn OpenPage.bare(move page: OpenPage, options: BoardOptions) -> BarePage needs { BoardReads } fails { vstack.contracts.VstackError } {
-    let OpenPage { now_ms, projects, selected, generation: _, inbox, chats, time_zone, boards } = move page
-    let tasks = all_views(boards, now_ms, options.artifact_base)
+    let OpenPage { now_ms, projects, selected, generation: _, inbox, chats, time_zone, boards, unread } = move page
+    let tasks = all_views(boards, unread, now_ms, options.artifact_base)
     let stages = stage_union(boards)
     close_boards(move boards)
     BarePage {
-        tasks, stages, inbox, time_zone,
+        tasks, stages, inbox, time_zone, locating: !unread.is_empty(),
         sync: vstack.usage.sync_view(options.sync)?,
         project: if selected is .Some(project) { .Some(project.prefix.clone()) } else { .None },
         projects: [BoardProject { prefix: project.prefix.clone(), name: project.name.clone(), coordinator: chats.lookup(project.id) } for project in projects],
