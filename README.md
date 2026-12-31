@@ -5,7 +5,7 @@
 <h1 align="center">VeinStack</h1>
 
 <p align="center">
-  The task board for your coding agents. They do the work; you see the proof and decide.
+  A full stack on top of <a href="https://github.com/pingdotgg/t3code">T3 Code</a> to run your team of coding agents: a Meta thread that plans and delegates, an overview of every task, and review with proof, screenshots and cost before anything is merged.
 </p>
 
 <picture>
@@ -13,40 +13,90 @@
   <img src="docs/images/board-light.png" alt="The board of a project: tasks in To do, Working, Review, Blocked and Done, each with its model, its cost and how many of its checks passed" />
 </picture>
 
-You ask for something in a chat. One agent, the coordinator, splits it into tasks and hands each one to another agent.
-VeinStack keeps what each task must do, who did it, what it cost and how it was checked, and brings you only what needs
-you: a question, or finished work to approve.
+> **It needs T3 Code.** Your agents run there, with the models you have there, such as Claude or GPT. VeinStack runs no model:
+> without T3 Code there is no Meta thread, no agents and nothing to review.
 
 It is for whoever works with several coding agents at once, on their own PC, and wants to know what each one did without
-reading every chat. The agents run in [T3 Code](https://github.com/pingdotgg/t3code), with the models you have there,
-such as Claude or GPT. VeinStack runs no model.
+reading every chat.
 
 It is one Windows program with the window, the commands for the agents and the page for a browser or a phone. It is written
 in pure [Blood](https://github.com/anomalyco/blood): no Electron, no WebView, no Node.
 
 > **Alpha.** It is for Windows only, and commands, screens and data may still change.
 
-## How it works
+## The Meta thread
 
-1. **You say what you want.** `/vstack` in a chat of T3 Code makes it the coordinator of the project. On the board it is
-   the project's Meta Thread.
-2. **It hands out the work.** Each task has a goal and a list of checks. The coordinator picks a model for it and starts
-   an agent, which reads its brief from VeinStack.
-3. **The agent works and reports.** What it did, the result of each check, what it could not check, its screenshots and
-   its commits go to the board. The coordinator gets one line, so its chat stays short.
-4. **You decide.** Look at the screenshots, start the app of that branch, read the diff, write notes on top of any of
-   them, and approve or send it back.
+`/vstack` in a chat of T3 Code makes it the Meta thread of the project: the agent that coordinates the others.
+
+- **It plans.** You say what you want, and it splits it into tasks, each with a goal and a list of checks.
+- **It delegates.** It gives each task to one of the models that are on in T3 Code, knowing how much of each subscription is
+  left. Each agent reads its brief from VeinStack and reports there, and the Meta thread gets one line.
+- **It asks you in the Inbox**, with the options and the one it recommends. Answer there and the chat goes on.
+- **It remembers.** Your decisions and limits stay in VeinStack, not only in the chat. When the chat gets long, it notes what
+  is missing and **its context is emptied by itself, in the same chat**: it goes on from its notes and a handover, the agents
+  at work still report to it, and you still see the whole conversation. You can also leave it for when you ask.
+
+## The overview
+
+- **Tasks**: every task of a project by state, as a board, a table or a backlog, with its model, its cost, how many of its
+  checks passed and what waits for you.
+- **Each task**: its brief, every attempt with its evidence, and the chats that worked on it.
+- **Telemetry**: tokens, estimated cost and time by model, project and task.
+
+## The review
+
+Finished work waits for you with what its agent advises, what proves each check and what nobody has checked.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/review-dark.png" />
   <img src="docs/images/review-light.png" alt="The review of a task: what its agent advises, what nobody has checked, the checks that passed and the screenshots of what it built, with Approve and Reject" />
 </picture>
 
+- **Screenshots and videos** of what each agent built. **Annotate** draws and writes on them, on the diff or on the report,
+  and your notes reach the agent that repairs it.
+- **Try it**: starts the app of a task from its own copy of the code. A branch with database migrations asks first where they
+  run: a copy, an empty database or the shared one.
+- **Changes**: the diff of the task, which loads as you read it. A task can change the back and the front in two
+  repositories: the review groups the changes by repository, and Try it starts both together.
+- **Another model** can review the work before you: only if you ask, after each task, once at the end, or when the Meta thread
+  sees the need.
+- **`vstack check`**: before a merge, joins the finished branches in a copy and runs your tests over the result, outside the
+  chat and without touching any branch. The Meta thread gets one line: passed, or what failed.
+
+You approve it or send it back with your notes.
+
+## The rest of the stack
+
+- **Git**: the branches, commits and worktrees of every repository of the project.
+- **Environments**: each worktree runs its app with its own address and its own `.env`, so several run at once.
+- **Disk**: with under 50 GB free every screen says so. Turn on its watching, which only reads, and it shows what fills the
+  PC by folder and by project, what grew in the last hour, day or week, and the chat at work in the folder that grew.
+- **Phone**: the same board, through your own [Tailscale](https://tailscale.com) and only for your account.
+- **Local**: your data stays in SQLite on your PC. VeinStack reads T3 Code and Pi, and never writes to their files.
+
+<table>
+  <tr>
+    <td width="76%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.png" />
+        <img src="docs/images/disk-light.png" alt="Disk: little space is left, the folder that grew 30 GB in an hour and the task whose agent works there" />
+      </picture>
+    </td>
+    <td width="24%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/phone-dark.png" />
+        <img src="docs/images/phone-light.png" alt="The same review on a phone" />
+      </picture>
+    </td>
+  </tr>
+</table>
+
+The project in these pictures is invented.
+
 ## Install
 
-It needs 64-bit Windows, where it has been tried on Windows 11, and [git](https://git-scm.com).
-T3 Code is what lets it hand work to agents; without it you still have the board, the
-changes and the environments.
+It needs 64-bit Windows, where it has been tried on Windows 11, [git](https://git-scm.com) and
+[T3 Code](https://github.com/pingdotgg/t3code), with at least one model turned on there.
 
 1. Download `VeinStack-VERSION-setup.exe` from [Releases](https://github.com/p-otero/veinstack/releases) and run it. It
    installs for you alone, without an administrator: the program in `%LOCALAPPDATA%\Programs\VeinStack`, VeinStack in the
@@ -77,76 +127,16 @@ not use the installer, run `vstack setup --undo`, which stops the board and unli
 
 ## First steps
 
-**With agents.** In a chat of your project in T3 Code:
+In a chat of your project in T3 Code:
 
 ```text
 /vstack add a health endpoint and show its state on the home page
 ```
 
-That chat becomes the coordinator. For a single change without handing it out, `/vstack direct` and what you want: the
-same chat does it, and it stays on the board. Asking for it in your own words does the same.
-
-**By hand.** Without any agent, to see what a task is:
-
-```powershell
-vstack task add --title "Add a health endpoint" --goal "Monitoring can tell whether the API is up" --acceptance "GET /health answers 200" --acceptance "A test covers it"
-vstack task list
-vstack app
-```
+That chat becomes the Meta thread. For a single change without delegating it, `/vstack direct` and what you want: the same
+chat does it, and it stays on the board. Asking for it in your own words does the same.
 
 `vstack help` lists every command, and `vstack help <command>` explains one.
-
-## What it does
-
-**The work**
-
-- **Board**: the tasks of each project by state, with their model, cost, checks and what waits for you.
-- **Coordinator**: it hands each task to one of the models that are on in T3 Code, knowing how much of each
-  subscription is left. You say when another model reviews the work: only if you ask, after each task, once at
-  the end, or when the coordinator sees the need.
-- **Inbox**: the questions of the agents, with their options and the one they recommend. Answer there and the chat goes on.
-- **Memory**: your decisions and limits stay in VeinStack, not only in the chat. When the coordinator's chat gets long, it
-  notes what is missing and **its context is emptied by itself, in the same chat**: it goes on from its notes and a handover,
-  the agents at work still report to it, and you still see the whole conversation. You can also leave it for when you ask.
-
-**The review**
-
-- **Screenshots and videos** of what each agent built. **Annotate** draws and writes on them, on the diff or on the report,
-  and your notes reach the agent that repairs it.
-- **Try it**: starts the app of a task from its own copy of the code, with its own address and `.env`, next to the others.
-  A branch with database migrations asks first where they run: a copy, an empty database or the shared one.
-- **Changes and Git**: branches, commits and worktrees, with fast diffs that load as you read them.
-- **Several repositories**: a task can change the back and the front, each in its own. The review groups the changes by
-  repository, and Try it starts both together.
-- **`vstack check`**: joins the finished branches in a copy and runs your tests over the result, outside the chat and without
-  touching any branch. The coordinator gets one line: passed, or what failed.
-
-**Your PC**
-
-- **Telemetry**: tokens, estimated cost and time by model, project and task.
-- **Disk**: with under 50 GB free every screen says so. Turn on its watching, which only reads, and it shows what fills the
-  PC by folder and by project, what grew in the last hour, day or week, and the chat at work in the folder that grew.
-- **Phone**: the same board, through your own [Tailscale](https://tailscale.com) and only for your account.
-- **Local**: your data stays in SQLite on your PC. VeinStack reads T3 Code and Pi, and never writes to their files.
-
-<table>
-  <tr>
-    <td width="76%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/disk-dark.png" />
-        <img src="docs/images/disk-light.png" alt="Disk: little space is left, the folder that grew 30 GB in an hour and the task whose agent works there" />
-      </picture>
-    </td>
-    <td width="24%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/images/phone-dark.png" />
-        <img src="docs/images/phone-light.png" alt="The same review on a phone" />
-      </picture>
-    </td>
-  </tr>
-</table>
-
-The project in these pictures is invented.
 
 ### Several repositories
 
