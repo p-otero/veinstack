@@ -535,19 +535,27 @@ chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen des
 «Ideas» (`src/page/ideas`) guarda lo que la persona apunta para luego, de un proyecto o de ninguno. No es la bandeja «Inbox», que son
 preguntas de los agentes.
 
-- **Ningún agente las lee** (P). No hay orden de `vstack` ni herramienta de MCP que las dé, y ni los encargos ni un chat que empieza limpio
-  las nombran. `coordinate.mjs` deja una escrita y mira que no salga en nada de lo que leen.
-- **El Markdown se nota solo.** Una nota corta se cambia donde se lee. Si el texto lleva marcas (`vstack.view.note_face`), se lee compuesto y
-  «Edit» enseña lo escrito.
+- **Ningún agente las lee** (P) hasta que la persona envía una. No hay orden de `vstack` ni herramienta de MCP que las dé, y ni los encargos
+  ni un chat que empieza limpio las nombran. `coordinate.mjs` deja una escrita y mira que no salga en nada de lo que leen.
+- **El Markdown se nota solo.** Una nota corta se cambia donde se lee. Si el texto lleva marcas (`vstack.view.note_face`), se lee compuesto
+  y «Edit» enseña lo escrito.
 - **Se guarda sola**: al dejar de escribir un momento y al salir. Cada cambio de texto lleva el que había (`was`): si otro lo cambió
   entretanto, el servidor lo rechaza y la persona elige con cuál se queda.
-- **Quitar un proyecto no quita sus ideas**: se quedan sin proyecto. Las etiquetas van en minúsculas y con guiones (`vstack.domain.idea_tag`),
-  y una deja de existir cuando no la lleva ninguna idea.
+- **«Send to a thread…» la lleva al Meta Thread de un proyecto** (`src/work/inbox/ideas.blood`): sus palabras tal cual, lo que la persona
+  añada y el encargo de hablarla con ella antes de hacer tareas. Sale como los demás mensajes del tablero, así que espera con T3 Code
+  cerrado y, antes de cada intento, se mira si ya está en el chat. Enviarla no cambia su proyecto.
+- **Llega una sola vez.** Quien envía dice con qué mensaje la vio por última vez (`last`): una segunda pulsación u otra ventana se rechazan.
+- «Sent» dice cómo va. La que espera se puede retirar; la que ya llegó se rechaza, y «Back to Open» solo la devuelve a la lista.
+- **De idea a tarea**: el mensaje lleva `--idea <id>`, que `vstack task add` guarda, y «Sent» enseña cada tarea con su estado.
+- **Quitar un proyecto no quita sus ideas**: se quedan sin proyecto, y las enviadas a su chat vuelven a «Open». Las etiquetas van en
+  minúsculas y con guiones (`vstack.domain.idea_tag`), y una deja de existir cuando no la lleva ninguna idea.
 - En el móvil se entra por el menú lateral: la barra de abajo no la lleva (P).
-- Se leen al entrar en la pantalla y al volver a la ventana. Una que sigue a la vista no se entera por sí misma de lo escrito en el móvil.
+- Se leen al entrar en la pantalla y al volver a la ventana; con alguna enviada, también al cambiar el tablero y mientras espera. Una que
+  sigue a la vista no se entera por sí misma de lo escrito en el móvil.
 
-Están en las tablas `ideas` e `idea_tags`. Las rutas, en `src/board/server/idea_routes.blood`: `GET /api/ideas` y `POST /api/ideas/add`,
-`change` y `remove`. Todas responden con la lista entera.
+Están en las tablas `ideas`, `idea_tags` e `idea_tasks`, y `ideas.message_id` es su mensaje de `coordinator_messages`. Las rutas, en
+`src/board/server/idea_routes.blood`: `GET /api/ideas` y `POST /api/ideas/add`, `change`, `remove`, `send`, `unsend` y `reopen`. Todas
+responden con la lista entera.
 
 ## Un proyecto con varios repositorios
 

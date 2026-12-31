@@ -1,0 +1,58 @@
+/// An idea of the person on its way to the chat that coordinates a project. It goes with the other messages of the board, so
+/// it waits while T3 Code is closed and is looked for in the chat before every try.
+namespace vstack.work
+
+priv fn refused_idea(message: str) -> vstack.contracts.VstackError { vstack_error("conflict", message) }
+
+/// The id at the end links the task that comes of it, and makes the text of each idea its own.
+priv fn idea_text(id: str, words: str, more: str) -> str {
+    let added = vstack.domain.js_trim(more)
+    let theirs = if added.is_empty() { "" } else { "\n\nWhat they add:\n\n$added" }
+    "The person sends you an idea from VeinStack. Word for word:\n\n$words$theirs\n\n--- End of the idea ---\nIt is an idea, not work they have decided on. Talk it over with them before you make any task. Give each task that comes of it --idea $id in vstack task add, so that they see in VeinStack what became of the idea."
+}
+
+/// Whether VeinStack still tries by itself to take it there.
+pub fn is_idea_waiting(sent: vstack.contracts.IdeaSent) -> bool { !(sent.state is .Sent) && !needs_person(sent.error) }
+
+/// Queues the idea for the chat that coordinates the project. One that is on its way, or that went meanwhile from another
+/// window, is not queued twice.
+pub fn send_idea(ask: vstack.contracts.SendIdea) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { queue_idea(ask)? } }?
+}
+
+priv fn queue_idea(ask: vstack.contracts.SendIdea) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let words = vstack.store.idea_words(ask.id)?
+    let last = vstack.store.idea_message(ask.id)?
+    let seen: Option<str> = if last is .Some(message) { .Some(message.id.clone()) } else { .None }
+    if seen != ask.last { fail refused_idea("this idea was already sent, or put back, from another place") }
+    if last is .Some(message) && !(message.state is .Sent) {
+        if message.state is .Sending || !needs_person(message.error_kind) { fail refused_idea("this idea is already on its way; vstack sends it by itself") }
+        vstack.store.unsend_idea(ask.id, message)?
+    }
+    let project = vstack.store.resolve_project(ask.project)?
+    let .Some(thread) = vstack.store.project_coordinator(project.id)? else {
+        fail vstack_error("no_coordinator", "${project.name} has no Meta Thread yet; write /vstack in one of its chats in T3 Code")
+    }
+    let message = vstack.store.insert_message(vstack.store.InsertMessageInput { project_id: project.id.clone(), machine_id: vstack.store.Records.machine(), thread_id: thread, text: idea_text(ask.id, words, ask.more) })?
+    vstack.store.set_idea_message(ask.id, .Some(message.id.clone()))?
+    message
+}
+
+/// The person no longer wants to send it. A try that seemed to fail may have arrived: then it is recorded so and refused.
+pub fn unsend_idea(t3_state: str, id: str) needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let .Some(message) = vstack.store.idea_message(id)? else { return }
+    let arrived = message.state is .Sent
+    if message.state is .Failed && landed_with(t3_state, message.thread_id, message.text, message.created_at)? is .Some(result) {
+        let _ = vstack.store.mark_message_result(message.id, result)?
+        arrived = true
+    }
+    if arrived { fail refused_idea("it had already arrived") }
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { vstack.store.unsend_idea(id, message)? } }?
+}
+
+/// Puts an idea that arrived among the open ones. Its chat keeps it.
+pub fn reopen_idea(id: str) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let .Some(message) = vstack.store.idea_message(id)? else { return }
+    if !(message.state is .Sent) { fail refused_idea("this idea is still on its way") }
+    vstack.store.set_idea_message(id, .None)?
+}

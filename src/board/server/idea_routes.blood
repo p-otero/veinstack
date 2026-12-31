@@ -6,10 +6,18 @@ priv const IDEAS_API: str = "/api/ideas"
 
 /// One change of the ideas.
 @derive(Eq, Show)
-pub enum IdeaWrite { Add(vstack.contracts.NewIdea), Change(vstack.contracts.IdeaChange), Remove { id: str } }
+pub enum IdeaWrite {
+    Add(vstack.contracts.NewIdea),
+    Change(vstack.contracts.IdeaChange),
+    Remove { id: str },
+    /// Takes back one that has not arrived; refused when it has.
+    Unsend { id: str },
+    /// Puts one that arrived among the open ones.
+    Reopen { id: str },
+}
 
 @derive(Copy, Eq, Show)
-priv enum IdeaCall { Add, Change, Remove }
+priv enum IdeaCall { Add, Change, Remove, Send, Unsend, Reopen }
 
 @derive(std.Json)
 priv struct IdeaName { id: str }
@@ -18,6 +26,9 @@ priv fn idea_call(path: str) -> Option<IdeaCall> {
     if path == "$IDEAS_API/add" { return .Some(.Add) }
     if path == "$IDEAS_API/change" { return .Some(.Change) }
     if path == "$IDEAS_API/remove" { return .Some(.Remove) }
+    if path == "$IDEAS_API/send" { return .Some(.Send) }
+    if path == "$IDEAS_API/unsend" { return .Some(.Unsend) }
+    if path == "$IDEAS_API/reopen" { return .Some(.Reopen) }
     .None
 }
 
@@ -38,15 +49,28 @@ priv fn idea_write(ask: Ask, call: IdeaCall) -> Option<IdeaWrite> {
             let .Some(own) = decode_text<vstack.contracts.IdeaChange>(shape, body_text(ask)) else { return .None }
             .Some(.Change(own))
         }
-        .Remove => {
+        .Remove | .Unsend | .Reopen => {
             let .Some(own) = decode_text<IdeaName>(.Fields([id]), body_text(ask)) else { return .None }
-            .Some(.Remove { id: own.id.clone() })
+            let name = own.id.clone()
+            .Some(if call is .Unsend { .Unsend { id: name } } else if call is .Reopen { .Reopen { id: name } } else { .Remove { id: name } })
         }
+        .Send => .None,
     }
 }
 
-priv fn idea_write_reply(ask: Ask, call: IdeaCall) -> Reply needs { BoardSource } {
-    let .Some(write) = idea_write(ask, call) else { return reply_error(ask, 400, "expected a JSON object with ${match call { .Add => "text, and maybe project and tags", .Change => "id and what changes: text, was, project, tags or archived", .Remove => "id" }}") }
+/// Puts an idea on its way and waits a moment for it to arrive.
+priv fn idea_send_reply(ask: Ask) -> Reply needs { BoardSource, Errands } {
+    let shape = vstack.contracts.Shape.Fields([vstack.contracts.required("id", .Text), vstack.contracts.required("project", .Text), vstack.contracts.optional("more", .Text), vstack.contracts.optional("last", text_or_null())])
+    let .Some(own) = decode_text<vstack.contracts.SendIdea>(shape, body_text(ask)) else { return reply_error(ask, 400, "expected a JSON object with id and project, and maybe more and last") }
+    try {
+        Errands.send_messages([BoardSource.send_idea(own)?])
+        reply_json(ask, 200, vstack.contracts.IdeasReport { ideas: BoardSource.ideas()? })
+    } catch { e => action_failure(ask, e) }
+}
+
+priv fn idea_write_reply(ask: Ask, call: IdeaCall) -> Reply needs { BoardSource, Errands } {
+    if call is .Send { return idea_send_reply(ask) }
+    let .Some(write) = idea_write(ask, call) else { return reply_error(ask, 400, "expected a JSON object with ${match call { .Add => "text, and maybe project and tags", .Change => "id and what changes: text, was, project, tags or archived", _ => "id" }}") }
     try {
         BoardSource.write_idea(write)?
         reply_json(ask, 200, vstack.contracts.IdeasReport { ideas: BoardSource.ideas()? })

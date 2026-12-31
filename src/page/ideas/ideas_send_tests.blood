@@ -1,0 +1,174 @@
+/// An idea on its way to the chat that coordinates a project: once, in sight until it arrives, and with what came of it.
+namespace vstack.page.tests
+
+/// Tidewater has a chat that coordinates it, and Lumen Notes has none.
+priv fn chaired_board() -> str { board().replace("\"name\":\"Tidewater\"", "\"name\":\"Tidewater\",\"coordinator\":{\"title\":\"Tide\",\"href\":\"t3code://threads/e/chat\"}") }
+
+/// `more` goes after what every message has.
+priv fn sent_json(id: str, text: str, message: str, state: str, more: str, tasks: str = "") -> str {
+    let own = idea_json(id, text, "TDW", "", false, "20")
+    let sent = "\"sent\":{\"id\":\"$message\",\"project\":\"TDW\",\"thread\":\"chat\",\"state\":\"$state\",\"at\":\"2026-12-21T18:20:00Z\"$more}"
+    "${own[..own.len - 1u64]},$sent${if tasks == "" { "" } else { ",\"tasks\":[$tasks]" }}}"
+}
+
+priv const THERE: str = ",\"href\":\"t3code://threads/e/chat\",\"waits\":false"
+priv const SHUT: str = ",\"waits\":true,\"error\":\"server_not_running\",\"reason\":\"closed\""
+
+priv fn open_idea() -> str { idea_json("I1", "Swap berths", "TDW", "", false, "20") }
+
+priv fn Desk.outbox(width: f32, list: Vec<str>) -> Desk {
+    let d = Desk.ideas(width, list)
+    d.send(.Load(chaired_board()))
+    let _ = (d.s.take_asks(), d.s.take_effects())
+    move d
+}
+
+/// Opens the dialog that sends the first one.
+priv fn Desk.to_send(mut d: Desk) {
+    if d.s.width < 640.0 { d.click(idea_row("I1")); d.click(sheet_button("Send to a thread…")) } else { d.click(vstack.page.ideas_pane.send_id(d.s)) }
+    assert d.s.ideas.sheet is .Send && d.s.overlay is .Screen
+}
+
+priv fn acts_of(d: Desk, key: str) -> ui.Id { (if d.s.overlay is .Screen { vstack.page.dialog.body_id() } else { idea_pane() }).child("acts").child(key).child("hit") }
+
+test "an idea goes once to the Meta Thread of its project, also with two presses, and is then in Sent" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.outbox(width, [open_idea()])
+        d.to_send()
+        assert d.words().contains("The Meta Thread of Tidewater") && d.words().contains("Free now.")
+        d.type_in(vstack.page.ideas_send.more_id(), "Before summer")
+        d.click(sheet_button("Send"))
+        d.send(.Ideas(.Send))
+        let (key, path, body) = d.only_call()
+        assert path == "/api/ideas/send"
+        assert body == "{\"id\":\"I1\",\"project\":\"TDW\",\"more\":\"Before summer\",\"last\":null}"
+        d.send(.Answered(key, 200, ideas_json([sent_json("I1", "Swap berths", "m1", "sent", THERE)])))
+        assert d.s.overlay is .None && d.s.ideas.part is .Sent
+        assert d.name(idea_row("I1")) == "Swap berths. Meta Thread of Tidewater, Sent yesterday"
+        assert d.words().contains("Meta Thread of Tidewater") && d.words().contains("Sent yesterday")
+        assert d.calls().is_empty()
+    }
+}
+
+test "words that were not saved yet go before the idea does" {
+    let d = Desk.outbox(1440.0, [open_idea()])
+    d.type_in(vstack.page.ideas_pane.text_id(d.s), " by day")
+    d.to_send()
+    d.click(sheet_button("Send"))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/ideas/change"
+    d.send(.Answered(key, 200, ideas_json([idea_json("I1", "Swap berths by day", "TDW", "", false, "20")])))
+    let (_, then, _) = d.only_call()
+    assert then == "/api/ideas/send"
+    // Refused, the idea does not go with words the person has changed.
+    let other = Desk.outbox(1440.0, [open_idea()])
+    other.type_in(vstack.page.ideas_pane.text_id(other.s), " by day")
+    other.to_send()
+    other.click(sheet_button("Send"))
+    let (lost, _, _) = other.only_call()
+    other.send(.Answered(lost, 500, "{\"error\":\"the store is locked\"}"))
+    assert other.words().contains("Its words could not be saved")
+    assert !other.calls().any({ ask => ask is .Call { path, .. } && path == "/api/ideas/send" })
+}
+
+test "an answer that is lost does not send it again" {
+    let d = Desk.outbox(1440.0, [open_idea()])
+    d.to_send()
+    d.type_in(vstack.page.ideas_send.more_id(), "Before summer")
+    d.click(sheet_button("Send"))
+    let (key, _, _) = d.only_call()
+    d.send(.Answered(key, 0, "no answer"))
+    assert d.s.overlay is .Screen && d.words().contains("Not sent") && d.s.pieces.written(vstack.page.ideas.MORE) == "Before summer"
+    let (read, path, _) = d.only_call()
+    assert path == "/api/ideas"
+    d.send(.Answered(read, 200, ideas_json([sent_json("I1", "Swap berths", "m1", "sent", THERE)])))
+    assert d.s.overlay is .None && d.s.ideas.part is .Sent && d.words().contains("Sent yesterday")
+}
+
+test "without a project, or with one that has no Meta Thread, there is nothing to press" {
+    let d = Desk.outbox(1440.0, [idea_json("I1", "Swap berths", "", "", false, "20")])
+    d.to_send()
+    assert d.w.rect_of(sheet_button("Send")) is .None && d.words().contains("Choose a project")
+    d.press_id(vstack.kit.select.trigger_id(vstack.page.dialog.body_id(), "Project"))
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    assert d.words().contains("Lumen Notes has no Meta Thread yet") && d.w.rect_of(sheet_button("Send")) is .None
+    d.press_id(vstack.kit.select.trigger_id(vstack.page.dialog.body_id(), "Project"))
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    assert d.w.rect_of(sheet_button("Send")) is .Some(_)
+    // Where it goes is not where it belongs.
+    assert d.calls().is_empty()
+}
+
+test "with T3 Code closed it waits in sight, is tried again and can be taken back" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.outbox(width, [sent_json("I1", "Swap berths", "m1", "failed", SHUT)])
+        d.click(vstack.page.ideas_list.tab_id("Sent"))
+        assert d.words().contains("Waits for T3 Code")
+        if width < 640.0 { d.click(idea_row("I1")) }
+        assert d.words().contains("T3 Code is not open") && d.words().contains("by itself when T3 Code opens")
+        // It is looked at again without a press.
+        d.wait(9_000u64)
+        let (look, seen, _) = d.only_call()
+        assert seen == "/api/ideas"
+        d.send(.Answered(look, 200, ideas_json([sent_json("I1", "Swap berths", "m1", "failed", SHUT)])))
+        d.click(acts_of(d, "now"))
+        d.click(acts_of(d, "now"))
+        let (tried, path, _) = d.only_call()
+        assert path == "/api/messages/m1/retry"
+        d.send(.Answered(tried, 200, "{}"))
+        let (again, _, _) = d.only_call()
+        d.send(.Answered(again, 200, ideas_json([sent_json("I1", "Swap berths", "m1", "failed", SHUT)])))
+        assert d.name(acts_of(d, "now")) == "Try now"
+        d.click(acts_of(d, "stop"))
+        let (key, back, body) = d.only_call()
+        assert back == "/api/ideas/unsend" && body == "{\"id\":\"I1\"}"
+        d.send(.Answered(key, 200, ideas_json([open_idea()])))
+        assert d.s.overlay is .None && d.words().contains("Nothing sent")
+        d.wait(9_000u64)
+        assert d.calls().is_empty()
+    }
+}
+
+test "one that arrived says what came of it, opens its chat and can go again" {
+    let tasks = "{\"key\":\"TDW-005\",\"title\":\"Harbour map\",\"status\":\"review\"},{\"key\":\"TDW-001\",\"title\":\"Berth calendar\",\"status\":\"done\"}"
+    let d = Desk.outbox(1440.0, [sent_json("I1", "Swap berths", "m1", "sent", THERE, tasks), sent_json("I2", "A bell", "m2", "sent", THERE)])
+    d.click(vstack.page.ideas_list.tab_id("Sent"))
+    assert d.words().contains("Became") && d.words().contains("Harbour map") && d.words().contains("Berth calendar") && d.name(idea_row("I1")).ends_with("TDW-005, In review. TDW-001, Done")
+    d.click(idea_pane().child("chat").child("hit"))
+    assert d.s.take_effects() == [vstack.page.Effect.OpenLink("t3code://threads/e/chat")]
+    d.click(acts_of(d, "again"))
+    d.click(sheet_button("Send"))
+    let (key, _, body) = d.only_call()
+    assert body.contains("\"last\":\"m1\"")
+    d.send(.Answered(key, 409, "{\"error\":\"this idea was already sent\"}"))
+    assert d.words().contains("Not sent. This idea was already sent.")
+    d.click(sheet_button("Cancel"))
+    let _ = d.s.take_asks()
+    d.click(idea_row("I2"))
+    assert d.words().contains("No task has come of it yet.")
+    d.click(acts_of(d, "open"))
+    let (_, path, _) = d.only_call()
+    assert path == "/api/ideas/reopen"
+    // A change of the board may be about one of its tasks.
+    d.send(.Load(chaired_board()))
+    assert d.calls().any({ ask => ask is .Call { path, .. } && path == "/api/ideas" })
+    d.click(idea_row("I1"))
+    d.click(idea_pane().child("tasks").child("task0").child("task").child("hit"))
+    assert d.s.detail.task == "TDW-005"
+}
+
+test "one that cannot arrive says why, and is sent again or put back" {
+    let d = Desk.outbox(1440.0, [sent_json("I1", "Swap berths", "m1", "failed", ",\"waits\":false,\"error\":\"thread_not_found\"")])
+    d.click(vstack.page.ideas_list.tab_id("Sent"))
+    assert d.words().contains("It did not arrive") && d.words().contains("no longer in T3 Code")
+    d.wait(9_000u64)
+    assert d.calls().is_empty()
+    d.click(acts_of(d, "open"))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/ideas/unsend"
+    d.send(.Answered(key, 409, "{\"error\":\"it had already arrived\"}"))
+    let (_, look, _) = d.only_call()
+    assert look == "/api/ideas" && !d.words().contains("Not saved")
+}

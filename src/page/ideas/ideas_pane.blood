@@ -47,13 +47,19 @@ priv fn clash() -> vstack.page.marks.Callout {
     vstack.page.marks.Callout { tone: .Warning, mark: vstack.kit.icon.TRIANGLE_ALERT, title: "Changed in another place", text: "Its words were changed in another window or on the phone while you wrote here.", small: true }
 }
 
-/// The heights of the words, the tags and the project; `most` is for the words when they are composed.
-priv fn field_heights(s: vstack.page.State, room: f32, most: f32, sp: vstack.kit.theme.Space) -> Vec<f32> {
+priv const SEND: str = "Send to a thread…"
+
+/// It goes from here. While two windows disagree about its words there is nothing to send, and where the buttons stack it is one of them.
+priv fn goes(s: vstack.page.State, own: vstack.contracts.Idea) -> bool { !own.archived && own.sent is .None && !s.ideas.clash }
+
+/// The heights of the words, the tags, the project and, with `sends`, the button that sends it; `most` is for the words when they are composed.
+priv fn field_heights(s: vstack.page.State, room: f32, most: f32, sends: bool, sp: vstack.kit.theme.Space) -> Vec<f32> {
     let out: Vec<f32> = []
     if s.ideas.clash { out.push(vstack.page.marks.callout_height(clash(), room, sp)); out.push(sp.pressed(sp.control)) }
     out.push(if is_composed(s) { sheet_of(s, room, sp).height().min(most) } else { vstack.page.area.height(s, spec(s, room), sp, sp.entry()) })
     out.push(tags_height(s, room, sp))
     out.push(vstack.kit.select.height(sp))
+    if sends { out.push(sp.pressed(sp.control)) }
     move out
 }
 
@@ -69,7 +75,7 @@ priv fn stacked(heights: Vec<f32>, gap: f32) -> f32 {
 }
 
 /// What the person changes in an idea, one thing after the other in the open column.
-priv fn fields(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, room: f32, most: f32, within: Option<vstack.page.area.Within>, t: vstack.kit.theme.Theme, base: ui.Color) {
+priv fn fields(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, room: f32, most: f32, sends: bool, within: Option<vstack.page.area.Within>, t: vstack.kit.theme.Theme, base: ui.Color) {
     let sp = t.space
     if s.ideas.clash {
         vstack.page.marks.callout(mut v, "clash", clash(), room, t, base, sp)
@@ -91,7 +97,11 @@ priv fn fields(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, room: f32,
         if vstack.page.ideas_marks.is_tagging(s, .Open) { vstack.page.ideas_marks.tagger(mut v, s, .Open, room, t, base) }
     }
     vstack.page.ideas_marks.project(mut v, s, .Open, false, room, t, base)
+    if sends { vstack.kit.bars.button(mut v, "send", SEND, SEND, vstack.kit.icon.SEND, room, sp.pressed(sp.control), .Primary, t, base, .Ideas(.AskSend(send_id(s)))) }
 }
+
+/// The button that sends the one in view.
+pub fn send_id(s: vstack.page.State) -> ui.Id { fields_id(s).child("send").child("hit") }
 
 // ---------------------------------------------------------------- beside the list
 
@@ -99,11 +109,13 @@ priv fn fields(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, room: f32,
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, t: vstack.kit.theme.Theme, at: ui.Rect) {
     let sp = t.space
     let room = WIDTH - 2.0 * PAD
+    if own.sent is .Some(sent) { draw_sent(mut v, s, own, sent, t, at); return }
+    let sends = goes(s, own)
     let calm = if s.ideas.marked { 0.0 } else { sp.group + vstack.kit.prose.height(CALM, sp.body_small, REGULAR, room) }
     let around = 2.0 * sp.section + 2.0 * PAD + sp.control_small + sp.group + calm
-    let rest = stacked(field_heights(s, room, 0.0, sp), sp.group)
+    let rest = stacked(field_heights(s, room, 0.0, sends, sp), sp.group)
     let most = (at.h - around - rest).max(PAPER_LEAST)
-    let tall = stacked(field_heights(s, room, most, sp), sp.group)
+    let tall = stacked(field_heights(s, room, most, sends, sp), sp.group)
     let drop = vstack.page.ideas_marks.project_drop(s, .Open, sp)
     let inner = (around + tall).max(if drop > 0.0 { around - calm - sp.section - PAD + tall + drop + sp.items } else { 0.0 })
     let whole = vstack.kit.place.on_page(v, s, "pane", vstack.page.ideas.PANE, at, inner)
@@ -117,14 +129,35 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.c
                 let area = vstack.kit.scroller.Area { name: "${vstack.page.ideas.PANE}", label: "Idea", w: at.w, h: at.h, inner_w: at.w, inner_h: inner }
                 let clashed = if s.ideas.clash { vstack.page.marks.callout_height(clash(), room, sp) + sp.pressed(sp.control) + 2.0 * sp.group } else { 0.0 }
                 let within = vstack.page.area.Within { from: area.at(s), area: move area, top: sp.section + PAD + sp.control_small + sp.group + clashed, under: 0.0 }
-                fields(mut v, s, room, most, .Some(within), inside, t.stat)
+                fields(mut v, s, room, most, sends, .Some(within), inside, t.stat)
                 if !s.ideas.marked { vstack.kit.prose.draw(mut v, "calm", CALM, sp.body_small, REGULAR, t.quiet, room) }
             }
         }
     }
 }
 
-priv fn archive_words(own: vstack.contracts.Idea) -> str { if own.archived { "Back to Open" } else { "Archive" } }
+/// One that was sent, in the same box: what it says and what became of it.
+priv fn draw_sent(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent, t: vstack.kit.theme.Theme, at: ui.Rect) {
+    let sp = t.space
+    let room = WIDTH - 2.0 * PAD
+    let around = 2.0 * PAD + sp.control_small + sp.group
+    let rest = vstack.page.ideas_sent.height(s, own, sent, room, 0.0, sp)
+    let most = (at.h - 2.0 * sp.section - around - rest).max(PAPER_LEAST)
+    let h = around + vstack.page.ideas_sent.height(s, own, sent, room, most, sp)
+    let whole = vstack.kit.place.on_page(v, s, "pane", vstack.page.ideas.PANE, at, h + 2.0 * sp.section)
+    vstack.kit.place.page(mut v, "pane", whole, vstack.kit.place.Ends { before: vstack.page.ideas_list.tab_id("Open"), first: head_id("archive") }) { mut v =>
+        let inside = t.scrolling(whole)
+        v.col("room", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, right: sp.section, top: sp.section, bottom: sp.section } }) }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(t.stat), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: t.shape.surface_at(h), pad: ui.Insets.all(PAD) })
+            v.col("pane", ui.Box { w: .Fixed(WIDTH), h: .Fixed(h), gap: sp.group, style }) { mut v =>
+                head(mut v, s, own, room, inside)
+                vstack.page.ideas_sent.draw(mut v, s, own, sent, room, most, inside, t.stat)
+            }
+        }
+    }
+}
+
+priv fn archive_words(own: vstack.contracts.Idea) -> str { if !own.archived { "Archive" } else if own.sent is .Some(_) { "Back to Sent" } else { "Back to Open" } }
 
 /// When it was written and what can be done with it.
 priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, room: f32, t: vstack.kit.theme.Theme) {
@@ -137,7 +170,9 @@ priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.
             let ghost = vstack.kit.controls.Skin.ghost(t, t.stat, t.shape.control_at(side))
             if s.ideas.marked || s.ideas.editing {
                 let editing = s.ideas.editing
-                vstack.kit.controls.text_button(mut v, "edit", if editing { "Stop editing" } else { "Edit" }, if editing { "Done" } else { "Edit" }, side, 10.0, t.ink, ghost, if editing { .Ideas(.Done) } else { .Ideas(.Edit) })
+                if own.sent is .None {
+                    vstack.kit.controls.text_button(mut v, "edit", if editing { "Stop editing" } else { "Edit" }, if editing { "Done" } else { "Edit" }, side, 10.0, t.ink, ghost, if editing { .Ideas(.Done) } else { .Ideas(.Edit) })
+                }
                 vstack.kit.controls.icon_button(mut v, "read", "Read it whole", vstack.kit.icon.MAXIMIZE, side, t.quiet, ghost, .Ideas(.Whole(head_id("read"))))
             }
             vstack.kit.controls.icon_button(mut v, "archive", archive_words(own), vstack.kit.icon.ARCHIVE, side, t.quiet, ghost, .Ideas(.Archive))
@@ -179,11 +214,13 @@ priv fn menu(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, room: f32, t
 priv fn button(text: str, msg: vstack.page.ideas.Msg, look: vstack.page.dialog.Look = .Plain) -> vstack.page.dialog.Button { vstack.page.dialog.Button { text: "$text", look, msg: .Ideas(msg.clone()) } }
 
 pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    if s.ideas.sheet is .Send { vstack.page.ideas_send.dialog(mut v, s, t); return }
     let .Some(own) = vstack.page.ideas.shown(s) else { return }
     match s.ideas.sheet {
-        .Idea => sheet(mut v, s, own, t),
-        .Whole => whole(mut v, s, t),
-        .Delete => delete(mut v, s, t),
+        .Idea => if own.sent is .Some(sent) { sent_sheet(mut v, s, own, sent, t) } else { sheet(mut v, s, own, t) },
+        .Whole => whole(mut v, s, own, t),
+        .Delete => delete(mut v, s, own, t),
+        .Send => {},
     }
 }
 
@@ -192,27 +229,44 @@ priv fn sheet(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack
     let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
     let when = vstack.page.ideas_marks.when(s, own)
     let ends: Vec<vstack.page.dialog.Button> = [button(DELETE, .AskDelete(vstack.page.ideas_list.row_id(own.id))), button(COPY, .Copy), button(archive_words(own), .Archive)]
-    if s.ideas.marked { ends.push(button("Edit", .Edit, .Primary)) }
+    // Where the buttons share one line there is no room for it among them.
+    let stacks = v.width() < vstack.page.dialog.SHEET
+    let sends = goes(s, own) && !s.ideas.editing
+    if s.ideas.marked { ends.push(button("Edit", .Edit, if sends { .Plain } else { .Primary })) }
+    if sends && stacks { ends.push(button(SEND, .AskSend(vstack.page.ideas_list.row_id(own.id)), .Primary)) }
+    let sends = sends && !stacks
     let frame = vstack.page.dialog.Frame {
         title: "Idea", about: if s.ideas.marked { "$when" } else { "$when. $CALM" }, maximizable: false, wrong: if s.ideas.report.wrong == "" { "" } else { "Not saved. ${s.ideas.report.wrong}" }
-        body: stacked(field_heights(s, room, vstack.kit.place.FAR * 100.0, sp), sp.group) + vstack.page.ideas_marks.project_drop(s, .Open, sp)
+        body: stacked(field_heights(s, room, vstack.kit.place.FAR * 100.0, sends, sp), sp.group) + vstack.page.ideas_marks.project_drop(s, .Open, sp)
         buttons: if s.ideas.editing { [button("Cancel", .Cancel), button("Done", .Done, .Primary)] } else { move ends }
+        beside: !s.ideas.editing
     }
-    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => fields(mut v, s, room, vstack.kit.place.FAR * 100.0, .None, t, t.dialog) }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => fields(mut v, s, room, vstack.kit.place.FAR * 100.0, sends, .None, t, t.dialog) }
 }
 
-priv fn whole(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+priv fn sent_sheet(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent, t: vstack.kit.theme.Theme) {
+    let far = vstack.kit.place.FAR * 100.0
+    let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, t.space)
+    let frame = vstack.page.dialog.Frame {
+        title: "Idea", about: "${vstack.page.ideas_marks.when(s, own)}", maximizable: false, wrong: if s.ideas.report.wrong == "" { "" } else { "Not saved. ${s.ideas.report.wrong}" }
+        body: vstack.page.ideas_sent.height(s, own, sent, room, far, t.space), beside: true
+        buttons: [button(DELETE, .AskDelete(vstack.page.ideas_list.row_id(own.id))), button(COPY, .Copy), button(archive_words(own), .Archive)]
+    }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => vstack.page.ideas_sent.draw(mut v, s, own, sent, room, far, t, t.dialog) }
+}
+
+priv fn whole(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, idea: vstack.contracts.Idea, t: vstack.kit.theme.Theme) {
     let room = vstack.page.dialog.room(v.width(), WHOLE, t.space)
     let own = sheet_of(s, room, t.space)
-    let frame = vstack.page.dialog.Frame { title: "Idea", about: "", wide: WHOLE, body: own.height(), maximizable: false, buttons: [button("Edit", .Edit)] }
+    let frame = vstack.page.dialog.Frame { title: "Idea", about: "", wide: WHOLE, body: own.height(), maximizable: false, buttons: if idea.sent is .Some(_) { [] } else { [button("Edit", .Edit)] } }
     vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => vstack.page.paper.draw(mut v, s, "idea-whole", "Idea", own, own.height(), t, t.dialog) }
 }
 
-priv fn delete(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+priv fn delete(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, t: vstack.kit.theme.Theme) {
     let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.SMALL, t.space)
     let words = vstack.kit.metrics.fit(vstack.view.note_face(vstack.page.ideas.written(s)).title, TEXT.size, REGULAR, room * 1.6)
     let frame = vstack.page.dialog.Frame {
-        title: "Delete this idea?", about: "“$words” goes for good. Archive it if you may want it again.", wide: vstack.page.dialog.SMALL, body: 0.0, maximizable: false
+        title: "Delete this idea?", about: "“$words” goes for good${if own.sent is .Some(sent) && sent.waits { ", and is not sent" } else { "" }}. Archive it if you may want it again.", wide: vstack.page.dialog.SMALL, body: 0.0, maximizable: false
         buttons: [vstack.page.dialog.Button { text: "Cancel", look: .Plain, msg: .Close }, button("Delete", .Delete, .Destructive)]
     }
     vstack.page.dialog.draw(mut v, frame, t) { mut _v => }
