@@ -1,0 +1,180 @@
+/// How something leaves the disk: first it gets another name, so whoever comes back for it does not find it, then
+/// whoever asked looks at it again, and only then it goes. A list says how far each one is, so what somebody cuts in the
+/// middle is known the next time.
+namespace vstack.disk
+
+priv const GOING: str = ".vstack-going-"
+priv const RENAME_TRIES: u64 = 4
+priv const RENAME_AGAIN_NS: u64 = 60_000_000
+/// How many of the things that did not go are named.
+priv const LEFT_TOLD: u64 = 3
+
+/// Folders that never go. Of `never`, neither they nor what is inside; of `whole`, neither they nor what they are in.
+@derive(Eq, Show)
+pub struct Keep {
+    pub never: Vec<str>,
+    pub whole: Vec<str>,
+}
+
+pub fn Keep.takes(keep: Keep, path: str) -> bool {
+    let own = plain(path)
+    // A disk, or a folder right in it.
+    if own.len() < 4 || own.byte(1) != ':' || own.byte(2) != '\\' || !own[3..].contains("\\") { return true }
+    for step in own.split("\\") { if step == ".git" || step == "." || step == ".." || step.is_empty() { return true } }
+    keep.never.any({ folder => is_within(folder, own) || is_within(own, folder) }) || keep.whole.any({ folder => is_within(own, folder) })
+}
+
+/// Something that has already another name.
+@derive(Eq, Show)
+pub struct Aside {
+    pub id: str,
+    pub from: str,
+    pub to: str,
+    pub is: ThingIs,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Step {
+    id: str,
+    from: str = "",
+    to: str = "",
+    folder: bool = false,
+    /// It was looked at again with its new name and nothing says that it should stay.
+    sure: bool = false,
+    over: bool = false,
+}
+
+pub fn free_file(home: str, name: str) -> str { part(disk_dir(home), name) }
+
+/// Adds a line to a file of the engine.
+pub fn add_line(home: str, name: str, line: str) needs { std.sys.Fs } fails { DiskError } {
+    try {
+        std.sys.Fs.make_dir_all(disk_dir(home))?
+        let fd = std.sys.Fs.open(free_file(home, name), .Append)?
+        let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n").view_of())
+        std.sys.Fs.close_quiet(move fd)
+        written?
+    } catch { std.sys.IoError { kind, .. } => fail not_known("nothing can be written in ${disk_dir(home)}: ${kind.message()}") }
+}
+
+pub fn lines_of(home: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(free_file(home, name))
+    let .Ok(bytes) = read else { return [] }
+    [line.clone() for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") if !line.is_empty()]
+}
+
+priv fn note(home: str, step: Step) needs { std.sys.Fs } fails { DiskError } { add_line(home, "going.jsonl", std.json.encode(step))? }
+
+/// What there is at a path, never through a link.
+pub fn thing_at(path: str) -> Option<Thing> needs { DiskSystem } fails { DiskError } {
+    let (folder, name) = split_path(plain(path))
+    let things = DiskSystem.things(if folder.ends_with(":") { "$folder\\" } else { folder })?
+    let at = things.find_index({ thing => same_name(thing.name, name) }) ?? return .None
+    .Some(things[at].clone())
+}
+
+/// Gives it a name that nobody looks for. Windows refuses it while a file of it is open or somebody is inside.
+pub fn set_aside(home: str, keep: Keep, id: str, path: str) -> Aside needs { DiskSystem, std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    let from = plain(path)
+    if keep.takes(from) { fail not_known("$from is never deleted") }
+    let .Some(thing) = thing_at(from)? else { fail not_known("it is no longer there") }
+    if thing.is is .LinkToFile | .LinkToFolder { fail not_known("it is a link to another place") }
+    let to = part(split_path(from).0, "$GOING$id")
+    if thing_at(to)? is .Some(_) { fail not_known("there is already something called $GOING$id beside it") }
+    note(home, Step { id: id.clone(), from: from.clone(), to: to.clone(), folder: thing.is is .Folder })?
+    for turn in 0..RENAME_TRIES {
+        let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(from, to)
+        if renamed is .Ok(_) { return Aside { id: id.clone(), from, to, is: thing.is } }
+        if turn + 1 < RENAME_TRIES { std.sys.Clock.sleep(std.time.nanos(RENAME_AGAIN_NS)) }
+    }
+    note(home, Step { id: id.clone(), over: true })?
+    fail not_known("a program has it open")
+}
+
+/// Gives it its name back.
+pub fn put_back(home: str, own: Aside) needs { DiskSystem, std.sys.Fs } fails { DiskError } {
+    // A file that somebody has made meanwhile with the old name would be lost.
+    if thing_at(own.from)? is .Some(_) { fail not_known("it stays as ${own.to}, because there is something else with its name") }
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(own.to, own.from)
+    if renamed is .Err(_) { fail not_known("it stays as ${own.to}, because its name cannot be given back") }
+    note(home, Step { id: own.id.clone(), over: true })?
+}
+
+/// What went, and what of it did not.
+@derive(Eq, Show)
+pub struct Erased {
+    pub bytes: u64 = 0,
+    pub files: u64 = 0,
+    pub left: u64 = 0,
+    /// Some of what is left, and why.
+    pub why: Vec<str> = [],
+}
+
+/// Deletes what was set aside, for good.
+pub fn erase(home: str, own: Aside) -> Erased needs { DiskSystem, std.sys.Fs } fails { DiskError } {
+    note(home, Step { id: own.id.clone(), from: own.from.clone(), to: own.to.clone(), folder: own.is is .Folder, sure: true })?
+    let out = Erased {}
+    if thing_at(own.to)? is .Some(thing) { erase_thing(own.to, thing, 0, mut out) }
+    if out.left == 0 { note(home, Step { id: own.id.clone(), over: true })? }
+    out
+}
+
+/// The files, then the folder. A link goes by itself, and what cannot go is counted and does not stop the rest.
+priv fn erase_thing(path: str, thing: Thing, depth: u64, mut out: Erased) needs { DiskSystem } {
+    if thing.is is .Folder {
+        let inside: Result<Vec<Thing>, DiskError> = if depth > DEEPEST { .Err(not_known("$path is too deep")) } else { try DiskSystem.things(path) }
+        match inside {
+            .Ok(things) => for one in things { erase_thing("$path\\${one.name}", one, depth + 1, mut out) },
+            .Err(e) => { out.miss(e.message); return }
+        }
+    }
+    let before = out.left
+    let done: Result<(), DiskError> = try DiskSystem.erase(path, thing.is)
+    match done {
+        .Ok(_) => { if !(thing.is is .Folder) { out.files += 1; out.bytes += thing.bytes } }
+        // A folder that keeps something inside stays because of it.
+        .Err(e) => if !(thing.is is .Folder) || before == 0 { out.miss(e.message) },
+    }
+}
+
+priv fn Erased.miss(mut out: Erased, why: str) {
+    out.left += 1
+    if out.why.len() < LEFT_TOLD { out.why.push(why.clone()) }
+}
+
+/// What a cut left half deleted: it was already sure that it could go. What was only set aside gets its name back.
+pub fn half_gone(home: str) -> Vec<Aside> needs { DiskSystem, std.sys.Fs } {
+    let open: Vec<Step> = []
+    for line in lines_of(home, "going.jsonl") {
+        let read: Option<Step> = try std.json.decode<Step>(line)
+        let .Some(step) = read else { continue }
+        open.retain({ one => one.id != step.id })
+        if !step.over { open.push(step) }
+    }
+    let out: Vec<Aside> = []
+    for step in open {
+        let there: Option<Option<Thing>> = try thing_at(step.to)
+        let .Some(found) = there else { continue }
+        let .Some(thing) = found else { continue }
+        let own = Aside { id: step.id.clone(), from: step.from.clone(), to: step.to.clone(), is: thing.is }
+        if step.sure { out.push(own); continue }
+        let _: Option<()> = try put_back(home, own)
+    }
+    if out.is_empty() { let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(free_file(home, "going.jsonl")) }
+    out
+}
+
+/// Makes a repository forget a linked copy that is no longer there: only the folder where it kept that copy.
+pub fn forget_copy(linked: str, copy: str) needs { DiskSystem, std.sys.Fs } fails { DiskError } {
+    let own = plain(linked)
+    let (folder, name) = split_path(own)
+    if name.is_empty() || !folder.ends_with("\\worktrees") { fail not_known("$own is not where git keeps a copy") }
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(part(own, "gitdir"))
+    let .Ok(bytes) = read else { fail not_known("git no longer says where that copy was") }
+    if !same_name(plain(std.text.from_utf8_lossy(bytes.view_of()).trim()), part(plain(copy), ".git")) { fail not_known("git keeps another copy there") }
+    let .Some(thing) = thing_at(own)? else { return }
+    if !(thing.is is .Folder) { fail not_known("$own is not a folder") }
+    let out = Erased {}
+    erase_thing(own, thing, 0, mut out)
+    if out.left > 0 { fail not_known(std.text.join(out.why, ", ")) }
+}
