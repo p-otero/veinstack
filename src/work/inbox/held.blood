@@ -1,0 +1,54 @@
+/// The questions whose agent waits for the answer inside its own call. While it does, the answer is not sent to its chat as well.
+namespace vstack.work
+
+priv fn asking_file(home: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), home, "asking"), name) }
+
+/// Blood locks a file beside the one it is given, with this name.
+priv fn lock_file(home: str, question: str) -> str { asking_file(home, ".$question.lock") }
+
+/// Windows lets go of the lock when the process that waits is gone, however it ended.
+pub fn hold_question(home: str, question: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), home, "asking"))?
+        std.sys.Fs.try_lock_path(asking_file(home, question))?
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn let_go(home: str, question: str, move lock: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move lock)
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove(lock_file(home, question))
+}
+
+pub fn is_held(home: str, question: str) -> bool needs { std.sys.Fs } {
+    if home.is_empty() || !(std.sys.Fs.exists(lock_file(home, question)) ?? false) { return false }
+    let taken: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try std.sys.Fs.try_lock_path(asking_file(home, question))
+    match move taken {
+        .Ok(.Some(lock)) => { let_go(home, question, move lock); false },
+        .Ok(.None) => true,
+        .Err(_) => true,
+    }
+}
+
+/// Whether an agent that waits will take what this message says.
+pub fn is_message_held(home: str, message: str) -> bool needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if home.is_empty() { return false }
+    vstack.store.questions_of_message(message)?.any({ own => is_held(home, own.id) })
+}
+
+/// The agent that asked has read the answer in its own call: nothing of it is left to send.
+pub fn took_answer(id: str) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { take_answer(id)? } }?
+}
+
+priv fn take_answer(id: str) needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let question = vstack.store.find_question(id, .None)?
+    let .Some(carrier) = question.message_id else { return }
+    let .Some(message) = vstack.store.find_message(carrier)? else { return }
+    if !(message.state is .Pending) && !(message.state is .Failed) { return }
+    let others = vstack.store.questions_of_message(carrier)?.filter { own => own.id != question.id }
+    if others.is_empty() {
+        let _ = vstack.store.mark_message_result(carrier, .Sent { delivery: "started", message_id: "in-its-call", run_id: .None })?
+        return
+    }
+    vstack.store.take_from_message(question.id, carrier, answers_message(others))?
+}

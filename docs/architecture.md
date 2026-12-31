@@ -455,6 +455,19 @@ mismo chat: la persona lo sigue viendo entero y los agentes que trabajan lo sigu
 - Si T3 Code está cerrado, espera. Si no se sabe si un envío llegó, lo busca en el chat antes de repetirlo.
 - Sin un `vstack serve` que lo haga (`serve.autoStart: false`), `--checked` imprime la llamada de T3 Code, como antes.
 
+**La pregunta de un subagente de Claude es también una tarjeta** en el hilo que le dio el encargo, y ese hilo no gasta nada.
+
+- `vstack question ask` por MCP apunta la pregunta y pide a T3 Code su tarjeta (`elicitation/create` de MCP). La llamada espera ahí,
+  aunque sean horas, y devuelve la respuesta (`src/cli/commands/mcp.blood` y `mcp_card.blood`).
+- La tarjeta solo tiene Approve y Decline. Sin opciones son sí y no. Con opciones, Approve elige la señalada y Decline pasa a la
+  siguiente; tras la última, o si se descarta la tarjeta, la pregunta sigue en el Inbox.
+- Vale la primera respuesta, de la tarjeta o del Inbox, y la otra se retira.
+- Solo con `claude-code` y en un hilo con encargo: a Codex en acceso completo, T3 Code le contesta que sí sin enseñar nada. Los demás
+  dejan la pregunta en el Inbox y siguen, como antes.
+- Mientras espera, el servidor MCP bloquea `~/.veinstack/asking/.<pregunta>.lock`, y la respuesta del Inbox no se manda además al
+  chat. Si ese proceso muere, Windows suelta el archivo y la respuesta va al chat.
+- Si se para al agente, su pregunta se retira. Si se cierra T3 Code, sigue en el Inbox, y repetirla no crea otra.
+
 **Las preguntas van al Inbox.** Un chat resumido olvidó esa norma y nadie lo notó, así que ahora se comprueba.
 
 - **Cada respuesta de `vstack` al coordinador acaba** con `Questions: only with question ask; N wait in the inbox`. Va por stderr o, por

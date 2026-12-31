@@ -1,0 +1,175 @@
+/// A question of an agent as a card of T3 Code. What a tool of Claude asks through MCP, T3 Code shows in the chat that handed the
+/// task out, without a turn of it. The card has only Approve and Decline, so the options go by one at a time.
+namespace vstack
+
+/// T3 Code answers yes by itself to what a tool asks through Codex, so only the yes of this client is one of a person.
+priv const CARD_CLIENT: str = "claude-code"
+priv const CARD_ID: str = "vstack-card-"
+/// T3 Code cuts a long text by its middle.
+priv const CARD_CONTEXT_MOST: u64 = 1_500
+
+@derive(std.Json)
+priv struct CardOption {
+    id: str,
+    label: str,
+    detail: Option<str> = .None,
+}
+
+/// What a card needs of a question, as `--json` writes it.
+@derive(std.Json)
+priv struct CardQuestion {
+    id: str,
+    key: str,
+    thread_id: str,
+    state: str,
+    title: str,
+    context: Option<str> = .None,
+    options: Vec<CardOption> = [],
+    recommended: Option<str> = .None,
+    recommendation_reason: Option<str> = .None,
+    pictures: Vec<std.json.Value> = [],
+}
+
+@derive(std.Json)
+priv struct CardResult {
+    action: str = "",
+}
+
+/// What comes back for a card. It has no method, unlike all that a client asks.
+@derive(std.Json)
+priv struct CardReply {
+    id: Option<std.json.Value> = .None,
+    method: Option<str> = .None,
+    result: Option<CardResult> = .None,
+}
+
+@derive(std.Json)
+priv struct ClientSupport {
+    elicitation: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct HelloParams {
+    capabilities: ClientSupport = ClientSupport {},
+}
+
+@derive(std.Json)
+priv struct Hello {
+    method: str = "",
+    params: HelloParams = HelloParams {},
+}
+
+@derive(std.Json)
+priv struct ClientName {
+    name: str = "",
+}
+
+@derive(std.Json)
+priv struct ProbeMeta {
+    @std.Json(rename: "io.modelcontextprotocol/clientInfo") client: ClientName = ClientName {},
+}
+
+@derive(std.Json)
+priv struct ProbeParams {
+    @std.Json(rename: "_meta") meta: ProbeMeta = ProbeMeta {},
+}
+
+@derive(std.Json)
+priv struct Probe {
+    method: str = "",
+    id: Option<std.json.Value> = .None,
+    params: ProbeParams = ProbeParams {},
+}
+
+/// The answer to Claude when it looks for the newest version of MCP, where a server cannot ask anything while a call goes on: that
+/// there is none, and it goes on with the one before.
+priv fn older_version(line: str) -> Option<str> {
+    if !line.contains("server/discover") { return .None }
+    let read: Option<Probe> = try std.json.decode<Probe>(line)
+    let .Some(probe) = read else { return .None }
+    if probe.method != "server/discover" || probe.params.meta.client.name != CARD_CLIENT { return .None }
+    let .Some(id) = probe.id else { return .None }
+    .Some(r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"Method not found"}}"#.replace("ID", id.encode()))
+}
+
+/// Whether the client that says this first line shows forms. One that names no kind means forms.
+priv fn shows_forms(line: str) -> bool {
+    let read: Option<Hello> = try std.json.decode<Hello>(line)
+    let .Some(hello) = read else { return false }
+    let .Some(kinds) = hello.params.capabilities.elicitation else { return false }
+    hello.method == "initialize" && kinds is .Object { .. } && (kinds.len() == 0 || kinds.get_view("form") is .Some(_))
+}
+
+/// The card that a line answers and what was done with it: `accept`, `decline` or `cancel`.
+priv fn card_reply(line: str) -> Option<(str, str)> {
+    if !line.contains(CARD_ID) { return .None }
+    let read: Option<CardReply> = try std.json.decode<CardReply>(line)
+    let .Some(reply) = read else { return .None }
+    if reply.method is .Some(_) { return .None }
+    let .Some(id) = reply.id else { return .None }
+    let .Some(name) = id.as_str() else { return .None }
+    if !name.starts_with(CARD_ID) { return .None }
+    .Some((name.clone(), if reply.result is .Some(result) { result.action.clone() } else { "cancel" }))
+}
+
+/// The options as the card goes through them: the recommended one first.
+priv fn card_order(question: CardQuestion) -> Vec<CardOption> {
+    let first: Vec<CardOption> = [own.clone() for own in question.options if question.recommended == Option<str>.Some(own.id.clone())]
+    for own in question.options { if question.recommended != Option<str>.Some(own.id.clone()) { first.push(own.clone()) } }
+    first
+}
+
+priv fn card_text(question: CardQuestion, step: u64) -> str {
+    let parts: Vec<str> = [question.title.clone()]
+    if question.context is .Some(context) {
+        let short = context[..context.floor_char_boundary(CARD_CONTEXT_MOST)]
+        parts.push(if short.len() == context.len() { context.clone() } else { "$short… (the rest is in the Inbox)" })
+    }
+    let order = card_order(question)
+    let lines: Vec<str> = []
+    for i in 0..order.len() {
+        let own = order[i]
+        let mark = if i == step { "→" } else { "   " }
+        lines.push("$mark ${i + 1}. ${own.label}${if question.recommended == Option<str>.Some(own.id.clone()) { " (recommended)" } else { "" }}${if own.detail is .Some(detail) { ": $detail" } else { "" }}")
+    }
+    if !lines.is_empty() { parts.push(std.text.join(lines, "\n")) }
+    if question.recommendation_reason is .Some(why) { parts.push("Why ${order[0].label}: $why") }
+    if !question.pictures.is_empty() { parts.push("It has ${question.pictures.len()} to look at in the Inbox.") }
+    parts.push(if order.is_empty() { "Approve = yes  ·  Decline = no" } else {
+        "Approve = ${step + 1}. ${order[step].label}  ·  Decline = ${if step + 1 < order.len() { "see ${step + 2}. ${order[step + 1].label}" } else { "none of them, I answer in the Inbox" }}"
+    })
+    parts.push("In your own words: ${question.key} in the Inbox of VeinStack.")
+    std.text.join(parts, "\n\n")
+}
+
+@derive(std.Json)
+priv struct NoFields {}
+
+@derive(std.Json)
+priv struct CardForm {
+    r#type: str = "object",
+    properties: NoFields = NoFields {},
+}
+
+@derive(std.Json)
+priv struct CardParams {
+    message: str,
+    requestedSchema: CardForm = CardForm {},
+}
+
+@derive(std.Json)
+priv struct CardFrame {
+    jsonrpc: str = "2.0",
+    id: str,
+    method: str = "elicitation/create",
+    params: CardParams,
+}
+
+priv fn card_frame(id: str, question: CardQuestion, step: u64) -> str {
+    std.json.encode(CardFrame { id: id.clone(), params: CardParams { message: card_text(question, step) } })
+}
+
+/// Takes a card away: its question was answered somewhere else, or nobody waits for it.
+priv fn card_gone(id: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"ID","reason":"answered elsewhere"}}"#.replace("ID", id)
+}
