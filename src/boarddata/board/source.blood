@@ -90,10 +90,18 @@ priv fn read_board(board: LiveBoard, query: vstack.board.BoardQuery) -> vstack.b
         t3_state: board.options.t3_state.clone(),
         artifact_base: .Some(query.artifact_base.clone()),
         sync: board.scheduler.report(),
+        waits: !query.changes,
     }
     provide { vstack.sqlite.Through } {
         if query.changes { steady_page(board.cache, options, query.if_none_match)? } else { answer_board(board.cache, options, board.prices, board.options.prices, query.if_none_match)? }
     }
+}
+
+/// What the pages given so far went without, for their next question.
+priv fn read_waiting(board: LiveBoard) needs { SharedStore, vstack.store.Connection, vstack.sources.Git, Located, Icu, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+    if board.cache.waiting().is_empty() { return }
+    let options = BoardOptions { project_id: .None, at: wall_iso(), home: board.options.store.home.clone(), t3_state: board.options.t3_state.clone() }
+    provide { vstack.sqlite.Through } { read_codes(board.cache, options)? }
 }
 
 /// The answer to a page that asks every second: most of the times a look at the store is enough.
@@ -102,9 +110,11 @@ priv fn steady_page(cache: BoardCache, options: BoardOptions, known: Option<str>
     let generation = vstack.store.generation()?
     let now = now_ms()
     if known is .Some(etag) && cache.is_steady(name, generation, known, now) { return .Same { etag: etag.clone() } }
+    let waited = !cache.waiting().is_empty()
     let answer = answer_page(cache, options, known)?
     let etag = match answer { .Whole { etag, .. } => etag.clone(), .Changes { etag, .. } => etag.clone(), .Same { etag } => etag.clone() }
-    cache.keep_seen(name, generation, etag, now)
+    // A page that lacks the place of its code has more to hear although the store stays as it is.
+    if !waited && cache.waiting().is_empty() { cache.keep_seen(name, generation, etag, now) }
     answer
 }
 
@@ -520,6 +530,9 @@ pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.b
         let ready: Result<(), vstack.contracts.VstackError> = try board.open()
         if ready is .Ok(_) { provide { vstack.sqlite.Through } { board.outbox.retry_now() } }
     }
-    fn refresh() { locations.refresh() }
+    fn refresh() {
+        let _ = try read_waiting(board)
+        locations.refresh()
+    }
     fn keep_current(stopping: std.sync.Channel<bool>) { board.keep_current(stopping) }
 }

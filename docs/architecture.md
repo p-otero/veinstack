@@ -435,6 +435,9 @@ cambio trae solo lo que cambió.
 - La telemetría se pide con su pantalla a la vista: `GET /api/telemetry?project=`. No lee cada registro de uso: la tabla
   `usage_groups` los guarda ya sumados por intento, día, modelo y clase de coste. Un disparador apunta en `usage_stale` de quién
   cambió algo, y lo de esos se lee de sus registros hasta que el siguiente `sync` lo vuelve a sumar (`add_up_usage`).
+- **La primera respuesta no espera a git ni a GitHub**, que tardan segundos, y más con la red mal. Sale sin el sitio del código y con
+  `"locating": true`: la página enseña las tarjetas, pone «—» en el número de cada etapa y no filtra por ellas. El servidor lo lee
+  después de contestar (`read_codes`), y la siguiente pregunta lo trae. Quien pide `/api/board` sin `changes` sí espera.
 - Durante cuatro segundos, si la base no se ha movido, el 304 no mira nada más. Git, GitHub y T3 Code se miran después.
 - La página guarda ya leídos los tableros de seis proyectos (`src/page/shell/shelf.blood`), y volver a uno es inmediato.
 
