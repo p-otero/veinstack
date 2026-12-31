@@ -32,9 +32,9 @@ in pure [Blood](https://github.com/anomalyco/blood): no Electron, no WebView, no
 - **It delegates.** It gives each task to one of the models that are on in T3 Code, knowing how much of each subscription is
   left. Each agent reads its brief from VeinStack and reports there, and the Meta thread gets one line.
 - **It asks you in the Inbox**, with the options and the one it recommends. Answer there and the chat goes on.
-- **It remembers.** Your decisions and limits stay in VeinStack, not only in the chat. When the chat gets long, it notes what
-  is missing and **its context is emptied by itself, in the same chat**: it goes on from its notes and a handover, the agents
-  at work still report to it, and you still see the whole conversation. You can also leave it for when you ask.
+- **It remembers.** Your decisions and limits stay in VeinStack, not only in the chat. When the chat gets long,
+  **its context is emptied by itself, in the same chat**, without a turn spent on it: it goes on from its notes, the board and
+  how its last turns ended, the agents at work still report to it, and you still see the whole conversation. You can also leave it for when you ask.
 
 ## The overview
 
@@ -71,6 +71,7 @@ You approve it or send it back with your notes.
 
 ## The rest of the stack
 
+- **Ideas**: what comes to your mind, in Markdown, for a project or for none, with tags. No agent reads them.
 - **Git**: the branches, commits and worktrees of every repository of the project.
 - **Environments**: each worktree runs its app with its own address and its own `.env`, so several run at once.
 - **Disk**: with under 50 GB free every screen says so. Turn on its watching, which only reads, and it shows what fills the

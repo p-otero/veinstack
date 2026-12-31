@@ -118,7 +118,7 @@ const longChat = async (chat) => {
   did(["delegate", wall, "--to", "harbour:gull-5", "--why", "clear"])
   by("chat:painter", ["brief", `${wall}-A1`])
   t3((db) => chat.holds(186_000, db))
-  has(told(["status"]), "CONTEXT 186k tokens of 150k", "vstack coordinate clean, also with agents at work")
+  has(told(["status"]), "CONTEXT 186k tokens of 150k", "VeinStack starts this chat clean by itself when this turn ends, also with agents at work", "Write no handover")
   assert(JSON.parse(did(["status", "--json"])), "what reads the output of a command still can")
   same(by("chat:painter", ["status"]).stderr, "", "an agent hears nothing of the chat that coordinates")
   const [one, several, elsewhere] = await byMcp(chat, [{ commands: [["status"]] }, { commands: [["status"], ["note", "list"], ["nope"]] }, { commands: [["status"], ["note", "list"]], folder: chat.app }])
@@ -130,7 +130,7 @@ const longChat = async (chat) => {
   has(did(["coordinate", "clean"]), "--language <the one the person writes in>")
   chat.refused(clean, "missing --language")
   did(["question", "ask", "--title", "Which blue?", "--option", "Sky", "--option", "Sea", "--recommend", "1"])
-  has(told(["status"]), `as soon as the person answers ${prefix}-Q1`)
+  has(told(["status"]), `once the person answers ${prefix}-Q1`)
   inbox(told(["status"]), "1 waits", "it counts those that wait")
   chat.refused([...clean, "--language", "Spanish"], `you asked ${prefix}-Q1`)
   did(["question", "withdraw", `${prefix}-Q1`, "--reason", "any will do"])
@@ -178,22 +178,52 @@ const stories = {
   async "a long chat starts clean in its place, with an agent at work, whoever its provider is"() {
     await Promise.all([longChat(chatOf("tide", "TD", true)), longChat(chatOf("reef", "RF", false))])
   },
-  async "when the person writes first it stays as it is, and it says so"() {
+  async "when the person writes first they are answered first, and it starts clean after that"() {
     const chat = chatOf("quay", "QY", true)
     chat.turn(200_000)
     chat.did(["coordinate", "clean"]); await sleep(20)
     chat.did([...clean, "--no-rules", "--language", "Spanish"])
     await sleep(20)
     chat.turn(201_000, "user", "espera")
-    t3((db) => db.exec("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = requested_at WHERE thread_id = 'chat:quay'"))
     await until("it says why it did not", () => chat.told(["status"]).includes("The last time it did not start clean: the person wrote first"), 10_000)
     same(chat.context(), "old-quay", "its context is the one it had")
-    chat.did(["coordinate", "clean"]); await sleep(20)
     writeFileSync(join(dir, "closed-quay"), "")
-    chat.did([...clean, "--no-rules"])
+    chat.ends()
     await aWhile()
     same(chat.context(), "old-quay", "with T3 Code closed it waits")
     rmSync(join(dir, "closed-quay"))
+    await until("it starts clean by itself", () => chat.context() !== "old-quay", 45_000)
+    has(chat.byVeinStack()[0], "The wall waits for its agent.", "Answer with one line only")
+  },
+  async "a long chat starts clean without a word from it, and what the board had for it goes in the same message"() {
+    const chat = chatOf("pier", "PR", true), calm = chatOf("buoy", "BY", false)
+    const says = (who, text) => { const run = t3((db) => db.prepare("SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'running'").get(who.thread).run_id); t3((db) => db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'assistant', ?, '', ?)").run(`a-${run}`, who.thread, run, new Date().toISOString(), JSON.stringify({ text }))) }
+    for (const own of [chat, calm]) {
+      own.turn(160_000)
+      own.did(["task", "add", "--title", "How the pier looks", "--goal", "g", "--acceptance", "a", "--kind", "design"])
+      own.did(["note", "add", "--kind", "open", "--text", "Remind them to buy rope"])
+      says(own, "Cuando seque la pintura te aviso con [la foto](t3-thread://v2/a/b).")
+    }
+    chat.did(["question", "ask", "--title", "Which rope?", "--option", "Hemp", "--option", "Nylon", "--recommend", "1"])
+    chat.ends(); calm.ends()
+    await until("one with nothing to wait for starts clean", () => calm.context() !== "old-buoy", 10_000)
+    const alone = calm.byVeinStack()[0]
+    if (keep) { mkdirSync(keep, { recursive: true }); writeFileSync(join(keep, "first-alone.txt"), alone) }
+    has(alone, "Answer with one line only", "Remind them to buy rope", "Cuando seque la pintura te aviso con [la foto].", "nobody noted it before this chat started clean", "BY-001  How the pier looks", "There was no handover")
+    assert(!alone.includes("WHAT VEINSTACK HAD FOR YOU"), "nothing had arrived", alone)
+    await aWhile()
+    same(chat.context(), "old-pier", "one that asked the person waits for them")
+    const page = await (await fetch(`http://localhost:${port}/`)).text()
+    const question = (await (await fetch(`http://localhost:${port}/api/questions?state=waiting`)).json()).questions.find((own) => own.title === "Which rope?").id
+    const sent = await fetch(`http://localhost:${port}/api/answers`, { method: "POST", headers: { origin: `http://localhost:${port}`, "content-type": "application/json", "x-vstack-board-token": /"token":"([^"]+)"/.exec(page)[1] }, body: JSON.stringify({ answers: [{ question, option: "o1" }] }) })
+    assert(sent.ok, "the board takes the answer", await sent.text())
+    await until("it starts clean once they answer", () => chat.context() !== "old-pier", 10_000)
+    await aWhile()
+    const all = chat.byVeinStack()
+    same(all.length, 1, "with one message and one turn")
+    has(all[0].split("WHAT VEINSTACK HAD FOR YOU")[1], "Which rope?", "Hemp")
+    has(all[0], "see to it now", "Remind them to buy rope")
+    if (keep) writeFileSync(join(keep, "first-with-answer.txt"), all[0])
   },
   async "what it asks only in the chat is said once, counted on the board and never lost by starting clean"() {
     const chat = chatOf("mole", "ML", true), memory = async () => (await (await fetch(`http://127.0.0.1:${port}/api/memory?project=ML`)).json()).coordinator
@@ -201,7 +231,7 @@ const stories = {
     chat.turn(170_000); ends("## Why blue?\nIt is cheaper.\n\n**¿Pinto ya el muelle?** Yo esperaría.")
     chat.turn(171_000, "agent", "the painter ended")
     const first = chat.told(["status"])
-    has(first, "NOT IN THE INBOX: you asked the person “¿Pinto ya el muelle?” only in the chat", "put it there now with vstack question ask", "as soon as the person answers “¿Pinto ya el muelle?”")
+    has(first, "NOT IN THE INBOX: you asked the person “¿Pinto ya el muelle?” only in the chat", "put it there now with vstack question ask", "once the person answers “¿Pinto ya el muelle?”")
     inbox(first, "none waits", "and the line of the inbox is still the last")
     assert(!chat.told(["status"]).includes("NOT IN THE INBOX"), "it is said once")
     const open = await memory()

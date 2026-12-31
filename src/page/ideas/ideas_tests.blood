@@ -1,0 +1,226 @@
+/// Ideas: written, changed, looked for, archived and deleted, on a wide window and on a phone.
+namespace vstack.page.tests
+
+priv fn idea_json(id: str, text: str, project: str, tags: str, archived: bool, day: str) -> str {
+    let own = if project == "" { "null" } else { "\"$project\"" }
+    "{\"id\":\"$id\",\"project\":$own,\"tags\":[$tags],\"text\":${std.json.encode(text)},\"archived\":$archived,\"created_at\":\"2026-12-${day}T09:12:00Z\"}"
+}
+
+priv const GROWN: str = "# Tide alerts\n\nA buzz *one hour* before the gate closes.\n\n- on the phone\n- not at night"
+
+priv fn ideas_json(list: Vec<str>) -> str { "{\"ideas\":[${std.text.join(list, ",")}]}" }
+
+priv fn some_ideas() -> Vec<str> {
+    [
+        idea_json("I4", "One sign-in for the three programs?", "", "", false, "22")
+        idea_json("I3", GROWN, "TDW", "\"bookings\",\"phone\"", false, "21")
+        idea_json("I2", "A radio for the harbour", "", "\"harbour-radio\"", false, "20")
+        idea_json("I1", "Print the season tickets", "LMN", "\"bookings\"", true, "14")
+    ]
+}
+
+fn Desk.ideas(width: f32, list: Vec<str>) -> Desk {
+    let d = Desk.open(width, 900.0)
+    d.send(.Clock(vstack.view.instant_ms("2026-12-22T10:00:00Z") ?? 0))
+    d.send(.Go(.Ideas))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/ideas"
+    d.send(.Answered(key, 200, ideas_json(list)))
+    move d
+}
+
+priv fn Desk.type_in(mut d: Desk, id: ui.Id, text: str) {
+    d.send(.Focus(id))
+    assert d.w.focused() == id
+    d.act(.Commit { text: "$text" })
+}
+
+priv fn idea_row(id: str) -> ui.Id { vstack.page.ideas_list.row_id(id) }
+
+priv fn idea_filter(key: str) -> ui.Id { vstack.page.ideas_marks.chip_id(vstack.page.ideas_list.list_id(), "filters", key) }
+
+priv fn new_idea() -> ui.Id { vstack.page.ideas_list.list_id().child("new") }
+
+priv fn idea_pane() -> ui.Id { content().child("ideas").child("pane").child("down").child("room").child("pane") }
+
+priv fn sheet_button(text: str) -> ui.Id { vstack.page.dialog.button_id(text) }
+
+test "an idea is saved with nothing but its words, and is the first of the list" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.ideas(width, [])
+        assert d.words().contains("Nothing here yet")
+        d.type_in(vstack.page.ideas_list.new_id(), "Tide alerts")
+        d.key(.Enter, ui.Mods { cmd: true })
+        let (key, path, body) = d.only_call()
+        assert path == "/api/ideas/add" && body == "{\"text\":\"Tide alerts\",\"tags\":[]}" || body == "{\"text\":\"Tide alerts\",\"project\":null,\"tags\":[]}"
+        // The words stay until the server has them.
+        d.send(.Answered(key, 500, "{\"error\":\"the store is locked\"}"))
+        assert d.s.pieces.written(vstack.page.ideas.NEW) == "Tide alerts"
+        d.click(new_idea().child("under").child("save").child("hit"))
+        let (again, _, _) = d.only_call()
+        d.send(.Answered(again, 200, ideas_json([idea_json("I1", "Tide alerts", "", "", false, "22")])))
+        assert d.s.pieces.written(vstack.page.ideas.NEW) == ""
+        assert d.name(idea_row("I1")) == "Tide alerts"
+        assert d.w.rect_of(new_idea().child("under")) is .None
+    }
+}
+
+test "the new one takes a project and tags before it is saved" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.ideas(width, some_ideas())
+        d.type_in(vstack.page.ideas_list.new_id(), "Rent by the hour")
+        let under = if width > 1000.0 { new_idea().child("under") } else { new_idea() }
+        d.press_id(vstack.kit.select.trigger_id(under, "Project"))
+        d.key(.Down, ui.Mods {})
+        d.key(.Down, ui.Mods {})
+        d.key(.Enter, ui.Mods {})
+        let scope = new_idea().child("under")
+        d.click(vstack.page.ideas_marks.chip_id(scope, "tags", "add"))
+        let field = vstack.page.ideas_marks.tag_field(new_idea())
+        assert d.w.focused() == field
+        d.act(.Commit { text: "Berth Prices" })
+        d.key(.Enter, ui.Mods {})
+        d.act(.Commit { text: "book" })
+        d.click(vstack.page.ideas_marks.chip_id(new_idea().child("tagger"), "offers", "offer-bookings"))
+        d.click(new_idea().child("under").child("save").child("hit"))
+        let (_, _, body) = d.only_call()
+        assert body == "{\"text\":\"Rent by the hour\",\"project\":\"TDW\",\"tags\":[\"berth-prices\",\"bookings\"]}"
+    }
+}
+
+test "a short note is changed where it is read, and saves itself" {
+    let d = Desk.ideas(1440.0, some_ideas())
+    let text = vstack.page.ideas_pane.text_id(d.s)
+    assert d.w.rect_of(text) is .Some(_) && d.w.rect_of(vstack.page.ideas_pane.head_id("edit")) is .None
+    d.type_in(text, " Yes")
+    assert d.calls().is_empty()
+    d.wait(900u64)
+    let (key, path, body) = d.only_call()
+    assert path == "/api/ideas/change"
+    assert body.contains("\"text\":\"One sign-in for the three programs? Yes\"") && body.contains("\"was\":\"One sign-in for the three programs?\"")
+    // What is written meanwhile goes after.
+    d.act(.Commit { text: ", all" })
+    d.wait(900u64)
+    assert d.calls().is_empty()
+    let list = some_ideas()
+    list[0u64] = idea_json("I4", "One sign-in for the three programs? Yes", "", "", false, "22")
+    d.send(.Answered(key, 200, ideas_json(list)))
+    let (_, _, more) = d.only_call()
+    assert more.contains("Yes, all\"") && more.contains("\"was\":\"One sign-in for the three programs? Yes\"")
+    assert d.name(idea_row("I4")) == "One sign-in for the three programs? Yes, all"
+}
+
+test "words that another window changed meanwhile are not lost on either side" {
+    let d = Desk.ideas(1440.0, some_ideas())
+    d.type_in(vstack.page.ideas_pane.text_id(d.s), " Mine")
+    d.wait(900u64)
+    let (key, _, _) = d.only_call()
+    d.send(.Answered(key, 409, "{\"code\":\"conflict\",\"error\":\"its words changed\"}"))
+    let (read, _, _) = d.only_call()
+    let list = some_ideas()
+    list[0u64] = idea_json("I4", "Theirs", "", "", false, "22")
+    d.send(.Answered(read, 200, ideas_json(list)))
+    assert vstack.page.ideas.written(d.s).ends_with(" Mine") && d.words().contains("Changed in another place")
+    d.click(idea_pane().child("clashed").child("mine").child("hit"))
+    let (_, _, body) = d.only_call()
+    assert body.contains(" Mine\"") && body.contains("\"was\":\"Theirs\"")
+    assert !d.words().contains("Changed in another place")
+}
+
+test "going to another idea saves the words of the one before" {
+    let d = Desk.ideas(1440.0, some_ideas())
+    d.type_in(vstack.page.ideas_pane.text_id(d.s), " Yes")
+    d.click(idea_row("I2"))
+    let (key, _, body) = d.only_call()
+    assert body.contains("\"id\":\"I4\"") && body.contains(" Yes\"")
+    assert vstack.page.ideas.written(d.s) == "A radio for the harbour"
+    // Refused, they come back to be tried again.
+    d.send(.Answered(key, 500, "{\"error\":\"the store is locked\"}"))
+    assert vstack.page.ideas.written(d.s) == "One sign-in for the three programs? Yes"
+    d.send(.Ideas(.Look))
+    assert d.calls().len() == 2u64
+}
+
+test "one with Markdown is composed and is edited in its own words" {
+    let d = Desk.ideas(1440.0, some_ideas())
+    assert d.name(idea_row("I3")) == "Tide alerts"
+    d.click(idea_row("I3"))
+    assert d.w.rect_of(vstack.page.ideas_pane.text_id(d.s)) is .None
+    assert d.words().contains("one hour") && !d.words().contains("*one hour*")
+    d.click(vstack.page.ideas_pane.head_id("read"))
+    assert d.s.overlay is .Screen
+    d.click(sheet_button("Edit"))
+    assert d.s.overlay is .None && d.w.focused() == vstack.page.ideas_pane.text_id(d.s)
+    d.key(.End, ui.Mods { cmd: true })
+    d.act(.Commit { text: " or on Sundays" })
+    d.click(vstack.page.ideas_pane.head_id("edit"))
+    let (_, _, body) = d.only_call()
+    assert body.contains("- not at night or on Sundays")
+    assert d.w.rect_of(vstack.page.ideas_pane.text_id(d.s)) is .None && d.words().contains("not at night or on Sundays")
+}
+
+test "on a phone an idea opens over the list, with all that can be done with it" {
+    let d = Desk.ideas(390.0, some_ideas())
+    assert d.w.rect_of(idea_pane()) is .None
+    d.click(idea_row("I3"))
+    assert d.s.overlay is .Screen
+    d.click(sheet_button("Edit"))
+    d.act(.Commit { text: "Draft: " })
+    d.click(sheet_button("Cancel"))
+    assert vstack.page.ideas.written(d.s) == GROWN && d.calls().is_empty()
+    d.press_id(vstack.kit.select.trigger_id(vstack.page.dialog.body_id(), "Project"))
+    assert d.s.overlay is .Screen
+    d.key(.Up, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    let (_, _, body) = d.only_call()
+    assert body.contains("\"project\":\"LMN\"") && d.s.overlay is .Screen
+    d.click(sheet_button("Archive"))
+    let (_, _, archived) = d.only_call()
+    assert archived.contains("\"archived\":true") && d.s.overlay is .None
+    assert d.w.rect_of(idea_row("I3")) is .None
+    d.click(vstack.page.ideas_list.tab_id("Archived"))
+    assert d.w.rect_of(idea_row("I3")) is .Some(_) && d.w.rect_of(idea_row("I1")) is .Some(_)
+}
+
+test "tags and projects narrow the list, and what is looked for" {
+    let d = Desk.ideas(1440.0, some_ideas())
+    d.click(idea_filter("loose"))
+    assert d.w.rect_of(idea_row("I4")) is .Some(_) && d.w.rect_of(idea_row("I3")) is .None
+    d.click(idea_filter("project-TDW"))
+    assert d.w.rect_of(idea_row("I4")) is .None && d.w.rect_of(idea_row("I3")) is .Some(_)
+    d.click(idea_filter("tags"))
+    d.click(idea_filter("tag-harbour-radio"))
+    assert d.w.rect_of(idea_row("I2")) is .Some(_) && d.w.rect_of(idea_row("I3")) is .None
+    assert vstack.page.ideas.written(d.s) == "A radio for the harbour"
+    d.click(idea_filter("all"))
+    d.type_in(vstack.page.ideas_list.find_id(), "TIDEW")
+    assert d.w.rect_of(idea_row("I3")) is .Some(_) && d.w.rect_of(idea_row("I4")) is .None
+    d.send(.Ideas(.Find("nothing like it")))
+    assert d.words().contains("Nothing found")
+}
+
+test "deleting asks first, and a tag goes with a press" {
+    let d = Desk.ideas(1440.0, some_ideas())
+    d.click(idea_row("I3"))
+    d.click(vstack.page.ideas_marks.chip_id(idea_pane().child("tags"), "list", "tag-phone"))
+    let (_, _, body) = d.only_call()
+    assert body.contains("\"tags\":[\"bookings\"]") && body.contains("\"text\":null")
+    d.press_id(vstack.page.ideas_pane.head_id("more"))
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    assert d.words().contains("Delete this idea?")
+    d.click(sheet_button("Cancel"))
+    assert d.calls().is_empty() && d.w.rect_of(idea_row("I3")) is .Some(_)
+    d.press_id(vstack.page.ideas_pane.head_id("more"))
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    d.click(sheet_button("Delete"))
+    let (_, path, gone) = d.only_call()
+    assert path == "/api/ideas/remove" && gone == "{\"id\":\"I3\"}"
+    assert d.w.rect_of(idea_row("I3")) is .None && d.s.overlay is .None
+}
+
+test "the picture of a board has no ideas" {
+    let d = Desk.picture(1440.0)
+    assert !d.words().contains("Ideas") && d.words().contains("Inbox")
+}

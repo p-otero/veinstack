@@ -1,0 +1,91 @@
+/// What VeinStack has for a chat whose context is about to be emptied. It goes in the first message of the empty one:
+/// on its own it would be one more turn of the long one.
+namespace vstack.work
+
+/// What comes before it in that message.
+pub const ARRIVED: str = "WHAT VEINSTACK HAD FOR YOU, word for word. See to it now:"
+
+/// A decision of the board, or a message such as the answers of the person.
+priv enum Arrived {
+    Notice(vstack.contracts.CoordinatorNotice),
+    Message(vstack.contracts.CoordinatorMessage),
+}
+
+priv fn arrived_text(own: Arrived) -> str { match own { .Notice(one) => one.text.clone(), .Message(one) => one.text.clone() } }
+priv fn written_at(own: Arrived) -> str { match own { .Notice(one) => one.created_at.clone(), .Message(one) => one.created_at.clone() } }
+
+/// False when another sender has it already.
+priv fn claim_arrived(own: Arrived) -> bool needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    match own { .Notice(one) => vstack.store.claim_notice(one)?, .Message(one) => vstack.store.claim_message(one)? }
+}
+
+priv fn note_arrived(own: Arrived, result: vstack.store.NoticeResult) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    match own {
+        .Notice(one) => { let _ = vstack.store.mark_notice_result(one.id, result)? },
+        .Message(one) => { let _ = vstack.store.mark_message_result(one.id, result)? },
+    }
+}
+
+/// What waits to be sent to the chat, the oldest first. What an earlier try had left there is only recorded.
+priv fn arrived_for(t3_state: str, clear: vstack.store.ChatClear, now: i64) -> Vec<Arrived> needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let found: Vec<Arrived> = []
+    for one in vstack.store.list_drainable_notices()? {
+        if one.thread_id == .Some(clear.thread_id.clone()) && one.project_id == clear.project_id && !needs_person(one.error_kind) && ms_of(one.created_at) > now - NOTICE_MAX_AGE_MS { found.push(.Notice(one.clone())) }
+    }
+    for one in vstack.store.list_undelivered_messages("", vstack.store.Records.machine())? {
+        if one.thread_id == clear.thread_id && !needs_person(one.error_kind) { found.push(.Message(one.clone())) }
+    }
+    let out: Vec<Arrived> = []
+    for one in found {
+        if landed_with(t3_state, clear.thread_id, arrived_text(one), written_at(one))? is .Some(result) { note_arrived(one, result)?; continue }
+        out.push(one.clone())
+    }
+    out.sort_by_key({ one => written_at(one) })
+    out
+}
+
+/// Whether `text` is in the chat, by itself or in the first message of an empty context.
+priv fn landed_with(t3_state: str, thread: str, text: str, since: str) -> Option<vstack.store.NoticeResult> needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let alone = landed(t3_state, vstack.sources.LandedQuery { thread_id: thread.clone(), text: text.clone(), since: since.clone() })?
+    if alone is .Some(_) { return alone }
+    let .Some(clear) = vstack.store.last_clear(thread)? else { return .None }
+    let .Some(whole) = clear.text.clone() else { return .None }
+    let from = whole.find(ARRIVED) ?? return .None
+    let rest: str = "${whole[from..]}"
+    if clear.updated_at < since || !rest.contains(text) { return .None }
+    landed(t3_state, vstack.sources.LandedQuery { thread_id: thread.clone(), text: whole, since: clear.created_at.clone() })?
+}
+
+/// How long something waits for a context to be emptied once nothing stands in the way. Where nobody empties it, as when only
+/// the window is open, it goes by itself after that.
+priv const CLEAN_GRACE_MS: i64 = 30_000
+
+priv fn waits_for_clean(t3_state: str, project_id: str, thread: str, at: i64) -> bool needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let seat = vstack.store.seat(project_id)?
+    if seat.thread_id != .Some(thread.clone()) { return false }
+    let last = vstack.store.last_clear(thread)?
+    let asked = last is .Some(own) && own.kind is .Clear && own.state is .Waiting | .Sending
+    if !asked && !(seat.clean is .Whole) { return false }
+    let chat = vstack.sources.read_activity(t3_state, thread)?
+    // A queue that the person stopped may never move.
+    if chat.gone || chat.asking || chat.queued || !(asked || is_long(chat, last)) { return false }
+    if !asked && !chat.in_turn && now_ms() - std.num.max<i64>(at, ms_of(chat.last_ended_at ?? "")) > CLEAN_GRACE_MS { return false }
+    lasting_hold(chat, unanswered(t3_state, thread)?) is .None
+}
+
+/// Whether what there is for `thread` waits for its turn to end, because its context is emptied then. `at` is when it was written.
+pub fn goes_with_clean(t3_state: str, project_id: str, thread: str, at: i64) -> bool needs { vstack.store.Store, T3State } {
+    let waits: Option<bool> = try waits_for_clean(t3_state, project_id, thread, at)
+    waits ?? false
+}
+
+/// The first try of what the board has just written, unless it goes with the clean.
+pub fn send_notice(t3_state: str, notice: vstack.contracts.CoordinatorNotice) needs { Delivery } fails { vstack.contracts.VstackError } {
+    if goes_with_clean(t3_state, notice.project_id, notice.thread_id ?? "", ms_of(notice.created_at)) { return }
+    let _ = deliver_notice(t3_state, notice)?
+}
+
+pub fn send_message(t3_state: str, message: vstack.contracts.CoordinatorMessage) needs { Delivery } fails { vstack.contracts.VstackError } {
+    if goes_with_clean(t3_state, message.project_id, message.thread_id, ms_of(message.created_at)) { return }
+    let _ = deliver_message(t3_state, message)?
+}

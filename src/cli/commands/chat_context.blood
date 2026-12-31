@@ -1,17 +1,28 @@
 /// Keeps the chat of a coordinator short: what each answer tells it, and the first message of its empty context.
 namespace vstack
 
-/// What the first message says before what `vstack coordinate` says.
-priv fn opening_text(language: Option<str>, at: str, rev: i64) -> str {
-    let speak = if language is .Some(name) { "The person speaks $name: write to them only in $name, though this text is in English." } else { "Write to the person in the language of their own words below, though this text is in English." }
-    "[VeinStack] This chat starts clean here; the person still sees all of it above. This is what vstack coordinate says now, with your rules, your handover, the board and your notes: do not run it again. If the handover says that the person approved something and your notes do not, ask them before you do it.\n$speak First tell them in one line who is working, what you wait for and what you do next. Do not start again what is being done.\nWhat reached this chat after ${minute_of(at)} UTC and is not here: vstack coordinate --since $rev"
+/// The most the first message takes where nobody wrote a handover, without what has just arrived for the chat: how its
+/// last turns ended needs more room than a handover.
+priv const FIRST_ALONE_MOST: u64 = 24_576
+
+/// What the chat does with its first message.
+priv fn first_step(alone: bool, arrived: bool) -> str {
+    if arrived { return "What VeinStack had for you is at the end, and this is its only message about it: see to it now." }
+    if alone { return "Nothing new has come. Answer with one line only: who is working and what you wait for. Run nothing and call no tool; the next message says what to do." }
+    "First tell them in one line who is working, what you wait for and what you do next."
 }
 
-/// The whole message in `COORDINATE_MOST` bytes. When the board is so full that it does not fit, what the chat itself
+/// What the first message says before what `vstack coordinate` says.
+priv fn opening_text(found: Coordination, at: str, arrived: bool) -> str {
+    let speak = if found.language is .Some(name) { "The person speaks $name: write to them only in $name, though this text is in English." } else { "Write to the person in the language of their own words below, though this text is in English." }
+    "[VeinStack] This chat starts clean here; the person still sees all of it above. This is what vstack coordinate says now, with your rules, ${if found.alone { "how your last turns ended" } else { "your handover" }}, the board and your notes: do not run it again. If ${if found.alone { "one of those turns" } else { "the handover" }} says that the person approved something and your notes do not, ask them before you do it.\n$speak ${first_step(found.alone, arrived)} Do not start again what is being done.\nWhat reached this chat after ${minute_of(at)} UTC and is not here: vstack coordinate --since ${found.rev}"
+}
+
+/// The whole message, with `arrived` after all that has a limit. When the board is so full that it does not fit, what the chat itself
 /// still has goes first, and what is left out is said.
-priv fn first_message(found: Coordination, at: str) -> str {
-    let opening = opening_text(found.language, at, found.rev)
-    let most = COORDINATE_MOST - opening.len() - 2
+priv fn first_message(found: Coordination, at: str, arrived: Vec<str> = []) -> str {
+    let opening = opening_text(found, at, !arrived.is_empty())
+    let most = (if found.alone { FIRST_ALONE_MOST } else { COORDINATE_MOST }) - opening.len() - 2
     let text = coordinate_text(Coordination { language: .None, ..found.clone() }, most)
     if text.len() > most { text = coordinate_text(Coordination { language: .None, answers: [], accepted: [], ..found.clone() }, most) }
     if text.len() > most {
@@ -20,21 +31,22 @@ priv fn first_message(found: Coordination, at: str) -> str {
         while !text.is_char_boundary(end) { end -= 1 }
         text = "${text[..end]}$rest"
     }
-    "$opening\n\n$text"
+    let whole = "$opening\n\n$text"
+    if arrived.is_empty() { whole } else { "$whole\n\n${vstack.work.ARRIVED}\n${std.text.join(arrived, "\n\n")}" }
 }
 
 /// Written when it is sent, so that it has what happened while the chat was finishing its turn.
-priv fn compose_first(cli: Cli, project_id: str, thread: str) -> str needs { Telling } fails { vstack.contracts.VstackError } {
+priv fn compose_first(cli: Cli, project_id: str, thread: str, arrived: Vec<str>) -> str needs { Telling } fails { vstack.contracts.VstackError } {
     let project = vstack.store.get_project(project_id)?
     let own = vstack.store.seat(project_id)?
     let at = vstack.domain.iso_text(std.sys.Clock.wall().ns / 1_000_000)
     let seen_at = latest_said_at(thread)
     if !seen_at.is_empty() { vstack.store.mark_said_seen(project_id, seen_at)? }
-    first_message(everything_known(cli, project, own, .None, vstack.store.coord_rev(project_id)?)?, at)
+    first_message(everything_known(cli, project, own, .None, vstack.store.coord_rev(project_id)?)?, at, arrived)
 }
 
 priv layer Handed(cli: Cli): vstack.work.FirstMessage needs { Telling } {
-    fn compose(project_id: str, thread: str) -> str fails { vstack.contracts.VstackError } { compose_first(cli, project_id, thread)? }
+    fn compose(project_id: str, thread: str, arrived: Vec<str>) -> str fails { vstack.contracts.VstackError } { compose_first(cli, project_id, thread, arrived)? }
 }
 
 /// Whether a `vstack serve` of this home clears the chat, now or as soon as this command starts it.
@@ -80,8 +92,9 @@ priv fn clear_chats(cli: Cli, stopping: std.sync.Channel<bool>) needs { Clearer 
     }
 }
 
-/// `CONTEXT 186k tokens of 150k: …`, for the chat that coordinates once it holds too much.
-priv fn context_line(t3_state: str, thread: str, project_id: str) -> Option<str> needs { vstack.store.Store, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+/// `CONTEXT 186k tokens of 150k: …`, for the chat that coordinates once it holds too much. Where a `vstack serve` empties
+/// it, nothing has to be prepared; asking that may take seconds, so only a long chat does.
+priv fn context_line(t3_state: str, thread: str, project_id: str) -> Option<str> needs { vstack.store.Store, System } fails { vstack.contracts.VstackError } {
     if !(vstack.store.seat(project_id)?.clean is .Whole) { return .None }
     let chat = vstack.sources.read_activity(t3_state, thread)?
     let last = vstack.store.last_clear(thread)?
@@ -89,7 +102,12 @@ priv fn context_line(t3_state: str, thread: str, project_id: str) -> Option<str>
     let .Some(tokens) = chat.tokens else { return .None }
     if tokens < vstack.work.CONTEXT_MOST { return .None }
     let before = if last is .Some(own) && own.kind is .Clear && (own.state is .Withdrawn | .Failed) && own.reason is .Some(why) { " The last time it did not start clean: $why." } else { "" }
-    let what = if vstack.work.unanswered(t3_state, thread)? is .Some(key) { "Start clean as soon as the person answers $key" } else { "Finish what this turn is for, start nothing new, and before it ends" }
+    let asked = vstack.work.unanswered(t3_state, thread)?
+    if serves_itself(Cli { json: false, project: .None, home: vstack.sources.vstack_home() }) {
+        let when = if asked is .Some(key) { "once the person answers $key and that turn ends" } else { "when this turn ends" }
+        return .Some("CONTEXT ${tokens / 1000}k tokens of ${vstack.work.CONTEXT_MOST / 1000}k: VeinStack starts this chat clean by itself $when, also with agents at work. Write no handover. Finish what this turn is for, start nothing new, and note now what you promised, have to remember or decided and is on no note (vstack note add).$before")
+    }
+    let what = if asked is .Some(key) { "Start clean as soon as the person answers $key" } else { "Finish what this turn is for, start nothing new, and before it ends" }
     .Some("CONTEXT ${tokens / 1000}k tokens of ${vstack.work.CONTEXT_MOST / 1000}k, and each call reads them all again. $what: vstack coordinate clean, also with agents at work.$before")
 }
 
@@ -109,7 +127,7 @@ priv fn inbox_line(waiting: i64) -> str {
 }
 
 /// What the chat that coordinates has to know of itself, none for any other. What T3 Code cannot tell is left out.
-priv fn coordinator_lines(thread: str, cleaning: bool) -> Vec<str> needs { vstack.store.Store, std.sys.Env, std.sys.Fs, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+priv fn coordinator_lines(thread: str, cleaning: bool) -> Vec<str> needs { vstack.store.Store, System } fails { vstack.contracts.VstackError } {
     let .Some(project_id) = vstack.store.project_coordinated_by(thread)? else { return [] }
     let t3_state = vstack.sources.t3_state_path()
     let out: Vec<str> = []
