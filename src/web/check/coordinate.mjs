@@ -36,6 +36,8 @@ const refused = (thread, args, why) => { const ran = chat(thread, args); assert(
 const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), `it says ${part}`, text) }
 const lacks = (text, ...parts) => { for (const part of parts) assert(!text.includes(part), `it does not say ${part}`, text) }
 const call = (text) => JSON.parse(text.slice(text.indexOf("\n{") + 1))
+/** What is on the branch of the moment goes into main, with nobody saying it to vstack. */
+const merged = () => git("branch", "-f", "main", "HEAD")
 const commit = (text) => { writeFileSync(join(app, "tide.txt"), `${text}\n`); git("commit", "-qam", text); return git("rev-parse", "HEAD") }
 const MAIN = "chat:main", NEXT = "chat:next", read = {}
 // What the invented T3 Code keeps of its chats, from when a story needs it.
@@ -196,7 +198,11 @@ const stories = {
     commit("HIGH")
     did("chat:gull", ["attempt", "report", "TD-001-A3", "--kind", "result", "--check", "1=cmd: cat tide.txt", "--check", "2=one line"], "RESULT: SUCCEEDED\n")
     did(MAIN, ["task", "deliver", "TD-001", "--pass", "all"])
-    did(MAIN, ["task", "accept", "TD-001"])
+    has(did(MAIN, ["task", "accept", "TD-001"]), "TD-001  review", "approved, not DONE yet", "on high is not in main")
+    has(did(MAIN, ["coordinate"]), "Approved, to merge", "TD-001")
+    merged()
+    lacks(did(MAIN, ["coordinate"]), "Approved, to merge")
+    has(did(MAIN, ["task", "show", "TD-001"]), "TD-001  done")
     has(did(MAIN, ["models", "gull"]), "0 of 1 right the first time")
   },
   "the project says when a change is reviewed, and a task says otherwise"() {
@@ -218,10 +224,10 @@ const stories = {
     did(MAIN, ["delegate", "TD-003", "--kind", "review", "--to", "harbour:crab-2", "--why", "x"])
     did("chat:r", ["brief", "TD-003-A2"])
     did("chat:r", ["attempt", "report", "TD-003-A2", "--kind", "result", "--verdict", "accept"], "1 PASS\n")
-    did(MAIN, ["task", "accept", "TD-003"])
+    merged(); did(MAIN, ["task", "accept", "TD-003"])
     add("Not reviewed", "--reviews", "asked")
     has(write("TD-004", "four"), "next: vstack task accept TD-004")
-    did(MAIN, ["task", "accept", "TD-004"])
+    merged(); did(MAIN, ["task", "accept", "TD-004"])
     did(MAIN, ["review", "when", "clear"])
     has(did(MAIN, ["review", "when"]), "whole", "set for every project")
     did(MAIN, ["review", "when", "clear", "--every-project"])

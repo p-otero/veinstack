@@ -12,9 +12,18 @@ priv fn refs_in(project_id: str, status: vstack.contracts.TaskStatus) -> Vec<vst
     [vstack.contracts.TaskRef { key: task.key.clone(), title: task.title.clone() } for task in vstack.store.list_tasks(.Some(project_id.clone()), .Some(status))?]
 }
 
+/// How many tasks that were done before anybody looked at where their work is are looked at in one go.
+priv const DONE_LOOKED_AT: i64 = 40
+
+/// What the board and git say differently, after asking git.
+priv fn merge_gaps(cli: Cli, project: vstack.contracts.Project) -> Vec<vstack.store.TaskLanding> needs { Telling } fails { vstack.contracts.VstackError } {
+    let _ = vstack.work.look_at_landings(vstack.work.repositories_of(project)?, project_config(cli, project), DONE_LOOKED_AT, true)?
+    vstack.store.merge_gaps(project.id)?
+}
+
 /// The designs in review, which wait for the person, or the rest, which wait for whoever coordinates.
 priv fn reviews_in(project_id: str, designs: bool) -> Vec<vstack.contracts.TaskRef> needs { Telling } fails { vstack.contracts.VstackError } {
-    [vstack.contracts.TaskRef { key: task.key.clone(), title: task.title.clone() } for task in vstack.store.list_tasks(.Some(project_id.clone()), .Some(.Review))? if (task.kind is .Design) == designs]
+    [vstack.contracts.TaskRef { key: task.key.clone(), title: task.title.clone() } for task in vstack.store.list_tasks(.Some(project_id.clone()), .Some(.Review))? if (task.kind is .Design) == designs && task.approved_at is .None]
 }
 
 priv fn app_unknown(cli: Cli, project: vstack.contracts.Project) -> bool needs { Telling } {
@@ -67,6 +76,8 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         }
     }
     let own = if thread.is_empty() { before.clone() } else { vstack.store.take_seat(project.id, thread)? }
+    // Before the number of the last change: what closes by itself here is in what this answers.
+    let gaps = merge_gaps(cli, project)?
     let rev = vstack.store.coord_rev(project.id)?
     let proto = "v$COORD_PROTO_VERSION"
     if since_rev is .Some(asked) {
@@ -84,6 +95,7 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
         let delta = Coordination {
             rev,
             setting: setting.clone(),
+            gaps: if board_changed { gaps } else { [] },
             summary: if board_changed { living_summary(cli, project)? } else { vstack.contracts.StatusSummary { counts: vstack.contracts.StatusCounts { proposed: 0, todo: 0, working: 0, review: 0, blocked: 0, done: 0, cancelled: 0 }, total: 0, live_attempts: [], ready: [], proposals: [] } },
             in_review: if board_changed { reviews_in(project.id, false)? } else { [] },
             designs: if board_changed { reviews_in(project.id, true)? } else { [] },
@@ -108,16 +120,17 @@ priv fn coordinate(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.
     let taken: Option<TakenOver> = if own.since != before.since && own.before is .Some(other) {
         .Some(TakenOver { chat: chat_name(other, t3_chat(other)), thread: other.clone(), working: waiting_for(project, other)? })
     } else { .None }
-    let text = coordinate_text(everything_known(cli, project, own, taken, rev)?)
+    let text = coordinate_text(everything_known(cli, project, own, taken, rev, gaps)?)
     if thread.is_empty() { write_err("note: this is no T3 chat, so no coordinator was recorded; pass --thread <id>\n") }
     emit(cli, CoordinateView { project: project.prefix.clone(), thread: filled(.Some(thread)), reviews: setting, rev: .Some(rev), proto: .Some(proto), text: text.clone() }, text)
 }
 
 /// All that a chat reads when it takes the project or goes on with it from nothing.
-priv fn everything_known(cli: Cli, project: vstack.contracts.Project, own: vstack.store.Seat, taken: Option<TakenOver>, rev: i64) -> Coordination needs { Telling } fails { vstack.contracts.VstackError } {
+priv fn everything_known(cli: Cli, project: vstack.contracts.Project, own: vstack.store.Seat, taken: Option<TakenOver>, rev: i64, gaps: Vec<vstack.store.TaskLanding>) -> Coordination needs { Telling } fails { vstack.contracts.VstackError } {
     let waiting = vstack.store.count_waiting_questions()?
     Coordination {
         rev,
+        gaps: gaps.clone(),
         setting: vstack.store.project_review_rule(project.id)?,
         summary: living_summary(cli, project)?,
         in_review: reviews_in(project.id, false)?,
@@ -168,10 +181,10 @@ priv fn answers_before(own: vstack.store.Seat) -> Vec<vstack.sources.SaidMessage
 priv fn accepted_lately(cli: Cli, project: vstack.contracts.Project) -> Vec<Accepted> needs { Telling } fails { vstack.contracts.VstackError } {
     let since = vstack.domain.iso_text(std.sys.Clock.wall().ns / 1_000_000 - DAY_MS)
     let all = vstack.work.repositories_of(project)?
-    let default_branch = project_config(cli, project).default_branch
+    let looked = vstack.work.trunks_of(all, project_config(cli, project))
     let out: Vec<Accepted> = []
     for task in vstack.store.tasks_done_since(project.id, since)? {
-        let landings = if out.len() < ACCEPTED_LOOKED_AT { vstack.work.landings(all, vstack.store.list_attempts(project.id, task.key)?, default_branch) } else { [] }
+        let landings = if out.len() < ACCEPTED_LOOKED_AT { vstack.work.landings(mut looked, vstack.store.get_task(project.id, task.key)?, vstack.store.list_attempts(project.id, task.key)?) } else { [] }
         out.push(Accepted { task: task.clone(), landings })
     }
     out

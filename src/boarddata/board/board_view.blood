@@ -99,6 +99,8 @@ struct ProjectBoard {
     verdicts: Map<str, vstack.contracts.AttemptLivenessView>,
     /// Why a task in review cannot be approved, by task key.
     unapprovable: Map<str, str>,
+    /// The tasks whose work is not where their state says, by key.
+    gaps: Map<str, vstack.contracts.MergeGapView>,
     /// By task key.
     notices: Map<str, vstack.contracts.TaskNoticeView>,
     /// Task places by key.
@@ -172,6 +174,11 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
     let places: Map<str, u64> = Map.new()
     for at in 0..records.records.tasks.len() { places.insert(records.records.tasks[at].key.clone(), at) }
     let config = vstack.sources.load_project_config(home, project.prefix)?
+    let gaps: Map<str, vstack.contracts.MergeGapView> = Map.new()
+    for own in vstack.store.merge_gaps(project.id)? {
+        let kind: vstack.contracts.MergeGap = if own.approved { .Approved } else if own.status is .Done { .DoneUnmerged } else { .MergedOpen }
+        gaps.insert(own.key.clone(), vstack.contracts.MergeGapView { kind, text: if own.seen is .Some(seen) { seen.detail.clone() } else { "" } })
+    }
     let unapprovable: Map<str, str> = Map.new()
     for task in records.records.tasks {
         if !(task.status is .Review) { continue }
@@ -181,6 +188,7 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
         project: project.clone(),
         config,
         unapprovable,
+        gaps,
         verdicts: liveness_verdicts(project.id, t3_state, now_ms)?,
         notices: latest_notice_views(project.id)?,
         places,
@@ -213,9 +221,11 @@ priv fn recorded_code(attempt: vstack.contracts.Attempt) -> AttemptCode {
     AttemptCode { branch: attempt.branch.clone(), commits: attempt.commits.clone(), pr_url: attempt.pr_url.clone() ?? .None }
 }
 
-/// The stages and the branch of the settings are of the main repository; any other has what git says of it.
-priv fn other_context(board: ProjectBoard, root: str) -> LocationContext needs { Located } {
-    location_context(root, git_says_text(root, ["config", "--get", "remote.origin.url"]), vstack.sources.default_project_config())
+/// The stages of the settings are of the main repository; any other has the branch they say for it.
+priv fn other_context(board: ProjectBoard, root: str) -> LocationContext needs { Located, std.sys.Fs } {
+    let config = vstack.sources.default_project_config()
+    config.default_branch = vstack.work.configured_branch(board.repositories, board.config, root)
+    location_context(root, git_says_text(root, ["config", "--get", "remote.origin.url"]), config)
 }
 
 /// How far a change got: nowhere known, its branch, its pull request, or where it had to land.
@@ -387,7 +397,8 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         activeAttemptId: active,
         decisionNeeded: task.decision_needed.clone(),
         uiChange: code.ui_change.clone(),
-        awaitingApproval: if task.status is .Review { .Some(true) } else { .None },
+        mergeGap: board.gaps.lookup(task.key),
+        awaitingApproval: if task.status is .Review && task.approved_at is .None { .Some(true) } else { .None },
         approvalRefusal: board.unapprovable.lookup(task.key),
         usage: records.task_usage.lookup(task.id),
         counts: .Some(counts),

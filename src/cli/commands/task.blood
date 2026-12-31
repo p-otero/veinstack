@@ -305,6 +305,7 @@ priv fn task_set(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
     let reopen = a.flag("reopen")
     let override = a.override_reason()? is .Some(_)
     let closing = if to == .Some("done") { closing_ui(cli, project, key)? } else { Closing { themes: .None, ui_change: .None } }
+    let waits = to == .Some("done") && has_to_merge(cli, project, key)?
     let id = project.id
     let reason = a.text("reason")
     let task = vstack.store.transaction { tx =>
@@ -323,6 +324,7 @@ priv fn task_set(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
                     override,
                     themes: closing.themes.clone(),
                     ui_change: closing.ui_change.clone(),
+                    awaits_merge: waits,
                 })?
             } else if reopen && vstack.domain.is_closed_status(before.status) {
                 vstack.store.set_status(id, key, "todo", vstack.store.TransitionOptions { reason, actor, reopen: true })?
@@ -333,7 +335,13 @@ priv fn task_set(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.co
     }?
     warn_person_approval(a.texts("acceptance"))
     warn_person_approval(a.texts("add-acceptance"))
-    emit(cli, task, task_line(task, ""))
+    let left = ""
+    if waits {
+        let (now, said) = after_accept(cli, project, key)?
+        task = now
+        left = said
+    }
+    emit(cli, task, "${task_line(task, "")}$left")
 }
 
 priv fn task_approve(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
@@ -351,6 +359,27 @@ priv fn task_approve(cli: Cli, a: Args) needs { Work } fails { UsageError, vstac
     emit(cli, task, task_line(task, ""))
 }
 
+/// What the work of the tasks of a project is looked at with.
+priv fn trunks(cli: Cli, project: vstack.contracts.Project) -> vstack.work.Trunks needs { Telling } fails { vstack.contracts.VstackError } {
+    vstack.work.trunks_of(vstack.work.repositories_of(project)?, vstack.sources.load_project_config(cli.home, project.prefix)?)
+}
+
+/// Whether closing a task has to wait for a merge.
+priv fn has_to_merge(cli: Cli, project: vstack.contracts.Project, key: str) -> bool needs { Telling } fails { vstack.contracts.VstackError } {
+    let own = trunks(cli, project)?
+    !vstack.work.closes(vstack.work.whereabouts(mut own, vstack.store.get_task(project.id, key)?, vstack.store.list_attempts(project.id, key)?, true)?.verdict)
+}
+
+/// Writes down what git says of a task that was just accepted, and what is left to do when it waits for its merge.
+priv fn after_accept(cli: Cli, project: vstack.contracts.Project, key: str) -> (vstack.contracts.Task, str) needs { Telling } fails { vstack.contracts.VstackError } {
+    let own = trunks(cli, project)?
+    let _ = vstack.work.settle_landing(mut own, key, true)?
+    let task = vstack.store.get_task(project.id, key)?
+    if task.approved_at is .None { return (task, "") }
+    let why = if vstack.store.landing_of_task(project.id, key)? is .Some(seen) { seen.detail.clone() } else { "" }
+    (task, "\napproved, not DONE yet: $why. It is DONE by itself once its work is there. Nothing to merge: vstack task accept $key --no-merge --reason \"<why>\"")
+}
+
 /// What waited only for `task` and can start now.
 priv fn freed_by(project: vstack.contracts.Project, task: vstack.contracts.Task) -> str needs { Work } fails { vstack.contracts.VstackError } {
     let freed = ["${own.key} ${own.title}" for own in vstack.store.ready_tasks(project.id)? if own.depends_on.contains(task.key)]
@@ -364,6 +393,7 @@ priv fn close_task(cli: Cli, project: vstack.contracts.Project, key: str, a: Arg
     let id = project.id
     let evidence = given(a, "evidence")
     let said = given(a, "said")
+    let waits = !a.flag("no-merge") && has_to_merge(cli, project, key)?
     let reason = a.text("reason")
     if said is .Some(words) { reason = .Some("${vstack.work.PERSON_SAID}\"$words\"${if reason is .Some(more) { ". $more" } else { "" }}") }
     let task = vstack.store.transaction { tx =>
@@ -376,9 +406,15 @@ priv fn close_task(cli: Cli, project: vstack.contracts.Project, key: str, a: Arg
                 themes: closing.themes.clone(),
                 ui_change: closing.ui_change.clone(),
                 override,
+                awaits_merge: waits,
             })?.task
         }
     }?
+    if waits {
+        let (now, left) = after_accept(cli, project, key)?
+        if now.approved_at is .Some(_) { return (now, "${task_line(now, "")}$left") }
+        task = now
+    }
     let first_pass = if task.accepted_first_pass is .Some(passed) { flag_text(passed) } else { "null" }
     let text = "${task_line(task, "")}  first-pass=$first_pass${freed_by(project, task)?}${clean_next(project, task)?}"
     (task, text)
@@ -388,6 +424,14 @@ priv fn task_accept(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack
     let project = current_project(cli)?
     let key = a.pos(0, "task")?
     refuse_relieved(project, key)?
+    if a.flag("no-merge") {
+        let .Some(why) = filled(a.text("reason")) else { fail UsageError { message: "--no-merge needs --reason" } }
+        let before = vstack.store.get_task(project.id, key)?
+        if before.approved_at is .None && !(before.status is .Done) { let _ = close_task(cli, project, key, a, a.flag("override"))? }
+        let task = vstack.store.waive_merge(project.id, key, why, a.actor(.Coordinator)?)?
+        emit(cli, task, "${task_line(task, "")}  without a merge${freed_by(project, task)?}")
+        return
+    }
     let (task, text) = close_task(cli, project, key, a, a.override_reason()? is .Some(_))?
     emit(cli, task, text)
 }

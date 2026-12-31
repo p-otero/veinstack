@@ -1,0 +1,153 @@
+/// The branch of a task whose agent recorded none, or one that is not where it worked: an agent opened from another folder
+/// makes its own, and only the name says of which task it is.
+namespace vstack.work
+
+/// The fewest words that a branch and a title share for the branch to be of that task.
+priv const TITLE_WORDS: u64 = 4
+
+/// Work that a branch or a checkout says is of a task.
+@derive(Eq, Show)
+pub struct FoundBranch {
+    pub attempt: str,
+    pub root: str,
+    pub branch: Option<str>,
+    pub worktree: Option<str>,
+    /// Oldest first.
+    pub commits: Vec<str>,
+    pub base: Option<str>,
+}
+
+/// A place where the work may be.
+priv struct Candidate {
+    branch: Option<str>,
+    worktree: Option<str>,
+    head: str,
+    at: i64,
+    /// It says the key of the task, and not only words of its title.
+    by_key: bool,
+}
+
+/// The words of a text as branches are written: `accents` says what takes the place of a letter that has one.
+priv fn branch_words(text: str, accents: bool) -> str {
+    let plain = vstack.domain.js_lower(text)
+    if accents { for (from, to) in [("á", "a"), ("à", "a"), ("ä", "a"), ("â", "a"), ("ã", "a"), ("é", "e"), ("è", "e"), ("ê", "e"), ("ë", "e"), ("í", "i"), ("ì", "i"), ("î", "i"), ("ï", "i"), ("ó", "o"), ("ò", "o"), ("ô", "o"), ("ö", "o"), ("õ", "o"), ("ú", "u"), ("ù", "u"), ("û", "u"), ("ü", "u"), ("ñ", "n"), ("ç", "c")] { plain = plain.replace(from, to) } }
+    let raw: [u8] = plain
+    let out: Vec<u8> = []
+    for c in raw {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push(c) } else if out.len() > 0 && out[out.len() - 1] != '-' { out.push('-') }
+    }
+    let end = out.len()
+    while end > 0 && out[end - 1] == '-' { end -= 1 }
+    std.text.from_utf8_lossy(out[..end])
+}
+
+/// Whether the last part of a branch is the start of a title, whole words of it.
+priv fn starts_title(name: str, title: str) -> bool {
+    let last = vstack.sources.last_part(name)
+    for accents in [true, false] {
+        let own = branch_words(last, accents)
+        if std.text.split(own, "-").len() < TITLE_WORDS { continue }
+        let whole = branch_words(title, accents)
+        if whole == own || whole.starts_with("$own-") { return true }
+    }
+    false
+}
+
+priv fn says_key(text: str, key: str) -> bool { names_attempt(vstack.domain.js_upper(text), vstack.domain.js_upper(key)) }
+
+/// Where the branches and the checkouts of a repository say that the work of a task is; the ones with its key win, and
+/// among those the one with the newest work.
+priv fn best_place(view: RepositoryView, task: vstack.contracts.Task, since: i64, taken: Vec<str>, titles: Vec<str>) -> Option<Candidate> needs { vstack.sources.Git } {
+    let read: Option<Vec<vstack.contracts.GitWorktreeEntry>> = try vstack.sources.list_worktrees(view.root)
+    let checkouts = read ?? []
+    let found: Vec<Candidate> = []
+    for branch in view.branches {
+        if view.trunk == .Some(branch.name.clone()) || branch.at < since { continue }
+        let by_key = says_key(branch.name, task.key)
+        if !by_key && (taken.contains(branch.name) || !starts_title(branch.name, task.title) || titles.any({ other => starts_title(branch.name, other) })) { continue }
+        let place = checkouts.find({ own => own.branch == .Some(branch.name.clone()) })
+        found.push(Candidate { branch: .Some(branch.name.clone()), worktree: if place is .Some(own) { .Some(own.path.clone()) } else { .None }, head: branch.sha.clone(), at: branch.at, by_key })
+    }
+    for own in checkouts {
+        if own.main || !says_key(vstack.sources.last_part(own.path), task.key) || (own.branch is .Some(_) && own.branch == view.trunk) { continue }
+        let .Some(head) = own.head.clone() else { continue }
+        let at = made_at(view.root, head) ?? 0
+        if at >= since { found.push(Candidate { branch: own.branch.clone(), worktree: .Some(own.path.clone()), head, at, by_key: true }) }
+    }
+    let best: Option<Candidate> = .None
+    for own in found {
+        let better = if best is .Some(had) { (own.by_key && !had.by_key) || (own.by_key == had.by_key && own.at > had.at) } else { true }
+        if better { best = .Some(own.clone()) }
+    }
+    best
+}
+
+/// The attempt whose work has no commit written down, when it is the last one that wrote and it has finished.
+priv fn without_commits(attempts: Vec<vstack.contracts.Attempt>) -> Option<vstack.contracts.Attempt> {
+    let last: Option<vstack.contracts.Attempt> = .None
+    for attempt in attempts { if attempt.kind.is_writing() { last = .Some(attempt.clone()) } }
+    let .Some(own) = last else { return .None }
+    if own.status.is_live() || own.other_repositories.any({ other => !other.commits.is_empty() }) { .None } else { .Some(own) }
+}
+
+/// The work of a task in the repositories of `roots`, by its key or its title; none for one that says its commits.
+pub fn find_branches(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, roots: Vec<str>, taken: Vec<str>, titles: Vec<str>) -> Vec<FoundBranch> needs { vstack.sources.Git, std.sys.Fs } {
+    let out: Vec<FoundBranch> = []
+    let .Some(attempt) = without_commits(attempts) else { return out }
+    let since = (vstack.domain.date_ms(attempt.started_at) ?? 0) - MARGIN_MS
+    for root in roots {
+        let view = view_at(mut trunks, root)
+        if attempt.commits.any({ sha => resolve_commit(root, sha) is .Some(_) }) { continue }
+        let .Some(place) = best_place(view, task, since, taken, titles) else { continue }
+        let commits: Vec<str> = []
+        if view.tips.len() > 0 {
+            let args: Vec<str> = ["rev-list", "--first-parent", "--reverse", "--max-count=100", place.head.clone()]
+            for tip in view.tips { args.push("^$tip") }
+            commits = [sha.clone() for sha in std.text.split(vstack.sources.Git.text_or_none(root, args) ?? "", "\n") if !sha.is_empty()]
+        }
+        // Once it is in, nothing tells its commits from those of before.
+        let base: Option<str> = if commits.is_empty() { .None } else { resolve_commit(root, "${commits[0]}^") }
+        out.push(FoundBranch { attempt: attempt.key.clone(), root: root.clone(), branch: place.branch.clone(), worktree: place.worktree.clone(), commits, base })
+    }
+    out
+}
+
+/// The attempts as they would be with what was found written down.
+pub fn with_found(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, found: Vec<FoundBranch>) -> Vec<vstack.contracts.Attempt> needs { std.sys.Fs } {
+    let out: Vec<vstack.contracts.Attempt> = []
+    for attempt in attempts {
+        let own = attempt.clone()
+        for place in found {
+            if place.attempt != own.key { continue }
+            if vstack.sources.path_key(root_of(all, own, attempts)) == vstack.sources.path_key(place.root) {
+                own.branch = place.branch.clone()
+                own.worktree = place.worktree.clone()
+                own.commits = place.commits.clone()
+                if own.base_commit is .None { own.base_commit = place.base.clone() }
+            } else {
+                let others = own.other_repositories.filter({ other => other.repository != place.root })
+                own.other_repositories = others
+                own.other_repositories.push(vstack.contracts.AttemptRepository { repository: place.root.clone(), worktree: place.worktree.clone(), branch: place.branch.clone(), base_commit: place.base.clone(), commits: place.commits.clone() })
+            }
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// Writes down on its attempt what was found.
+pub fn keep_found(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, found: Vec<FoundBranch>) needs { vstack.store.Store, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for place in found {
+        let .Some(own) = attempts.find({ attempt => attempt.key == place.attempt }) else { continue }
+        let patch = vstack.store.AttemptPatch { actor: .System }
+        if vstack.sources.path_key(root_of(all, own, attempts)) == vstack.sources.path_key(place.root) {
+            patch.branch = .Some(place.branch.clone())
+            patch.worktree = .Some(place.worktree.clone())
+            patch.add_commits = place.commits.clone()
+            if own.base_commit is .None { patch.base_commit = place.base.clone() }
+        } else {
+            patch.repositories = [vstack.store.RepositoryPatch { repository: place.root.clone(), worktree: place.worktree.clone(), branch: place.branch.clone(), base_commit: place.base.clone(), add_commits: place.commits.clone() }]
+        }
+        let _ = vstack.store.update_attempt(all.project.id, own.key, patch)?
+    }
+}
