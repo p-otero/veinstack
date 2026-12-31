@@ -1,0 +1,106 @@
+/// What a person writes down for later. Only the board reads it: no brief, handover or answer to an agent has any of it.
+namespace vstack.store
+
+/// More than anybody writes in one, and little enough to send it with the text it replaces.
+pub const LONGEST_IDEA: u64 = 20000
+pub const MOST_TAGS: u64 = 20
+
+@derive(sql.Row)
+priv struct IdeaRow {
+    priv id: str,
+    priv project: Option<str>,
+    priv text: str,
+    priv archived_at: Option<str>,
+    priv created_at: str,
+}
+
+@derive(sql.Row)
+priv struct IdeaTagRow {
+    priv idea_id: str,
+    priv tag: str,
+}
+
+/// All of them, the newest first.
+pub fn list_ideas() -> Vec<vstack.contracts.Idea> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let tags: Map<str, Vec<str>> = Map.new()
+    for own in rows<IdeaTagRow>(sql"SELECT idea_id, tag FROM idea_tags ORDER BY rowid")? { gather(mut tags, own.idea_id, own.tag.clone()) }
+    [vstack.contracts.Idea {
+        id: row.id.clone(), project: row.project.clone(), tags: tags.get(row.id) ?? [], text: row.text.clone()
+        archived: row.archived_at is .Some(_), created_at: row.created_at.clone()
+    } for row in rows<IdeaRow>(sql"SELECT i.id, p.prefix AS project, i.text, i.archived_at, i.created_at
+        FROM ideas i LEFT JOIN projects p ON p.id = i.project_id ORDER BY i.created_at DESC, i.rowid DESC")?]
+}
+
+priv fn idea_text(text: str) -> str fails { vstack.contracts.VstackError } {
+    let own = vstack.domain.text("idea", .Some(text.clone()))?
+    if own.len() > LONGEST_IDEA { fail rejection("invalid_value", "an idea has at most $LONGEST_IDEA bytes") }
+    own
+}
+
+/// The id of the project with that prefix; an empty one is no project.
+priv fn idea_project(prefix: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if prefix.is_empty() { return .None }
+    let .Some(id) = one_cell(sql"SELECT id AS cell FROM projects WHERE prefix = $prefix")? else { fail rejection("not_found", "project '$prefix' is not registered") }
+    .Some(id)
+}
+
+priv fn put_tags(id: str, tags: Vec<str>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let own: Vec<str> = []
+    for written in tags {
+        let tag = vstack.domain.idea_tag(written)
+        if tag.is_empty() { fail rejection("invalid_value", "a tag needs a word") }
+        if !own.contains(tag) { own.push(tag) }
+    }
+    if own.len() > MOST_TAGS { fail rejection("invalid_value", "an idea has at most $MOST_TAGS tags") }
+    exec(sql"DELETE FROM idea_tags WHERE idea_id = $id")?
+    for tag in own { exec(sql"INSERT INTO idea_tags (idea_id, tag) VALUES ($id, $tag)")? }
+}
+
+/// Keeps a new idea and gives its id.
+pub fn add_idea(input: vstack.contracts.NewIdea) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { insert_idea(input)? } }?
+}
+
+priv fn insert_idea(input: vstack.contracts.NewIdea) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    let text = idea_text(input.text)?
+    let project = idea_project(input.project ?? "")?
+    let id = Records.fresh_id()?
+    let now = now_text()
+    exec(sql"INSERT INTO ideas (id, machine_id, project_id, text, created_at, updated_at) VALUES ($id, ${Records.machine()}, $project, $text, $now, $now)")?
+    put_tags(id, input.tags)?
+    id
+}
+
+pub fn change_idea(change: vstack.contracts.IdeaChange) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { rewrite_idea(change)? } }?
+}
+
+priv fn rewrite_idea(change: vstack.contracts.IdeaChange) needs { Store } fails { vstack.contracts.VstackError } {
+    let id = change.id.clone()
+    let .Some(now_there) = one_cell(sql"SELECT text AS cell FROM ideas WHERE id = $id")? else { fail no_idea(id) }
+    let now = now_text()
+    if change.text is .Some(written) {
+        let text = idea_text(written)?
+        if change.was is .Some(was) && was != now_there && text != now_there { fail rejection("conflict", "somebody changed this idea meanwhile, in another window or on the phone") }
+        exec(sql"UPDATE ideas SET text = $text WHERE id = $id")?
+    }
+    if change.project is .Some(prefix) { exec(sql"UPDATE ideas SET project_id = ${idea_project(prefix)?} WHERE id = $id")? }
+    if change.tags is .Some(tags) { put_tags(id, tags)? }
+    if change.archived is .Some(archived) {
+        let at: Option<str> = if archived { .Some(now.clone()) } else { .None }
+        exec(sql"UPDATE ideas SET archived_at = $at WHERE id = $id")?
+    }
+    exec(sql"UPDATE ideas SET updated_at = $now WHERE id = $id")?
+}
+
+priv fn no_idea(id: str) -> vstack.contracts.VstackError { rejection("not_found", "there is no idea '$id': it was deleted") }
+
+pub fn remove_idea(id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { drop_idea(id)? } }?
+}
+
+priv fn drop_idea(id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    if !exists(sql"SELECT 1 AS found FROM ideas WHERE id = $id")? { fail no_idea(id) }
+    exec(sql"DELETE FROM idea_tags WHERE idea_id = $id")?
+    exec(sql"DELETE FROM ideas WHERE id = $id")?
+}
