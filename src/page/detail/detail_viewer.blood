@@ -1,5 +1,5 @@
-/// The pictures and videos of an attempt or a question, one at a time, with zoom, drag and maximize. A video
-/// has its controls under it.
+/// The pictures and videos of an attempt or a question, one at a time, with zoom, drag, maximize and edges
+/// that resize it. A video has its controls under it.
 namespace vstack.page.detail_viewer
 
 priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
@@ -20,6 +20,15 @@ priv const TRANSPORT_PAD: f32 = 8.0
 priv const TRANSPORT_GAP: f32 = 6.0
 priv const DIV_W: f32 = 1.0
 priv const ACTION_GAP: f32 = 8.0
+/// How thick the edges and corners that resize the box are, and how much of that is outside it.
+priv const GRIP: f32 = 10.0
+priv const CORNER: f32 = 18.0
+priv const OUTSIDE: f32 = 4.0
+/// The handles: a name, and the sides it moves.
+priv const HANDLES: [(str, i64, i64); 8] = [
+    ("left", -1, 0), ("right", 1, 0), ("top", 0, -1), ("bottom", 0, 1),
+    ("top-left", -1, -1), ("top-right", 1, -1), ("bottom-left", -1, 1), ("bottom-right", 1, 1),
+]
 
 /// The viewer measured: its box, header/transport geometry, and what is left in it for the media stage.
 priv struct Plan {
@@ -67,15 +76,28 @@ priv struct Stage {
 }
 
 priv fn plan(s: vstack.page.State, own: vstack.contracts.AttachmentView, w: f32, h: f32, t: vstack.kit.theme.Theme) -> Plan {
+    let frame: Option<(f32, f32, f32, f32)> = if s.detail.viewer.clone() is .Some(viewer) { viewer.frame } else { .None }
+    plan_of(s, own, w, h, t, frame, s.dialog_maximized)
+}
+
+/// As [[plan]], with the box where `frame` has it.
+priv fn plan_of(s: vstack.page.State, own: vstack.contracts.AttachmentView, w: f32, h: f32, t: vstack.kit.theme.Theme, frame: Option<(f32, f32, f32, f32)>, large: bool) -> Plan {
     let sp = t.space
     let compact = w < vstack.page.dialog.SHEET
     let maximizable = !compact
-    let maximized = maximizable && s.dialog_maximized
+    let maximized = maximizable && large
     let is_video = own.kind is .Video
     let wide = if compact { w } else if maximized { vstack.page.dialog.maximized_width(w, sp) } else { vstack.page.dialog.WIDEST.min(w - 2.0 * sp.floating_offset) }
     let tall = if compact { (h - t.dialog_top()).max(1.0) } else { (h - t.dialog_top() - sp.floating_offset).max(1.0) }
     let x = if compact { 0.0 } else if maximized { sp.floating_offset } else { ((w - wide) / 2.0).round() }
     let y = t.dialog_top()
+    // A box of the person's own stays inside the window as that changes.
+    if frame is .Some((fx, fy, fw, fh)) && maximizable && !maximized {
+        wide = fw.max(vstack.page.detail.VIEWER_MIN_W).min(w)
+        tall = fh.max(vstack.page.detail.VIEWER_MIN_H).min(h - t.dialog_top())
+        x = fx.min(w - wide).max(0.0)
+        y = fy.min(h - tall).max(t.dialog_top())
+    }
     let inner = (wide - 2.0).max(1.0)
     let round = t.shape.floating_at(tall)
     // Keep corner buttons clear of rounded dialog corners (`pad >= radius * 0.6`).
@@ -126,7 +148,7 @@ priv fn measure_stage(s: vstack.page.State, own: vstack.contracts.AttachmentView
     let default_shape = if p.is_video { VIDEO_SHAPE } else { SHAPE }
     let (own_w, own_h) = known_size ?? stand_in_size ?? (room_w, room_w * default_shape)
     let fit_raw = (room_w / own_w).min(room_h / own_h)
-    let fit_scale = if stand_in_size is .Some(_) { fit_raw } else { fit_raw.min(1.0) }
+    let fit_scale = if stand_in_size is .Some(_) || viewer.fill { fit_raw } else { fit_raw.min(1.0) }
     let scale = if stand_in_size is .Some(_) { fit_raw } else if viewer.zoom is .Some(z) { z.max(vstack.page.detail.ZOOM_MIN.min(fit_scale)).min(vstack.page.detail.ZOOM_MAX) } else { fit_scale }
     let img_w = (own_w * scale).round().max(1.0)
     let img_h = (own_h * scale).round().max(1.0)
@@ -141,6 +163,84 @@ priv fn shown(s: vstack.page.State) -> Option<(vstack.page.detail.Viewer, Vec<vs
     let .Some(viewer) = s.detail.viewer.clone() else { return .None }
     let list = vstack.page.detail.viewed(s, viewer)
     if viewer.at < list.len() { .Some((viewer, list)) } else { .None }
+}
+
+/// The box that fits what is shown at its own size, or as large as the window of `w` by `h` lets it be,
+/// in the middle.
+priv fn snug(s: vstack.page.State, own: vstack.contracts.AttachmentView, st: Stage, w: f32, h: f32, p: Plan, t: vstack.kit.theme.Theme) -> (f32, f32, f32, f32) {
+    let around = 2.0 * t.space.group
+    let edge = t.space.floating_offset
+    let top = t.dialog_top()
+    let room = Fitted { own_w: st.own_w, own_h: st.own_h, around, w, h: h - top, edge }
+    let first = fitted(room, p.h - p.stage)
+    // What is around the stage depends on how wide the box is.
+    let again = plan_of(s, own, w, h, t, .Some((0.0, top, first.0, first.1)), false)
+    let (wide, tall) = fitted(room, again.h - again.stage)
+    (((w - wide) / 2.0).round(), top, wide, tall)
+}
+
+/// What a box that fits its picture is measured against: the window it has, `h` tall under its top.
+@derive(Copy)
+priv struct Fitted {
+    own_w: f32
+    own_h: f32
+    around: f32
+    w: f32
+    h: f32
+    edge: f32
+}
+
+/// How large a box with `chrome` around its stage is.
+priv fn fitted(f: Fitted, chrome: f32) -> (f32, f32) {
+    let scale = ((f.w - 2.0 * f.edge - 2.0 - f.around) / f.own_w).min((f.h - f.edge - chrome - f.around) / f.own_h).min(1.0)
+    let wide = ((f.own_w * scale).ceil() + f.around + 2.0).max(vstack.page.detail.VIEWER_MIN_W).min(f.w)
+    let tall = ((f.own_h * scale).ceil() + f.around + chrome).max(vstack.page.detail.VIEWER_MIN_H).min(f.h)
+    (wide, tall)
+}
+
+/// The pointer over an edge of the box in view, or `.None` elsewhere. There is no diagonal one to give.
+pub fn pointer(s: vstack.page.State, w: f32, h: f32, x: f32, y: f32) -> Option<ui.PointerCursor> {
+    if !(s.overlay is .Viewer) || s.detail.notes.draft is .Some(_) { return .None }
+    let .Some((viewer, list)) = shown(s) else { return .None }
+    let t = s.theme()
+    let p = plan(s, list[viewer.at], w, h - t.strip, t)
+    if p.compact { return .None }
+    for i in 0u64..HANDLES.len() {
+        let (_, sx, sy) = HANDLES[HANDLES.len() - 1u64 - i]
+        let (hx, hy, hw, hh) = handle(p, sx, sy)
+        if x >= hx && x < hx + hw && y >= hy && y < hy + hh { return .Some(if sx == 0 { .ResizeNS } else { .ResizeEW }) }
+    }
+    .None
+}
+
+/// Where the handle of the sides `sx` and `sy` is in the window.
+priv fn handle(p: Plan, sx: i64, sy: i64) -> (f32, f32, f32, f32) {
+    let size = if sx != 0 && sy != 0 { CORNER } else { GRIP }
+    let x = if sx < 0 { p.x - OUTSIDE } else if sx > 0 { p.x + p.w + OUTSIDE - size } else { p.x }
+    let y = if sy < 0 { p.y - OUTSIDE } else if sy > 0 { p.y + p.h + OUTSIDE - size } else { p.y }
+    (x.max(0.0), y.max(0.0), if sx == 0 { p.w } else { size }, if sy == 0 { p.h } else { size })
+}
+
+priv fn grips(mut v: ui.View<vstack.page.Msg>, p: Plan, t: vstack.kit.theme.Theme) {
+    let (w, h) = (v.width(), v.height() - t.strip)
+    let top = t.dialog_top()
+    let held = (p.x, p.y, p.w, p.h)
+    for (key, sx, sy) in HANDLES {
+        let (x, y, gw, gh) = handle(p, sx, sy)
+        v.stack("$key-grip", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            vstack.page.at(mut v, x, y) { mut v =>
+                v.rect(key, ui.Box { w: .Fixed(gw), h: .Fixed(gh), style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) })
+                v.decorative()
+                v.on_drag { event =>
+                    match event.kind {
+                        .Start => .Some(.Detail(.ResizeStart(held.0, held.1, held.2, held.3))),
+                        .Move => .Some(.Detail(.ResizeMove(sx, sy, event.x - event.start_x, event.y - event.start_y, w, h, top))),
+                        .End | .Cancel => .Some(.Detail(.ResizeEnd)),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The first control of the viewer and the last.
@@ -176,7 +276,8 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let p = plan(s, own, w, h, t)
     let st = measure_stage(s, own, viewer, p, t)
     v.stack("viewer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        vstack.page.at(mut v, p.x, p.y) { mut v => box(mut v, s, own, viewer, list.len(), p, st, t) }
+        vstack.page.at(mut v, p.x, p.y) { mut v => box(mut v, s, own, viewer, list.len(), p, st, (w, h), t) }
+        if !p.compact { grips(mut v, p, t) }
         if s.detail.notes.draft is .Some(draft) { vstack.page.notes_card.draw_at(mut v, s, draft.clone(), noted_at(draft, p, st), t) }
     }
 }
@@ -200,7 +301,7 @@ priv fn noted_at(draft: vstack.page.notes.Draft, p: Plan, st: Stage) -> vstack.k
 }
 
 /// The keys of the viewer. While a note is written they are letters.
-priv fn keys(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, st: Stage) {
+priv fn keys(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, p: Plan, st: Stage, window: (f32, f32), t: vstack.kit.theme.Theme) {
     if s.pieces.typing() { return }
     v.key(.Left, ui.Mods {}, .Detail(.Step(-1)))
     v.key(.Right, ui.Mods {}, .Detail(.Step(1)))
@@ -210,6 +311,13 @@ priv fn keys(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, st:
     v.key(.Char { ch: '0' }, ui.Mods {}, .Detail(.ZoomFit))
     if p.maximizable { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
     if p.is_video {
+        if p.maximizable {
+            v.key(.Char { ch: 'f' }, ui.Mods {}, .Detail(.Fill))
+            if st.known {
+                let (x, y, w, h) = snug(s, own, st, window.0, window.1, p, t)
+                v.key(.Char { ch: 'w' }, ui.Mods {}, .Detail(.Snug(x, y, w, h)))
+            }
+        }
         v.key(.Char { ch: ' ' }, ui.Mods {}, .Detail(.VideoToggle))
         v.key(.Char { ch: ',' }, ui.Mods {}, .Detail(.VideoStep(-1)))
         v.key(.Char { ch: '.' }, ui.Mods {}, .Detail(.VideoStep(1)))
@@ -223,7 +331,7 @@ priv fn keys(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, st:
     v.key(.Char { ch: '3' }, ui.Mods {}, .Detail(.Note(.Tool(.Arrow))))
 }
 
-priv fn box(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
+priv fn box(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, window: (f32, f32), t: vstack.kit.theme.Theme) {
     let base = t.dialog
     let edge = t.edge_on(base)
     let radii = if p.compact { ui.CornerRadii.new(p.round, p.round, 0.0, 0.0) } else { ui.CornerRadii.new(p.round, p.round, p.round, p.round) }
@@ -234,8 +342,8 @@ priv fn box(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.c
     })
     v.col("box", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), style }) { mut v =>
         v.describe_dialog()
-        keys(mut v, s, p, st)
-        head(mut v, s, own, viewer, count, p, st, t)
+        keys(mut v, s, own, p, st, window, t)
+        head(mut v, s, own, viewer, count, p, st, window, t)
         line(mut v, "head-edge", p.inner, edge)
         stage(mut v, s, own, viewer, count, p, st, t)
         if p.is_video {
@@ -269,7 +377,7 @@ priv fn line(mut v: ui.View<vstack.page.Msg>, key: str, w: f32, fill: ui.Color) 
     v.decorative()
 }
 
-priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, t: vstack.kit.theme.Theme) {
+priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.AttachmentView, viewer: vstack.page.detail.Viewer, count: u64, p: Plan, st: Stage, window: (f32, f32), t: vstack.kit.theme.Theme) {
     let sp = t.space
     let base = t.dialog
     let edge = t.edge_on(base)
@@ -292,7 +400,8 @@ priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.
     let score = if count > 1u64 && !p.compact { "${viewer.at + 1u64} / $count" } else { "" }
     let score_w = if score == "" { 0.0 } else { vstack.kit.metrics.width(score, SMALL.size, REGULAR) }
     let meta_w = (if show_res { res_w + gap } else { 0.0 }) + (if score != "" { score_w + gap } else { 0.0 })
-    let zoom_w = 2.0 * side + PCT_W + 2.0 * gap + (if p.show_fit { side + gap } else { 0.0 })
+    let sizers = p.is_video && p.maximizable
+    let zoom_w = 2.0 * side + PCT_W + 2.0 * gap + (if p.show_fit { side + gap } else { 0.0 }) + (if sizers { 2.0 * (side + gap) } else { 0.0 })
     let actions_w = if p.maximizable { 3.0 * side + 2.0 * gap } else { 2.0 * side + gap }
     let icon_w = if p.compact && sp.touch > 0.0 { 0.0 } else { 15.0 + gap }
     let right_w = zoom_w + 2.0 * gap + DIV_W + actions_w
@@ -329,6 +438,13 @@ priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.
         if p.show_fit {
             let fit_flags = ui.SELECTABLE | (if viewer.zoom is .None { ui.SELECTED } else { 0u8 })
             vstack.kit.controls.icon_button(mut v, "zoom-fit", "Fit to view (0)", if p.compact { vstack.kit.icon.MINIMIZE } else { vstack.kit.icon.ROWS }, side, t.ink, plain, .Detail(.ZoomFit), fit_flags, 14.0)
+        }
+        if sizers {
+            let fill_flags = ui.SELECTABLE | (if viewer.fill { ui.SELECTED } else { 0u8 })
+            let (fill_skin, fill_ink) = if viewer.fill { (active_skin, info.ink) } else { (plain, t.ink) }
+            vstack.kit.controls.icon_button(mut v, "fill", "Fit video to window (F)", vstack.kit.icon.IMAGE, side, fill_ink, fill_skin, .Detail(.Fill), fill_flags, 15.0)
+            let (x, y, w, h) = if st.known { snug(s, own, st, window.0, window.1, p, t) } else { (p.x, p.y, p.w, p.h) }
+            vstack.kit.controls.icon_button(mut v, "snug", "Fit window to video (W)", vstack.kit.icon.APP_WINDOW, side, if st.known { t.ink } else { t.quiet }, plain, .Detail(.Snug(x, y, w, h)), 0u8, 15.0)
         }
         v.rect("div", ui.Box { w: .Fixed(DIV_W), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(edge) }) })
         v.decorative()
