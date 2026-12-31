@@ -553,6 +553,27 @@ chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen des
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
 `asked`.
 
+### Avisar al coordinador de otro proyecto
+
+`vstack coordinator tell <proyecto> --text "…" [--task <CLAVE>]` encuentra el chat que coordina ese proyecto, se lo deja y contesta con el
+nombre completo y el enlace, en una sola orden (`src/work/inbox/tells.blood` y `recipients.blood`).
+
+- **Solo se envía cuando el nombre señala a un único proyecto.** Vale el nombre, y si ninguno se llama así, su carpeta o uno de sus
+  repositorios, sin mirar mayúsculas. Un mensaje enviado no se puede recoger, así que nadie adivina.
+- **Con una errata no se envía ni se guarda nada**: la respuesta trae el más parecido y el coordinador repite en el mismo turno. Un nombre
+  bien escrito de un proyecto que no está en VeinStack parece una errata; por eso no se manda solo al más parecido.
+- **Un prefijo solo no envía**: con una letra cambiada es el de otro proyecto. Con dos que se llaman igual salen los dos, y `--prefix` dice
+  cuál; tiene que ser del que lleva ese nombre. Ya no se puede registrar un nombre que solo cambia en mayúsculas.
+- **Al coordinador se le nombran los demás proyectos** en una línea al empezar, para que copie el nombre de ahí.
+- **Solo escribe el chat que coordina.** Un agente con una tarea lo dice en su informe. El que lo recibe lee de qué proyecto y tarea viene,
+  y que no es la persona ni le da permiso para nada.
+- **Va con los demás mensajes del tablero** (`coordinator_messages`): espera con T3 Code cerrado, entra en el primer mensaje si el otro chat
+  va a empezar limpio y se busca en el chat antes de cada intento. Las mismas palabras al mismo proyecto en una hora son el mismo mensaje.
+- **Sin coordinador, o con su chat archivado o borrado, lo dice** y no deja nada pendiente. Tampoco si T3 Code lo rechaza.
+- `vstack coordinator withdraw <APP-M3>` retira el que espera, y `vstack coordinator told` enseña los últimos.
+
+La tabla `coordinator_tells` guarda a quién, qué, de qué tarea y cómo acabó, y `vstack task show` lo enseña. Quitar el otro proyecto no lo borra.
+
 ## Las ideas
 
 «Ideas» (`src/page/ideas`) guarda lo que la persona apunta para luego, de un proyecto o de ninguno. No es la bandeja «Inbox», que son

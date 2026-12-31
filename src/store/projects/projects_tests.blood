@@ -28,6 +28,8 @@ test "a project is registered once per folder and keeps what a repeat does not g
         assert other.name == "nf-stack" && other.prefix == "NF"
         let clash = try register_project(RegisterProjectInput { name: .Some("nf-stack"), root_path: "C:/else" })
         assert clash is .Err(e) && said(e) == "conflict: a project named 'nf-stack' already exists; pass --name"
+        let cased = try register_project(RegisterProjectInput { name: .Some("NF-Stack"), root_path: "C:/else" })
+        assert cased is .Err(e) && said(e) == "conflict: a project named 'nf-stack' already exists; pass --name"
         let taken = try register_project(RegisterProjectInput { root_path: "C:/third", prefix: .Some("nf") })
         assert taken is .Err(e) && said(e) == "conflict: prefix NF is already used by project 'nf-stack'"
         assert resolve_project("nf-stack")?.id == other.id
@@ -37,6 +39,34 @@ test "a project is registered once per folder and keeps what a repeat does not g
         let missing = try resolve_project("nothing")
         assert missing is .Err(e) && said(e) == "not_found: project 'nothing' not found (run 'vstack init' in the repo)"
         assert [p.name.clone() for p in list_projects()?] == ["demo", "nf-stack"]
+    }
+}
+
+test "two names that differ in capital letters from before go on working" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        sql.exec_script("INSERT INTO projects (id, machine_id, name, prefix, root_path, created_at) VALUES ('old', 'm', 'Demo', 'DM', 'C:/work/other', '1')")?
+        assert resolve_project("demo")?.id == id && resolve_project("Demo")?.id == "old"
+        assert !register_project(RegisterProjectInput { root_path: "C:/work/other", remote_url: .Some("https://example.test/other.git") })?.created
+        assert set_project_prefix("old", "DD")?.name == "Demo"
+    }
+}
+
+test "what a project told another outlives the other, and goes with its own" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let from = get_project(demo()?)?
+        let to = register_project(RegisterProjectInput { name: .Some("other"), prefix: .Some("OT"), root_path: "C:/work/other" })?.project
+        let input = InsertTellInput { project: from.clone(), task_id: .None, to: to.clone(), thread_id: "th", text: "Hello" }
+        let first = insert_tell(input, next_tell(from.id)?, "whole one")?
+        let second = insert_tell(input, next_tell(from.id)?, "whole two")?
+        assert first.key == "T-M1" && second.key == "T-M2" && second.state is .Waiting
+        let _ = mark_message_result(first.message_id ?? "", .Sent { delivery: "started", message_id: "x", run_id: .None })?
+        let _ = remove_project(to.id)?
+        assert find_tell(from, "m1")?.state is .Sent && find_tell(from, "t-m2")?.state is .Withdrawn
+        assert find_tell(from, "M2")?.to == "other"
+        for wrong in ["M", "M0", "VS-M1", "x"] { let bad = try find_tell(from, wrong); assert bad is .Err(e) && e.code == "invalid_value" }
+        let _ = remove_project(from.id)?
+        assert number(sql"SELECT COUNT(*) FROM coordinator_tells")? == 0
     }
 }
 
