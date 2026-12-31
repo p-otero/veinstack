@@ -9,7 +9,8 @@ pub enum Pass {
 }
 
 pub struct DeliverTaskInput {
-    /// The attempt to deliver; by default the live writing attempt, else the latest succeeded one.
+    /// The attempt to deliver; by default the live writing attempt, else the latest succeeded one, and the research
+    /// of a task that nobody has written code for.
     pub attempt: Option<str> = .None,
     pub pr_url: Option<str> = .None,
     pub pass: Pass,
@@ -58,9 +59,32 @@ priv fn current_writer(attempts: Vec<vstack.contracts.Attempt>) -> Option<vstack
     succeeded
 }
 
+/// Whether the task only asks to read and answer so far: researched, and nothing that writes was ever tried.
+priv fn only_reads(attempts: Vec<vstack.contracts.Attempt>) -> bool {
+    let read = false
+    for attempt in attempts {
+        if attempt.kind.is_writing() || vstack.domain.delivers_task_change(attempt.kind, attempt.repair_of) { return false }
+        read = read || attempt.kind is .Research
+    }
+    read
+}
+
+/// The live research of such a task, else the latest succeeded one.
+priv fn current_reader(task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> Option<vstack.contracts.Attempt> {
+    if task.kind is .Design || !only_reads(attempts) { return .None }
+    let succeeded: Option<vstack.contracts.Attempt> = .None
+    for attempt in attempts {
+        if !(attempt.kind is .Research) { continue }
+        if attempt.status.is_live() { return .Some(attempt.clone()) }
+        if attempt.status is .Succeeded { succeeded = .Some(attempt.clone()) }
+    }
+    succeeded
+}
+
 priv fn choose_attempt(task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, requested: Option<vstack.contracts.Attempt>) -> vstack.contracts.Attempt fails { vstack.contracts.VstackError } {
     if requested is .Some(asked) && asked.task_id != task.id { fail vstack_error("invalid_value", "${asked.key} belongs to ${asked.task_key}") }
-    let current = current_writer(attempts)
+    let writer = current_writer(attempts)
+    let current = if writer is .Some(_) { writer } else { current_reader(task, attempts) }
     let picked = if requested is .Some(_) { requested.clone() } else { current.clone() }
     let .Some(chosen) = picked else {
         if task.kind is .Design { fail vstack_error("nothing_to_deliver", "${task.key} is a design: it goes to review by itself when its report says READY, CHOICE or DROP; one that ended without it goes with 'vstack attempt finish <ATTEMPT> --status succeeded'") }
@@ -77,7 +101,8 @@ priv fn choose_attempt(task: vstack.contracts.Task, attempts: Vec<vstack.contrac
             "${chosen.key} already integrated ${task.key}; close it with 'vstack task accept ${task.key}'"
         })
     }
-    if !chosen.kind.is_writing() { fail vstack_error("illegal_state", "${chosen.key} is a ${chosen.kind.text()} attempt; only an implementation is delivered") }
+    let reader = chosen.kind is .Research && current is .Some(found) && found.kind is .Research
+    if !chosen.kind.is_writing() && !reader { fail vstack_error("illegal_state", "${chosen.key} is a ${chosen.kind.text()} attempt; only an implementation is delivered") }
     if current is .Some(own) && own.key != chosen.key {
         fail vstack_error("illegal_state", "${chosen.key} is not the current work of ${task.key}: ${own.key} is ${own.status.text()}")
     }
@@ -147,7 +172,9 @@ pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> 
             let ui_change = project_ui_change(repositories_of(project)?, vstack.store.list_attempts(project_id, task.key)?, config.ui_review, vstack.store.list_events(project_id, task.key)?)
             // Its pictures are of what it proposes, not of a screen that changed.
             let designs = task.kind is .Design
-            let promoted = promote_ui_reason(task.ui, input.ui, vstack.store.task_ui_opt_out(task.id)?, visual && !designs, if designs { .None } else { ui_change })
+            // The pictures of a research show what is there.
+            let reads = attempt.kind is .Research
+            let promoted = promote_ui_reason(task.ui, input.ui, vstack.store.task_ui_opt_out(task.id)?, visual && !designs && !reads, if designs || reads { .None } else { ui_change })
             let became_ui = !designs && (task.ui || promoted is .Some(_))
             let patch = vstack.store.AttemptPatch { actor: input.actor }
             if attempt.key == before.key { bind_pending(mut patch, attempt, binding) }
@@ -165,7 +192,9 @@ pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> 
             let finished = vstack.store.get_task(project_id, task.key)?
             let unchecked = false
             for item in finished.acceptance { unchecked = unchecked || vstack.domain.needs_check(item) }
-            let moving_to_review = !(finished.status is .Review) && (designs || !(finished.status is .Working && unchecked))
+            // A research never started the task, so it may still be in todo and stays there with something unchecked.
+            let waiting = unchecked && (finished.status is .Working || reads)
+            let moving_to_review = !(finished.status is .Review) && (designs || !waiting)
             if became_ui && (moving_to_review || finished.status is .Review) {
                 let missing = vstack.store.missing_ui_screenshots(project_id, task.key, config.themes.clone())?
                 if missing.len() > 0 {
@@ -175,6 +204,7 @@ pub fn deliver_task(project_id: str, task_ref: str, input: DeliverTaskInput) -> 
             }
             if promoted is .Some(_) { let _ = vstack.store.update_task(project_id, task.key, vstack.store.TaskPatch { ui: .Some(true) }, input.actor)? }
             if moving_to_review {
+                if reads && finished.status is .Todo { let _ = vstack.store.set_status(project_id, task.key, "working", vstack.store.TransitionOptions { actor: input.actor })? }
                 let _ = vstack.store.set_status(project_id, task.key, "review", vstack.store.TransitionOptions { actor: input.actor })?
             }
             DeliveredTask {
