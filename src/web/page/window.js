@@ -4,6 +4,7 @@ import { contrasted, onContrast } from './contrast.js'
 import { boardServer } from './server.js'
 import { copy, openChat, openLink } from './outside.js'
 import { glass } from './glass.js'
+import { fingers } from './fingers.js'
 import { firstFrame, isFilm, viewerFilm } from './film.js'
 import { address } from './address.js'
 import { pictureShelf } from './pictures.js'
@@ -74,7 +75,7 @@ const kept = () => {
 const keep = (key, value) => { try { localStorage.setItem(key, value) } catch {} }
 
 /** Lets a press become a selection: once text is being selected the app no longer has the pointer. */
-const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses) => {
+const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage) => {
   let press = null, touched = false
   const listen = (type, heard) => window.addEventListener(type, heard, { capture: true })
   listen('pointerdown', e => {
@@ -99,7 +100,7 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses) => {
   listen('lostpointercapture', e => { if (e.target !== surface && surface.contains(e.target)) e.stopImmediatePropagation() })
   listen('focusin', e => { if (press && e.target.matches?.('button')) press.control ??= e.target })
   let blockingTouch = false
-  const stopTouch = e => { if (e.cancelable && ownsDrag()) e.preventDefault() }
+  const stopTouch = e => { if (e.cancelable && ownsDrag() && !movesPage()) e.preventDefault() }
   const blockTouch = on => {
     if (on === blockingTouch) return
     blockingTouch = on
@@ -179,6 +180,7 @@ export async function openWindow(bytes, width, height, reduced) {
   }
   const words = textLayer(surface, blood, handle, scrollAt, (id, source) => { if (!pictures.has(id)) loadPicture(id, source) }, () => relay(), onScrollState)
   const panes = glass(surface, blood, handle)
+  const pinch = fingers(surface, blood, handle, () => { if (!ui.dead) relay() })
   const withText = (text, call) => {
     const data = encoder.encode(text)
     const size = Math.max(data.length, 1)
@@ -255,6 +257,7 @@ export async function openWindow(bytes, width, height, reduced) {
   const placed = (at, length) => () => {
     words.sync(() => new Uint8Array(blood.memory.buffer, at, length))
     panes()
+    pinch.follow()
     settle()
     pictures.release()
   }
@@ -314,7 +317,7 @@ export async function openWindow(bytes, width, height, reduced) {
   onContrast(() => relay())
   onPaper(() => relay())
   touches(surface, words.controls)
-  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0, words.takePresses)
+  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0, words.takePresses, pinch.leavesToPage)
   document.addEventListener('visibilitychange', () => {
     blood.see_page(handle, !document.hidden)
     settle()
