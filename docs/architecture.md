@@ -183,6 +183,8 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
   entero dentro de lo que ya se mueve, y `cut` lo deja en unas líneas sin partir ninguna marca. Un texto de `said` se pone otra vez
   cuando `places` sabe de más rutas. Cada párrafo, título o celda es un solo texto para un lector de pantalla, y
   `web/page/text.js` le dice además el nivel de cada título y qué textos son una lista.
+- `detail_said` guarda ya puestos los textos de agente de Review y Details: `State.on` los pone tras cada mensaje y dibujar solo los
+  busca. Donde no caben marcas (nombres, globos de ayuda, el texto de una imagen) van por `detail_said.plain`.
 - El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono de T3 Code. La flecha enseña todos
   los que trabajaron en ella, cada uno con el icono de su proveedor.
 

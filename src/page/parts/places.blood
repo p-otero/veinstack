@@ -11,6 +11,8 @@ priv struct Known {
 
 pub struct State {
     known: std.Map<str, Known> = std.Map.new()
+    /// Goes up when what is known of a place changes, for what was laid with it.
+    pub learnt: u64 = 0
     /// A question is on its way.
     asking: bool = false
     /// The server does not say.
@@ -65,17 +67,23 @@ pub fn look(mut s: vstack.page.State, paths: Vec<str>) {
     s.asks.push(.Call { key: "places:look", method: "POST", path: "$API", body: std.json.encode(Asked { paths: move list }) })
 }
 
+priv fn learn(mut s: vstack.page.State, path: str, kind: vstack.contracts.PlaceKind, at_ms: i64) {
+    let was = if s.places.known.get_cloned_str(path) is .Some(own) { own.kind } else { vstack.contracts.PlaceKind.None }
+    if was != kind { s.places.learnt += 1u64 }
+    let _ = s.places.known.insert("$path", Known { kind, at_ms })
+}
+
 priv fn looked(mut s: vstack.page.State, status: i64, body: str) {
     s.places.asking = false
     if status == 403 { s.places.shut = true }
     let answer: Option<vstack.contracts.Places> = if status == 200 { (try std.json.decode<vstack.contracts.Places>(body)).ok() } else { .None }
     let .Some(found) = answer else { s.places.rests_until_ms = s.now_ms + FRESH_MS; return }
-    if s.places.known.len() > MOST_KNOWN { s.places.known.clear() }
-    for own in found.places { let _ = s.places.known.insert("${own.path}", Known { kind: own.kind, at_ms: s.now_ms }) }
+    if s.places.known.len() > MOST_KNOWN { s.places.known.clear(); s.places.learnt += 1u64 }
+    for own in found.places { learn(mut s, own.path, own.kind, s.now_ms) }
 }
 
 /// Whether a file that a text names is read here. Over the page there is room for one thing.
-priv fn reads_here(s: vstack.page.State) -> bool {
+pub fn reads_here(s: vstack.page.State) -> bool {
     s.overlay is .None && (s.detail.task != "" || match s.screen { .Inbox | .Memory | .Git => true, _ => false })
 }
 
@@ -99,13 +107,13 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             if key == "look" { looked(mut s, status, body); return }
             if key.starts_with("read:") {
                 let path = "${key["read:".len..]}"
-                if status == 404 { let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 }) }
+                if status == 404 { learn(mut s, path, .None, 0) }
                 vstack.page.reader.heard(mut s, path, status, body, mut cmds)
                 return
             }
             if status == 200 { return }
             let path = "${key["open:".len..]}"
-            let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 })
+            learn(mut s, path, .None, 0)
             let said = (try std.json.decode<Complaint>(body)).ok() ?? Complaint {}
             s.asks.push(.Say(said.error ?? "$path did not open"))
         }

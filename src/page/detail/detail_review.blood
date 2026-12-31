@@ -19,6 +19,7 @@ priv const GOAL_LINES: u64 = 2
 priv const ALL_SAID: str = "all-said"
 priv const SAID_LINES: u64 = 5
 priv const REPORT: str = "report"
+priv const REPORT_LINES: u64 = 10
 
 /// A line longer than this is hard to follow.
 priv const READING: f32 = 720.0
@@ -146,10 +147,29 @@ priv fn short_text(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State
     h + vstack.page.detail_sheet.fold_height(t.space)
 }
 
+/// Whether a text starts with a heading, a list, a quote, a table or some code, which nothing may go before.
+priv fn opens_block(text: str) -> bool {
+    for own in ["# ", "## ", "### ", "#### ", "- ", "* ", "+ ", "> ", "|", "```", "~~~"] { if text.starts_with(own) { return true } }
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    end > 0u64 && (text[end..].starts_with(". ") || text[end..].starts_with(") "))
+}
+
+/// What an agent wrote, of which there are `most` lines until it is asked for whole. `key` is the part that says so.
+priv fn short_said(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, key: str, what: str, text: str, voice: vstack.page.paper.Voice, most: u64, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let open = s.detail.is_open(key)
+    let (h, long) = out.said(s, "$key-text", at, text, vstack.page.detail_said.Wish { w: at.w, voice, most: if open { vstack.page.detail_said.ALL } else { most } }, t.space)
+    if long <= most + 1u64 { return h }
+    let word = if open { "Show less" } else { "Show all" }
+    out.fold(key, at.x, at.y + h, vstack.page.detail_sheet.Fold { name: "$word of $what", text: word, face: MEDIUM, open, msg: .Detail(.Toggle("$key")), ink: t.quiet }, t, base)
+    h + vstack.page.detail_sheet.fold_height(t.space)
+}
+
 priv fn goal(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
     let text = vstack.domain.js_trim(task.goal ?? "")
     if text == "" { return 0.0 }
-    short_text(mut out, s, WHOLE, "the goal", "Goal: $text", TEXT, REGULAR, t.quiet, GOAL_LINES, at, t, base) + t.space.items
+    let voice = vstack.page.paper.Voice { kind: TEXT, ink: .Some(t.quiet) }
+    short_said(mut out, s, WHOLE, "the goal", if opens_block(text) { "Goal:\n\n$text" } else { "Goal: $text" }, voice, GOAL_LINES, at, t, base) + t.space.items
 }
 
 /// What the task waits for the person to say, whole.
@@ -158,14 +178,14 @@ priv fn decision(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
     let y: f32 = 0.0
     if vstack.view.needs_decision(task) {
         y += group(mut out, "decision", "Decision needed", true, at, t)
-        y += out.text("decision-text", at.down(y), vstack.domain.js_trim(task.decisionNeeded ?? ""), TEXT, REGULAR, t.ink) + sp.items
+        y += out.told(s, "decision-text", at.down(y), vstack.domain.js_trim(task.decisionNeeded ?? ""), vstack.page.detail_said.READ, t.ink, sp) + sp.items
     }
     let .Some(board) = s.board else { return y }
     let .Some(nth) = vstack.page.detail_queue.question(board, task.id) else { return y }
     let own = board.inbox.questions[nth].clone()
     y += group(mut out, "question", "A question for you", true, at.down(y), t)
     y += out.text("question-title", at.down(y), own.title, TEXT, MEDIUM, t.ink) + sp.items
-    if own.context is .Some(context) { y += out.text("question-context", at.down(y), vstack.domain.js_trim(context), TEXT, REGULAR, t.ink) + sp.items }
+    if own.context is .Some(context) { y += out.told(s, "question-context", at.down(y), vstack.domain.js_trim(context), vstack.page.detail_said.READ, t.ink, sp) + sp.items }
     let _ = out.button("answer", at.x, at.y + y, vstack.page.detail_sheet.Button { name: "Answer it in the Inbox", text: "Answer in the Inbox", mark: "${vstack.kit.icon.INBOX}", msg: .Go(.Inbox) }, t, base)
     y + vstack.page.detail_sheet.button_height(sp) + sp.items
 }
@@ -203,7 +223,7 @@ priv fn warnings(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
         if own.branch is .Known(branch) && branch.uncommitted is .Some(count) && count > 0 { list.push(("uncommitted$key", if count == 1 { "1 file$of is not in any commit." } else { "$count files$of are not in any commit." })) }
     }
     if task.handover is .Some(own) {
-        if !own.unseen.is_empty() { list.push(("unseen", "It names what is not attached: ${std.text.join(own.unseen, "; ")}.")) }
+        if !own.unseen.is_empty() { list.push(("unseen", "It names what is not attached: ${std.text.join([vstack.page.detail_said.plain(one) for one in own.unseen], "; ")}.")) }
         if own.gaps is .Some(gaps) { list.push(("gaps", "Not checked: $gaps")) }
     }
     let sp = t.space
@@ -249,7 +269,7 @@ priv fn row(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task:
     let lead = MARK + sp.items
     let room = at.w - lead - sp.items - MARK
     let open = s.detail.check == .Some(own.at)
-    let words = vstack.kit.prose.height(own.text, kind, REGULAR, room)
+    let words = vstack.page.detail_said.height(s, own.text, room, kind, t.ink, sp)
     let item: Option<vstack.contracts.AcceptanceItemView> = if open { .Some(vstack.view.with_stale_acceptance(task.acceptance)[own.at - 1u64].clone()) } else { .None }
     // What was seen is right below, whole, once it opens.
     let brief = item is .None || (item is .Some(one) && vstack.domain.evidence_parts(one.evidence ?? "").0 == "")
@@ -260,17 +280,18 @@ priv fn row(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task:
     let key = row_key(own.at)
     let from = out.pieces.len()
     let box = vstack.kit.tips.Spot { x: at.x - sp.item_pad_x, y: at.y, w: at.w + 2.0 * sp.item_pad_x, h }
-    let about = spot(own.text, "${if own.now is .Passed { "Checked" } else { "Needs a look" }} · ${own.text}")
+    let name = vstack.page.detail_said.plain(own.text)
+    let about = spot(own.text, "${if own.now is .Passed { "Checked" } else { "Needs a look" }} · $name")
     let skin = vstack.kit.controls.Skin.ghost(t, base, t.shape.choice_at(h))
     // The ring of its notes is under it.
     if !vstack.page.notes.pins(s, about).is_empty() { skin.fill = ui.Color.clear(); skin.hover = vstack.kit.controls.faded(t.ink, 0.05); skin.pressed = .Some(vstack.kit.controls.faded(t.ink, 0.1)) }
     let press = if vstack.page.notes.active(s) { vstack.page.notes_marks.press(s, key, about, box, vstack.page.detail.CHECKS, compact, skin) } else {
-        vstack.page.detail_sheet.Press { name: "${own.text}. $state. ${own.note}", skin, msg: .Detail(.Check(if open { .None } else { .Some(own.at) })), flags: if open { ui.EXPANDED } else { 0u8 } }
+        vstack.page.detail_sheet.Press { name: "$name. $state. ${own.note}", skin, msg: .Detail(.Check(if open { .None } else { .Some(own.at) })), flags: if open { ui.EXPANDED } else { 0u8 } }
     }
     press.keys = steps(s, own.at, order)
     out.add(key, box.x, box.y, box.w, box.h, .Press(press))
     out.glyph("$key-mark", at.x, top + (kind.line - MARK) / 2.0, mark, MARK, ink)
-    let _ = out.text("$key-text", vstack.page.detail_sheet.Slot { x: at.x + lead, y: top, w: room }, own.text, kind, REGULAR, t.ink)
+    let _ = out.told(s, "$key-text", vstack.page.detail_sheet.Slot { x: at.x + lead, y: top, w: room }, own.text, kind, t.ink, sp)
     if brief { let _ = out.clipped("$key-note", at.x + lead, top + words + APART, own.note, SMALL, REGULAR, t.quiet, room) }
     vstack.page.notes_marks.noted(mut out, s, from, key, about, box, t, base, compact)
     out.glyph("$key-open", at.x + at.w - MARK, at.y + (h - MARK) / 2.0, if open { vstack.kit.icon.CHEVRON_UP } else { vstack.kit.icon.CHEVRON_DOWN }, MARK, t.quiet)
@@ -282,7 +303,7 @@ priv fn opened(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, it
     let sp = t.space
     let (seen, proof) = vstack.domain.evidence_parts(item.evidence ?? "")
     let y: f32 = 0.0
-    if seen != "" { y += out.text("proof-evidence", at, seen, TEXT, REGULAR, t.ink) + sp.items }
+    if seen != "" { y += out.told(s, "proof-evidence", at, seen, vstack.page.detail_said.READ, t.ink, sp) + sp.items }
     if proof != "" {
         let inner = at.inside(sp.chip_pad + 1.0, sp.inline).down(y)
         let h = vstack.kit.prose.height(proof, META, MONO, inner.w) + 2.0 * sp.inline
@@ -361,19 +382,22 @@ priv fn place_line(mut out: vstack.page.detail_sheet.Sheet, key: str, own: vstac
     h
 }
 
-/// What the agent wrote besides its conclusion: folded, or whole where there is nothing else to see.
+/// What the agent wrote besides its conclusion: its first lines, or whole where there is nothing else to see.
 priv fn report(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color, whole: bool) -> f32 {
     let .Some(own) = task.handover else { return 0.0 }
     let .Some(text) = own.rest else { return 0.0 }
     let sp = t.space
-    let slot = vstack.page.detail_sheet.Slot { x: at.x, y: at.y, w: at.w.min(READING) }
-    if whole {
-        let y = group(mut out, "report", "What it wrote", true, slot, t)
-        return y + out.text("report-text", slot.down(y), text, TEXT, REGULAR, t.ink)
+    let slot = vstack.page.detail_sheet.Slot { x: at.x, y: at.y + sp.group, w: at.w.min(READING) }
+    let tall = vstack.page.detail_sheet.button_height(sp)
+    let done = s.pieces.copied == text
+    let copy = vstack.page.detail_sheet.Button {
+        name: if done { "Copied" } else { "Copy what it wrote" }, text: if done { "Copied" } else { "Copy" }, mark: if done { "${vstack.kit.icon.CHECK}" } else { "${vstack.kit.icon.COPY}" }
+        look: .Ghost, msg: .Piece(.Copy("$text")), ink: .Some(t.quiet)
     }
-    let open = s.detail.is_open(REPORT)
-    out.fold(REPORT, slot.x, slot.y + sp.items, vstack.page.detail_sheet.Fold { name: "Everything it wrote", text: "Everything it wrote", face: MEDIUM, open, msg: .Detail(.Toggle("$REPORT")), ink: t.ink }, t, base)
-    let y = sp.items + vstack.page.detail_sheet.fold_height(sp)
-    if !open { return y }
-    y + sp.inline + out.text("report-text", slot.down(y + sp.inline), text, TEXT, REGULAR, t.ink)
+    out.heading("report-title", slot.x, slot.y + (tall - TEXT.line) / 2.0, if whole { "What it wrote" } else { "Everything it wrote" }, TEXT, MEDIUM, if whole { t.quiet } else { t.ink })
+    let _ = out.button("report-copy", slot.x + slot.w - vstack.page.detail_sheet.button_width(copy, sp), slot.y, copy, t, base)
+    let y = tall + sp.inline
+    let voice = vstack.page.paper.Voice { kind: vstack.page.detail_said.READ, ink: .Some(t.ink) }
+    if whole { return sp.group + y + out.told(s, "report-text", slot.down(y), text, voice.kind, t.ink, sp) }
+    sp.group + y + short_said(mut out, s, REPORT, "what it wrote", text, voice, REPORT_LINES, slot.down(y), t, base)
 }
