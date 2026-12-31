@@ -232,6 +232,22 @@ un vídeo. En las imágenes se marca con un número, un rectángulo o una flecha
 
 La página está en `src/page/detail/notes*.blood` y el dibujo del PNG en `src/boarddata/board/annotated_image.blood`.
 
+### Varias decisiones en un envío
+
+Aprobar o rechazar una tarea se puede dejar listo y mandarlo con otras, como las respuestas de Inbox. El reloj de la tarjeta deja
+lista su aprobación; `Send later`, en los diálogos de Approve y de Reject, guarda la decisión con su comentario y sus notas. La
+barra de abajo dice cuántas hay y para quién, `View` las enseña y las manda todas a la vez.
+
+- Hasta que se mandan viven en ese dispositivo (`vstack-board.decisions`). El tablero no sabe nada de ellas.
+- Cada una lleva lo que la persona tenía delante al decidir. Si la tarea cambió después, no sale: la barra lo dice y pide
+  volver a decidir. Si ya no espera un sí, se olvida, pero el comentario de un rechazo se conserva.
+- `POST /api/decisions` `{decisions: [{task, action: "accept" | "reject", shown, comment, notes}]}` anota cada una por separado, igual
+  que `accept` y `reject`: las que no valen dicen por qué y no paran a las demás.
+- Cada coordinador recibe un solo mensaje, «N decisions from the board.», con las suyas numeradas. Si solo hay una, el texto de
+  siempre. Los avisos de un mismo mensaje se mandan, fallan y se reintentan juntos (`coordinator_notices`).
+
+La página está en `src/page/tasks/batch.blood` y lo que se guarda en `src/view/tasks/kept_decisions.blood`.
+
 ### Un diseño llega solo a Review
 
 Una tarea de diseño (`--kind design`) avanza con su intento, sin que nadie la entregue:

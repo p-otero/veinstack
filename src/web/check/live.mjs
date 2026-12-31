@@ -72,6 +72,13 @@ const filmed = (server) => {
   server.films["/artifacts/V1"] = readFileSync(GREYS)
 }
 
+/** Three tasks that wait for the person, in two projects with their coordinators. */
+const threeInReview = (server) => {
+  for (const id of ["TDW-008", "ORC-001"]) Object.assign(server.task(id), { status: "review", awaitingApproval: true })
+  for (const own of server.board.projects) own.coordinator = { thread: `thread-${own.prefix}`, title: `${own.name} chat` }
+}
+const keptDecisions = (page) => page.evaluate("JSON.parse(localStorage.getItem('vstack-board.decisions') ?? '{\"list\":[]}').list.map(own => own.task)")
+
 /** The task's page: what has its name on it, by view. */
 const VIEWS = { review: /^(Review of|Criteria of|What proves it|What there is to see)/, changes: /^(Changes|Diffs)/, details: /^Details of/ }
 const reaches = (page, wanted, ms = 2000) => until(`the address ${wanted}`, () => page.evaluate(`location.search === ${JSON.stringify(wanted)}`), ms).catch(async (error) => { throw Error(`${error.message}, it is ${await page.evaluate("location.search")}`) })
@@ -205,6 +212,64 @@ const CASES = {
     await until("the task to go back", () => server.task("TDW-005").status === "working", 3000)
     await until("the card to go", async () => !(await seen(page, "Approve")), 3000)
     same(JSON.parse(posts(server).at(-1).body).comment, "The pier is missing\nand the lights", "its comment")
+  },
+  "decides several tasks and sends them at once, also after a reload": async (open, server, shot) => {
+    threeInReview(server)
+    const page = await open({ height: 1200, query: "" })
+    await hit(page, "Approve TDW-005 later")
+    await shows(page, "1 decision ready", 1000)
+    await hit(page, "Approve ORC-001 later")
+    await hit(page, "Reject TDW-008")
+    await say(page, "The total is one cent off")
+    await press(page, "Send later")
+    await shows(page, "3 decisions ready", 1000)
+    await shows(page, "2 for Tidewater chat · 1 for Orchard API chat", 1000)
+    same([posts(server).length, await keptDecisions(page)], [0, ["TDW-005", "ORC-001", "TDW-008"]], "nothing is sent yet, and it is kept")
+    await shot(page, "decisions-ready")
+    await page.evaluate("location.reload()")
+    await shows(page, "3 decisions ready")
+    await press(page, "View")
+    await shows(page, "The total is one cent off", 1000)
+    await shot(page, "decisions-list")
+    await hit(page, "Take ORC-001 out")
+    await shows(page, "2 decisions ready", 1000)
+    await press(page, "Close")
+    server.touch(server.task("TDW-005"))
+    await shows(page, "1 for Tidewater chat · 1 changed", 7000)
+    await hit(page, "Approve TDW-005 later")
+    await press(page, "Send all")
+    await until("both to leave review", () => server.task("TDW-005").status === "done" && server.task("TDW-008").status === "working", 3000)
+    const [sent, ...more] = posts(server)
+    same([sent.path, more.length], ["/api/decisions", 0], "one send")
+    same(JSON.parse(sent.body).decisions.map(({ task, action, comment }) => [task, action, comment ?? null]), [["TDW-008", "reject", "The total is one cent off"], ["TDW-005", "accept", null]], "its decisions")
+    same(server.task("ORC-001").status, "review", "the one that was taken out")
+    await until("the bar to go", async () => !(await seen(page, "2 decisions")) && !(await seen(page, "1 decision")), 3000)
+    same(await keptDecisions(page), [], "what is kept")
+  },
+  "with a finger, a send that finds no server keeps its decisions and what is refused says why": async (open, server, shot) => {
+    threeInReview(server)
+    const page = await open({ ...PHONE, query: "" })
+    await tap(page, "Review")
+    await tap(page, "Approve TDW-005 later")
+    await tap(page, "Approve TDW-008 later")
+    await shows(page, "2 decisions ready", 1000)
+    await fitsFingers(page)
+    await shot(page, "decisions-phone")
+    await server.stop()
+    await tap(page, "Send all")
+    await until("the reason", async () => (await seen(page, "The board's server does not answer")) || (await seen(page, "Nobody")), 4000).catch(async (error) => { await shot(page, "decisions-without-server"); throw error })
+    same(await keptDecisions(page), ["TDW-005", "TDW-008"], "what is kept")
+    await shot(page, "decisions-without-server")
+    await server.start()
+    server.rules["/api/decisions"] = () => {
+      delete server.rules["/api/decisions"]
+      server.touch(server.task("TDW-008"))
+    }
+    await until("the server to be back", async () => { await sleep(300); return !(await seen(page, "Reconnect")) }, 6000)
+    await tap(page, "Send all")
+    await until("the one that holds to go", () => server.task("TDW-005").status === "done", 4000)
+    same([server.task("TDW-008").status, await keptDecisions(page)], ["review", ["TDW-008"]], "the one that changed stays")
+    await shot(page, "decisions-refused")
   },
   "a decision that finds no server says so and can go again": async (open, server, shot) => {
     const page = await open()

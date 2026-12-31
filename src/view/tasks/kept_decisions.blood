@@ -1,0 +1,131 @@
+/// The decisions a person makes on several reviews before sending them all at once.
+namespace vstack.view
+
+/// Words that a note gets with its decision, in place of those it had.
+@derive(std.Json, Eq, Show)
+pub struct NoteEdit {
+    pub id: str,
+    /// The note as it was then: one written again since keeps its newer words.
+    pub was: str,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeptDecision {
+    pub task: str,
+    pub decision: ReviewDecision,
+    pub shown: TaskRevision,
+    pub comment: str = "",
+    pub edits: Vec<NoteEdit> = [],
+}
+
+/// Whether the task is still what was decided on.
+pub fn KeptDecision.holds(own: KeptDecision, task: vstack.contracts.TaskView) -> bool { own.shown == TaskRevision.of(task) }
+
+/// All the notes of the task, those written after deciding too, with their last words.
+pub fn KeptDecision.notes(own: KeptDecision, notes: Vec<vstack.contracts.ReviewNote>) -> Vec<vstack.contracts.NoteWords> {
+    let out: Vec<vstack.contracts.NoteWords> = []
+    for note in notes {
+        let edit = own.edits.find({ edit => edit.id == note.id && edit.was == note.text })
+        out.push(vstack.contracts.NoteWords { id: note.id.clone(), text: if edit is .Some(found) { found.text.clone() } else { note.text.clone() } })
+    }
+    out
+}
+
+/// The decisions not sent yet, in the order they were made, as the browser keeps them.
+@derive(std.Json, Eq, Show)
+pub struct KeptDecisions {
+    pub list: Vec<KeptDecision> = [],
+}
+
+pub const KEPT_DECISIONS_KEY: str = "vstack-board.decisions"
+
+pub fn KeptDecisions.parse(stored: str) -> KeptDecisions {
+    let read: Option<KeptDecisions> = try std.json.decode<KeptDecisions>(stored)
+    read ?? KeptDecisions {}
+}
+
+pub fn KeptDecisions.of(kept: KeptDecisions, task: str) -> Option<KeptDecision> {
+    for own in kept.list { if own.task == task { return .Some(own.clone()) } }
+    .None
+}
+
+pub fn KeptDecisions.drop(mut kept: KeptDecisions, tasks: Vec<str>) {
+    kept.list = [own.clone() for own in kept.list if !tasks.contains(own.task)]
+}
+
+/// Keeps a decision in place of the one its task had.
+pub fn KeptDecisions.keep(mut kept: KeptDecisions, move own: KeptDecision) {
+    KeptDecisions.drop(mut kept, [own.task.clone()])
+    kept.list.push(own)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SentDecision {
+    pub task: str,
+    pub action: ReviewDecision,
+    pub shown: TaskRevision,
+    @std.Json(omit_empty: true) pub comment: Option<str> = .None,
+    @std.Json(omit_empty: true) pub notes: Vec<vstack.contracts.NoteWords> = [],
+}
+
+pub fn KeptDecision.to_send(own: KeptDecision, notes: Vec<vstack.contracts.ReviewNote>) -> SentDecision {
+    let comment = vstack.domain.js_trim(own.comment)
+    SentDecision { task: own.task.clone(), action: own.decision, shown: own.shown.clone(), comment: if comment.is_empty() { .None } else { .Some(comment) }, notes: own.notes(notes) }
+}
+
+@derive(std.Json)
+priv struct DecisionsBody {
+    decisions: Vec<SentDecision>,
+}
+
+pub fn decisions_request(api: str, decisions: Vec<SentDecision>) -> PostRequest {
+    PostRequest { href: beside_board(api, "/api/decisions"), body: vstack.contracts.encode(DecisionsBody { decisions: decisions.clone() }) }
+}
+
+/// Who hears of a decision that is ready, or that its task changed and it has to be looked at again.
+@derive(Eq, Show)
+pub struct DecisionReader {
+    pub title: str,
+    pub changed: bool = false,
+}
+
+/// The bar that sends the decisions, none while there are none.
+pub fn decisions_bar(readers: Vec<DecisionReader>) -> Option<ReadyBar> {
+    if readers.is_empty() { return .None }
+    let names: Vec<str> = []
+    let counts: Vec<i64> = []
+    let ready: i64 = 0
+    for own in readers {
+        if own.changed { continue }
+        ready += 1
+        if names.find_index({ name => name == own.title }) is .Some(at) { counts[at] += 1; continue }
+        names.push(own.title.clone())
+        counts.push(1)
+    }
+    let parts = ["${counts[i]} for ${names[i]}" for i in 0..names.len()]
+    let changed = readers.len().to_i64() - ready
+    if changed > 0 { parts.push("$changed changed") }
+    .Some(ReadyBar { title: if ready == 0 { "Nothing ready to send" } else { plain_count(ready, "decision ready", "decisions ready") }, detail: std.text.join(parts, " · "), button: if ready > 1 { "Send all" } else { "Send" }, can_send: ready > 0 })
+}
+
+/// What the server did with the decisions of one send. With an `error` it did not even look at them.
+@derive(Eq, Show)
+pub struct DecisionsAnswer {
+    pub recorded: Vec<str> = [],
+    /// The tasks whose decision was refused, with the reason.
+    pub refused: Vec<(str, str)> = [],
+    pub error: str = "",
+}
+
+pub fn DecisionsAnswer.read(status: i64, body: str) -> DecisionsAnswer {
+    let record = vstack.domain.parse_json_object(.Some(body.clone()))
+    let outcomes: Option<Vec<std.json.Value>> = if record is .Some(found) { list_field(found, "decisions") } else { .None }
+    if outcomes is .None || !(is_success(status) || status == 409) { return DecisionsAnswer { error: server_error(body) ?? "the decisions route answered $status" } }
+    let out = DecisionsAnswer {}
+    for own in outcomes ?? [] {
+        let .Some(task) = vstack.domain.text_field(own, "task") else { continue }
+        if vstack.domain.text_field(own, "outcome") == .Some("recorded") { out.recorded.push(task) } else { out.refused.push((task, vstack.domain.text_field(own, "reason") ?? "It was not recorded.")) }
+    }
+    out
+}

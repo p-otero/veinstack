@@ -1,0 +1,438 @@
+/// The decisions that a person makes on several tasks before sending them all at once: the bar that says how many are ready
+/// and the list where each one can still be looked at or taken out. Each coordinator gets one message with its own.
+namespace vstack.page.batch
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+priv const MARK: f32 = 16.0
+priv const API: str = "/api/board"
+/// What the button that keeps a decision says in the dialogs.
+pub const LATER: str = "Send later"
+pub const APPROVED: str = "Approval ready"
+pub const REJECTED: str = "Rejection ready"
+priv const CHANGED: str = "It changed after you decided. Look at it and decide again."
+priv const LOOK: str = "View"
+priv const CLOSE: str = "Close"
+
+pub struct State {
+    pub kept: vstack.view.KeptDecisions = vstack.view.KeptDecisions {}
+    pub sending: bool = false
+    /// Why the last send did not go.
+    pub error: str = ""
+    /// The tasks whose decision was refused then, with the reason.
+    pub refused: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Keeps the approval of a task, and the control that gets the keyboard.
+    Later(str, ui.Id)
+    /// Forgets the decision of a task, and the control that gets the keyboard.
+    Undo(str, ui.Id)
+    /// Keeps the decision of the open dialog.
+    Keep
+    Look(ui.Id)
+    /// Goes from the list to one of its tasks.
+    Open(str)
+    Send
+}
+
+/// A decision of the list, with its task among those of the board.
+pub struct Entry {
+    at: u64
+    own: vstack.view.KeptDecision
+    changed: bool
+    reader: str
+}
+
+/// Who reads the decisions on a task: the chat that coordinates its project, or the project when none does.
+priv fn reader(board: vstack.page.model.BoardData, task: vstack.contracts.TaskView) -> str {
+    let name = task.project.clone() ?? ""
+    for own in board.projects {
+        if own.name != name { continue }
+        if own.coordinator is .Some(chat) { if chat.title != "" { return "${chat.title}" } }
+    }
+    name
+}
+
+/// The decisions on the tasks in view, as the Inbox sends the answers of the project in view.
+pub fn entries(s: vstack.page.State) -> Vec<Entry> {
+    let .Some(board) = s.board else { return [] }
+    if s.detail.channel is .None || s.batch.kept.list.is_empty() { return [] }
+    let project = vstack.page.model.name_of(board, s.project)
+    let out: Vec<Entry> = []
+    for own in s.batch.kept.list {
+        let at = vstack.page.detail.index_of(s, own.task) ?? continue
+        let task = board.tasks[at]
+        if !vstack.view.awaits_approval(task) || !vstack.page.model.in_project(task, project) && s.detail.task != task.id { continue }
+        out.push(Entry { at, own: own.clone(), changed: !own.holds(task), reader: reader(board, task) })
+    }
+    move out
+}
+
+/// The decision that is ready for a task, while it is still what was decided on.
+pub fn ready(s: vstack.page.State, task: str) -> Option<vstack.view.ReviewDecision> {
+    let own = s.batch.kept.of(task) ?? return .None
+    let .Some(at) = vstack.page.detail.index_of(s, task) else { return .None }
+    let .Some(board) = s.board else { return .None }
+    if own.holds(board.tasks[at]) { .Some(own.decision) } else { .None }
+}
+
+/// The comment of the rejection that is kept for a task.
+pub fn comment(s: vstack.page.State, task: str) -> str {
+    match s.batch.kept.of(task) { .Some(own) => own.comment.clone(), .None => "" }
+}
+
+fn bar_of(s: vstack.page.State) -> Option<vstack.view.ReadyBar> {
+    vstack.view.decisions_bar([vstack.view.DecisionReader { title: own.reader.clone(), changed: own.changed } for own in entries(s)])
+}
+
+priv fn keep_all(mut s: vstack.page.State) { s.asks.push(.Keep { key: "${vstack.view.KEPT_DECISIONS_KEY}", value: std.json.encode(s.batch.kept) }) }
+
+pub fn restore(mut s: vstack.page.State, value: str) { s.batch.kept = vstack.view.KeptDecisions.parse(value) }
+
+priv fn forget_reasons(mut s: vstack.page.State, task: str) {
+    s.batch.error = ""
+    s.batch.refused = [("$own", "$why") for (own, why) in s.batch.refused if own != task]
+}
+
+priv fn keep(mut s: vstack.page.State, move own: vstack.view.KeptDecision) {
+    let what = if own.decision is .Accept { APPROVED } else { REJECTED }
+    s.asks.push(.Say("${own.task}: $what"))
+    forget_reasons(mut s, own.task)
+    s.batch.kept.keep(own)
+    keep_all(mut s)
+}
+
+/// Forgets the decision of a task: it was taken back, or it went by itself.
+pub fn forget(mut s: vstack.page.State, task: str) {
+    if s.batch.kept.of(task) is .None { return }
+    forget_reasons(mut s, task)
+    s.batch.kept.drop(["$task"])
+    keep_all(mut s)
+}
+
+/// The words that the open dialog changed in the notes of a task.
+priv fn edits(s: vstack.page.State, task: str) -> Vec<vstack.view.NoteEdit> {
+    let words = vstack.page.notes.words(s, task)
+    let list = vstack.page.notes.of_task(s, task)
+    [vstack.view.NoteEdit { id: list[i].id.clone(), was: list[i].text.clone(), text: words[i].text.clone() } for i in 0..list.len() if words[i].text != list[i].text]
+}
+
+/// Keeps the decision of the open dialog, or says there what is missing.
+priv fn keep_open(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let next: vstack.view.KeptDecision = match s.overlay {
+        .Approve => {
+            let .Some(own) = s.detail.confirm else { return }
+            vstack.view.KeptDecision { task: "${own.task}", decision: .Accept, shown: own.shown.clone() }
+        }
+        .Reject => {
+            let .Some(own) = s.reject.desk.rejection else { return }
+            vstack.view.KeptDecision { task: "${own.task}", decision: .Reject, shown: own.shown.clone(), comment: s.pieces.written(vstack.page.reject.DRAFT) }
+        }
+        _ => return,
+    }
+    let empty = vstack.page.notes.refusal(s, next.task)
+    if empty != "" { s.detail.notes.error = empty; return }
+    next.edits = edits(s, next.task)
+    if next.decision is .Reject && !s.reject.desk.has_reason(next.comment, !vstack.page.notes.of_task(s, next.task).is_empty()) {
+        cmds.focus(vstack.page.reject.comment_id())
+        return
+    }
+    let task = "${next.task}"
+    keep(mut s, move next)
+    vstack.page.close(mut s, mut cmds)
+    // The buttons of its card give way to what is ready.
+    if s.detail.task == "" { cmds.focus(vstack.page.place_of(s, task)) }
+}
+
+/// A new board: a decision on a task that no longer waits for one has nowhere to go. The comment of a rejection stays for the
+/// next time that its task is in review.
+pub fn loaded(mut s: vstack.page.State) {
+    let .Some(board) = s.board else { return }
+    let gone: Vec<str> = []
+    for own in s.batch.kept.list {
+        let at = vstack.page.detail.index_of(s, own.task) ?? continue
+        if !vstack.view.awaits_approval(board.tasks[at]) { gone.push("${own.task}") }
+    }
+    if gone.is_empty() { return }
+    for task in gone {
+        let words = comment(s, task)
+        if words != "" { vstack.page.reject.keep_comment(mut s, task, words) }
+        forget(mut s, task)
+    }
+}
+
+priv fn send(mut s: vstack.page.State) {
+    if s.batch.sending { return }
+    let .Some(board) = s.board else { return }
+    let list = [own.own.to_send(board.tasks[own.at].reviewNotes) for own in entries(s) if !own.changed]
+    if list.is_empty() { return }
+    let request = vstack.view.decisions_request(API, list)
+    s.batch.sending = true
+    s.batch.error = ""
+    s.batch.refused = []
+    s.asks.push(.Call { key: "batch:send", method: "POST", path: "${request.href}", body: "${request.body}" })
+}
+
+pub fn answered(mut s: vstack.page.State, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.batch.sending = false
+    let answer = vstack.view.DecisionsAnswer.read(status, body)
+    if answer.error != "" { s.batch.error = answer.error.clone(); return }
+    for task in answer.recorded { forget(mut s, task) }
+    let left = answer.refused.len()
+    s.batch.refused = answer.refused.clone()
+    s.batch.error = if left == 0 { "" } else if left == 1 { "1 was not recorded: ${answer.refused[0].1}" } else { "$left were not recorded. View says why." }
+    let done = answer.recorded.len()
+    if done > 0 { s.asks.push(.Say(if done == 1 { "1 decision sent" } else { "$done decisions sent" })) }
+    s.effects.push(.Reload)
+    if s.overlay is .Decisions && entries(s).is_empty() { vstack.page.uncover(mut s) }
+    if s.overlay is .None && s.detail.task != "" { cmds.focus(vstack.page.detail.landing(s)) }
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Later(task, next) => {
+            let .Some(at) = vstack.page.detail.index_of(s, task) else { return }
+            let .Some(board) = s.board else { return }
+            keep(mut s, vstack.view.KeptDecision { task: "$task", decision: .Accept, shown: vstack.view.TaskRevision.of(board.tasks[at]) })
+            cmds.focus(next)
+        }
+        .Undo(task, next) => {
+            forget(mut s, task)
+            if s.overlay is .Decisions && entries(s).is_empty() { vstack.page.close(mut s, mut cmds); return }
+            cmds.focus(next)
+        }
+        .Keep => keep_open(mut s, mut cmds),
+        .Look(opener) => {
+            s.overlay = .Decisions
+            s.opener = opener
+            s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+            s.pieces.first = open_id(entries(s))
+            cmds.focus(vstack.page.dialog.button_id(CLOSE))
+        }
+        .Open(task) => vstack.page.detail.open_own(mut s, move task, mut cmds),
+        .Send => send(mut s),
+    }
+}
+
+/// Whether the bar is in view: over the tasks and over the page of any of them.
+priv fn is_shown(s: vstack.page.State) -> bool { (s.screen is .Tasks || s.detail.task != "") && s.load is .Ready && !entries(s).is_empty() }
+
+priv fn tall(sp: vstack.kit.theme.Space) -> f32 { (TEXT.line + SMALL.line).max(sp.pressed(sp.control)) + 2.0 * (sp.inline + 1.0) }
+
+/// What the bar takes of the end of the page, always the same while it is there.
+pub fn room(s: vstack.page.State, sp: vstack.kit.theme.Space) -> f32 { if is_shown(s) { tall(sp) + 2.0 * sp.items } else { 0.0 } }
+
+/// The bar measured in a page with `most` for it.
+priv struct Bar {
+    own: vstack.view.ReadyBar
+    under: str
+    words: f32
+    w: f32
+}
+
+/// How many coordinators hear of it, where there is no room for their names.
+priv fn brief(list: Vec<Entry>) -> str {
+    let names: Vec<str> = []
+    for own in list { if !own.changed && !names.contains(own.reader) { names.push("${own.reader}") } }
+    if names.len() < 2 { "" } else { "For ${names.len()} coordinators" }
+}
+
+priv fn bar(s: vstack.page.State, own: vstack.view.ReadyBar, sp: vstack.kit.theme.Space, most: f32, slim: bool) -> Bar {
+    let buttons = vstack.kit.bars.button_width(LOOK, "", sp) + sp.items + vstack.kit.bars.button_width(own.button, "", sp)
+    let around = 2.0 * (sp.inline + 1.0) + sp.control_pad + sp.group
+    let left = (most - around - buttons).max(0.0)
+    let under = if s.batch.error == "" { own.detail.clone() } else { s.batch.error.clone() }
+    if s.batch.error == "" && vstack.kit.metrics.width(under, SMALL.size, REGULAR) > left {
+        let short = brief(entries(s))
+        if short != "" { under = short }
+    }
+    let widest = vstack.kit.metrics.width(own.title, TEXT.size, MEDIUM).max(vstack.kit.metrics.width(under, SMALL.size, REGULAR)).ceil() + 1.0
+    let words = if slim { left } else { widest.min(left) }
+    Bar { own: own.clone(), under, words, w: words + around + buttons }
+}
+
+pub fn look_id() -> ui.Id { buttons_id().child("look").child("hit") }
+
+pub fn send_id() -> ui.Id { buttons_id().child("send").child("hit") }
+
+priv fn buttons_id() -> ui.Id { ui.key("vstack").child("decisions").child("line").child("bar") }
+
+/// Draws the bar in a page that goes from `x` to the end of the window and has `under` below it.
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, x: f32, under: f32) {
+    if !is_shown(s) { return }
+    let .Some(own) = bar_of(s) else { return }
+    let sp = t.space
+    let h = tall(sp)
+    let slim = v.width() < vstack.page.WIDE
+    let b = bar(s, own, sp, v.width() - x - 2.0 * sp.section, slim)
+    let style = v.style(ui.Style {
+        bg: .Some(t.popover), border_w: 1.0, border: .Some(t.floating_edge()), radius: t.shape.floating_at(h), blocks_input: true
+        pad: ui.Insets { left: sp.control_pad + sp.inline + 1.0, right: sp.inline + 1.0, top: 0.0, bottom: 0.0 }
+        ..t.floating()
+    })
+    v.col("decisions", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        vstack.kit.controls.gap_h(mut v, "y", (v.height() - under - sp.items - h).round())
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+            vstack.kit.controls.gap_w(mut v, "x", x + sp.section)
+            v.row("bar", ui.Box { w: .Fixed(b.w), h: .Fixed(h), align: .Center, style }) { mut v => inside(mut v, s, b, t) }
+        }
+    }
+}
+
+priv fn inside(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, b: Bar, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    let h = sp.pressed(sp.control)
+    v.describe(0u8, "Decisions to send")
+    v.col("words", ui.Box { w: .Fixed(b.words), h: .Hug }) { mut v =>
+        vstack.kit.controls.clipped(mut v, "title", b.own.title, TEXT.size, MEDIUM, t.ink, TEXT.line, b.words)
+        if b.under != "" { vstack.kit.controls.clipped(mut v, "detail", b.under, SMALL.size, REGULAR, if s.batch.error == "" { t.quiet } else { t.tint(.Destructive).solid }, SMALL.line, b.words) }
+    }
+    vstack.kit.controls.gap_w(mut v, "gap", sp.group)
+    vstack.kit.bars.button(mut v, "look", "View the decisions to send", LOOK, "", vstack.kit.bars.button_width(LOOK, "", sp), h, .Plain, t, t.popover, vstack.page.Msg.Batch(.Look(look_id())))
+    vstack.kit.controls.gap_w(mut v, "between", sp.items)
+    let w = vstack.kit.bars.button_width(b.own.button, "", sp)
+    let round = t.shape.control_at(h)
+    if !b.own.can_send {
+        let faded = vstack.kit.theme.over(t.popover, t.primary, 0.5)
+        v.row("send", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, style: v.style(ui.Style { bg: .Some(faded), radius: round }) }) { mut v =>
+            v.describe(ui.DISABLED, b.own.button)
+            vstack.page.inbox_parts.words_or_spinner(mut v, b.own.button, w, false, faded, t.primary_ink, t)
+        }
+        return
+    }
+    vstack.kit.controls.pressable(mut v, "send", b.own.button, w, h, vstack.kit.controls.Skin.primary(t, round), .Batch(.Send), 0u8) { mut v =>
+        vstack.page.inbox_parts.words_or_spinner(mut v, b.own.button, w, s.batch.sending, t.primary, t.primary_ink, t)
+    }
+}
+
+/// What a card has in place of its buttons while its decision is ready.
+pub fn kept_row(mut v: ui.View<vstack.page.Msg>, task: str, decision: vstack.view.ReviewDecision, h: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let sp = t.space
+    let (mark, tone, words) = look_of(decision)
+    vstack.kit.controls.glyph(mut v, "mark", mark, MARK, t.tint(tone).solid)
+    vstack.kit.controls.line(mut v, "ready", words, TEXT.size, MEDIUM, t.ink, TEXT.line)
+    v.spacer("rest", .Fill, .Fixed(1.0))
+    let next = v.scope_id().child("later").child("hit")
+    vstack.kit.bars.button(mut v, "undo", "Undo the decision on $task", "Undo", "", vstack.kit.bars.button_width("Undo", "", sp), h, .Plain, t, base, vstack.page.Msg.Batch(.Undo("$task", next)))
+}
+
+/// The button of a card that keeps its approval to send it with others.
+pub fn later(mut v: ui.View<vstack.page.Msg>, task: str, h: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let next = v.scope_id().child("undo").child("hit")
+    vstack.kit.controls.icon_button(mut v, "later", "Approve $task later, with others", vstack.kit.icon.CLOCK, h, t.quiet, vstack.kit.controls.Skin.outline(t, base, t.shape.control_at(h)), .Batch(.Later("$task", next)))
+}
+
+priv fn look_of(decision: vstack.view.ReviewDecision) -> (str, vstack.kit.theme.Tone, str) {
+    if decision is .Accept { (vstack.kit.icon.CIRCLE_CHECK, .Success, APPROVED) } else { (vstack.kit.icon.CIRCLE_X, .Destructive, REJECTED) }
+}
+
+/// The lines of a comment that the list shows.
+priv const MOST_COMMENT: u64 = 3
+
+/// A row of the list measured.
+priv struct Row {
+    entry: Entry
+    said: Vec<str>
+    wrong: str
+    h: f32
+}
+
+priv struct Group {
+    reader: str
+    rows: Vec<Row>
+}
+
+priv fn side(sp: vstack.kit.theme.Space) -> f32 { sp.pressed(sp.control_small) }
+
+priv fn row(s: vstack.page.State, move entry: Entry, w: f32, sp: vstack.kit.theme.Space) -> Row {
+    let inner = w - MARK - sp.items
+    let said = vstack.kit.metrics.wrap(vstack.domain.js_trim(entry.own.comment).replace("\n", " "), TEXT.size, REGULAR, inner, MOST_COMMENT)
+    let wrong: str = if entry.changed { "$CHANGED" } else { "" }
+    for (task, why) in s.batch.refused { if task == entry.own.task && !entry.changed { wrong = "$why" } }
+    if entry.own.comment == "" { said = [] }
+    let h = (TEXT.line + SMALL.line).max(side(sp)) + TEXT.line * said.len().to_f32() + vstack.kit.prose.height(wrong, TEXT, REGULAR, inner)
+    Row { entry, said, wrong, h }
+}
+
+priv fn groups(s: vstack.page.State, w: f32, sp: vstack.kit.theme.Space) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for own in entries(s) {
+        let reader = "${own.reader}"
+        let next = row(s, own.clone(), w, sp)
+        if out.find_index({ group => group.reader == reader }) is .Some(at) { out[at].rows.push(move next) } else { out.push(Group { reader, rows: [move next] }) }
+    }
+    move out
+}
+
+priv fn row_id(task: str) -> ui.Id { vstack.page.dialog.body_id().child("list").child(task) }
+
+priv fn open_id(list: Vec<Entry>) -> ui.Id { if list.is_empty() { ui.Id.none() } else { row_id(list[0].own.task).child("top").child("open").child("hit") } }
+
+/// The list of what is ready, for each coordinator.
+pub fn list(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    let .Some(own) = bar_of(s) else { return }
+    let sp = t.space
+    let w = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
+    let all = groups(s, w, sp)
+    let body: f32 = 0.0
+    for group in all {
+        if body > 0.0 { body += sp.group }
+        body += SMALL.line
+        for one in group.rows { body += sp.items + one.h }
+    }
+    let buttons: Vec<vstack.page.dialog.Button> = [vstack.page.dialog.Button { text: "$CLOSE", look: .Plain, msg: .Close }]
+    if own.can_send { buttons.push(vstack.page.dialog.Button { text: "${own.button}", look: .Primary, msg: .Batch(.Send), waits: s.batch.sending }) }
+    let frame = vstack.page.dialog.Frame {
+        title: "${own.title}", about: "Each coordinator gets one message with its decisions.", body, wrong: "${s.batch.error}", maximizable: false, buttons: move buttons
+    }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => rows(mut v, s, all, w, t) }
+}
+
+priv fn rows(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, all: Vec<Group>, w: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    v.col("list", ui.Box { w: .Fixed(w), h: .Hug, gap: sp.items }) { mut v =>
+        for i in 0..all.len() {
+            if i > 0 { vstack.kit.controls.gap_h(mut v, "apart$i", sp.group - 2.0 * sp.items) }
+            vstack.kit.controls.clipped(mut v, "reader$i", all[i].reader, SMALL.size, MEDIUM, t.quiet, SMALL.line, w)
+            for own in all[i].rows { one(mut v, s, own, w, t) }
+        }
+    }
+}
+
+priv fn one(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: Row, w: f32, t: vstack.kit.theme.Theme) {
+    let .Some(board) = s.board else { return }
+    let sp = t.space
+    let task = board.tasks[own.entry.at]
+    let (mark, tone, _) = look_of(own.entry.own.decision)
+    let inner = w - MARK - sp.items
+    v.col(task.id, ui.Box { w: .Fixed(w), h: .Fixed(own.h) }) { mut v =>
+        let h = (TEXT.line + SMALL.line).max(side(sp))
+        v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center }) { mut v =>
+            let room = w - side(sp)
+            let words = room - MARK - 2.0 * sp.items
+            vstack.kit.controls.pressable(mut v, "open", "Open ${task.id} ${task.title}", room, h, vstack.kit.controls.Skin.ghost(t, t.dialog, t.shape.control_at(h)), .Batch(.Open("${task.id}")), 0u8) { mut v =>
+                vstack.kit.controls.glyph(mut v, "mark", mark, MARK, t.tint(tone).solid)
+                vstack.kit.controls.gap_w(mut v, "gap", sp.items)
+                v.col("words", ui.Box { w: .Fixed(words), h: .Hug }) { mut v =>
+                    vstack.kit.controls.clipped(mut v, "title", task.title, TEXT.size, MEDIUM, t.ink, TEXT.line, words)
+                    vstack.kit.controls.line(mut v, "about", "${task.id} · ${if own.entry.own.decision is .Accept { "Approve" } else { "Reject" }}${notes_text(task)}", SMALL.size, REGULAR, t.quiet, SMALL.line)
+                }
+            }
+            let next = vstack.page.dialog.button_id(CLOSE)
+            vstack.kit.controls.icon_button(mut v, "undo", "Take ${task.id} out", vstack.kit.icon.X, side(sp), t.quiet, vstack.kit.controls.Skin.ghost(t, t.dialog, t.shape.control_at(side(sp))), .Batch(.Undo("${task.id}", next)))
+        }
+        v.row("rest", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+            vstack.kit.controls.gap_w(mut v, "lead", MARK + sp.items)
+            v.col("lines", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                for i in 0..own.said.len() { vstack.kit.controls.line(mut v, "said$i", own.said[i], TEXT.size, REGULAR, t.ink, TEXT.line) }
+                if own.wrong != "" { vstack.kit.prose.draw(mut v, "wrong", own.wrong, TEXT, REGULAR, t.tint(.Destructive).solid, inner) }
+            }
+        }
+    }
+}
+
+priv fn notes_text(task: vstack.contracts.TaskView) -> str { if task.reviewNotes.is_empty() { "" } else { " · ${vstack.domain.notes_count(task.reviewNotes.len())}" } }
