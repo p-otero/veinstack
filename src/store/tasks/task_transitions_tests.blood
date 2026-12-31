@@ -156,3 +156,25 @@ test "calling a ui task a design in the call that closes it skips no check" {
         assert refused(try set_status(id, key, "done", was)).starts_with("ui_not_approved")
     }
 }
+
+test "a person approves over what is not passing and it stays said, and what else stands in the way is told" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let key = add_task(id, AddTaskInput { title: "t", goal: "g", acceptance: ["one", "two"] })?.key.clone()
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $key")?
+        let _ = check_item(id, key, 1, "fail", .Some("no"), .Coordinator)?
+        assert approval_refusal(id, key, [])? is .None
+        assert refused(try accept_task(id, key, AcceptOptions { actor: .User, approved_by_user: true })) == "acceptance_incomplete: T-001: cannot be done; acceptance not passing: #1 fail, #2 unverified"
+        let done = accept_task(id, key, AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true })?.task
+        assert done.status is .Done && ["${item.result.text()}" for item in done.acceptance] == ["fail", "unverified"]
+        assert [e.note.clone() ?? "" for e in list_events(id, key)? if e.kind == "override"] == ["approved with acceptance not passing: #1 fail, #2 unverified"]
+        let app = new_task(id, "app")?
+        let _ = child_task(id, "child", app)?
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $app")?
+        assert approval_refusal(id, app, [])? == .Some("Its subtasks are not done: T-003.")
+        assert refused(try accept_task(id, app, AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true })).starts_with("children_incomplete")
+        let screen = add_task(id, AddTaskInput { title: "s", goal: "g", acceptance: ["a"], ui: true })?.key.clone()
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $screen")?
+        assert approval_refusal(id, screen, [.Light, .Dark])? == .Some("It changes what is seen and lacks pictures of it.")
+    }
+}

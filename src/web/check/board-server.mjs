@@ -42,6 +42,16 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
     touch(own)
     return [200, { key: id, action, status: own.status, notice: { state: "pending" } }]
   }
+  /** Records each decision on its own, as the server does, and says what happened to every one. */
+  const decisions = ({ decisions: given = [] }) => {
+    if (given.length === 0) return [400, { error: "the body must be JSON like {\"decisions\": []}" }]
+    const outcomes = given.map(({ task: id, action, ...body }) => {
+      const [status, said] = decide(id, action, body)
+      return status === 200 ? { task: id, action, outcome: "recorded", status: said.status, notice: said.notice } : { task: id, action, outcome: "refused", reason: said.error, code: said.code }
+    })
+    const refused = outcomes.flatMap((one) => one.reason ?? [])
+    return refused.length === outcomes.length ? [409, { error: refused.join("\n"), decisions: outcomes }] : [200, { decisions: outcomes }]
+  }
   /** Records the answers in a message to their coordinator that does not arrive until it is sent again. */
   const answers = ({ answers: given = [] }) => {
     if (given.length === 0) return [400, { error: "the body must be JSON like {\"answers\": []}" }]
@@ -77,6 +87,7 @@ export const boardServer = async (folder, { port = 0, home = "invented" } = {}) 
     const [, id, action, notice] = /^\/api\/tasks\/([A-Z]+-\d+)\/(accept|reject|notices\/(\w+)\/retry)$/.exec(path) ?? []
     if (notice) return [200, { key: id, notice: { state: "sent" } }]
     if (path === "/api/answers") return answers(body)
+    if (path === "/api/decisions") return decisions(body)
     const [, message] = /^\/api\/messages\/([\w-]+)\/retry$/.exec(path) ?? []
     if (message) return retry(message)
     return id ? decide(id, action, body) : [404, { error: `'${path}' is not a vstack serve route` }]

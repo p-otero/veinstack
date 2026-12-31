@@ -75,10 +75,14 @@ priv fn accept_shown(project_id: str, ref_text: str, opts: BoardAccept, shown: O
         approved_by_user: opts.approved_by_user,
         themes: opts.themes.clone(),
         ui_change: opts.ui_change.clone(),
+        // Who approves on the board was shown what is not passing.
+        despite_unmet: opts.approved_by_user,
     })?
     let key = decision.task.key.clone()
     let sent = notes_sent(project_id, ref_text, decision, notes)?
-    with_notice(project_id, ref_text, decision, notice_text(if comment is .Some(text) { "$key approved on the board: $text" } else { "$key approved on the board." }, sent))?
+    let unmet = [vstack.domain.result_ref(item) for item in decision.task.acceptance if !vstack.domain.is_passing(item)]
+    let how = if unmet.is_empty() { "approved on the board" } else { "approved on the board with acceptance not passing (${std.text.join(unmet, ", ")})" }
+    with_notice(project_id, ref_text, decision, notice_text(if comment is .Some(text) { "$key $how: $text" } else { "$key $how." }, sent))?
 }
 
 /// Approves a task from the board: the acceptance and the notice commit in one transaction.
@@ -100,4 +104,40 @@ priv fn reject_shown(project_id: str, ref_text: str, comment: str, shown: Option
 /// Rejects a review from the board, with its comment or its notes, and queues the coordinator's notice.
 pub fn reject_review_on_board(project_id: str, ref_text: str, comment: str, shown: Option<vstack.board.Shown>, notes: BoardNotes = BoardNotes {}) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     vstack.store.transaction { tx => provide { sql.InTx(tx) } { reject_shown(project_id, ref_text, comment, shown, notes)? } }?
+}
+
+/// The one message a coordinator gets for the decisions of one send. What a decision says beyond its first line
+/// continues under it.
+priv fn decisions_message(notices: Vec<vstack.contracts.CoordinatorNotice>) -> str {
+    let lines: Vec<str> = ["${notices.len()} decisions from the board."]
+    for i in 0..notices.len() { lines.push("${i + 1}. ${notices[i].text.replace("\n", "\n   ").replace("\n   \n", "\n\n")}") }
+    std.text.join(lines, "\n")
+}
+
+/// The decisions one message tells.
+priv struct DecisionMessage {
+    notices: Vec<vstack.contracts.CoordinatorNotice>,
+}
+
+priv fn join_waiting(ids: Vec<str>) -> Vec<vstack.contracts.CoordinatorNotice> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let messages: Vec<DecisionMessage> = []
+    for id in ids {
+        let .Some(notice) = vstack.store.find_notice(id)? else { continue }
+        if !(notice.state is .Pending) { continue }
+        let at = messages.find_index({ own => own.notices[0].project_id == notice.project_id && own.notices[0].thread_id == notice.thread_id })
+        if at is .Some(i) { messages[i].notices.push(notice.clone()) } else { messages.push(DecisionMessage { notices: [notice.clone()] }) }
+    }
+    let out: Vec<vstack.contracts.CoordinatorNotice> = []
+    for message in messages {
+        let first = message.notices[0].clone()
+        if message.notices.len() > 1 { vstack.store.join_notices([own.id.clone() for own in message.notices], decisions_message(message.notices))? }
+        out.push(vstack.store.find_notice(first.id)? ?? first)
+    }
+    out
+}
+
+/// Makes one message of the notices that wait for the same coordinator, and answers one notice per message to send.
+/// One that somebody already sends stays as it is.
+pub fn join_decision_notices(ids: Vec<str>) -> Vec<vstack.contracts.CoordinatorNotice> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { join_waiting(ids)? } }?
 }

@@ -103,6 +103,8 @@ priv struct Going {
     commands: Vec<Vec<str>>,
     input: str,
     folder: str,
+    /// When it came, on the clock of `Clock.now()`.
+    began: u64,
     at: u64 = 0,
     said: Vec<str> = [],
     asked: Option<Asked> = .None,
@@ -110,11 +112,13 @@ priv struct Going {
     answered: Vec<str> = [],
 }
 
-/// A question whose agent waits, and the card that is up for it.
+/// A question whose agent waits, and the card that is up for it, if any.
 priv struct Asked {
     question: CardQuestion,
     step: u64 = 0,
     card: Option<str> = .None,
+    /// When the call goes on without the answer.
+    until: Option<u64> = .None,
 }
 
 /// Held while an agent waits for the answer to this question.
@@ -196,9 +200,11 @@ priv linear struct Desk {
     out: Vec<str> = [],
 }
 
-/// Whether the person sees this question as a card: an agent that somebody else handed a task asks it from its own chat.
-priv fn Desk.waits_for(desk: Desk, words: Vec<str>) -> bool {
-    desk.has_forms && desk.knows == CARD_CLIENT && vstack.sources.is_delegated_thread(desk.thread) && words.len() > 2 && words[0] == "question" && words[1] == "ask" && !asks_for_help(words[0], words[1..].to_vec())
+/// How this command waits for the person: only what an agent that somebody else handed a task asks from its own chat does. If its
+/// turn ended there, T3 Code would wake the chat that handed it out.
+priv fn Desk.waits_for(desk: Desk, words: Vec<str>) -> Option<Patience> {
+    let asks = words.len() > 2 && words[0] == "question" && words[1] == "ask" && !asks_for_help(words[0], words[1..].to_vec())
+    if asks && vstack.sources.is_delegated_thread(desk.thread) { patience_of(desk.knows, desk.has_forms) } else { .None }
 }
 
 /// The same command for a program to read.
@@ -220,13 +226,14 @@ priv fn Desk.run_on(mut desk: Desk, mut going: Going) -> Option<bool> needs { Sy
     loop {
         let words = going.commands[going.at].clone()
         let waits = desk.waits_for(words)
-        let (good, whole) = spoken(desk.own, if waits { as_json(words) } else { words }, going.input, going.folder)
-        if good && waits {
+        let (good, whole) = spoken(desk.own, if waits is .Some(_) { as_json(words) } else { words }, going.input, going.folder)
+        if good && waits is .Some(patience) {
             let read: Option<CardQuestion> = try std.json.decode<CardQuestion>(whole)
             if read is .Some(question) && question.thread_id == desk.thread {
                 if vstack.work.hold_question(vstack.sources.vstack_home(), question.id) is .Some(lock) { desk.held.push(Held { question: question.id.clone(), lock: move lock }) }
-                going.asked = .Some(Asked { question: question.clone() })
-                desk.show_card(mut going)
+                let until: Option<u64> = if patience.most is .Some(most) { .Some(going.began + most) } else { .None }
+                going.asked = .Some(Asked { question: question.clone(), until })
+                if patience.card { desk.show_card(mut going) }
                 return .None
             }
         }
@@ -274,7 +281,7 @@ priv fn Desk.start(mut desk: Desk, mut session: mcp.Session, call: mcp.Tool.Call
         let _ = session.reply_tool(call.id, mcp.Tool.Result.error("commands is a list of commands, each one a list of its words, such as [[\"task\",\"show\",\"APP-001\"]]"))
         return desk.say(mut session)
     }
-    desk.go_on(mut session, Going { id: call.id, commands, input: asked.input.clone(), folder: asked.folder.clone() })
+    desk.go_on(mut session, Going { id: call.id, commands, input: asked.input.clone(), folder: asked.folder.clone(), began: std.sys.Clock.now() })
 }
 
 /// Runs a call until it ends or waits; `false` when nobody listens any more.
@@ -314,7 +321,7 @@ priv fn Desk.hear_card(mut desk: Desk, id: str, action: str) needs { System } {
     }
 }
 
-/// Goes over the questions that wait: one that was answered lets its call go on.
+/// Goes over the questions that wait: one that was answered, or whose client waits no longer, lets its call go on.
 priv fn Desk.look(mut desk: Desk, mut session: mcp.Session) -> bool needs { System } {
     desk.looks += 1
     let all = desk.going.clone()
@@ -326,14 +333,18 @@ priv fn Desk.look(mut desk: Desk, mut session: mcp.Session) -> bool needs { Syst
         let (good, whole) = spoken(desk.own, ["question", "show", asked.question.id.clone(), "--json"], "", going.folder)
         let read: Option<CardQuestion> = if good { try std.json.decode<CardQuestion>(whole) } else { .None }
         let still = if read is .Some(now) { now.state == "waiting" } else { true }
-        if still { desk.going.push(going); continue }
+        let late = still && asked.until is .Some(until) && std.sys.Clock.now() >= until
+        if still && !late { desk.going.push(going); continue }
         if asked.card is .Some(card) { desk.out.push(card_gone(card)) }
         going.asked = .None
-        going.answered.push(asked.question.id.clone())
+        // From here on the answer goes to the chat.
+        if late { desk.let_go(asked.question.id) } else { going.answered.push(asked.question.id.clone()) }
+        let as_data = going.commands[going.at].contains("--json")
         let words: Vec<str> = ["question", "show", asked.question.id.clone()]
-        if going.commands[going.at].contains("--json") { words.push("--json") }
-        let (fine, text) = spoken(desk.own, words, "", going.folder)
-        let out = if going.note(fine, text) { desk.go_on(mut session, going) } else { desk.end(mut session, going, fine) }
+        if as_data { words.push("--json") }
+        let (fine, text) = if late && !as_data { (true, unanswered_text(asked.question.key)) } else { spoken(desk.own, words, "", going.folder) }
+        let told = if as_data || late { text } else if told_answer(text) is .Some(answer) { "$text\n${quoting(asked.question.key, answer)}" } else { text }
+        let out = if going.note(fine, told) { desk.go_on(mut session, going) } else { desk.end(mut session, going, fine) }
         if !out { return false }
     }
     desk.say(mut session)
@@ -366,7 +377,7 @@ priv fn Desk.hear(mut desk: Desk, mut session: mcp.Session, line: Vec<u8>) -> bo
         match move event {
             .CallTool(call) => return desk.start(mut session, call),
             .Initialized { client, .. } => desk.knows = client.name.clone(),
-            .Cancelled { call: .Some(id), .. } => desk.leave(id),
+            .Cancelled { call: .Some(id), reason, .. } => desk.leave(id, reason),
             _ => (),
         }
     }
@@ -375,13 +386,13 @@ priv fn Desk.hear(mut desk: Desk, mut session: mcp.Session, line: Vec<u8>) -> bo
 }
 
 /// The client gave a call up, which T3 Code only does to an agent that is stopped, and ends this program at once. When T3
-/// Code closes it gives nothing up, and the question stays for the person.
-priv fn Desk.leave(mut desk: Desk, id: mcp.CallId) needs { System } {
+/// Code closes it gives nothing up, and the question stays for the person, as it does when the client only got tired of waiting.
+priv fn Desk.leave(mut desk: Desk, id: mcp.CallId, reason: Option<str>) needs { System } {
     let .Some(at) = desk.going.find_index({ own => own.id == id }) else { return }
     let going = desk.going[at].clone()
     let _: Result<Going, std.NotFound> = try desk.going.remove(at)
     let .Some(asked) = going.asked.clone() else { return }
-    let _ = spoken(desk.own, about(going, ["question", "withdraw", asked.question.id.clone(), "--reason", "its agent was stopped while it waited"]), "", going.folder)
+    if !is_impatience(reason) { let _ = spoken(desk.own, about(going, ["question", "withdraw", asked.question.id.clone(), "--reason", "its agent was stopped while it waited"]), "", going.folder) }
     desk.let_go(asked.question.id)
 }
 

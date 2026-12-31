@@ -121,11 +121,23 @@ priv fn changed(q: sql.Query) -> bool needs { sql.Db, vstack.sqlite.Info } fails
     match found { .Ok(v) => v.len() > 0, .Err(e) => fail statement_error(e) }
 }
 
-/// Take one row for sending as it was read; false means that another sender got it, even one that
+/// The notice and those that go in its message: `join_notices` leaves them with one text and one moment, and all that
+/// happens to one of them happens to all.
+priv fn in_message(id: str) -> sql.Query {
+    sql"(id = $id OR (project_id, thread_id, text, updated_at) = (SELECT project_id, thread_id, text, updated_at FROM coordinator_notices WHERE id = $id))"
+}
+
+/// Make one message, with this text, of notices that go to the same chat and that nobody tried to send.
+pub fn join_notices(ids: Vec<str>, text: str) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let at = now_text()
+    for id in ids { exec(sql"UPDATE coordinator_notices SET text = $text, updated_at = $at WHERE id = $id AND state = 'pending'")? }
+}
+
+/// Take one message for sending as it was read; false means that another sender got it, even one that
 /// already failed, or that it is no longer drainable.
 pub fn claim_notice(seen: vstack.contracts.CoordinatorNotice) -> bool needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
     changed(sql"UPDATE coordinator_notices SET state = 'sending', updated_at = ${now_text()}
-        WHERE id = ${seen.id} AND state IN ('pending','failed') AND updated_at = ${seen.updated_at} AND tries = ${seen.tries} RETURNING 1 AS found")?
+        WHERE ${in_message(seen.id)} AND state IN ('pending','failed') AND text = ${seen.text} AND updated_at = ${seen.updated_at} AND tries = ${seen.tries} RETURNING 1 AS found")?
 }
 
 pub fn mark_notice_result(id: str, result: NoticeResult) -> vstack.contracts.CoordinatorNotice needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
@@ -134,13 +146,13 @@ pub fn mark_notice_result(id: str, result: NoticeResult) -> vstack.contracts.Coo
             let how: vstack.contracts.NoticeDelivery = vstack.domain.one_of("notice delivery", .Some(delivery.clone()))?
             let message = vstack.domain.text("t3 message id", .Some(message_id.clone()))?
             exec(sql"UPDATE coordinator_notices SET state = 'sent', delivery = ${how.text()}, t3_message_id = $message,
-                t3_run_id = ${vstack.domain.opt_text(run_id)}, error_kind = NULL, reason = NULL, tries = tries + 1, updated_at = ${now_text()} WHERE id = $id")?
+                t3_run_id = ${vstack.domain.opt_text(run_id)}, error_kind = NULL, reason = NULL, tries = tries + 1, updated_at = ${now_text()} WHERE ${in_message(id)}")?
         }
         .Failed { error_kind, reason } => {
             let kind: vstack.contracts.NoticeErrorKind = vstack.domain.one_of("notice error kind", .Some(error_kind.clone()))?
             let tried: i64 = if never_reached_t3(.Some(kind)) { 0 } else { 1 }
             exec(sql"UPDATE coordinator_notices SET state = 'failed', error_kind = ${kind.text()}, reason = ${vstack.domain.opt_text(reason)},
-                delivery = NULL, t3_message_id = NULL, t3_run_id = NULL, tries = tries + $tried, updated_at = ${now_text()} WHERE id = $id")?
+                delivery = NULL, t3_message_id = NULL, t3_run_id = NULL, tries = tries + $tried, updated_at = ${now_text()} WHERE ${in_message(id)}")?
         }
     }
     load_notice(id)?
@@ -148,7 +160,7 @@ pub fn mark_notice_result(id: str, result: NoticeResult) -> vstack.contracts.Coo
 
 pub fn mark_notice_expired(id: str) -> vstack.contracts.CoordinatorNotice needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
     exec(sql"UPDATE coordinator_notices SET state = 'expired', updated_at = ${now_text()}
-        WHERE id = $id AND state IN ('pending','failed','sending')")?
+        WHERE ${in_message(id)} AND state IN ('pending','failed','sending')")?
     load_notice(id)?
 }
 
@@ -159,7 +171,7 @@ pub fn requeue_notice(id: str) -> vstack.contracts.CoordinatorNotice needs { sql
     if !(state is .Failed | .Expired) {
         fail rejection("conflict", "notice $id is ${state.text()}; only a failed or expired notice is sent again")
     }
-    exec(sql"UPDATE coordinator_notices SET state = 'pending', error_kind = NULL, reason = NULL, updated_at = ${now_text()} WHERE id = $id")?
+    exec(sql"UPDATE coordinator_notices SET state = 'pending', error_kind = NULL, reason = NULL, updated_at = ${now_text()} WHERE ${in_message(id)}")?
     load_notice(id)?
 }
 
@@ -168,7 +180,7 @@ pub fn requeue_notice(id: str) -> vstack.contracts.CoordinatorNotice needs { sql
 pub fn reclaim_stale_notice(id: str, stale_before: str) -> Option<vstack.contracts.CoordinatorNotice> needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
     let reclaimed = changed(sql"UPDATE coordinator_notices SET state = 'failed', error_kind = 'unreachable',
         reason = 'the sender stopped before recording a result', updated_at = ${now_text()}
-        WHERE id = $id AND state = 'sending' AND updated_at <= $stale_before RETURNING 1 AS found")?
+        WHERE ${in_message(id)} AND state = 'sending' AND updated_at <= $stale_before RETURNING 1 AS found")?
     if reclaimed { .Some(load_notice(id)?) } else { .None }
 }
 
@@ -178,12 +190,18 @@ pub fn list_latest_notices(project_id: str) -> Vec<vstack.contracts.CoordinatorN
         FROM coordinator_notices WHERE project_id = $project_id) AS n", sql"WHERE n.notice_rank = 1 ORDER BY t.seq")?
 }
 
-/// Every notice a sender may take, oldest first; the drain applies the retry limits.
-pub fn list_drainable_notices() -> Vec<vstack.contracts.CoordinatorNotice> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    notices(sql"coordinator_notices n", sql"WHERE n.state IN ('pending','failed') ORDER BY n.created_at, n.id")?
+/// Only the first notice of each message.
+priv fn one_per_message() -> sql.Query {
+    sql"NOT EXISTS (SELECT 1 FROM coordinator_notices other WHERE other.id < n.id AND other.project_id = n.project_id
+        AND other.thread_id = n.thread_id AND other.text = n.text AND other.updated_at = n.updated_at)"
 }
 
-/// The rows a sender claimed and never finished before `before`, oldest first.
+/// A notice of every message a sender may take, oldest first; the drain applies the retry limits.
+pub fn list_drainable_notices() -> Vec<vstack.contracts.CoordinatorNotice> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    notices(sql"coordinator_notices n", sql"WHERE n.state IN ('pending','failed') AND ${one_per_message()} ORDER BY n.created_at, n.id")?
+}
+
+/// A notice of every message a sender claimed and never finished before `before`, oldest first.
 pub fn list_stale_notices(before: str) -> Vec<vstack.contracts.CoordinatorNotice> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
-    notices(sql"coordinator_notices n", sql"WHERE n.state = 'sending' AND n.updated_at <= $before ORDER BY n.updated_at, n.id")?
+    notices(sql"coordinator_notices n", sql"WHERE n.state = 'sending' AND n.updated_at <= $before AND ${one_per_message()} ORDER BY n.updated_at, n.id")?
 }

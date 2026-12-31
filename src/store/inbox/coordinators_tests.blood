@@ -96,6 +96,32 @@ test "a notice goes out once, is claimed by one sender and is reclaimed when it 
     }
 }
 
+test "the notices of one message are sent, fail and are tried again together" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let ids: Vec<str> = []
+        for title in ["a", "b", "c"] {
+            let key = new_task(id, title)?
+            let decided = event(get_task(id, key)?.id, "accept", .User, EventExtra {})?
+            ids.push(enqueue_notice(id, key, EnqueueNoticeInput { task_event_id: decided, thread_id: .Some("lead"), text: "$key approved" })?.id.clone())
+        }
+        let early = find_notice(ids[0])? ?? fail rejection("not_found", "notice")
+        join_notices([ids[0].clone(), ids[1].clone()], "both")?
+        assert !claim_notice(early)?
+        let waiting = list_drainable_notices()?
+        assert [own.text.clone() for own in waiting] == ["both", "T-003 approved"]
+        let second = find_notice(ids[1])? ?? early.clone()
+        assert claim_notice(waiting[0])? && !claim_notice(second)?
+        assert list_stale_notices("9999")?.len() == 1 && reclaim_stale_notice(ids[1], "9999")? is .Some(_)
+        let _ = mark_notice_result(ids[1], .Failed { error_kind: "rejected", reason: .None })?
+        for own in [ids[0].clone(), ids[1].clone()] { assert find_notice(own)? is .Some(now) && now.state is .Failed && now.tries == 1 }
+        let _ = requeue_notice(ids[0])?
+        assert find_notice(ids[1])? is .Some(again) && again.state is .Pending
+        assert find_notice(ids[2])? is .Some(alone) && alone.tries == 0 && alone.text == "T-003 approved"
+        assert mark_notice_expired(ids[0])?.state is .Expired && find_notice(ids[1])? is .Some(late) && late.state is .Expired
+    }
+}
+
 test "notices of the same moment are listed by their id, and the newest of a task wins" {
     provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
         let id = demo()?

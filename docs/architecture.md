@@ -233,6 +233,24 @@ un vídeo. En las imágenes se marca con un número, un rectángulo o una flecha
 
 La página está en `src/page/detail/notes*.blood` y el dibujo del PNG en `src/boarddata/board/annotated_image.blood`.
 
+### Varias decisiones en un envío
+
+Aprobar o rechazar una tarea se puede dejar listo y mandarlo con otras, como las respuestas de Inbox. El reloj de la tarjeta deja
+lista su aprobación; `Send later`, en los diálogos de Approve y de Reject, guarda la decisión con su comentario y sus notas. La
+barra de abajo dice cuántas hay y para quién, `View` las enseña y las manda todas a la vez.
+
+- Hasta que se mandan viven en ese dispositivo (`vstack-board.decisions`). El tablero no sabe nada de ellas.
+- Cada una lleva lo que la persona tenía delante al decidir. Si la tarea cambió después, no sale: la barra lo dice y pide
+  volver a decidir. Si ya no espera un sí, se olvida, pero el comentario de un rechazo se conserva.
+- Con puntos que no pasan, el reloj abre antes el diálogo, que dice cuáles y ofrece `Send later` y `Approve anyway`. Si una tarea no
+  se puede aprobar, su aprobación no se ofrece, y la que ya estaba lista espera con el motivo.
+- `POST /api/decisions` `{decisions: [{task, action: "accept" | "reject", shown, comment, notes}]}` anota cada una por separado, igual
+  que `accept` y `reject`: las que no valen dicen por qué y no paran a las demás.
+- Cada coordinador recibe un solo mensaje, «N decisions from the board.», con las suyas numeradas. Si solo hay una, el texto de
+  siempre. Los avisos de un mismo mensaje se mandan, fallan y se reintentan juntos (`coordinator_notices`).
+
+La página está en `src/page/tasks/batch.blood` y lo que se guarda en `src/view/tasks/kept_decisions.blood`.
+
 ### Un diseño llega solo a Review
 
 Una tarea de diseño (`--kind design`) avanza con su intento, sin que nadie la entregue:
@@ -476,11 +494,26 @@ chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen des
 - La tarjeta solo tiene Approve y Decline. Sin opciones son sí y no. Con opciones, Approve elige la señalada y Decline pasa a la
   siguiente; tras la última, o si se descarta la tarjeta, la pregunta sigue en el Inbox.
 - Vale la primera respuesta, de la tarjeta o del Inbox, y la otra se retira.
-- Solo con `claude-code` y en un hilo con encargo: a Codex en acceso completo, T3 Code le contesta que sí sin enseñar nada. Los demás
-  dejan la pregunta en el Inbox y siguen, como antes.
+- Solo con `claude-code` y en un hilo con encargo: a Codex en acceso completo, T3 Code le contesta que sí sin enseñar nada. A los
+  demás no se les pide ninguna tarjeta, y su pregunta solo se contesta en el Inbox.
+- **Pi y Codex también esperan dentro de la llamada**, sin tarjeta (`patience_of`). Si su turno acabara ahí, T3 Code despertaría al hilo
+  que dio el encargo. Pi espera lo que haga falta, porque cada señal de vida alarga su plazo de 60 segundos. Codex corta a los 300
+  aunque las reciba, así que a los 240 se le contesta que nadie ha respondido. Su espera gasta algo de Codex, que mira la llamada cada
+  medio minuto y vuelve a leer su chat; la de Pi no gasta nada.
+- **Quien no espera más, o no se sabe cuánto espera** (Antigravity y cualquier otro), acaba su turno con una sola línea,
+  `BLOCKED, waiting for APP-Q3`. Eso despierta una vez al hilo que dio el encargo, sin la pregunta. La respuesta va al chat del
+  agente, que sigue desde ahí.
 - Mientras espera, el servidor MCP bloquea `~/.veinstack/asking/.<pregunta>.lock`, y la respuesta del Inbox no se manda además al
   chat. Si ese proceso muere, Windows suelta el archivo y la respuesta va al chat.
 - Si se para al agente, su pregunta se retira. Si se cierra T3 Code, sigue en el Inbox, y repetirla no crea otra.
+- **El encargo dice qué se pregunta** (`brief_text.blood`): solo lo que es de la persona y no contestan el encargo, sus palabras ni el
+  código. Es gusto o algo que se ve, el alcance, dinero, privacidad, publicar, lo que no se puede deshacer o algo contra lo que
+  dijo. Lo técnico lo decide el agente y lo cuenta. Una revisión y un chat que hace su propia tarea no llevan esta regla.
+- **La respuesta vuelve al coordinador en la frase de `RESULT`**, con las palabras de la persona: es lo único del informe que le llega
+  al terminar el agente. Se le pide al agente al darle la respuesta, porque dicho solo en el encargo lo olvidaba, y sin ella el
+  informe se rechaza.
+- **El coordinador no contesta esas preguntas ni las repite** (`coordinate_text.blood`). `task deliver`, `task show` y
+  `question list` le dicen lo que ya está contestado: cuando no lo encontraba, volvía a preguntarlo.
 
 **Las preguntas van al Inbox.** Un chat resumido olvidó esa norma y nadie lo notó, así que ahora se comprueba.
 

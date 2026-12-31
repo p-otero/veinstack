@@ -1,6 +1,7 @@
-// node --no-warnings src/web/check/ask-card.mjs VSTACK_EXE : a question of an agent as a card of T3 Code, with the real program, `vstack
-// serve` and this check as the client of `vstack mcp`: who gets a card, what each button does, the board as the other place to answer, and
-// what is left of a question whose agent was stopped or whose T3 Code closed. The T3 Code that sends messages is a script that notes them.
+// node --no-warnings src/web/check/ask-card.mjs VSTACK_EXE [--long] : a question of an agent as a card of T3 Code, with the real program,
+// `vstack serve` and this check as the client of `vstack mcp`: who gets a card, who waits without one, what each button does, the board as
+// the other place to answer, and what is left of a question whose agent was stopped or whose T3 Code closed. The T3 Code that sends messages
+// is a script that notes them. --long adds the four minutes after which Codex is answered.
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -9,7 +10,7 @@ import { sleep, until } from "./browser.mjs"
 import { freePort } from "./harbour.mjs"
 import { assert, same } from "./person.mjs"
 
-const exe = resolve(process.argv[2])
+const exe = resolve(process.argv[2]), long = process.argv.includes("--long")
 const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-card-"))), app = join(dir, "tide"), notes = join(dir, "sent.txt")
 const put = (name, text) => { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text) }
 const env = { ...process.env, VSTACK_HOME: join(dir, "home"), NF_HOME: join(dir, "nf"), LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "t3/userdata/statev2.sqlite"), VSTACK_T3_CLI: join(dir, "bin/t3.cmd"), NF_T3_STATE: join(dir, "none"), VSTACK_PI_SESSIONS: join(dir, "pi"), NF_PI_SESSIONS: join(dir, "pi"), VSTACK_OFFLINE: "1" }
@@ -63,6 +64,8 @@ const chat = (thread, name = "claude-code", capabilities = FORMS) => {
   }
 }
 const child = (name) => `thread:delegated-task:command%3Amcp%3A9f%3Adelegate-task%3A${name}`
+/** Whether a call ended with this answer, to the question `title` when it is given, and with what the agent does with it. */
+const heard = (said, answer, title = "") => new RegExp(`${title && `${title}\\?\\n  `}answer: ${answer}\\nCopy this into the RESULT line [^\\n]*: the person said "${answer}" \\(TD-Q\\d+\\)\\.$`).test(said)
 const ask = (title, ...more) => ["question", "ask", "--title", title, ...more]
 const BLUES = ["--option", "Navy", "--option", "Sky :: lighter", "--option", "Teal", "--recommend", "2", "--why", "it is seen from afar"]
 
@@ -72,12 +75,13 @@ const stories = {
     const card = await one.card(1)
     assert(card.params.message.includes("Open the gate?") && card.params.message.includes("Approve = yes  ·  Decline = no"), "the card says what its buttons do", card)
     assert(one.waits(call), "the agent waits")
+    assert(did(["question", "list", "--search", "gate"]).includes("Open the gate?\n  its agent is asking the person: do not answer, repeat or mention it"), "who coordinates is told to leave it")
     one.press(card, "accept")
     const said = await one.answer(call)
-    assert(/^\[1\] TD-Q\d+ {2}answered in chat {2}Open the gate\?\n {2}answer: Yes\n\[2\] TD-Q/.test(said), "yes, and the next command", said)
+    assert(/^\[1\] TD-Q\d+ {2}answered in chat {2}Open the gate\?\n {2}answer: Yes\nCopy this into the RESULT line [^\n]*\n\[2\] TD-Q/.test(said), "yes, and the next command", said)
     const again = one.run(ask("Close it?"))
     one.press(await one.card(2), "decline")
-    assert((await one.answer(again)).endsWith("answer: No"), "no")
+    assert(heard(await one.answer(again), "No"), "no")
     same([question("Close it?").answer_text, question("Close it?").closed_by], ["No", "user"], "the board keeps who said it")
   },
   async "the options go by one at a time, the recommended one first"() {
@@ -91,7 +95,7 @@ const stories = {
     const third = await one.card(3)
     assert(third.params.message.includes("Decline = none of them"), "the last one", third)
     one.press(third, "accept")
-    assert((await one.answer(call)).endsWith("answer: Teal"), "the one that was approved")
+    assert(heard(await one.answer(call), "Teal"), "the one that was approved")
   },
   async "none of them leaves it on the board, whose answer comes back in the call and not to the chat too"() {
     const one = chat(child("none")), call = one.run(ask("Which boat?", "--option", "Gull", "--option", "Crab"))
@@ -100,20 +104,20 @@ const stories = {
     assert(one.waits(call) && one.cards().length === 2, "it waits without a card")
     const [status, said] = await answerOnBoard({ question: question("Which boat?").id, text: "The old one" })
     same([status, said.answers[0].outcome], [200, "answered"], "the board takes it")
-    assert((await one.answer(call)).endsWith("answer: The old one"), "the words of the person")
+    assert(heard(await one.answer(call), "The old one"), "the words of the person")
   },
   async "the first answer counts, and the card of the other goes away"() {
     const one = chat(child("race")), call = one.run(ask("Which flag?", "--option", "Red", "--option", "Green"))
     const card = await one.card(1)
     await answerOnBoard({ question: question("Which flag?").id, option: "o2" })
-    assert((await one.answer(call)).endsWith("answer: Green"), "what the board said")
+    assert(heard(await one.answer(call), "Green"), "what the board said")
     same(one.gone(), [card.id], "the card is taken away")
     one.press(card, "accept")
     await sleep(500)
     same(question("Which flag?").answer_option, "o2", "a late yes changes nothing")
     const two = chat(child("race2")), other = two.run(ask("Which oar?")), up = await two.card(1), id = question("Which oar?").id
     two.press(up, "accept")
-    assert((await two.answer(other)).endsWith("answer: Yes"), "the card was first")
+    assert(heard(await two.answer(other), "Yes"), "the card was first")
     same((await answerOnBoard({ question: id, text: "No" }))[1].answers[0].outcome, "refused", "and the board is told so")
   },
   async "dismissing the card answers nothing"() {
@@ -122,25 +126,62 @@ const stories = {
     await sleep(1500)
     assert(one.waits(call) && question("Which rope?").state === "waiting", "it waits on the board")
     await answerOnBoard({ question: question("Which rope?").id, text: "The thick one" })
-    assert((await one.answer(call)).endsWith("answer: The thick one"), "and the board answers")
+    assert(heard(await one.answer(call), "The thick one"), "and the board answers")
   },
   async "only Claude, with forms and in a chat that was handed a task, gets a card"() {
-    const all = [["codex", chat(child("codex"), "codex-mcp-client")], ["plain", chat(child("plain"), "claude-code", {})], ["links", chat(child("links"), "claude-code", { elicitation: { url: {} } })], ["other", chat(child("other"), "somebody")], ["main", chat("mcp:main")]]
+    const all = [["plain", chat(child("plain"), "claude-code", {})], ["links", chat(child("links"), "claude-code", { elicitation: { url: {} } })], ["other", chat(child("other"), "somebody")], ["main", chat("mcp:main")], ["codex main", chat("mcp:codex", "codex-mcp-client")]]
     await Promise.all(all.map(async ([name, one]) => {
       const said = await one.answer(one.run(ask(`Delete it, ${name}?`)))
-      assert(said.includes("asked TD-Q"), "it is told that it waits in the inbox", said)
+      assert(said.startsWith("asked TD-Q") && said.includes(name.endsWith("main") ? "Put it whole in the chat" : "\nBLOCKED, waiting for TD-Q"), "it is told that it waits in the inbox", said)
       same([one.cards().length, question(`Delete it, ${name}?`).state], [0, "waiting"], `${name} has no card and nobody says yes for the person`)
     }))
   },
+  async "Codex and pi wait without a card, and only the board answers them, in their call"() {
+    await Promise.all([["codex", "codex-mcp-client"], ["pi", "pi"]].map(async ([name, client]) => {
+      const one = chat(child(name), client), call = one.run(ask(`Sell it, ${name}?`, "--option", "Yes", "--option", "No", "--recommend", "1"), ["question", "list", "--all", "--search", `it, ${name}`])
+      await until("the question", () => question(`Sell it, ${name}?`))
+      await sleep(1500)
+      assert(one.waits(call) && one.cards().length === 0, `${name} waits, and T3 Code is asked nothing that it could accept by itself`)
+      await answerOnBoard({ question: question(`Sell it, ${name}?`).id, option: "o2" })
+      assert(/answer: No\nCopy this into the RESULT line [^\n]*: the person said "No" \(TD-Q\d+\)\.\n\[2\] TD-Q/.test(await one.answer(call)), "what the person said, and the next command")
+    }))
+  },
+  async "a client that nobody has measured goes on, and the answer goes to its chat"() {
+    const one = chat(child("unknown"), "somebody"), said = await one.answer(one.run(ask("Which wharf?")))
+    assert(!said.includes("Which wharf?") && said.includes("nothing is decided"), "what it repeats does not wake anybody with the question", said)
+    await answerOnBoard({ question: question("Which wharf?").id, text: "The old one" })
+    await until("the message to its chat", () => sent().some((own) => own.thread === child("unknown") && own.text.includes("The old one")), 40_000)
+  },
+  async "a client that got tired of waiting leaves its question, and one that was stopped does not"() {
+    const one = chat(child("tired"), "pi"), call = one.run(ask("Which mast?")), other = one.run(ask("Which sail?"))
+    await until("both questions", () => question("Which mast?") && question("Which sail?"))
+    await sleep(500)
+    one.say({ method: "notifications/cancelled", params: { requestId: call, reason: "Request timed out" } })
+    one.say({ method: "notifications/cancelled", params: { requestId: other, reason: "Request aborted" } })
+    await until("the stopped one withdrawn", () => question("Which sail?").state === "withdrawn", 10_000)
+    same(question("Which mast?").state, "waiting", "the person can still answer")
+    await answerOnBoard({ question: question("Which mast?").id, text: "The tall one" })
+    await until("the message to its chat", () => sent().some((own) => own.thread === child("tired") && own.text.includes("The tall one")), 40_000)
+  },
+  ...(long && {
+    async "Codex is answered before it gives up, and then the answer goes to its chat"() {
+      const one = chat(child("late"), "codex-mcp-client"), began = Date.now(), call = one.run(ask("Which tide?"))
+      await until("the end of the wait", () => !one.waits(call), 280_000)
+      const said = await one.answer(call), took = (Date.now() - began) / 1000
+      assert(took > 235 && took < 270 && said.includes("\nBLOCKED, waiting for TD-Q"), `before its 300 seconds, at ${took}`, said)
+      await answerOnBoard({ question: question("Which tide?").id, text: "The low one" })
+      await until("the message to its chat", () => sent().some((own) => own.thread === child("late") && own.text.includes("The low one")), 40_000)
+    },
+  }),
   async "two agents, and two questions of one agent, each hear their own"() {
     const one = chat(child("left")), two = chat(child("right"))
     const [a, b, c] = [one.run(ask("Left?")), two.run(ask("Right?")), one.run(ask("Left too?"))]
     const [first, right, second] = [await one.card(1), await two.card(1), await one.card(2)]
     one.press(second, "decline"); two.press(right, "accept")
-    assert((await two.answer(b)).endsWith("Right?\n  answer: Yes") && (await one.answer(c)).endsWith("Left too?\n  answer: No"), "each its own")
+    assert(heard(await two.answer(b), "Yes", "Right") && heard(await one.answer(c), "No", "Left too"), "each its own")
     assert(one.waits(a) && question("Left?").state === "waiting", "and the other still waits")
     one.press(first, "accept")
-    assert((await one.answer(a)).endsWith("Left?\n  answer: Yes"), "until it is answered")
+    assert(heard(await one.answer(a), "Yes", "Left"), "until it is answered")
   },
   async "an agent that is stopped leaves no question behind"() {
     const one = chat(child("stopped")), call = one.run(ask("Which bell?"))
@@ -174,6 +215,27 @@ const stories = {
     await answerOnBoard({ question: question("Which pier?").id, text: "The north one" })
     await until("the message to its chat", () => sent().some((own) => own.thread === child("closed") && own.text.includes("The north one")), 40_000)
   },
+  async "who coordinates finds the answer where it looks, and a report without it is sent back"() {
+    const thread = child("paint"), one = chat(thread)
+    did(["task", "add", "--title", "Paint the hut", "--goal", "a hut of a colour", "--acceptance", "It has a colour"])
+    did(["attempt", "start", "TD-001", "--kind", "implementation", "--mechanism", "delegate_task", "--strategy", "direct", "--provider", "claudeAgent", "--model", "gull-5"])
+    did(["attempt", "update", "TD-001-A1", "--thread-id", thread])
+    const report = async (line) => { one.say({ id: `r${line}`, method: "tools/call", params: { name: "run", arguments: { commands: [["attempt", "report", "TD-001-A1", "--kind", "result"]], input: `${line}\nGAPS: none\n1: it is there | hut.txt` } } }); return one.answer(`r${line}`) }
+    const call = one.run(ask("Which colour for the hut?"))
+    await one.card(1)
+    await answerOnBoard({ question: question("Which colour for the hut?").id, text: "Dark red" })
+    await one.answer(call)
+    const key = question("Which colour for the hut?").key, quote = `the person said "Dark red" (${key})`
+    for (const line of ["The hut is red.", `Dark red (${key}): the hut has it.`]) {
+      const refused = await report("RESULT: READY - " + line)
+      assert(refused.includes("nothing was recorded") && refused.includes(quote), "it is told what is missing, ready to copy", refused)
+    }
+    const taken = await report(`RESULT: READY - The hut is red; la persona dijo "Dark red" (${key}).`)
+    assert(taken.includes("reported result for TD-001-A1"), "in any language", taken)
+    const decided = `decided, do not ask it again: the person said "Dark red" (${key}, Which colour for the hut?)`
+    assert(did(["task", "show", "TD-001"]).includes(decided) && did(["task", "deliver", "TD-001"]).includes(decided), "the task and its delivery say it")
+    assert(/\d+ already answered: vstack question list --all/.test(did(["question", "list"])), "and the list says that there is more")
+  },
   async "it says that it lives while it waits"() {
     const one = chat(child("beat"))
     one.run(ask("Which hour?"))
@@ -186,7 +248,7 @@ try {
   const over = await Promise.allSettled(Object.entries(stories).map(async ([name, story]) => { await story(); console.log(`ok  ${name}`) }))
   const wrong = over.flatMap((own, at) => (own.status === "rejected" ? [`NO  ${Object.keys(stories)[at]}\n    ${own.reason.stack}`] : []))
   console.log(wrong.join("\n"))
-  same(sent().map((own) => own.thread), [child("closed")], "only the chat whose agent was gone got a message")
+  same(sent().map((own) => own.thread).sort(), ["closed", ...(long ? ["late"] : []), "tired", "unknown"].map(child), "only the chats whose agent did not wait got a message")
   if (wrong.length) process.exitCode = 1
 } finally {
   for (const server of servers) server.kill()

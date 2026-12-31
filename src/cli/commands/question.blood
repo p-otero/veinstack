@@ -33,8 +33,15 @@ priv fn picture_markdown(own: vstack.contracts.QuestionPicture) -> str {
     "![${own.name.replace("[", "(").replace("]", ")")}](${if path.contains(" ") { "<$path>" } else { path }})"
 }
 
-/// What the asking chat does with the question it has just put in the inbox.
-priv fn asked_text(question: vstack.contracts.Question) -> str {
+/// What an agent that was handed its task does while its question has no answer. Its last message is what wakes the chat that handed
+/// it out, so it says no more than that there is nothing to do there.
+priv fn unanswered_text(key: str) -> str {
+    "asked $key: it waits for the person in the inbox. Nobody has answered it, so nothing is decided.\nDo what does not depend on it, commit, and then end your turn with only this line as your last message, without the question:\nBLOCKED, waiting for $key\nThe answer comes to this chat by itself, and you go on from there. Do not ask it again nor look for it. ${quoting(key, "<their answer>")}"
+}
+
+/// What the asking chat does with the question it has just put in the inbox. The person does not read the chat of an agent.
+priv fn asked_text(question: vstack.contracts.Question) -> str needs { std.sys.Env } {
+    if vstack.sources.is_delegated_thread(question.thread_id) && own_thread() == Option<str>.Some(question.thread_id.clone()) { return unanswered_text(question.key) }
     let asked = "asked ${question.key} for ${question.thread_id}\nPut it whole in the chat now, this once"
     if question.pictures.is_empty() {
         return "$asked. If a picture is needed to answer, show it in that same message, never only its name or path; next time give it with --picture and the inbox has it too. Afterwards only say that it waits in the inbox."
@@ -134,9 +141,39 @@ priv fn question_list_input(argv: Vec<str>) -> Input fails { UsageError, vstack.
     Input { args }
 }
 
+/// What the person answered to the questions of these chats, since `since` when it is given.
+priv fn answered_in(project_id: str, threads: Vec<str>, since: Option<str> = .None) -> Vec<vstack.contracts.Question> needs { Work } fails { vstack.contracts.VstackError } {
+    let all = vstack.store.list_questions(vstack.store.QuestionQuery { project_id: .Some(project_id.clone()), states: .Some([.Answered, .AnsweredInChat]), closed_since: since.clone() })?
+    [own.clone() for own in all if threads.contains(own.thread_id)]
+}
+
+/// The same for who coordinates. Without it, it looked for the answer an agent spoke of, did not find it and asked the person again.
+priv fn decided_lines(project_id: str, attempts: Vec<vstack.contracts.Attempt>) -> Vec<str> needs { Work } fails { vstack.contracts.VstackError } {
+    let threads: Vec<str> = []
+    for attempt in attempts { if attempt.thread_id is .Some(thread) && vstack.sources.is_delegated_thread(thread) { threads.push(thread.clone()) } }
+    if threads.is_empty() { return [] }
+    ["decided, do not ask it again: the person said \"${vstack.domain.in_characters(answer_of(own) ?? "", QUOTE_MOST)}\" (${own.key}, ${own.title})" for own in answered_in(project_id, threads)?]
+}
+
+/// The key alone is not enough: with it only, agents gave the answer as if it were a decision of their own.
+priv fn quotes_answer(says: str, key: str) -> bool {
+    says.contains(key) && (says.contains("\"") || says.contains("“") || says.contains("«"))
+}
+
+/// Refuses a result that does not say what the person answered: whoever coordinates knows the question only by it.
+priv fn refuse_unquoted(project_id: str, attempt: vstack.contracts.Attempt, body: str) needs { Work } fails { vstack.contracts.VstackError } {
+    let .Some(thread) = attempt.thread_id.clone() else { return }
+    if !vstack.sources.is_delegated_thread(thread) { return }
+    let .Some(told) = vstack.domain.last_report(body) else { return }
+    if !(told.end is .Succeeded) { return }
+    let missing = [quoting(own.key, answer_of(own) ?? "") for own in answered_in(project_id, [thread], .Some(attempt.started_at.clone()))? if !quotes_answer(told.says, own.key)]
+    if missing.is_empty() { return }
+    fail vstack.contracts.VstackError { code: "answer_not_quoted", message: "nothing was recorded: the RESULT line does not say what the person answered you. ${std.text.join(missing, " ")} Then send it again" }
+}
+
 priv fn question_list(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
     let project_id = scope_project(cli, a)?
-    let query = vstack.store.QuestionQuery { project_id, states: asked_states(a)?, search: a.text("search") }
+    let query = vstack.store.QuestionQuery { project_id: project_id.clone(), states: asked_states(a)?, search: a.text("search") }
     let thread = a.text("thread")
     let rows: Vec<QuestionView> = []
     let lines: Vec<str> = []
@@ -145,7 +182,12 @@ priv fn question_list(cli: Cli, a: Args) needs { Work } fails { UsageError, vsta
         rows.push(question_view(question))
         lines.push(question_line(question))
     }
-    emit(cli, rows, if lines.len() == 0 { "no questions" } else { std.text.join(lines, "\n") })
+    if lines.len() == 0 { lines.push("no questions") }
+    if a.text("state") is .None && !a.flag("all") && project_id is .Some(own) {
+        let answered = vstack.store.list_questions(vstack.store.QuestionQuery { project_id: .Some(own.clone()), states: .Some([.Answered, .AnsweredInChat]) })?.len()
+        if answered > 0 { lines.push("only those that wait; $answered already answered: vstack question list --all") }
+    }
+    emit(cli, rows, std.text.join(lines, "\n"))
 }
 
 priv fn question_show(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {

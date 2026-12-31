@@ -1,0 +1,208 @@
+/// Several reviews decided first and sent together, from the cards and from the page of a task.
+namespace vstack.page.tests
+
+priv fn in_review(id: str, project: str, updated: str) -> str {
+    "{\"id\":\"$id\",\"title\":\"Title of $id\",\"project\":\"$project\",\"status\":\"review\",\"awaitingApproval\":true,\"analysisMode\":\"autonomous\",\"dependsOn\":[],\"acceptance\":[],\"attempts\":[],\"updatedAt\":\"$updated\"}"
+}
+
+priv fn chat_of(title: str) -> str { ",\"coordinator\":{\"title\":\"$title\",\"href\":\"https://t3.example/chat\",\"liveness\":\"idle\"}" }
+
+/// Two projects with reviews; `rest` are more tasks.
+priv fn reviews(rest: Vec<str>) -> str {
+    let tasks: Vec<str> = [in_review("TDW-005", "Tidewater", AT), in_review("TDW-006", "Tidewater", AT), in_review("ORC-003", "Orchard", AT)]
+    for own in rest { tasks.push(own.clone()) }
+    reviews_of(tasks)
+}
+
+priv fn reviews_of(tasks: Vec<str>) -> str {
+    "{\"tasks\":[${std.text.join(tasks, ",")}],\"stages\":[],\"inbox\":{\"questions\":[],\"messages\":[],\"coordinators\":[],\"waiting\":{}},\"projects\":[{\"prefix\":\"TDW\",\"name\":\"Tidewater\"${chat_of("Tide chat")}},{\"prefix\":\"ORC\",\"name\":\"Orchard\"}],\"generatedAt\":\"2026-12-22T10:00:00.000Z\"}"
+}
+
+priv fn Desk.deciding(width: f32, height: f32) -> Desk {
+    let d = Desk.open(width, height)
+    d.send(.Load(reviews([])))
+    d.send(.Project(.None))
+    let _ = (d.s.take_asks(), d.s.take_effects())
+    move d
+}
+
+priv fn on_card(id: str, what: str) -> ui.Id { vstack.page.card_node(columns(), "review", id).child("face").child("actions").child(what).child("hit") }
+
+priv fn bar_title(d: Desk) -> str {
+    match vstack.page.batch.bar_of(d.s) { .Some(own) => "${own.title} | ${own.detail} | ${own.button}", .None => "" }
+}
+
+test "approvals kept on their cards go in one call, and the ones recorded leave the bar" {
+    let d = Desk.deciding(1440.0, 900.0)
+    assert !d.told(vstack.page.batch.send_id())
+    assert d.name(on_card("TDW-005", "later")) == "Approve TDW-005 later, with others"
+    assert d.click(on_card("TDW-005", "later"))
+    assert d.w.focused() == on_card("TDW-005", "undo") && !d.told(on_card("TDW-005", "approve"))
+    assert bar_title(d) == "1 decision ready | 1 for Tide chat | Send"
+    assert d.click(on_card("ORC-003", "later")) && d.click(on_card("TDW-006", "later"))
+    assert bar_title(d) == "3 decisions ready | 2 for Tide chat · 1 for Orchard | Send all"
+    assert d.click(on_card("TDW-006", "undo"))
+    assert d.w.focused() == on_card("TDW-006", "later")
+    let _ = d.s.take_asks()
+    assert d.click(vstack.page.batch.send_id())
+    let (key, path, body) = d.call()
+    let shown = "\"shown\":{\"attempt\":null,\"commit\":null,\"updatedAt\":\"$AT\"}"
+    assert (key, path) == ("batch:send", "/api/decisions")
+    assert body == "{\"decisions\":[{\"task\":\"TDW-005\",\"action\":\"accept\",$shown},{\"task\":\"ORC-003\",\"action\":\"accept\",$shown}]}"
+    d.send(.Batch(.Send))
+    assert d.s.take_asks().is_empty()
+    d.send(.Answered("batch:send", 200, "{\"decisions\":[{\"task\":\"TDW-005\",\"outcome\":\"recorded\"},{\"task\":\"ORC-003\",\"outcome\":\"refused\",\"reason\":\"2 items are unchecked\"}]}"))
+    assert d.s.take_effects() == [vstack.page.Effect.Reload]
+    assert bar_title(d) == "1 decision ready | 1 for Orchard | Send" && d.s.batch.error == "1 was not recorded: 2 items are unchecked"
+}
+
+test "a send that nobody heard keeps every decision and says why" {
+    let d = Desk.deciding(1440.0, 900.0)
+    assert d.click(on_card("TDW-005", "later"))
+    d.send(.Batch(.Send))
+    d.send(.Answered("batch:send", 0, "The board's server did not answer."))
+    assert !d.s.batch.sending && d.s.batch.error == "The board's server did not answer." && bar_title(d).starts_with("1 decision ready")
+    assert d.s.take_effects().is_empty()
+}
+
+test "the dialogs of a task keep its decision with its comment, and open again with it" {
+    let d = Desk.deciding(1440.0, 900.0)
+    d.send(.Task("TDW-005"))
+    d.press_id(on_bar("reject"))
+    d.press_id(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+    assert d.s.overlay is .Reject && d.s.reject.desk.error is .Some(_)
+    d.act(.Commit { text: "The numbers overlap." })
+    d.press_id(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+    assert d.s.overlay is .None && d.w.focused() == on_bar("reject")
+    assert d.name(on_bar("reject")) == "Reject TDW-005. Rejection ready"
+    assert d.s.reject.drafts.comment("TDW-005") == "" && vstack.page.batch.comment(d.s, "TDW-005") == "The numbers overlap."
+    d.press_id(on_bar("reject"))
+    assert d.s.pieces.written(vstack.page.reject.DRAFT) == "The numbers overlap."
+    d.key(.Escape, ui.Mods {})
+    assert vstack.page.batch.comment(d.s, "TDW-005") == "The numbers overlap."
+    // The bar goes with the person to the next task, whose approval joins it.
+    d.send(.Task("ORC-003"))
+    d.press_id(on_bar("approve"))
+    d.press_id(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+    assert bar_title(d) == "2 decisions ready | 1 for Tide chat · 1 for Orchard | Send all"
+    let _ = d.s.take_asks()
+    d.press_id(vstack.page.batch.send_id())
+    let (_, _, body) = d.call()
+    assert body.contains("\"task\":\"TDW-005\",\"action\":\"reject\"") && body.contains("\"comment\":\"The numbers overlap.\"") && body.contains("\"task\":\"ORC-003\",\"action\":\"accept\"")
+}
+
+test "the list says what goes to whom, opens a task and takes one out" {
+    let d = Desk.deciding(1440.0, 900.0)
+    for id in ["TDW-005", "ORC-003"] { assert d.click(on_card(id, "later")) }
+    assert d.click(vstack.page.batch.look_id())
+    assert d.s.overlay is .Decisions && d.w.focused() == vstack.page.dialog.button_id("Close")
+    let rows = vstack.page.dialog.body_id().child("list")
+    assert d.name(rows.child("TDW-005").child("top").child("open").child("hit")) == "Open TDW-005 Title of TDW-005"
+    d.press_id(rows.child("TDW-005").child("top").child("undo").child("hit"))
+    assert d.s.overlay is .Decisions && bar_title(d) == "1 decision ready | 1 for Orchard | Send"
+    d.press_id(rows.child("ORC-003").child("top").child("open").child("hit"))
+    assert d.s.overlay is .None && d.s.detail.task == "ORC-003"
+    d.send(.Detail(.Leave))
+    assert d.click(vstack.page.batch.look_id())
+    d.press_id(rows.child("ORC-003").child("top").child("undo").child("hit"))
+    assert d.s.overlay is .None && bar_title(d) == ""
+}
+
+test "a task that changed is not sent, and one that left review gives its comment back" {
+    let d = Desk.deciding(1440.0, 900.0)
+    assert d.click(on_card("TDW-005", "later"))
+    d.send(.Reject("TDW-006", on_card("TDW-006", "reject")))
+    d.act(.Commit { text: "Too dark." })
+    d.press_id(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+    d.send(.Load(reviews_of([in_review("TDW-005", "Tidewater", "2026-12-22T09:00:00.000Z"), task("TDW-006", "Two", "working", "")])))
+    assert bar_title(d) == "Nothing ready to send | 1 changed | Send"
+    assert d.told(on_card("TDW-005", "approve")) && d.s.reject.drafts.comment("TDW-006") == "Too dark."
+    d.send(.Batch(.Send))
+    let calls = [own.clone() for own in d.s.take_asks() if own is .Call { .. }]
+    assert calls.is_empty()
+    assert d.click(on_card("TDW-005", "later"))
+    assert bar_title(d) == "1 decision ready | 1 for Tide chat | Send"
+}
+
+test "an approval over a point that is not passing is asked first and then goes with the others" {
+    for width in [390.0f32, 1440.0f32] {
+        let d = Desk.deciding(width, 900.0)
+        let open = in_review("TDW-005", "Tidewater", AT).replace("\"acceptance\":[]", "\"acceptance\":[{\"text\":\"The pier is there\",\"result\":\"fail\"}]")
+        d.send(.Load(reviews_of([open, in_review("TDW-006", "Tidewater", AT)])))
+        d.send(.Batch(.Later("TDW-005", ui.Id.none())))
+        assert d.s.overlay is .Approve && bar_title(d) == ""
+        assert d.told(vstack.page.dialog.button_id("Approve anyway"))
+        d.press_id(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+        assert d.s.overlay is .None && bar_title(d) == "1 decision ready | 1 for Tide chat | Send"
+        d.send(.Batch(.Later("TDW-006", ui.Id.none())))
+        let _ = d.s.take_asks()
+        d.send(.Batch(.Send))
+        let (_, _, body) = d.call()
+        assert body.contains("\"task\":\"TDW-005\",\"action\":\"accept\"") && body.contains("\"task\":\"TDW-006\",\"action\":\"accept\"")
+    }
+}
+
+test "an approval that can no longer be taken waits with its reason, and a rejection goes" {
+    let d = Desk.deciding(1440.0, 900.0)
+    assert d.click(on_card("TDW-005", "later"))
+    d.send(.Reject("TDW-006", on_card("TDW-006", "reject")))
+    d.act(.Commit { text: "Too dark." })
+    d.press_id(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+    let refused = [in_review(id, "Tidewater", AT).replace("\"awaitingApproval\":true", "\"awaitingApproval\":true,\"approvalRefusal\":\"It lacks pictures.\"") for id in ["TDW-005", "TDW-006"]]
+    d.send(.Load(reviews_of(refused)))
+    assert bar_title(d) == "1 decision ready | 1 for Tide chat · 1 changed | Send"
+    assert d.told(on_card("TDW-005", "reject")) && !d.told(on_card("TDW-005", "approve")) && !d.told(on_card("TDW-005", "later"))
+    assert vstack.page.batch.wrong_of(d.s, vstack.page.batch.entries(d.s)[0]) == "It cannot be approved yet. It lacks pictures."
+    d.send(.Batch(.Later("TDW-005", ui.Id.none())))
+    assert d.s.overlay is .None && bar_title(d).starts_with("1 decision ready")
+    let _ = d.s.take_asks()
+    d.send(.Batch(.Send))
+    let (_, _, body) = d.call()
+    assert !body.contains("TDW-005") && body.contains("\"task\":\"TDW-006\",\"action\":\"reject\"")
+}
+
+test "the dialog of an approval that stops being possible keeps the keyboard in Cancel" {
+    for width in [390.0f32, 1440.0f32] {
+        let d = Desk.deciding(width, 900.0)
+        d.send(.Task("TDW-005"))
+        d.key(.Enter, ui.Mods { cmd: true })
+        assert d.w.focused() == vstack.page.dialog.beside_id("Cancel")
+        d.send(.Load(reviews_of([in_review("TDW-005", "Tidewater", AT).replace("\"awaitingApproval\":true", "\"awaitingApproval\":true,\"approvalRefusal\":\"It lacks pictures.\"")])))
+        assert d.s.overlay is .Approve && d.w.focused() == vstack.page.dialog.beside_id("Cancel")
+        assert !d.told(vstack.page.dialog.button_id("Approve")) && !d.told(vstack.page.dialog.beside_id(vstack.page.batch.LATER))
+    }
+}
+
+test "only the decisions of the project in view are sent, and they come back on the next visit" {
+    let d = Desk.deciding(1440.0, 900.0)
+    for id in ["TDW-005", "ORC-003"] { assert d.click(on_card(id, "later")) }
+    let kept = ""
+    for own in d.s.take_asks() { if own is .Keep { key, value } && key == vstack.view.KEPT_DECISIONS_KEY { kept = value.clone() } }
+    d.send(.Project(.Some("ORC")))
+    assert bar_title(d) == "1 decision ready | 1 for Orchard | Send"
+    let again = Desk.deciding(390.0, 844.0)
+    again.send(.Choose(vstack.view.KEPT_DECISIONS_KEY, kept))
+    assert bar_title(again) == "2 decisions ready | 1 for Tide chat · 1 for Orchard | Send all"
+}
+
+test "the bar covers nothing: over the menu of a phone, under the columns and over the foot of a task" {
+    let sizes: Vec<(f32, f32)> = [(1440.0, 900.0), (390.0, 844.0)]
+    for (width, height) in sizes {
+        let d = Desk.deciding(width, height)
+        d.send(.Batch(.Later("TDW-005", ui.Id.none())))
+        let .Some(send) = d.w.rect_of(vstack.page.batch.send_id()) else { assert false; return }
+        assert send.x + send.w <= width && send.y + send.h <= height
+        if width < vstack.page.WIDE {
+            assert send.y + send.h <= height - vstack.kit.dock.reach(0.0)
+        } else if d.w.rect_of(content().child("main")) is .Some(page) {
+            assert page.y + page.h <= send.y
+        }
+        d.send(.Task("TDW-005"))
+        let (Some(own), Some(panes)) = (d.w.rect_of(vstack.page.batch.send_id()), d.w.rect_of(vstack.page.detail.panes_id())) else { assert false; return }
+        assert panes.y + panes.h <= own.y
+        let .Some(approve) = d.w.rect_of(vstack.page.detail_bar.approve_id(d.s, width)) else { assert false; return }
+        assert width >= vstack.page.WIDE || own.y + own.h <= approve.y
+        d.send(.Go(.Inbox))
+        assert d.w.rect_of(vstack.page.batch.send_id()) is .None
+    }
+}
