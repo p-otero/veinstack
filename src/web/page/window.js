@@ -260,9 +260,11 @@ export async function openWindow(bytes, width, height, reduced) {
   }
   let blockTouch = () => {}
   const step = (...args) => {
+    const kind = args[1] ?? 0
+    // A finger presses without having moved there, and the page takes a press on what nothing points at for the Tab key.
+    if (kind === EV.down) ui.step(args[0], EV.move, 0, args[3], args[4])
     const frame = ui.step(...args)
     if (frame.quit) return frame
-    const kind = args[1] ?? 0
     if (kind === EV.down) blockTouch(blood.owns_drag(handle) !== 0)
     else if (kind === EV.up || kind === EV.cancel) blockTouch(false)
     contrasted(frame, document.documentElement.dataset.scheme === 'dark')

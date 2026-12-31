@@ -87,6 +87,29 @@ const tap = async (page, name) => {
 /** Waits for the page of the task `id`, or for no task with an empty one. */
 const inTask = (page, id) => until(id ? `the page of ${id}` : "no task", async () => ((await control(page, "Back to")) !== null) === (id !== "") && (!id || (await control(page, `${id} `)) !== null), 2500)
 const PHONE = { width: 390, height: 844, scale: 2, touch: true }
+
+const longQuestion = (n, hour) => ({
+  id: `long-${n}`, key: `TDW-Q${n}`, project: "TDW", thread: "thread-tdw-coordinator", title: `Question ${n}: which way should the tide table go?`,
+  context: Array.from({ length: 1 + (n % 4) }, (_, i) => `Reason ${i + 1} of question ${n}, with words enough for two or three lines of a phone.`).join("\n\n"),
+  options: n % 3 ? [{ id: "up", label: "From the first to the last" }, { id: "down", label: "From the last to the first" }] : [],
+  blocks: [], state: "waiting", askedAt: new Date(Date.UTC(2026, 11, 20, hour, n)).toISOString(),
+})
+const longInbox = ({ board: { inbox } }) => Object.assign(inbox, { questions: Array.from({ length: 30 }, (_, i) => longQuestion(i + 1, 12)), messages: [], waiting: { TDW: 30 } })
+/** Keeps in `backs` each time that the questions in view go down from one frame to the next, as when a page goes back. */
+const followTop = () => {
+  window.backs = []
+  let last = new Map()
+  window.follow = () => {
+    const now = new Map(wordsOf().filter((node) => /^Question \d+:/.test(node.textContent)).map((node) => [node.textContent, node.getBoundingClientRect().top]).filter(([, top]) => top > 0 && top < innerHeight))
+    for (const [name, top] of now) {
+      if (!(top - last.get(name) > 3)) continue
+      backs.push(`${name.split(":")[0]} from ${Math.round(last.get(name))} to ${Math.round(top)}, the page at ${Math.round(mainArea().scrollTop)} of ${mainArea().scrollHeight}`)
+      break
+    }
+    last = now
+    requestAnimationFrame(window.follow)
+  }
+}
 /** Opens the page as a phone does, by the name of another machine. */
 const fromPhone = (open, server, agent, more = {}) => open({ ...PHONE, ...more, at: `http://board-pc.localhost:${server.port}/`, before: `Object.defineProperty(navigator, 'userAgent', { value: '${agent}' });${more.before ?? ""}` })
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) Safari/604.1", ANDROID = "Mozilla/5.0 (Linux; Android 16) Chrome/140.0 Mobile Safari/537.36"
@@ -1068,6 +1091,67 @@ const CASES = {
     await until("the history", () => server.count("GET", "/api/questions?state=closed&project=TDW") === 1, 2000)
     await shows(page, "What happens to a booking", 2000)
     await shot(page, "history")
+  },
+  "a finger goes down a long Inbox to its end, whatever it lands on and whatever arrives": async (open, server, shot) => {
+    longInbox(server)
+    const page = await open({ ...PHONE, query: "?project=TDW&view=inbox", before: `(${followTop})()` })
+    await shows(page, "Question 1:")
+    await page.evaluate("window.follow()")
+    const drag = async (x, rest) => {
+      await page.touch("touchStart", [[x, 680]])
+      for (let i = 1; i <= 8; i++) {
+        await page.touch("touchMove", [[x, 680 - i * 50]])
+        await sleep(i === 4 ? rest : 16)
+      }
+      await page.touch("touchEnd", [])
+      await sleep(350)
+    }
+    const { inbox } = server.board
+    let turns = 0
+    for (; turns < 40; turns++) {
+      // The words of a card, its buttons and the edge of the page; now and then the finger stops on its way.
+      await drag([195, 60, 5][turns % 3], turns % 4 === 3 ? 400 : 16)
+      if (turns % 3 === 0 && turns < 13) inbox.questions.push(longQuestion(40 + turns, 1))
+      if (turns % 3 === 1 && turns < 13) inbox.questions.push(longQuestion(62 + 4 * turns, 23))
+      if (turns === 5) Object.assign(inbox.questions[1], { state: "answered", answer: { text: "Yes" }, message: "elsewhere", closedAt: new Date().toISOString() })
+      server.touch(server.task("TDW-005"))
+      if (turns === 4) await shot(page, "inbox-half-way")
+      if (turns > 7 && await page.evaluate("mainArea().scrollTop >= mainArea().scrollHeight - mainArea().clientHeight - 1")) break
+    }
+    await page.settle(1500)
+    same(await page.evaluate("window.backs"), [], "the times that it went back")
+    same(await page.evaluate("[mainArea().scrollHeight, mainArea().scrollWidth]"), await page.evaluate("[mainArea().firstChild, mainArea()].map((own, i) => i ? own.clientWidth : Math.round(parseFloat(own.style.height)))"), "how long and wide the page is for the finger")
+    assert(turns < 40, "it reaches the end", turns)
+    await shot(page, "inbox-end")
+  },
+  "a question stays under the eye when another arrives before it or a finger touches it": async (open, server, shot) => {
+    longInbox(server)
+    const page = await open({ ...PHONE, query: "?project=TDW&view=inbox" })
+    await shows(page, "Question 1:")
+    await page.evaluate("mainArea().scrollTop = 3000")
+    await page.settle(400)
+    const place = () => page.evaluate("(own => own && [own.textContent, Math.round(own.getBoundingClientRect().top)])(wordsOf().find(own => /^Question/.test(own.textContent) && own.getBoundingClientRect().top > 60))")
+    const before = await place(), tall = () => page.evaluate("mainArea().scrollHeight")
+    await shot(page, "inbox-before")
+    for (const [what, change] of [
+      ["one arrives", () => server.board.inbox.questions.push(longQuestion(40, 1))],
+      ["one is answered somewhere else", () => Object.assign(server.board.inbox.questions[0], { state: "answered", answer: { text: "Yes" }, message: "elsewhere", closedAt: new Date().toISOString() })],
+    ]) {
+      const was = await tall()
+      change()
+      await until(what, async () => (await tall()) !== was, 5000)
+      await page.settle(300)
+      same(await place(), before, `the question in view when ${what}`)
+    }
+    for (const y of [110, 400, 700]) {
+      for (const x of [5, 60, 195]) {
+        await page.touch("touchStart", [[x, y]])
+        await sleep(700)
+        same(await place(), before, `the question in view with a finger at ${x}, ${y}`)
+        await page.touch("touchCancel", [])
+      }
+    }
+    await shot(page, "inbox-after")
   },
   "refreshes telemetry": async (open, server, shot) => {
     const page = await open({ query: "?project=TDW&view=telemetry" })
