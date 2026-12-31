@@ -24,6 +24,7 @@ pub struct State {
     /// Where the keyboard goes from the page's own node, if no press comes.
     arriving: Option<(Vec<vstack.kit.place.Shift>, ui.Id)> = .None
     copies: u64 = 0u64
+    pub glides: vstack.kit.glide.Glides = vstack.kit.glide.Glides {}
     /// A `Colour` is on its way.
     colouring: bool = false
 }
@@ -34,6 +35,7 @@ pub enum Act {
     Sort(str, vstack.page.table.Sort)
     Scroll(str, vstack.kit.scroller.Offset)
     Hold(Option<vstack.kit.scroller.Hold>)
+    Roll(vstack.kit.glide.Roll)
     /// Brings a row into view and gives it the keyboard.
     Land(str, vstack.kit.scroller.Offset, ui.Id)
     Shift(Vec<vstack.kit.place.Shift>)
@@ -116,8 +118,36 @@ priv fn State.draft_at(mut s: State, name: str) -> u64 {
 
 pub fn State.scroll(mut s: State, name: str, to: vstack.kit.scroller.Offset) {
     let at = s.offset_at(ui.key(name))
+    s.glides.stop(ui.key(name))
     s.offsets[at].1 = to
     s.settle()
+}
+
+priv fn State.move_one(mut s: State, name: ui.Id, down: bool, to: f32) {
+    let at = s.offset_at(name)
+    if down { s.offsets[at].1.y = to } else { s.offsets[at].1.x = to }
+}
+
+/// Takes the areas that the wheel moves little by little to where they are at `now_ns`. A host that gave `glides` its
+/// scale calls it after its frames; says whether the page has to be drawn again.
+pub fn State.glide(mut s: State, now_ns: u64) -> bool {
+    let .Some(scale) = s.glides.scale else { return false }
+    if s.glides.running.is_empty() { return false }
+    for i in 0..s.glides.running.len() {
+        let own = s.glides.running[i]
+        let log: Option<u64> = .None
+        for at in 0..s.logs.len() { if ui.key(s.logs[at].0) == own.name { log = .Some(at) } }
+        if log is .Some(at) {
+            let to = s.glides.running[i].step(own.at(), now_ns, scale)
+            s.logs[at].1.slide(own.down, to - own.at(), s.glides.running[i].done())
+            continue
+        }
+        let at = s.offset_at(own.name)
+        let to = s.glides.running[i].step(if own.down { s.offsets[at].1.y } else { s.offsets[at].1.x }, now_ns, scale)
+        s.move_one(own.name, own.down, to)
+    }
+    s.glides.rest()
+    true
 }
 
 priv fn State.offset_at(mut s: State, name: ui.Id) -> u64 {
@@ -128,8 +158,8 @@ priv fn State.offset_at(mut s: State, name: ui.Id) -> u64 {
 
 pub fn State.shift(mut s: State, moves: Vec<vstack.kit.place.Shift>) {
     for own in moves {
-        let at = s.offset_at(own.name)
-        if own.down { s.offsets[at].1.y = own.to } else { s.offsets[at].1.x = own.to }
+        s.glides.stop(own.name)
+        s.move_one(own.name, own.down, own.to)
     }
     s.settle()
 }
@@ -248,7 +278,18 @@ pub fn on(mut s: vstack.page.State, move act: Act, mut cmds: ui.Cmds<vstack.page
             s.pieces.sorts.push((move name, move sort))
         }
         .Scroll(name, to) => s.pieces.scroll(name, to),
-        .Hold(hold) => s.pieces.held = move hold,
+        .Hold(hold) => {
+            if hold is .Some(own) { s.pieces.glides.stop(ui.key(own.name)) }
+            s.pieces.held = move hold
+        }
+        .Roll(roll) => {
+            let (to, slow) = s.pieces.glides.roll(roll, s.calm)
+            let at = s.pieces.offset_at(roll.name)
+            let shown = if roll.down { s.pieces.offsets[at].1.y } else { s.pieces.offsets[at].1.x }
+            s.pieces.move_one(roll.name, roll.down, if slow { shown.min(roll.last) } else { to })
+            s.pieces.settle()
+            if roll.reach && to + vstack.kit.scroller.NEAR >= roll.last { cmds.send(.Git(.More)) }
+        }
         .Land(name, to, row) => {
             if name != "" { s.pieces.scroll(name, to) }
             cmds.focus(row)
@@ -300,6 +341,10 @@ pub fn on(mut s: vstack.page.State, move act: Act, mut cmds: ui.Cmds<vstack.page
         }
         .Log(name, change) => {
             let at = s.pieces.log(name) ?? return
+            if change is .Roll { roll, here, there } {
+                let (_, slow) = s.pieces.glides.roll(roll, s.calm)
+                if slow { s.pieces.logs[at].1.leave(here, there); return }
+            } else if change.moves() { s.pieces.glides.stop(ui.key(name)) }
             s.pieces.logs[at].1.on(name, change, mut cmds)
             told(mut s, at)
         }

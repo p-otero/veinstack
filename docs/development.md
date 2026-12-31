@@ -67,7 +67,7 @@ The steps before the first `copy` go first. Then each copy and the rest go at th
 - `vstack.git` gives the same bytes as git. When it does not know, git answers. `VSTACK_GIT=installed` sends everything
   to git.
 
-## Traps of Blood 0.0.27
+## Traps of Blood 0.0.28
 
 - `blood check` does not see a broken test file nor a package that nothing reaches; `lint` and `test` do.
 - A closure cannot be kept in a `let`, and three levels of nested closures are refused: name the inner part as a `fn`.
