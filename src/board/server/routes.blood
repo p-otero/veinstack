@@ -7,6 +7,7 @@ priv const CHANGES_ONLY: u16 = 226
 pub const TASKS_API: str = "/api/tasks"
 priv const SYNC_PATH: str = "/api/sync"
 priv const ANSWERS_PATH: str = "/api/answers"
+pub const DECISIONS_PATH: str = "/api/decisions"
 priv const QUESTIONS_PATH: str = "/api/questions"
 priv const GIT_API: str = "/api/git/"
 priv const ARTIFACT_BASE: str = "/artifacts"
@@ -33,6 +34,8 @@ pub struct Site {
 @derive(Eq, Show)
 priv enum Write {
     Decide { task: str, accept: bool },
+    /// The decisions of several tasks in one send.
+    DecideAll,
     Answer,
     RetryMessage { id: str },
     RetryNotice { task: str, id: str },
@@ -88,6 +91,7 @@ priv fn is_task_key(text: str) -> bool {
 priv fn route_of(path: str) -> Route {
     if path == SYNC_PATH { return .Sync }
     if path == ANSWERS_PATH { return .Write(.Answer) }
+    if path == DECISIONS_PATH { return .Write(.DecideAll) }
     if path == PHONE_API { return .Phone(.Look) }
     if path == PHONE_ON_PATH { return .Phone(.On) }
     if path == PHONE_OFF_PATH { return .Phone(.Off) }
@@ -123,6 +127,7 @@ priv fn route_of(path: str) -> Route {
 priv fn write_name(write: Write) -> str {
     match write {
         .Decide { .. } => "review actions",
+        .DecideAll => "decisions",
         .Answer => "answers",
         .RetryMessage { .. } => "message retries",
         .RetryNotice { .. } => "notice retries",
@@ -142,7 +147,7 @@ priv fn body_limit(write: Write) -> u64 {
     match write {
         .RetryNotice { .. } | .Try { .. } | .Database { .. } | .Note { .. } | .Way(_) | .AskSetup => MAX_ACTION_BODY_BYTES,
         // A decision carries every note of its review.
-        .Decide { .. } | .Answer | .RetryMessage { .. } | .Env { .. } | .Project(_) | .Service(_) | .Place(_) => MAX_ANSWERS_BODY_BYTES,
+        .Decide { .. } | .DecideAll | .Answer | .RetryMessage { .. } | .Env { .. } | .Project(_) | .Service(_) | .Place(_) => MAX_ANSWERS_BODY_BYTES,
     }
 }
 
@@ -270,6 +275,7 @@ priv fn action_failure(ask: Ask, e: SourceError) -> Reply {
 priv fn write_reply(ask: Ask, site: Site, target: Target, write: Write) -> Reply needs { BoardSource, Errands, Explorer, PrivateAccess, Services, Trials, std.sys.Fs } fails { SourceError } {
     match write {
         .Decide { task, accept } => decide_reply(ask, task, accept)?,
+        .DecideAll => decisions_reply(ask),
         .Answer => answers_reply(ask),
         .RetryMessage { id } => try { message_retry_reply(ask, id)? } catch { e => action_failure(ask, e) },
         .RetryNotice { task, id } => notice_retry_reply(ask, task, id)?,
@@ -297,8 +303,8 @@ priv struct ActionBody {
 
 priv fn text_or_null() -> vstack.contracts.Shape { .OneOf([.Text, .Null]) }
 
-priv fn action_body_shape() -> vstack.contracts.Shape {
-    .Fields([
+priv fn action_fields() -> Vec<vstack.contracts.ShapeField> {
+    [
         vstack.contracts.optional("comment", .Text),
         vstack.contracts.optional("notes", .List([.Fields([vstack.contracts.required("id", .Text), vstack.contracts.required("text", .Text)])])),
         vstack.contracts.required("shown", .Fields([
@@ -306,7 +312,30 @@ priv fn action_body_shape() -> vstack.contracts.Shape {
             vstack.contracts.required("commit", text_or_null()),
             vstack.contracts.required("updatedAt", .Text),
         ])),
-    ])
+    ]
+}
+
+priv fn action_body_shape() -> vstack.contracts.Shape { .Fields(action_fields()) }
+
+priv fn decisions_shape() -> vstack.contracts.Shape {
+    let fields = action_fields()
+    fields.push(vstack.contracts.required("task", .Text))
+    fields.push(vstack.contracts.required("action", .Text))
+    .Fields([vstack.contracts.required("decisions", .List([.Fields(fields)]))])
+}
+
+@derive(std.Json)
+priv struct GivenDecision {
+    task: str,
+    action: str,
+    comment: Option<str> = .None,
+    notes: Vec<vstack.contracts.NoteWords> = [],
+    shown: Shown,
+}
+
+@derive(std.Json)
+priv struct DecisionsBody {
+    decisions: Vec<GivenDecision>,
 }
 
 /// The notice as a response reports it; a send still in flight reads as `pending`.
@@ -339,8 +368,15 @@ priv struct NoticeRetryReport {
 }
 
 priv fn sent_notice(notice: vstack.contracts.CoordinatorNotice) -> vstack.contracts.CoordinatorNotice needs { BoardSource, Errands } fails { SourceError } {
-    Errands.send_notice(notice)
+    Errands.send_notices([notice.clone()])
     BoardSource.notice(notice.id)? ?? notice.clone()
+}
+
+priv const ACCEPT: str = "accept"
+priv const REJECT: str = "reject"
+
+priv fn decision_of(accept: bool, comment: Option<str>, notes: Vec<vstack.contracts.NoteWords>) -> Decision {
+    if accept { .Accept { reason: comment.clone(), notes: notes.clone() } } else { .Reject { comment: "${comment ?? ""}", notes: notes.clone() } }
 }
 
 /// Accept or reject one review task on the board, then try once to wake its coordinator.
@@ -349,17 +385,85 @@ priv fn decide_reply(ask: Ask, key: str, accept: bool) -> Reply needs { BoardSou
         return reply_error(ask, 400, r##"the body must be JSON like {"shown": {"attempt", "commit", "updatedAt"}, "comment": "...", "notes": [{"id", "text"}]}"##)
     }
     let .Some(task) = BoardSource.task(key)? else { return reply_error(ask, 404, "task '$key' is not recorded") }
-    let decision: Decision = if accept { .Accept { reason: body.comment.clone(), notes: body.notes.clone() } } else { .Reject { comment: body.comment ?? "", notes: body.notes.clone() } }
     try {
-        let decided = BoardSource.decide(task, decision, body.shown)?
+        let decided = BoardSource.decide(task, decision_of(accept, body.comment, body.notes), body.shown)?
         let notice = sent_notice(decided.notice)?
         reply_json(ask, 200, DecisionReport {
             key: decided.key.clone(),
-            action: if accept { "accept" } else { "reject" },
+            action: if accept { ACCEPT } else { REJECT },
             status: decided.status,
             notice: notice_report(notice),
         })
     } catch { e => action_failure(ask, e) }
+}
+
+@derive(std.Json)
+priv struct DecisionOutcome {
+    task: str,
+    action: str,
+    /// `recorded` or `refused`.
+    outcome: str,
+    @std.Json(omit_empty: true) status: Option<vstack.contracts.TaskStatus> = .None,
+    @std.Json(omit_empty: true) notice: Option<NoticeReport> = .None,
+    @std.Json(omit_empty: true) reason: Option<str> = .None,
+    @std.Json(omit_empty: true) code: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DecisionsReport {
+    @std.Json(omit_empty: true) error: Option<str> = .None,
+    decisions: Vec<DecisionOutcome>,
+}
+
+priv fn decide_one(given: GivenDecision) -> Decided needs { BoardSource } fails { SourceError } {
+    if given.action != ACCEPT && given.action != REJECT { fail refused("invalid_value", "'${given.action}' is not accept or reject") }
+    let .Some(task) = BoardSource.task(given.task)? else { fail refused("not_found", "task '${given.task}' is not recorded") }
+    BoardSource.decide(task, decision_of(given.action == ACCEPT, given.comment, given.notes), given.shown)?
+}
+
+/// Wakes each coordinator once with all its decisions, and reads back what became of every notice. `ids` has the
+/// notice of each outcome that was recorded.
+priv fn sent_decisions(outcomes: Vec<DecisionOutcome>, ids: Vec<(u64, str)>) -> Vec<DecisionOutcome> needs { BoardSource, Errands } fails { SourceError } {
+    Errands.send_notices(BoardSource.join_notices([id.clone() for (_, id) in ids])?)
+    let out = outcomes.clone()
+    for (at, id) in ids {
+        if BoardSource.notice(id)? is .Some(notice) { out[at].notice = .Some(notice_report(notice)) }
+    }
+    out
+}
+
+/// Decides several tasks at once. Each decision is recorded on its own, as `decide_reply` does: a refused one says why
+/// and stops nobody, and a send that recorded none is a 409.
+priv fn decisions_reply(ask: Ask) -> Reply needs { BoardSource, Errands } {
+    let body = decode_text<DecisionsBody>(decisions_shape(), body_text(ask)) ?? DecisionsBody { decisions: [] }
+    if body.decisions.is_empty() {
+        return reply_error(ask, 400, r##"the body must be JSON like {"decisions": [{"task", "action": "accept" or "reject", "shown": {"attempt", "commit", "updatedAt"}, "comment": "...", "notes": [{"id", "text"}]}]}"##)
+    }
+    let outcomes: Vec<DecisionOutcome> = []
+    let ids: Vec<(u64, str)> = []
+    let reasons: Vec<str> = []
+    for given in body.decisions {
+        let done: Result<Decided, SourceError> = try decide_one(given)
+        let outcome = DecisionOutcome { task: given.task.clone(), action: given.action.clone(), outcome: "refused" }
+        match done {
+            .Ok(decided) => {
+                outcome.outcome = "recorded"
+                outcome.status = .Some(decided.status)
+                outcome.notice = .Some(notice_report(decided.notice))
+                ids.push((outcomes.len(), decided.notice.id.clone()))
+            }
+            .Err(e) => {
+                reasons.push(source_text(e))
+                outcome.reason = .Some(source_text(e))
+                if e is .Refused { error } && error.code == TASK_CHANGED { outcome.code = .Some(TASK_CHANGED) }
+            }
+        }
+        outcomes.push(outcome)
+    }
+    if reasons.len() == outcomes.len() { return reply_json(ask, 409, DecisionsReport { error: .Some(std.text.join(reasons, "\n")), decisions: outcomes }) }
+    // What is recorded stays so: a message that could not be made waits as any other notice.
+    let sent: Result<Vec<DecisionOutcome>, SourceError> = try sent_decisions(outcomes, ids)
+    reply_json(ask, 200, DecisionsReport { decisions: if sent is .Ok(done) { done.clone() } else { outcomes } })
 }
 
 /// Send one notice again on the page's request, even one that had already expired.
