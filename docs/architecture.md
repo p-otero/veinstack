@@ -314,22 +314,29 @@ un turno para buscarla.
 
 ### El hilo que coordina arranca ligero
 
-T3 Code deja elegir qué programa arranca cada proveedor («Command»). VeinStack deja en
-`%LOCALAPPDATA%\VeinStack\launcher\vstack-claude.exe` el de Claude (`src/launcher`) y pone su ruta en los ajustes de T3 Code. Lo hacen
-el instalador, `vstack setup`, `vstack update`, la ventana y el servidor, y a mano `vstack launcher`.
+T3 Code deja elegir qué programa arranca cada proveedor («Command»). VeinStack deja en `%LOCALAPPDATA%\VeinStack\launcher` los de
+Claude, Codex y pi y pone sus rutas en los ajustes de T3 Code. Lo hacen el instalador, `vstack setup`, `vstack update`, la ventana y el
+servidor, y a mano `vstack launcher`. Son el mismo programa (`src/launcher`), que sabe a quién arranca por su nombre:
+`vstack-claude.exe`, `vstack-codex.exe` o `vstack-pi.exe`.
 
-- **Mira qué hilo es** (`T3CODE_THREAD_ID`) y si coordina ahora un proyecto, en `coordinators`, solo leyendo. Si coordina, Claude arranca
-  con el buscador de herramientas, VeinStack y T3 Code: sin consola, ficheros, skills ni conectores. Lo que T3 Code puso en `--settings` se
-  conserva y se le suma lo nuestro.
+- **Mira qué hilo es** y si coordina ahora un proyecto, en `coordinators`, solo leyendo. Si coordina, arranca con VeinStack y T3 Code, sin
+  consola ni skills. Lo demás que puso T3 Code se conserva.
+- **Claude y pi son un proceso por hilo.** El hilo llega en `T3CODE_THREAD_ID` y el recorte va en la línea de órdenes. pi conserva sus
+  extensiones, porque una puede traer el modelo del hilo, pero no las herramientas de estas.
+- **Un solo Codex sirve a todos los hilos.** Por eso el arrancador se queda entre T3 Code y su entrada, y cambia solo `thread/start`,
+  `thread/resume` y `thread/fork` del hilo que coordina: apaga las herramientas de Codex, sus subagentes, las skills y los MCP de sus
+  propios ajustes. Todo lo demás pasa letra a letra, y la salida de Codex no pasa por aquí. Codex no deja quitar su herramienta de editar.
 - **Los demás hilos reciben su línea de órdenes letra a letra**, con los mismos canales, consola, carpeta y código de salida.
-- **Ante la duda, Claude arranca entero.** Si la base falta, está rota u ocupada más de 250 ms, o no se entienden los ajustes, lo
-  dice por stderr y lo apunta en `~/.veinstack/launcher`; la siguiente respuesta de `vstack` al coordinador lo cuenta una vez (`ALL TOOLS`).
-- **Se decide al arrancar Claude.** Un chat que empieza a coordinar se aligera en el siguiente arranque, que es cuando se vacía, y uno que
-  deja de hacerlo recupera sus herramientas también al arrancar.
-- **Windows no sabe cambiar un proceso por otro**, así que el arrancador espera a que Claude acabe y sale con él. Un trabajo (job) con
-  Claude dentro hace que tampoco Claude quede vivo si T3 Code mata al arrancador. Lo que Claude arranca queda fuera de ese trabajo.
-- Es un `.exe` aparte, de medio mega, porque va delante de todos los chats. `vstack serve` lo pone al día tras una actualización.
-- Busca `claude.exe` en el PATH, también el que deja npm, y luego en `~/.local/bin`.
+- **Ante la duda, arranca entero.** Si la base falta, está rota u ocupada más de 250 ms, no se entienden los ajustes o el hilo se quedaría
+  sin el MCP de VeinStack, lo dice por stderr y lo apunta en `~/.veinstack/launcher`; la siguiente respuesta de `vstack` al coordinador lo
+  cuenta una vez (`ALL TOOLS`). Un coordinador sin consola y sin VeinStack no podría hacer nada.
+- **Se decide al arrancar el hilo.** Un chat que empieza a coordinar se aligera cuando se vacía, y uno que deja de hacerlo recupera sus
+  herramientas también al arrancar.
+- **Windows no sabe cambiar un proceso por otro**, así que el arrancador espera a que el agente acabe y sale con él. Un trabajo (job) con
+  el agente dentro hace que tampoco este quede vivo si T3 Code mata al arrancador. Lo que el agente arranca queda fuera de ese trabajo.
+- Es un `.exe` aparte, de medio mega, porque va delante de todos los chats. `vstack serve` pone al día los que haya tras una actualización.
+- Busca el programa en el PATH. Claude, también en lo que deja npm y en `~/.local/bin`. De Codex y pi, npm deja un `.cmd`: arranca con Node
+  el script que nombra, sin pasar por `cmd.exe`; un `.cmd` de otra clase lo arranca tal cual.
 
 Cómo entra y sale de los ajustes de T3 Code (`t3_command.blood` y `launcher.blood`):
 
@@ -340,9 +347,11 @@ Cómo entra y sale de los ajustes de T3 Code (`t3_command.blood` y `launcher.blo
   y el servidor vuelven a mirar cada 15 segundos.
 - **Se hace una vez.** `~/.veinstack/launcher.json` guarda lo que quiere la persona y si ya está. Un «Command» que ella escribió no se
   toca, y uno que vacía después se queda vacío.
-- **Antes de ponerlo se prueba** que el arrancador encuentra Claude. Si no, T3 Code se queda como estaba.
-- **Al quitarlo, primero se vacía «Command» y luego se borra el programa.** El desinstalador espera a que nadie trabaje; en silencio, no
-  puede preguntar y deja el arrancador donde T3 Code lo busca.
+- **Antes de ponerlo se prueba** que el arrancador encuentra al agente. El que no está en el PC se queda como estaba; si llega después,
+  lo pone `vstack launcher`. Mientras espera, solo se prueba una vez, porque hay que arrancarlos.
+- **Claude y Codex tienen cuenta en T3 Code aunque nadie la escriba; pi no**, así que a pi solo se le pone si ya la tiene.
+- **Al quitarlo, primero se vacía «Command» y luego se borran los programas.** El desinstalador espera a que nadie trabaje; en silencio, no
+  puede preguntar y los deja donde T3 Code los busca.
 - **Unos datos aparte no tocan el T3 Code de la persona**: con otro `VSTACK_HOME` hace falta también `VSTACK_T3_STATE`.
 
 ### Las pruebas fuera del chat

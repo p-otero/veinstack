@@ -3,11 +3,11 @@ namespace vstack.launcher
 priv const WAITS_TO_RUN: u32 = 4
 priv const FOR_EVER: u32 = 0xffff_ffff
 priv const LIMITS: i32 = 9
-/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so that Claude never outlives a launcher that T3 Code ends, with
-/// JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK and JOB_OBJECT_LIMIT_BREAKAWAY_OK, so that what Claude starts is not in this job.
-priv const ONLY_CLAUDE: u64 = 0x2000 | 0x1000 | 0x0800
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so that the agent never outlives a launcher that T3 Code ends, with
+/// JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK and JOB_OBJECT_LIMIT_BREAKAWAY_OK, so that what it starts is not in this job.
+priv const ONLY_AGENT: u64 = 0x2000 | 0x1000 | 0x0800
 
-pub extern service Windows {
+pub shareable extern service Windows {
     priv fn command_line() -> u64 = "GetCommandLineW";
     priv fn length(text: u64) -> i32 = "lstrlenW";
     priv fn copy(@ptr mut to: [u16], from: u64, bytes: u64) = "RtlMoveMemory";
@@ -22,6 +22,11 @@ pub extern service Windows {
     priv fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
     priv fn on_break(handler: u64, ignore: i32) -> i32 = "SetConsoleCtrlHandler";
     priv fn exit(code: u32) = "ExitProcess";
+    priv fn stream(which: i32) -> u64 = "GetStdHandle";
+    priv fn pipe(@ptr mut read: [u64], @ptr mut write: [u64], @ptr security: [u64], bytes: u32) -> i32 = "CreatePipe";
+    priv fn mark(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    priv fn read(handle: u64, @ptr mut to: [u8], bytes: u32, @ptr mut done: [u32], overlapped: u64) -> i32 = "ReadFile";
+    priv fn write(handle: u64, @ptr from: [u8], bytes: u32, @ptr mut done: [u32], overlapped: u64) -> i32 = "WriteFile";
 }
 
 /// The command line of this process as it was written, which taking it apart into words would not give back.
@@ -37,30 +42,39 @@ priv fn job_for_one() -> u64 needs { Windows } {
     let job = Windows.job(0, 0)
     if job == 0 { return 0 }
     let limits: [u64; 18] = [0; 18]
-    limits[2] = ONLY_CLAUDE
+    limits[2] = ONLY_AGENT
     let _ = Windows.limit(job, LIMITS, limits, 144)
     job
 }
 
-/// Runs `program` as if whoever started this process had started it: the same streams, console, folder and environment.
-/// Its exit code, none when Windows does not start it.
-priv fn run_in_place(program: str, line: Vec<u16>) -> Option<u32> needs { Windows } {
+/// How this process was started, for the agent to be started the same.
+priv fn own_start() -> [u64; 13] needs { Windows } {
+    let start: [u64; 13] = [0; 13]
+    Windows.own_start(mut start)
+    start
+}
+
+/// Starts `program` with the streams of `start` and the console, folder and environment of this process. None when
+/// Windows does not start it.
+priv fn start_agent(program: str, line: Vec<u16>, start: [u64; 13]) -> Option<u64> needs { Windows } {
     let path: Vec<u16> = std.utf16.utf8_to_utf16(program)
     path.push(0)
     let words = line.clone()
     words.push(0)
-    let start: [u64; 13] = [0; 13]
-    Windows.own_start(mut start)
     let made: [u64; 3] = [0; 3]
     if Windows.create(path, mut words, 0, 0, 1, WAITS_TO_RUN, 0, 0, start, mut made) == 0 { return .None }
     let job = job_for_one()
     if job != 0 { let _ = Windows.assign(job, made[0]) }
-    // Ctrl+C is for Claude to answer. After it was created, because it would inherit this.
+    // Ctrl+C is for the agent to answer. After it was created, because it would inherit this.
     let _ = Windows.on_break(0, 1)
     let _ = Windows.resume(made[1])
     let _ = Windows.close(made[1])
-    let _ = Windows.wait(made[0], FOR_EVER)
+    .Some(made[0])
+}
+
+priv fn code_at_end(agent: u64) -> u32 needs { Windows } {
+    let _ = Windows.wait(agent, FOR_EVER)
     let code: [u32; 1] = [1]
-    let _ = Windows.exit_code(made[0], mut code)
-    .Some(code[0])
+    let _ = Windows.exit_code(agent, mut code)
+    code[0]
 }

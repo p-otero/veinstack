@@ -9,42 +9,83 @@ priv const NOT_FOUND: u32 = 127
 /// Why a chat starts with everything although it may be the one that coordinates.
 priv struct Unsure { priv why: str }
 
+/// Which agent this program goes before. It is one program, and its name says it.
+@derive(Copy)
+priv enum Agent { Claude, Codex, Pi }
+
+priv fn program_of(own: Agent) -> str { match own { .Claude => "claude", .Codex => "codex", .Pi => "pi" } }
+
+priv fn agent_named(own: str) -> Agent {
+    let path = own.replace("\\", "/")
+    let from: u64 = 0
+    for i in 0u64..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    let name = "${path[from..path.len()]}"
+    if name.starts_with("vstack-codex") { .Codex } else if name.starts_with("vstack-pi") { .Pi } else { .Claude }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    provide { vstack.sqlite.Sys, Windows } {
+    provide { vstack.sqlite.Sys, Windows, std.tasks.PoolTasks } {
         Windows.exit(launch())
         1
     }
 }
 
-priv fn launch() -> u32 needs { Windows, vstack.sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(program) = find_claude() else {
-        std.sys.Stdio.eprintln("vstack: claude.exe is not in PATH nor in ~/.local/bin, so Claude cannot start")
+priv fn launch() -> u32 needs { Windows, vstack.sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let agent = agent_named((try std.sys.Process.self_path()).ok() ?? "")
+    let .Some(found) = find_program(agent) else {
+        std.sys.Stdio.eprintln(not_found(agent))
         return NOT_FOUND
     }
-    let line: Vec<u16> = std.utf16.utf8_to_utf16("\"$program\"")
+    let before = "\"${found.program}\"${if found.script is .Some(script) { " \"$script\"" } else { "" }}"
+    let line: Vec<u16> = std.utf16.utf8_to_utf16(before)
     for c in after_program(own_line()) { line.push(c) }
-    let thread = std.sys.Env.var("T3CODE_THREAD_ID") ?? ""
     let args = own_args()
-    if !thread.is_empty() && is_chat(args) {
-        let home = vstack.sources.vstack_home()
-        let light: Result<Option<Vec<u16>>, Unsure> = try light_line(program, args, home, thread)
-        match light {
-            .Ok(found) => {
-                vstack.sources.forget_full_start(home, thread)
-                if found is .Some(short) { line = short.clone() }
-            }
-            .Err(e) => {
-                std.sys.Stdio.eprintln("vstack: this chat starts with all its tools: ${e.why}")
-                vstack.sources.note_full_start(home, thread, e.why)
-            }
+    let home = vstack.sources.vstack_home()
+    let ran = if agent is .Codex && serves_codex(args) {
+        run_between(found.program, line, home)
+    } else {
+        let thread = std.sys.Env.var("T3CODE_THREAD_ID") ?? ""
+        if !thread.is_empty() && is_chat(agent, args) {
+            let light: Result<Option<Vec<u16>>, Unsure> = try light_line(agent, before, args, home, thread)
+            if settle(home, thread, light) is .Some(short) { line = short.clone() }
         }
+        start_agent(found.program, line, own_start()).map({ move started => code_at_end(started) })
     }
-    let .Some(code) = run_in_place(program, line) else {
-        std.sys.Stdio.eprintln("vstack: Windows did not start $program")
+    let .Some(code) = ran else {
+        std.sys.Stdio.eprintln("vstack: Windows did not start ${found.program}")
         return NOT_FOUND
     }
     code
 }
+
+priv fn not_found(agent: Agent) -> str {
+    match agent {
+        .Claude => "vstack: claude.exe is not in PATH nor in ~/.local/bin, so Claude cannot start",
+        .Codex => "vstack: codex is not in PATH, so Codex cannot start",
+        .Pi => "vstack: pi is not in PATH, so pi cannot start",
+    }
+}
+
+/// T3 Code talks with a chat in one way for each agent. Anything else it asks, such as the version, stays as it is. One
+/// Codex serves every chat, so none starts here.
+priv fn is_chat(agent: Agent, args: Vec<str>) -> bool { match agent { .Claude => is_claude_chat(args), .Codex => false, .Pi => is_pi_chat(args) } }
+
+/// What a chat is started with, when it is not as T3 Code said. One that may coordinate and starts with everything is told why.
+priv fn settle<T>(home: str, thread: str, move made: Result<Option<T>, Unsure>) -> Option<T> needs { std.sys.Fs, std.sys.Stdio } {
+    match made {
+        .Ok(light) => {
+            vstack.sources.forget_full_start(home, thread)
+            light
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vstack: this chat starts with all its tools: ${e.why}")
+            vstack.sources.note_full_start(home, thread, e.why)
+            .None
+        }
+    }
+}
+
+priv fn no_veinstack(agent: str) -> Unsure { Unsure { why: "$agent has no MCP server of VeinStack for it, and without a shell it could not coordinate" } }
 
 priv fn own_args() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
@@ -53,13 +94,30 @@ priv fn own_args() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// The command line of a chat that coordinates now, none for any other.
-priv fn light_line(program: str, args: Vec<str>, home: str, thread: str) -> Option<Vec<u16>> needs { vstack.sqlite.Sys, std.sys.Env, std.sys.Fs } fails { Unsure } {
+priv fn light_line(agent: Agent, before: str, args: Vec<str>, home: str, thread: str) -> Option<Vec<u16>> needs { vstack.sqlite.Sys, std.sys.Env, std.sys.Fs } fails { Unsure } {
     if !coordinates(home, thread)? { return .None }
-    let settings = light_settings(settings_text(args)?, skills_here()) ?? fail Unsure { why: "what T3 Code gives Claude as --settings is not JSON" }
-    let words: Vec<str> = [quoted(word) for word in light_args(args, settings)]
-    let line: Vec<u16> = std.utf16.utf8_to_utf16("\"$program\" ${std.text.join(words, " ")}")
+    let light = if agent is .Pi {
+        light_pi_args(args, pi_servers_here()?)
+    } else {
+        light_args(args, light_settings(settings_text(args)?, skills_here()) ?? fail Unsure { why: "what T3 Code gives Claude as --settings is not JSON" })
+    }
+    let words: Vec<str> = [quoted(word) for word in light]
+    let line: Vec<u16> = std.utf16.utf8_to_utf16("$before ${std.text.join(words, " ")}")
     if line.len() > LINE_MOST { fail Unsure { why: "its command line would be too long" } }
     .Some(line)
+}
+
+/// VeinStack among the servers of pi: its own list, which T3 Code does not add to, and the one of the project.
+priv fn pi_servers_here() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Unsure } {
+    let own = std.sys.Env.var("PI_CODING_AGENT_DIR") ?? "${std.sys.home_dir() ?? ""}/.pi/agent"
+    let out: Vec<str> = []
+    for file in ["$own/mcp.json", ".pi/mcp.json"] {
+        let .Ok(bytes) = try std.sys.Fs.read(file) else { continue }
+        let named = pi_servers(std.text.from_utf8_lossy(bytes)) ?? fail Unsure { why: "$file is not JSON" }
+        for name in named { if !out.contains(name) { out.push(name.clone()) } }
+    }
+    if out.is_empty() { fail no_veinstack("pi") }
+    out
 }
 
 priv fn coordinates(home: str, thread: str) -> bool needs { vstack.sqlite.Sys } fails { Unsure } {

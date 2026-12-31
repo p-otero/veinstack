@@ -285,7 +285,15 @@ export async function openWindow(bytes, width, height, reduced) {
     words.finishScroll()
     if (e.shiftKey && !getSelection().isCollapsed && !isTyping(e.target)) return
     const item = relayed(e, (code, mods) => blood.takes_key(handle, code, mods))
-    if (!item) return
+    if (!item) {
+      // The browser moves the focus on its own. RELAY has already told `pkg/ui`'s host that no pointer is at work, so the
+      // host does not say it to the page, which would take the focus for that of the last press and draw no ring.
+      if (e.key === 'Tab') {
+        pending.push({ mods: 0, code: 0 })
+        relay()
+      }
+      return
+    }
     e.preventDefault()
     e.stopImmediatePropagation()
     const before = words.state()

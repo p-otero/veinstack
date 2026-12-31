@@ -1,0 +1,91 @@
+/// What T3 Code writes to Codex, which passes through here line by line.
+namespace vstack.launcher
+
+priv const INPUT: i32 = -10
+priv const OUTPUT: i32 = -11
+priv const ERRORS: i32 = -12
+priv const INHERITED: u32 = 1
+priv const USES_STREAMS: u64 = 0x100
+priv const PIECE: u64 = 65_536
+priv const NEW_LINE: u8 = 10
+
+/// Runs Codex with `change` between T3 Code and its input. Its output, its errors and its end are its own. None when
+/// Windows does not start it; otherwise this process ends with Codex.
+priv fn run_between(program: str, line: Vec<u16>, home: str) -> Option<u32> needs { Windows, vstack.sqlite.Sys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let read: [u64; 1] = [0]
+    let write: [u64; 1] = [0]
+    let security: [u64; 3] = [24, 0, 1]
+    let input = Windows.stream(INPUT)
+    if Windows.pipe(mut read, mut write, security, PIECE.to_u32()) == 0 {
+        // Without a pipe of its own Codex takes the one of T3 Code, and no chat is made light.
+        std.sys.Stdio.eprintln("vstack: Windows gave no pipe, so every chat of Codex starts with all its tools")
+        return .Some(code_at_end(start_agent(program, line, own_start())?))
+    }
+    let _ = Windows.mark(write[0], INHERITED, 0)
+    let _ = Windows.mark(input, INHERITED, 0)
+    let start = own_start()
+    start[7] = start[7] | (USES_STREAMS << 32)
+    // The table of streams that Node leaves for its children would win over these.
+    start[8] = start[8] & 0xffff
+    start[9] = 0
+    start[10] = read[0]
+    start[11] = Windows.stream(OUTPUT)
+    start[12] = Windows.stream(ERRORS)
+    let agent = start_agent(program, line, start)?
+    let _ = Windows.close(read[0])
+    let to = write[0]
+    scope {
+        let ends = fork { Windows.exit(code_at_end(agent)) }
+        pass_lines(input, to, home)
+        let _ = Windows.close(to)
+        let _ = std.tasks.Task.join(move ends)
+    }
+    .Some(1)
+}
+
+priv fn pass_lines(from: u64, to: u64, home: str) needs { Windows, vstack.sqlite.Sys, std.sys.Fs, std.sys.Stdio } {
+    let piece = Vec.filled<u8>(PIECE, 0)
+    let line = std.bytes.Bytes.new()
+    loop {
+        let done: [u32; 1] = [0]
+        if Windows.read(from, mut piece, PIECE.to_u32(), mut done, 0) == 0 || done[0] == 0 { break }
+        let count = done[0].to_u64()
+        let start: u64 = 0
+        for i in 0u64..count {
+            if piece[i] != NEW_LINE { continue }
+            line.push_bytes(piece.view_of()[start..i + 1])
+            start = i + 1
+            if !send(to, line, home) { return }
+            line.clear()
+        }
+        line.push_bytes(piece.view_of()[start..count])
+    }
+    let _ = write_all(to, line.view_of())
+}
+
+/// False when Codex no longer reads.
+priv fn send(to: u64, line: std.bytes.Bytes, home: str) -> bool needs { Windows, vstack.sqlite.Sys, std.sys.Fs, std.sys.Stdio } {
+    if light_request(line, home) is .Some(light) { return write_all(to, std.bytes.of_str("$light\n").view_of()) }
+    write_all(to, line.view_of())
+}
+
+priv fn write_all(to: u64, bytes: [u8]) -> bool needs { Windows } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let done: [u32; 1] = [0]
+        let end = std.num.min(bytes.len(), sent + 0x1000_0000)
+        if Windows.write(to, bytes[sent..end], (end - sent).to_u32(), mut done, 0) == 0 { return false }
+        sent += done[0].to_u64()
+    }
+    true
+}
+
+/// The request to send instead of `line`, when it opens the chat that coordinates.
+priv fn light_request(line: std.bytes.Bytes, home: str) -> Option<str> needs { vstack.sqlite.Sys, std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = (try line.to_str()).ok() else { return .None }
+    let .Some(opening) = opening_of(text) else { return .None }
+    let made: Result<Option<str>, Unsure> = try {
+        if coordinates(home, opening.thread)? { .Some(light_opening(opening.request) ?? fail no_veinstack("Codex")) } else { .None }
+    }
+    settle(home, opening.thread, made)
+}

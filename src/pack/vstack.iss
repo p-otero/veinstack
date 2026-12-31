@@ -42,10 +42,10 @@ english.LinkSkills=Link the /vstack skill into ~/.agents and ~/.claude
 spanish.LinkSkills=Enlazar la skill /vstack en ~/.agents y ~/.claude
 english.LinkingSkills=Linking the skill...
 spanish.LinkingSkills=Enlazando la skill...
-english.StartingClaude=Making the Meta thread lighter in T3 Code...
-spanish.StartingClaude=Aligerando el hilo del Meta en T3 Code...
-english.Working=Chats are working in T3 Code, and it starts Claude through VeinStack. Taking VeinStack away now would end what they do.%n%nTry again when they finish, or cancel and keep VeinStack.
-spanish.Working=Hay chats trabajando en T3 Code, que arranca Claude a través de VeinStack. Quitar VeinStack ahora cortaría lo que están haciendo.%n%nReinténtalo cuando acaben, o cancela y VeinStack se queda.
+english.LightMeta=Making the Meta thread lighter in T3 Code...
+spanish.LightMeta=Aligerando el hilo del Meta en T3 Code...
+english.Working=Chats are working in T3 Code, and it starts its agents through VeinStack. Taking VeinStack away now would end what they do.%n%nTry again when they finish, or cancel and keep VeinStack.
+spanish.Working=Hay chats trabajando en T3 Code, que arranca sus agentes a través de VeinStack. Quitar VeinStack ahora cortaría lo que están haciendo.%n%nReinténtalo cuando acaben, o cancela y VeinStack se queda.
 english.InUse=Windows does not let the vstack.exe that is there change. Close VeinStack and try again.
 spanish.InUse=Windows no deja cambiar el vstack.exe que ya hay. Cierra VeinStack y vuelve a intentarlo.
 english.Another=There is another vstack.exe in your PATH. Terminals will use the one just installed, but an agent set up with this path keeps using the old one, which may not open your tasks:
@@ -71,7 +71,7 @@ Name: "{autodesktop}\VeinStack"; Filename: "{app}\vstack.exe"; Parameters: "app"
 [Run]
 Filename: "{app}\vstack.exe"; Parameters: "skills link"; StatusMsg: "{cm:LinkingSkills}"; Flags: runhidden; Tasks: skills
 ; It waits by itself for the chats that work.
-Filename: "{app}\vstack.exe"; Parameters: "launcher --auto"; StatusMsg: "{cm:StartingClaude}"; Flags: runhidden
+Filename: "{app}\vstack.exe"; Parameters: "launcher --auto"; StatusMsg: "{cm:LightMeta}"; Flags: runhidden
 Filename: "{app}\vstack.exe"; Parameters: "app"; Description: "{cm:LaunchProgram,VeinStack}"; Flags: nowait postinstall skipifsilent runhidden
 
 [UninstallDelete]
@@ -182,8 +182,8 @@ begin
     MsgBox(CustomMessage('Another') + #13#10 + OtherPrograms, mbInformation, MB_OK);
 end;
 
-{ T3 Code has to start Claude by itself before the launcher goes. It ends with 3 while chats work. Without anybody to
-  ask, the launcher stays where T3 Code looks for it. }
+{ T3 Code has to start its agents by itself before the launchers go. It ends with 3 while chats work. Without anybody to
+  ask, they stay where T3 Code looks for them. }
 function InitializeUninstall: Boolean;
 var
   Code: Integer;

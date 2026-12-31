@@ -1,18 +1,29 @@
-/// The program that T3 Code starts for Claude, «Command» in its settings. T3 Code reads its settings again as soon as they
+/// The programs that T3 Code starts for Claude, Codex and pi, «Command» in their settings. T3 Code reads its settings again as soon as they
 /// are saved and then ends every chat of a provider that changed, so whoever writes here looks first at who works.
 namespace vstack.sources
 
-priv const CLAUDE: str = "claudeAgent"
-/// What T3 Code starts when nobody wrote a Command.
-priv const PLAIN_CLAUDE: str = "claude"
+/// An agent of T3 Code and what starts it instead.
+pub struct AgentCommand {
+    /// Its name in the settings of T3 Code.
+    pub driver: str,
+    /// What T3 Code starts when nobody wrote a Command.
+    pub plain: str,
+    /// T3 Code has an account of it that works although nobody wrote it down.
+    pub implied: bool,
+    pub program: str,
+}
+
 /// Pull requests that T3 Code itself looks after: no process of the chat does it.
 priv const WATCHED_PULL_REQUEST: str = "pull-request-watch:"
 
-/// The settings of T3 Code with another Command for Claude.
+/// The settings of T3 Code with other Commands.
 pub struct CommandChange {
     pub settings: std.json.Value,
-    pub changed: bool = false,
-    /// The accounts of Claude that keep a Command the person wrote.
+    /// The drivers whose Command changes.
+    pub changed: Vec<str> = [],
+    /// The drivers with some account that has our program once this is saved.
+    pub through: Vec<str> = [],
+    /// The accounts that keep a Command the person wrote.
     pub kept: Vec<str> = [],
 }
 
@@ -30,39 +41,45 @@ priv fn field_of(record: std.json.Value, name: str) -> std.json.Value { vstack.d
 
 priv fn same_path(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a.replace("/", "\\"), b.replace("/", "\\")) }
 
-/// One account of Claude, with `program` or without it; none when it stays as it is.
-priv fn account_with(account: std.json.Value, program: str, on: bool, mut kept: bool) -> Option<std.json.Value> {
+/// What becomes of the Command of an account.
+priv enum Account { Changed(std.json.Value), Ours, Kept, Plain }
+
+priv fn account_with(account: std.json.Value, agent: AgentCommand, on: bool) -> Account {
     let config = field_of(account, "config")
     let command = (vstack.domain.text_field(config, "binaryPath") ?? "").trim()
-    let ours = same_path(command, program)
+    let ours = same_path(command, agent.program)
     if !on {
-        if !ours { return .None }
+        if !ours { return .Plain }
         let rest = without(config, "binaryPath")
-        return .Some(if rest.len() == 0 { without(account, "config") } else { with_field(account, "config", rest) })
+        return .Changed(if rest.len() == 0 { without(account, "config") } else { with_field(account, "config", rest) })
     }
-    if ours { return .None }
-    if !command.is_empty() && command != PLAIN_CLAUDE { kept = true; return .None }
-    .Some(with_field(account, "config", with_field(config, "binaryPath", .Str(program.clone()))))
+    if ours { return .Ours }
+    if !command.is_empty() && command != agent.plain { return .Kept }
+    .Changed(with_field(account, "config", with_field(config, "binaryPath", .Str(agent.program.clone()))))
 }
 
-/// Puts `program` as the Command of every account of Claude that has none, or takes it away from those that have it.
-pub fn change_command(settings: std.json.Value, program: str, on: bool) -> CommandChange {
+/// Puts the program of each agent as the Command of every account of it that has none, or takes it away from those that have it.
+pub fn change_commands(settings: std.json.Value, agents: Vec<AgentCommand>, on: bool) -> CommandChange {
     let out = CommandChange { settings: settings.clone() }
     let accounts = field_of(settings, "providerInstances")
-    // T3 Code has that account although nobody wrote it down.
-    if on && accounts.get_view(CLAUDE) is .None { accounts = with_field(accounts, CLAUDE, with_field(std.json.object().finish(), "driver", .Str(CLAUDE))) }
-    let .Object { keys, values } = accounts else { return out }
-    let changed = accounts.clone()
-    for i in 0u64..keys.len() {
-        if vstack.domain.text_field(values[i], "driver") != .Some(CLAUDE) { continue }
-        let own = false
-        if account_with(values[i], program, on, mut own) is .Some(account) {
-            changed = with_field(changed, keys[i], account)
-            out.changed = true
+    for agent in agents {
+        if on && agent.implied && accounts.get_view(agent.driver) is .None { accounts = with_field(accounts, agent.driver, with_field(std.json.object().finish(), "driver", .Str(agent.driver.clone()))) }
+        let .Object { keys, values } = accounts.clone() else { return out }
+        for i in 0u64..keys.len() {
+            if vstack.domain.text_field(values[i], "driver") != .Some(agent.driver.clone()) { continue }
+            match account_with(values[i], agent, on) {
+                .Changed(account) => {
+                    accounts = with_field(accounts, keys[i], account)
+                    add_new(mut out.changed, agent.driver)
+                    if on { add_new(mut out.through, agent.driver) }
+                },
+                .Ours => add_new(mut out.through, agent.driver),
+                .Kept => out.kept.push(vstack.domain.text_field(values[i], "displayName") ?? keys[i].clone()),
+                .Plain => (),
+            }
         }
-        if own { out.kept.push(vstack.domain.text_field(values[i], "displayName") ?? keys[i].clone()) }
     }
-    if out.changed { out.settings = with_field(settings, "providerInstances", changed) }
+    if !out.changed.is_empty() { out.settings = with_field(settings, "providerInstances", accounts) }
     out
 }
 

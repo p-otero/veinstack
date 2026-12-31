@@ -116,10 +116,11 @@ vstack app     # opens the window; vstack serve is the page for the browser
 3. Give it to your agents, which talk to it over MCP: in the settings of T3 Code, add an MCP server with the command `vstack`
    and the argument `mcp`. Pi keeps its own list: `pi mcp add vstack --exposure direct -- vstack mcp`.
 
-If your Meta thread runs on Claude, it starts about 30,000 tokens lighter, with VeinStack and T3 Code's tools and without a shell.
-Every other chat starts as before. For that, installing and updating put a small program of VeinStack in **Command**, in the settings
-of Claude in T3 Code, unless you wrote one there. That change ends the chats that work, so VeinStack waits until none does and tells
-you. `vstack launcher off` undoes it, and so does emptying **Command**; `vstack launcher` puts it back.
+If your Meta thread runs on Claude, Codex or Pi, it starts lighter: about 30,000 tokens less on Claude, 6,000 on Codex and 14,000 on Pi,
+with VeinStack and T3 Code's tools and without a shell. Every other chat starts as before. For that, installing and updating put a small
+program of VeinStack in **Command**, in the settings of each of them that you have in T3 Code, unless you wrote one there. That change ends
+the chats that work, so VeinStack waits until none does and tells you. `vstack launcher off` undoes it, and so does emptying **Command**;
+`vstack launcher` puts it back, and adds an agent that you install later.
 
 If you had a `vstack.exe` of your own somewhere else, the installer says where: its folder goes first in your `PATH`, but
 an agent set up with the full path of the old one keeps using it.
