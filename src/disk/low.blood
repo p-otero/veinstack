@@ -1,23 +1,27 @@
-/// When little is free, and which folder took it.
+/// When little is free or it goes fast, and which folder took it.
 namespace vstack.disk
 
 /// Less than this free is little, unless the person says otherwise.
 pub const LOW_BYTES: u64 = 53_687_091_200
+/// Losing this much in an hour is fast, unless the person says otherwise.
+pub const FAST_BYTES: u64 = 21_474_836_480
 
-priv fn limit_file(home: str) -> str { part(disk_dir(home), "limit") }
+priv fn said_bytes(file: str, otherwise: u64) -> u64 needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(file)
+    let .Ok(bytes) = read else { return otherwise }
+    let said: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(bytes.view_of()).trim())
+    said ?? otherwise
+}
 
 /// Under how much free the person wants to be told.
-pub fn limit_of(home: str) -> u64 needs { std.sys.Fs } {
-    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(limit_file(home))
-    let .Ok(bytes) = read else { return LOW_BYTES }
-    let limit: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(bytes.view_of()).trim())
-    limit ?? LOW_BYTES
-}
+pub fn limit_of(home: str) -> u64 needs { std.sys.Fs } { said_bytes(part(disk_dir(home), "limit"), LOW_BYTES) }
 
-pub fn set_limit(home: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(disk_dir(home))?
-    std.sys.Fs.write_atomic(limit_file(home), std.bytes.of_str("$bytes").view_of())?
-}
+pub fn set_limit(home: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } { keep_setting(home, "limit", "$bytes")? }
+
+/// How much has to go in an hour for the person to be told, 0 for never.
+pub fn fast_of(home: str) -> u64 needs { std.sys.Fs } { said_bytes(part(disk_dir(home), "fast"), FAST_BYTES) }
+
+pub fn set_fast(home: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } { keep_setting(home, "fast", "$bytes")? }
 
 /// A disk no bigger than the limit would always have little, so nothing is said of it.
 priv fn is_little(space: Space, limit: u64) -> bool { space.total > limit && space.free < limit }
@@ -77,19 +81,25 @@ priv fn free_from(home: str, disk: str, at: i64) -> Option<vstack.contracts.Disk
     if (read.ok() ?? .None) is .Some(point) { .Some(vstack.contracts.DiskPoint { at: point.at, free: point.free }) } else { .None }
 }
 
+/// What was free when this time began, and the folder that grew the most since.
+priv fn told_of(home: str, disk: Disk, free: i64, lately: vstack.contracts.DiskLately, now: i64) -> (Option<vstack.contracts.DiskPoint>, Option<vstack.contracts.DiskGrew>) needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
+    let (span, length) = span_of(lately)
+    let then = free_from(home, disk.name, now - length)
+    let less = if then is .Some(point) { point.free - free } else { 0 }
+    let read: Option<Vec<DiskMoved>> = try moved_of(home, span, now)
+    let grew: Option<vstack.contracts.DiskGrew> = .None
+    for one in read ?? [] {
+        if one.disk.name == disk.name && grew_most(one.folders, disk.root, less) is .Some((path, bytes)) { grew = .Some(vstack.contracts.DiskGrew { path, bytes }) }
+    }
+    (then, grew)
+}
+
 /// Why this disk has little. That it has is said also when the history cannot be read.
 priv fn low_in(home: str, disk: Disk, space: Space, limit: u64, now: i64) -> vstack.contracts.DiskLow needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
     let free = space.free.to_i64()
     let best = vstack.contracts.DiskLow { disk: disk.name.clone(), at: now, free, limit: limit.to_i64(), lately: .Hour }
     for lately in vstack.contracts.Literal.all<vstack.contracts.DiskLately>() {
-        let (span, length) = span_of(lately)
-        let then = free_from(home, disk.name, now - length)
-        let less = if then is .Some(point) { point.free - free } else { 0 }
-        let read: Option<Vec<DiskMoved>> = try moved_of(home, span, now)
-        let grew: Option<vstack.contracts.DiskGrew> = .None
-        for one in read ?? [] {
-            if one.disk.name == disk.name && grew_most(one.folders, disk.root, less) is .Some((path, bytes)) { grew = .Some(vstack.contracts.DiskGrew { path, bytes }) }
-        }
+        let (then, grew) = told_of(home, disk, free, lately, now)
         let had_enough = if then is .Some(point) { point.free >= limit.to_i64() } else { false }
         let tells = grew is .Some(_)
         if lately is .Hour || tells && (had_enough || best.grew is .None) { best = vstack.contracts.DiskLow { lately, then, grew, ..best.clone() } }
@@ -98,17 +108,57 @@ priv fn low_in(home: str, disk: Disk, space: Space, limit: u64, now: i64) -> vst
     best
 }
 
-/// Whether some disk has little free. It asks Windows for what is free and reads the rest from the history.
+/// What the disk lost in the last hour, less than 0 when it has more. None when the history does not say.
+priv fn fell_in(home: str, disk: Disk, space: Space, now: i64) -> Option<i64> needs { vstack.sqlite.Sys, std.sys.Fs } {
+    if free_from(home, disk.name, now - HOUR_MS) is .Some(point) { .Some(point.free - space.free.to_i64()) } else { .None }
+}
+
+/// What there is to warn of in this disk. Little space is said before space that goes fast.
+priv fn warning_in(home: str, disk: Disk, space: Space, now: i64) -> Option<vstack.contracts.DiskLow> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
+    let limit = limit_of(home)
+    if is_little(space, limit) { return .Some(low_in(home, disk, space, limit, now)) }
+    if !is_fast(fell_in(home, disk, space, now), fast_of(home)) { return .None }
+    let free = space.free.to_i64()
+    let (then, grew) = told_of(home, disk, free, .Hour, now)
+    .Some(vstack.contracts.DiskLow { disk: disk.name.clone(), at: now, free, limit: limit.to_i64(), fast: true, lately: .Hour, then, grew })
+}
+
+priv fn is_fast(fell: Option<i64>, most: u64) -> bool { most > 0 && (fell ?? 0) >= most.to_i64() }
+
+/// The disk that lost the most of those that lose it fast.
+priv fn fastest(home: str, disks: Vec<Disk>, now: i64) -> Option<(Disk, Space)> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
+    let found: Option<(Disk, Space)> = .None
+    let least = fast_of(home)
+    let most: i64 = 0
+    for disk in disks {
+        let .Some(space) = DiskSystem.space(disk.root) else { continue }
+        let fell = fell_in(home, disk, space, now)
+        if !is_fast(fell, least) || (fell ?? 0) <= most { continue }
+        most = fell ?? 0
+        found = .Some((disk.clone(), space))
+    }
+    found
+}
+
+/// The disk to warn of, none when there is no reason to.
+priv fn worst(home: str, disks: Vec<Disk>, now: i64) -> Option<(Disk, Space)> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
+    let least = least_free(disks, limit_of(home))
+    if least is .Some(_) { least } else { fastest(home, disks, now) }
+}
+
+/// Whether some disk has little free or loses it fast. It asks Windows for what is free and reads the rest from the history.
 pub fn warning_of(home: str, now: i64) -> vstack.contracts.DiskWarning needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
     let limit = limit_of(home)
     let disks = DiskSystem.disks()
-    if least_free(disks, limit) is .Some((disk, space)) { return vstack.contracts.DiskWarning { low: .Some(low_in(home, disk, space, limit, now)) } }
-    let spare: Option<i64> = .None
+    let out = vstack.contracts.DiskWarning {}
+    if worst(home, disks, now) is .Some((disk, space)) { out.low = warning_in(home, disk, space, now) }
+    let little = if out.low is .Some(own) { !own.fast } else { false }
     for disk in disks {
         let .Some(space) = DiskSystem.space(disk.root) else { continue }
-        if space.total <= limit { continue }
-        let over = (space.free - limit).to_i64()
-        spare = .Some(std.num.min(spare ?? over, over))
+        if fell_in(home, disk, space, now) is .Some(fell) { out.fell = .Some(std.num.max(out.fell ?? fell, fell)) }
+        if little || space.total <= limit { continue }
+        let over = space.free.to_i64() - limit.to_i64()
+        out.spare = .Some(std.num.min(out.spare ?? over, over))
     }
-    vstack.contracts.DiskWarning { spare }
+    out
 }

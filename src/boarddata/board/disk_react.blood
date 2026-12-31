@@ -1,0 +1,173 @@
+/// What is done about a warning of the disk when the person wants more than seeing it: the chat that coordinates the
+/// project of the folder is told, or a new one is opened to look into it. `vstack serve` does it, once for each warning.
+namespace vstack.boarddata
+
+priv const LOOK_NS: u64 = 60_000_000_000
+/// The same while the store cannot be read, as when the server has just begun.
+priv const SOON_NS: u64 = 5_000_000_000
+/// How soon it tries again while T3 Code is closed.
+priv const CLOSED_MS: i64 = 300_000
+/// How long it insists on a message that may not have arrived.
+priv const INSIST_MS: i64 = 3_600_000
+
+/// That little is free or goes fast, since when and what took it.
+pub fn low_line(low: vstack.contracts.DiskLow) -> str {
+    let free = "${vstack.domain.size_text(low.free)} free in ${low.disk}"
+    let out = if low.fast { "space goes fast: $free" } else { "little space: $free, and vstack warns under ${vstack.domain.size_text(low.limit)}" }
+    if low.then is .Some(then) { out = "$out; it was ${vstack.domain.size_text(then.free)} ${vstack.domain.relative_age(.Some(low.at - then.at))}" }
+    let .Some(grew) = low.grew else { return out }
+    out = "$out; ${grew.path} grew ${vstack.domain.size_text(grew.bytes)} in the last ${low.lately.text()}"
+    let .Some(chat) = grew.chat else { return out }
+    let who: Vec<str> = []
+    if chat.task is .Some(task) { who.push("$task") }
+    if chat.title is .Some(title) { who.push("chat “$title”") }
+    if chat.href is .Some(href) { who.push("$href") }
+    "$out; ${if chat.working { "at work there" } else { "it belongs to" }}: ${std.text.join(who, ", ")}"
+}
+
+/// The project that has `path`: the one of who works there, or else the one with it in its repository or a worktree.
+priv fn project_with(path: str) -> Option<vstack.contracts.Project> needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if attempt_in(path)? is .Some(own) { return .Some(vstack.store.get_project(own.project_id)?) }
+    let (best, inside): (Option<vstack.contracts.Project>, str) = (.None, "")
+    for project in vstack.store.list_projects()? {
+        let folders = worktrees_of(project.root_path)
+        folders.push(project.root_path.clone())
+        for folder in folders {
+            if !vstack.disk.is_within(folder, path) || folder.len() <= inside.len() { continue }
+            best = .Some(project.clone())
+            inside = folder.clone()
+        }
+    }
+    best
+}
+
+/// Where a chat about a folder of no project opens: the project whose coordinator was last at work, or any.
+priv fn project_at_hand() -> Option<vstack.contracts.Project> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let (best, latest): (Option<vstack.contracts.Project>, str) = (.None, "")
+    for project in vstack.store.list_projects()? {
+        let seat = vstack.store.seat(project.id)?
+        let at = if seat.thread_id is .Some(_) { seat.looked_at.clone() ?? seat.since.clone() ?? "" } else { "" }
+        if best is .Some(_) && at <= latest { continue }
+        best = .Some(project.clone())
+        latest = at
+    }
+    best
+}
+
+priv fn reaction_message(low: vstack.contracts.DiskLow, to: vstack.contracts.DiskReaction, project: vstack.contracts.Project, language: Option<str>) -> str {
+    let speak = if language is .Some(name) { " in $name" } else { "" }
+    let first = "[VeinStack] Disk: ${vstack.domain.size_text(low.free)} free in ${low.disk}"
+    let ask = if to is .Coordinator {
+        "The folder is of ${project.name}, and the person wants its coordinator to know. Take it into account before starting more work, look whether what goes on there has to write that much, and tell the person in one line$speak."
+    } else {
+        "The person wants a chat to look into it when this happens. Only reading, find out what grew and why, and tell them$speak in a few lines what happened, what could be deleted, how much it frees and how it would come back."
+    }
+    "$first\n\n${low_line(low)}\n\n$ask Delete, move and stop nothing: that is for the person to decide. To look: vstack disk, vstack disk map <folder>, vstack disk moved --hour."
+}
+
+priv struct Reacting {
+    home: str,
+    t3_state: str,
+    now: i64,
+    low: vstack.contracts.DiskLow,
+    own: vstack.disk.DiskReacted,
+}
+
+priv fn Reacting.ended(mut r: Reacting, to: vstack.contracts.DiskReaction, project: Option<str>, thread: Option<str>, why: Option<str>) {
+    r.own.telling = .None
+    r.own.last = .Some(vstack.disk.DiskTold { at: r.now, to, disk: r.low.disk.clone(), project: project.clone(), thread: thread.clone(), why: why.clone() })
+}
+
+/// T3 Code was closed, so nothing can have arrived: the next time it is written anew.
+priv fn Reacting.put_off(mut r: Reacting, to: vstack.contracts.DiskReaction, project: str, why: str) {
+    r.ended(to, .Some(project.clone()), .None, .Some("$why; it is tried again while the warning lasts"))
+    r.own.unmark(r.low)
+    r.own.next_at = r.now + CLOSED_MS
+}
+
+/// Whether it is kept before it goes out: what is not could be sent again and again.
+priv fn Reacting.kept(r: Reacting) -> bool needs { std.sys.Fs } { (try vstack.disk.keep_reacted(r.home, r.own)) is .Ok(_) }
+
+priv fn Reacting.open_chat(mut r: Reacting, project: vstack.contracts.Project, telling: vstack.disk.DiskTelling) needs { vstack.work.Delivery } {
+    match vstack.work.T3Sender.open(project.root_path, telling.text) {
+        .Started { thread } => r.ended(.Thread, .Some(project.name.clone()), .Some(thread.clone()), .None),
+        .Refused { error_kind, reason } => if vstack.store.never_reached_t3(.Some(error_kind)) { r.put_off(.Thread, project.name, reason) } else { r.ended(.Thread, .Some(project.name.clone()), .None, .Some(reason.clone())) },
+    }
+}
+
+/// `again` when an earlier try may have arrived: the same text is looked for in the chat first.
+priv fn Reacting.tell(mut r: Reacting, project: vstack.contracts.Project, telling: vstack.disk.DiskTelling, again: bool) needs { vstack.work.Delivery } fails { vstack.contracts.VstackError } {
+    let thread = vstack.store.seat(project.id)?.thread_id
+    let sent: Result<vstack.store.NoticeResult, vstack.contracts.VstackError> = try vstack.work.tell_chat(r.t3_state, project.id, .None, telling.text, vstack.domain.iso_text(telling.since))
+    let (kind, why): (Option<vstack.contracts.NoticeErrorKind>, str) = match sent {
+        .Ok(.Sent) => { r.ended(.Coordinator, .Some(project.name.clone()), thread, .None); return },
+        .Ok(.Failed { error_kind, reason }) => {
+            let known: Option<vstack.contracts.NoticeErrorKind> = try vstack.domain.one_of("notice error kind", .Some(error_kind.clone()))
+            (known, reason ?? error_kind)
+        },
+        .Err(e) => (.None, e.message.clone()),
+    }
+    if !again && vstack.store.never_reached_t3(kind) { r.put_off(.Coordinator, project.name, why); return }
+    if kind is .Some(.ThreadNotFound | .Rejected) || r.now - telling.since > INSIST_MS { r.ended(.Coordinator, .Some(project.name.clone()), .None, .Some(why)) }
+}
+
+priv fn Reacting.start(mut r: Reacting, to: vstack.contracts.DiskReaction) needs { vstack.work.Delivery } fails { vstack.contracts.VstackError } {
+    let low = with_chat(r.low, r.home, r.t3_state)
+    let owner = if low.grew is .Some(grew) { project_with(grew.path)? } else { Option<vstack.contracts.Project>.None }
+    if owner is .None && to is .Thread { owner = project_at_hand()? }
+    r.own.mark(low)
+    let .Some(project) = owner else {
+        let why = if to is .Thread { "vstack has no project to open a chat in" } else if low.grew is .Some(grew) { "${grew.path} is of no project" } else { "it is not known which folder grew" }
+        r.ended(to, .None, .None, .Some(why))
+        return
+    }
+    let seat = vstack.store.seat(project.id)?
+    if to is .Coordinator && seat.thread_id is .None { r.ended(to, .Some(project.name.clone()), .None, .Some("no chat coordinates ${project.name}")); return }
+    let telling = vstack.disk.DiskTelling { to, project: project.id.clone(), text: reaction_message(low, to, project, seat.language), since: r.now }
+    r.own.telling = .Some(telling.clone())
+    if !r.kept() { return }
+    if to is .Thread { r.open_chat(project, telling) } else { r.tell(project, telling, false)? }
+}
+
+priv fn Reacting.go_on(mut r: Reacting, telling: vstack.disk.DiskTelling) needs { vstack.work.Delivery } fails { vstack.contracts.VstackError } {
+    let project = vstack.store.get_project(telling.project)?
+    // It may have been opened, and a second one would be worse than none.
+    if telling.to is .Thread { r.ended(.Thread, .Some(project.name.clone()), .None, .Some("vstack ended while it opened the chat; T3 Code says whether it is there")); return }
+    r.tell(project, telling, true)?
+}
+
+/// One look at the disks, and what the person wants done if there is something to warn of. `false` when the store could
+/// not be read, so nothing was done yet.
+pub fn react(home: str, t3_state: str) -> bool needs { vstack.work.Delivery, vstack.disk.DiskSystem } {
+    let to = vstack.disk.reaction_of(home)
+    if to is .Notice { return true }
+    let .Some(lock) = vstack.disk.reacting_lock(home) else { return true }
+    let could = true
+    let before = vstack.disk.read_reacted(home)
+    let own = before.clone()
+    let now = now_ms()
+    let warning = vstack.disk.warning_of(home, now)
+    own.settle(warning, vstack.disk.fast_of(home))
+    if warning.low is .Some(low) {
+        if now >= own.next_at && (own.telling is .Some(_) || own.is_news(low)) {
+            let r = Reacting { home: home.clone(), t3_state: t3_state.clone(), now, low: low.clone(), own: own.clone() }
+            let done: Result<(), vstack.contracts.VstackError> = try { if own.telling is .Some(telling) { r.go_on(telling)? } else { r.start(to)? } }
+            could = done is .Ok(_)
+            own = r.own.clone()
+        }
+    } else {
+        own.telling = .None
+        own.next_at = 0
+    }
+    if own != before { let _: Result<(), std.sys.IoError> = try vstack.disk.keep_reacted(home, own) }
+    std.sys.Fs.Lock.release(move lock)
+    could
+}
+
+/// Looks every minute until `stopping` closes.
+pub fn keep_reacting(home: str, t3_state: str, stopping: std.sync.Channel<bool>) needs { vstack.sqlite.SharedDb, vstack.sqlite.Sys, vstack.store.Records, vstack.work.T3Sender, vstack.disk.DiskSystem, std.sys.Clock, std.sys.Fs } {
+    while !stopping.is_closed() {
+        let could = provide { vstack.sqlite.Through } { react(home, t3_state) }
+        let _ = stopping.recv_timeout(if could { LOOK_NS } else { SOON_NS })
+    }
+}
