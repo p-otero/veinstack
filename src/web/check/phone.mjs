@@ -85,7 +85,7 @@ try {
     await page.call("Network.enable")
     await page.call("Network.setExtraHTTPHeaders", { headers: { "Tailscale-User-Login": OWNER_LOGIN } })
     await page.call("Page.navigate", { url })
-    await until("the page on the phone", async () => (await page.evaluate("location.host")) === far && (await has("Appearance")))
+    await until("the page on the phone", async () => (await page.evaluate("location.host")) === far && (await has("Settings")))
     await page.settle(1500)
     assert(!(await has("Phone access")) && !(await has("Phone access, on")), "the phone is not offered it")
     await page.call("Network.setExtraHTTPHeaders", { headers: {} })
