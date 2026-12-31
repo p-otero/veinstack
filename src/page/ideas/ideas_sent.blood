@@ -1,0 +1,196 @@
+/// An idea that was sent: where it went, whether it arrived and what became of it.
+namespace vstack.page.ideas_sent
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const MEDIUM: u8 = vstack.kit.metrics.MEDIUM
+priv const TEXT: vstack.kit.theme.Type = vstack.kit.theme.TEXT
+priv const SMALL: vstack.kit.theme.Type = vstack.kit.theme.SMALL
+priv const READING: vstack.kit.theme.Type = vstack.kit.theme.Type { size: 16.0, line: 24.0 }
+priv const PLANE: f32 = 14.0
+/// The place it went and when, one under the other.
+priv const UNDER: f32 = 2.0
+/// Less than this of where it went says nothing.
+priv const PLACE_LEAST: f32 = 60.0
+priv const NONE: str = "No task has come of it yet."
+priv const CHAT: str = "Open the chat in T3 Code"
+
+/// How far it is.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    OnWay
+    /// T3 Code is closed: it goes when it opens.
+    Closed
+    /// It did not get there, and is tried again.
+    Late
+    /// Only the person can do something about it.
+    Lost
+    Arrived
+}
+
+pub fn stage(sent: vstack.contracts.IdeaSent) -> Stage {
+    if sent.state is .Sent { return .Arrived }
+    if !sent.waits { return .Lost }
+    if sent.state is .Pending | .Sending || sent.error is .None { return .OnWay }
+    if sent.error is .Some(.ServerNotRunning) { .Closed } else { .Late }
+}
+
+priv fn place(s: vstack.page.State, sent: vstack.contracts.IdeaSent) -> str { "Meta Thread of ${vstack.page.ideas.project_name(s, sent.project)}" }
+
+priv fn when(s: vstack.page.State, sent: vstack.contracts.IdeaSent) -> str {
+    let .Some(ms) = vstack.view.instant_ms(sent.at) else { return "" }
+    vstack.view.format_noted(ms, s.now_ms, s.zone)
+}
+
+/// How it goes, for its row.
+pub fn short(s: vstack.page.State, sent: vstack.contracts.IdeaSent) -> str {
+    match stage(sent) {
+        .OnWay => "On its way",
+        .Closed => "Waits for T3 Code",
+        .Late => "Not there yet",
+        .Lost => "Did not arrive",
+        .Arrived => {
+            let at = when(s, sent)
+            // The name of a month keeps its capital.
+            if at.starts_with("Today") || at.starts_with("Yesterday") || at.starts_with("Last") { "Sent ${vstack.domain.js_lower(at)}" } else { "Sent $at" }
+        }
+    }
+}
+
+/// What to say as soon as it is sent.
+pub fn told(s: vstack.page.State, sent: vstack.contracts.IdeaSent) -> str {
+    match stage(sent) {
+        .Arrived => "Sent to the ${place(s, sent)}",
+        .Closed => "It goes when T3 Code opens",
+        .Lost => "It did not arrive",
+        _ => "On its way",
+    }
+}
+
+priv fn task_words(own: vstack.contracts.IdeaTask) -> str { "${own.key} · ${vstack.page.model.status_label(own.status)}" }
+
+/// What its row says besides its words, for who does not see it.
+pub fn in_words(s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent) -> str {
+    let out = "${place(s, sent)}, ${short(s, sent)}"
+    for task in own.tasks { out = "$out. ${task.key}, ${vstack.page.model.status_label(task.status)}" }
+    out
+}
+
+/// Where it went and its first task, in its row.
+pub fn went(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent, t: vstack.kit.theme.Theme, base: ui.Color, room: f32) {
+    let sp = t.space
+    v.row("went", ui.Box { w: .Hug, h: .Fixed(vstack.kit.marks.PILL), gap: sp.inline, align: .Center }) { mut v =>
+        vstack.kit.controls.glyph(mut v, "plane", vstack.kit.icon.SEND, PLANE, t.quiet)
+        let words = place(s, sent)
+        let whole = vstack.kit.metrics.width(words, SMALL.size, REGULAR).ceil()
+        let left = room - PLANE - sp.inline
+        if own.tasks.is_empty() { vstack.kit.controls.clipped(mut v, "place", words, SMALL.size, REGULAR, t.quiet, SMALL.line, whole.min(left)); return }
+        let first = own.tasks[0u64]
+        let more = if own.tasks.len() > 1u64 { "+${own.tasks.len() - 1u64}" } else { "" }
+        let after = if more == "" { 0.0 } else { sp.inline + vstack.kit.metrics.width(more, SMALL.size, REGULAR).ceil() }
+        let long = vstack.kit.marks.pill_width(task_words(first), true, sp)
+        let short = vstack.kit.marks.pill_width(first.key, true, sp)
+        let fits = whole + sp.inline + long + after <= left
+        let pill = if fits { long } else { short }
+        let rest = left - sp.inline - pill - after
+        if rest >= PLACE_LEAST { vstack.kit.controls.clipped(mut v, "place", words, SMALL.size, REGULAR, t.quiet, SMALL.line, whole.min(rest)) }
+        vstack.kit.marks.pill(mut v, "task", pill, if fits { task_words(first) } else { first.key }, vstack.page.marks.status_tint(t, first.status, base), true, t, sp)
+        if more != "" { vstack.kit.controls.line(mut v, "more", more, SMALL.size, REGULAR, t.quiet, SMALL.line) }
+    }
+}
+
+/// Why it is not there, and what happens next.
+priv fn note(s: vstack.page.State, sent: vstack.contracts.IdeaSent) -> Option<vstack.page.marks.Callout> {
+    let to = place(s, sent)
+    let why = if sent.reason is .Some(reason) && reason != "" { " $reason" } else { "" }
+    let (tone, mark, title, text): (vstack.kit.theme.Tone, str, str, str) = match stage(sent) {
+        .Arrived => return .None,
+        .OnWay => (.Info, vstack.kit.icon.SEND, "On its way", "It goes to the $to."),
+        .Closed => (.Warning, vstack.kit.icon.CLOCK, "T3 Code is not open", "It goes to the $to by itself when T3 Code opens."),
+        .Late => (.Warning, vstack.kit.icon.CLOCK, "It has not arrived yet", "VeinStack goes on trying to take it to the $to.$why"),
+        .Lost => (.Destructive, vstack.kit.icon.TRIANGLE_ALERT, "It did not arrive", if sent.error is .Some(.ThreadNotFound) { "The chat that was the $to is no longer in T3 Code." } else { "T3 Code did not take it for the $to.$why" }),
+    }
+    .Some(vstack.page.marks.Callout { tone, mark, title, text, small: true })
+}
+
+@derive(Eq, Show)
+priv struct Act { key: str, text: str, main: bool, msg: vstack.page.Msg }
+
+priv fn act(key: str, text: str, main: bool, move msg: vstack.page.ideas.Msg) -> Act { Act { key: "$key", text: "$text", main, msg: .Ideas(move msg) } }
+
+/// What the person can do with it, in one line.
+priv fn acts(s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent) -> Vec<Act> {
+    let again: vstack.page.ideas.Msg = .AskSend(vstack.page.ideas_list.row_id(own.id))
+    match stage(sent) {
+        .OnWay => [act("stop", "Don't send it", false, .Unsend)],
+        .Closed | .Late => [act("now", if s.ideas.trying { "Trying…" } else { "Try now" }, true, .TryNow), act("stop", "Don't send it", false, .Unsend)],
+        .Lost => if own.archived { [] } else { [act("again", "Send again…", true, move again), act("open", "Back to Open", false, .Unsend)] },
+        .Arrived => if own.archived { [] } else { [act("again", "Send again…", false, move again), act("open", "Back to Open", false, .Reopen)] },
+    }
+}
+
+priv fn sheet_of(s: vstack.page.State, room: f32, sp: vstack.kit.theme.Space) -> vstack.page.paper.Sheet { vstack.page.paper.markdown(vstack.page.ideas.written(s), room, 0.0, sp) }
+
+priv fn has_labels(own: vstack.contracts.Idea) -> bool { own.project is .Some(_) || !own.tags.is_empty() }
+
+/// The heights of its parts, one after the other; `most` is for its words when they are composed.
+priv fn parts(s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent, room: f32, most: f32, sp: vstack.kit.theme.Space) -> Vec<f32> {
+    let press = sp.pressed(sp.control)
+    let out: Vec<f32> = [if s.ideas.marked { sheet_of(s, room, sp).height().min(most) } else { vstack.kit.prose.height(own.text, READING, REGULAR, room) }]
+    if has_labels(own) { out.push(vstack.kit.marks.PILL) }
+    out.push(1.0)
+    if note(s, sent) is .Some(why) { out.push(vstack.page.marks.callout_height(why, room, sp)) } else {
+        out.push(TEXT.line + UNDER + sp.body_small.line)
+        out.push(if own.tasks.is_empty() { TEXT.line } else { own.tasks.len().to_f32() * (vstack.kit.marks.PILL + sp.items) - sp.items })
+        if sent.href is .Some(_) { out.push(press) }
+    }
+    if !acts(s, own, sent).is_empty() { out.push(press) }
+    move out
+}
+
+pub fn height(s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent, room: f32, most: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h: f32 = 0.0 - sp.group
+    for one in parts(s, own, sent, room, most, sp) { h += one + sp.group }
+    h
+}
+
+/// Its parts, for a column that leaves `sp.group` between them.
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.Idea, sent: vstack.contracts.IdeaSent, room: f32, most: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let sp = t.space
+    let press = sp.pressed(sp.control)
+    if s.ideas.marked {
+        let sheet = sheet_of(s, room, sp)
+        vstack.page.paper.draw(mut v, s, vstack.page.ideas.PAPER, "Idea", sheet, sheet.height().min(most), t, base)
+    } else { vstack.kit.prose.draw(mut v, "words", own.text, READING, REGULAR, t.ink, room) }
+    if has_labels(own) { vstack.page.ideas_marks.labels(mut v, s, own, t, base, room) }
+    vstack.kit.bars.rule(mut v, "rule", t.edge_on(base))
+    if note(s, sent) is .Some(why) { vstack.page.marks.callout(mut v, "note", why, room, t, base, sp) } else {
+        v.col("went", ui.Box { w: .Fixed(room), h: .Fixed(TEXT.line + UNDER + sp.body_small.line), gap: UNDER }) { mut v =>
+            vstack.kit.controls.clipped(mut v, "to", place(s, sent), TEXT.size, MEDIUM, t.ink, TEXT.line, room)
+            vstack.kit.controls.line(mut v, "when", when(s, sent), sp.body_small.size, REGULAR, t.quiet, sp.body_small.line)
+        }
+        if own.tasks.is_empty() { vstack.kit.controls.line(mut v, "none", NONE, TEXT.size, REGULAR, t.quiet, TEXT.line) } else {
+            v.col("tasks", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.items }) { mut v => for i in 0u64..own.tasks.len() { became(mut v, i, own.tasks[i], room, t, base) } }
+        }
+        if sent.href is .Some(href) { vstack.kit.bars.button(mut v, "chat", CHAT, CHAT, vstack.kit.icon.ARROW_UP_RIGHT, room, press, .Primary, t, base, .Link("$href")) }
+    }
+    let list = acts(s, own, sent)
+    if list.is_empty() { return }
+    let w = (room - (list.len() - 1u64).to_f32() * sp.items) / list.len().to_f32()
+    v.row("acts", ui.Box { w: .Fixed(room), h: .Fixed(press), gap: sp.items }) { mut v =>
+        for one in list { vstack.kit.bars.button(mut v, one.key, one.text, one.text, "", w, press, if one.main { .Primary } else { .Plain }, t, base, one.msg.clone()) }
+    }
+}
+
+/// A task that came of it, which opens.
+priv fn became(mut v: ui.View<vstack.page.Msg>, at: u64, own: vstack.contracts.IdeaTask, room: f32, t: vstack.kit.theme.Theme, base: ui.Color) {
+    let sp = t.space
+    let word = if at == 0u64 { "Became" } else { "and" }
+    let words = task_words(own)
+    let w = vstack.kit.marks.pill_width(words, true, sp)
+    let lead = vstack.kit.metrics.width("Became", TEXT.size, REGULAR).ceil()
+    v.row("task$at", ui.Box { w: .Fixed(room), h: .Fixed(vstack.kit.marks.PILL), gap: sp.items, align: .Center }) { mut v =>
+        vstack.kit.controls.clipped(mut v, "word", word, TEXT.size, REGULAR, t.quiet, TEXT.line, lead)
+        vstack.kit.marks.link_pill(mut v, "task", "Open ${own.key}, ${vstack.page.model.status_label(own.status)}", w, words, vstack.page.marks.status_tint(t, own.status, base), true, t, sp, .Task("${own.key}"))
+        vstack.kit.controls.clipped(mut v, "title", own.title, TEXT.size, REGULAR, t.ink, TEXT.line, (room - lead - w - 2.0 * sp.items).max(0.0))
+    }
+}

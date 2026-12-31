@@ -12,6 +12,14 @@ priv struct IdeaRow {
     priv text: str,
     priv archived_at: Option<str>,
     priv created_at: str,
+    priv message_id: Option<str>,
+    priv went_to: Option<str>,
+    priv thread_id: Option<str>,
+    priv state: Option<Word<vstack.contracts.CoordinatorMessageState>>,
+    priv error_kind: Option<Word<vstack.contracts.NoticeErrorKind>>,
+    priv reason: Option<str>,
+    priv asked_at: Option<str>,
+    priv moved_at: Option<str>,
 }
 
 @derive(sql.Row)
@@ -20,15 +28,40 @@ priv struct IdeaTagRow {
     priv tag: str,
 }
 
+@derive(sql.Row)
+priv struct IdeaTaskRow {
+    priv idea_id: str,
+    priv key: str,
+    priv title: str,
+    priv status: Word<vstack.contracts.TaskStatus>,
+}
+
+priv fn sent_of(row: IdeaRow) -> Option<vstack.contracts.IdeaSent> {
+    let .Some(id) = row.message_id.clone() else { return .None }
+    let .Some(state) = known(row.state) else { return .None }
+    .Some(vstack.contracts.IdeaSent {
+        id, project: row.went_to.clone() ?? "", thread: row.thread_id.clone() ?? "", state, error: known(row.error_kind), reason: row.reason.clone()
+        at: (if state is .Sent { row.moved_at.clone() } else { row.asked_at.clone() }) ?? ""
+    })
+}
+
 /// All of them, the newest first.
 pub fn list_ideas() -> Vec<vstack.contracts.Idea> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let tags: Map<str, Vec<str>> = Map.new()
     for own in rows<IdeaTagRow>(sql"SELECT idea_id, tag FROM idea_tags ORDER BY rowid")? { gather(mut tags, own.idea_id, own.tag.clone()) }
+    let tasks: Map<str, Vec<vstack.contracts.IdeaTask>> = Map.new()
+    for own in rows<IdeaTaskRow>(sql"SELECT i.idea_id, t.key, t.title, t.status FROM idea_tasks i JOIN tasks t ON t.id = i.task_id ORDER BY t.created_at, t.seq")? {
+        let all = tasks.get(own.idea_id) ?? []
+        all.push(vstack.contracts.IdeaTask { key: own.key.clone(), title: own.title.clone(), status: own.status.value })
+        tasks.insert(own.idea_id.clone(), move all)
+    }
     [vstack.contracts.Idea {
         id: row.id.clone(), project: row.project.clone(), tags: tags.get(row.id) ?? [], text: row.text.clone()
-        archived: row.archived_at is .Some(_), created_at: row.created_at.clone()
-    } for row in rows<IdeaRow>(sql"SELECT i.id, p.prefix AS project, i.text, i.archived_at, i.created_at
-        FROM ideas i LEFT JOIN projects p ON p.id = i.project_id ORDER BY i.created_at DESC, i.rowid DESC")?]
+        archived: row.archived_at is .Some(_), created_at: row.created_at.clone(), sent: sent_of(row), tasks: tasks.get(row.id) ?? []
+    } for row in rows<IdeaRow>(sql"SELECT i.id, p.prefix AS project, i.text, i.archived_at, i.created_at, i.message_id,
+            w.prefix AS went_to, m.thread_id, m.state, m.error_kind, m.reason, m.created_at AS asked_at, m.updated_at AS moved_at
+        FROM ideas i LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN coordinator_messages m ON m.id = i.message_id
+        LEFT JOIN projects w ON w.id = m.project_id ORDER BY i.created_at DESC, i.rowid DESC")?]
 }
 
 priv fn idea_text(text: str) -> str fails { vstack.contracts.VstackError } {
@@ -100,7 +133,38 @@ pub fn remove_idea(id: str) needs { Store } fails { vstack.contracts.VstackError
 }
 
 priv fn drop_idea(id: str) needs { Store } fails { vstack.contracts.VstackError } {
-    if !exists(sql"SELECT 1 AS found FROM ideas WHERE id = $id")? { fail no_idea(id) }
+    if idea_message(id)? is .Some(message) && !(message.state is .Sent) { unsend_idea(id, message)? }
+    exec(sql"DELETE FROM idea_tasks WHERE idea_id = $id")?
     exec(sql"DELETE FROM idea_tags WHERE idea_id = $id")?
     exec(sql"DELETE FROM ideas WHERE id = $id")?
+}
+
+/// The words of an idea.
+pub fn idea_words(id: str) -> str needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    one_cell(sql"SELECT text AS cell FROM ideas WHERE id = $id")? ?? fail no_idea(id)
+}
+
+/// The message an idea went with, none while it is open.
+pub fn idea_message(id: str) -> Option<vstack.contracts.CoordinatorMessage> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let _ = idea_words(id)?
+    let .Some(message) = one_cell(sql"SELECT message_id AS cell FROM ideas WHERE id = $id AND message_id IS NOT NULL")? else { return .None }
+    find_message(message)?
+}
+
+/// The idea goes with this message from now on, or with none.
+pub fn set_idea_message(id: str, message: Option<str>) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE ideas SET message_id = $message, updated_at = ${now_text()} WHERE id = $id")?
+}
+
+/// Takes back a message that has not arrived, as it was read. Inside a transaction: when a sender got it first, nothing changes.
+pub fn unsend_idea(id: str, seen: vstack.contracts.CoordinatorMessage) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    set_idea_message(id, .None)?
+    let gone = changed(sql"DELETE FROM coordinator_messages WHERE id = ${seen.id} AND state IN ('pending','failed') AND updated_at = ${seen.updated_at} AND tries = ${seen.tries} RETURNING 1 AS found")?
+    if !gone { fail rejection("conflict", "it is being sent right now; look again in a moment") }
+}
+
+/// The task came of this idea.
+priv fn link_idea(idea: str, task_id: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let _ = idea_words(idea)?
+    exec(sql"INSERT INTO idea_tasks (idea_id, task_id) VALUES ($idea, $task_id)")?
 }

@@ -33,6 +33,10 @@ pub struct State {
     pub tagging: Option<Whose> = .None
     pub tag: str = ""
     pub sheet: Sheet = .Idea
+    pub send: Sending = Sending {}
+    /// The person asked for another try, and what came of it is not known yet.
+    pub trying: bool = false
+    watch: u64 = 0u64
     /// The list that is open in a sheet, which `Overlay.Menu` cannot be.
     pub list: str = ""
     typed: u64 = 0u64
@@ -50,10 +54,24 @@ pub struct Fresh {
     pub wrong: str = ""
 }
 
+/// The idea that goes to a chat, in its dialog.
+pub struct Sending {
+    pub id: str = ""
+    /// The prefix of the project whose chat gets it.
+    pub project: str = ""
+    /// The message it went with before, as it was when the dialog opened.
+    pub last: Option<str> = .None
+    /// Pressed, and not answered yet.
+    pub waits: bool = false
+    /// It goes once its own words are saved.
+    held: bool = false
+    pub wrong: str = ""
+}
+
 priv struct Save { id: str, text: str, was: str }
 
 @derive(Copy, Eq, Show)
-pub enum Part { Open, Archived }
+pub enum Part { Open, Sent, Archived }
 
 /// Which of a part are in view.
 @derive(Eq, Show)
@@ -64,7 +82,7 @@ pub enum Whose { Fresh, Open }
 
 /// What the dialog of the screen shows.
 @derive(Copy, Eq, Show)
-pub enum Sheet { Idea, Whole, Delete }
+pub enum Sheet { Idea, Whole, Delete, Send }
 
 @derive(Eq, Show)
 pub enum Msg {
@@ -97,6 +115,17 @@ pub enum Msg {
     Copy
     AskDelete(ui.Id)
     Delete
+    AskSend(ui.Id)
+    /// The project at a place of [[projects]], whose chat gets it.
+    SendTo(u64)
+    Send
+    /// Takes it back before it arrives.
+    Unsend
+    /// Puts one that arrived among the open ones.
+    Reopen
+    TryNow
+    /// A look at one that has not arrived yet.
+    Watch(u64)
     /// After a clash: what is written here stays, or what the other wrote.
     Mine
     Theirs
@@ -109,12 +138,15 @@ pub enum Msg {
 /// The names under which `pieces` keeps what is written and how far things have moved.
 pub const NEW: str = "idea-new"
 pub const TEXT: str = "idea-text"
+/// What the person adds for the agent.
+pub const MORE: str = "idea-more-words"
 pub const PAGE: str = "ideas-page"
 pub const PANE: str = "ideas-pane"
 pub const PAPER: str = "idea-paper"
 /// The lists that open: the project of each one, and what else can be done with the one in view.
 pub const PROJECTS: str = "idea-project"
 pub const NEW_PROJECTS: str = "idea-new-project"
+pub const SEND_PROJECTS: str = "idea-send-project"
 pub const MENU: str = "idea-menu"
 
 /// As many as the list shows at first, and more each time it is asked to.
@@ -122,10 +154,23 @@ pub const PAGEFUL: u64 = 100u64
 priv const API: str = "/api/ideas"
 /// Long enough to go on with a sentence.
 priv const PAUSE_MS: i64 = 700
+/// How soon it looks again at one that is on its way, and at one that waits for T3 Code to open.
+priv const SOON_MS: i64 = 2_000
+priv const LATER_MS: i64 = 8_000
 
 pub fn all(s: vstack.page.State) -> Vec<vstack.contracts.Idea> { if s.ideas.report.data is .Some(own) { own.ideas.clone() } else { [] } }
 
-pub fn in_part(s: vstack.page.State, own: vstack.contracts.Idea) -> bool { own.archived == (s.ideas.part is .Archived) }
+pub fn part_of(own: vstack.contracts.Idea) -> Part { if own.archived { .Archived } else if own.sent is .Some(_) { .Sent } else { .Open } }
+
+pub fn in_part(s: vstack.page.State, own: vstack.contracts.Idea) -> bool { part_of(own) == s.ideas.part }
+
+priv fn by_id(s: vstack.page.State, id: str) -> Option<vstack.contracts.Idea> {
+    for own in all(s) { if own.id == id { return .Some(own.clone()) } }
+    .None
+}
+
+/// The one that is in the dialog to be sent.
+pub fn to_send(s: vstack.page.State) -> Option<vstack.contracts.Idea> { by_id(s, s.ideas.send.id) }
 
 pub fn project_name(s: vstack.page.State, prefix: str) -> str {
     let .Some(board) = s.board else { return "$prefix" }
@@ -280,7 +325,7 @@ priv fn restore(mut s: vstack.page.State, own: Save, clash: bool) {
     if s.ideas.loaded != own.id {
         for idea in all(s) { if idea.id == own.id {
             keep(mut s)
-            s.ideas.part = if idea.archived { .Archived } else { .Open }
+            s.ideas.part = part_of(idea)
             s.ideas.open = "${own.id}"
             load(mut s, idea)
             s.pieces.write(TEXT, own.text)
@@ -291,8 +336,55 @@ priv fn restore(mut s: vstack.page.State, own: Save, clash: bool) {
     s.ideas.clash = clash
 }
 
-priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
-    if key == "read" { s.ideas.report.read(status, body); settle(mut s); return }
+/// The dialog that sends one is in view.
+priv fn is_sending(s: vstack.page.State) -> bool { s.screen is .Ideas && s.overlay is .Screen && s.ideas.sheet is .Send }
+
+/// The one that was sent is in view, in its list.
+priv fn follow(mut s: vstack.page.State, id: str) {
+    s.ideas.part = .Sent
+    s.ideas.scope = .All
+    s.ideas.find = ""
+    s.ideas.tags_shown = false
+    s.ideas.most = PAGEFUL
+    s.ideas.open = "$id"
+    s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+}
+
+priv fn last_of(own: vstack.contracts.Idea) -> Option<str> { if own.sent is .Some(sent) { .Some(sent.id.clone()) } else { .None } }
+
+/// After an answer: what is over the page may be about an idea that is elsewhere now, and one on its way is looked at again.
+priv fn heard(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    settle(mut s)
+    if s.screen is .Ideas && s.overlay is .Screen {
+        if s.ideas.sheet is .Send {
+            // It went from another window, or the answer to this one was lost on its way.
+            let gone = if to_send(s) is .Some(own) { last_of(own) != s.ideas.send.last } else { true }
+            if gone && !s.ideas.send.waits {
+                let id = s.ideas.send.id.clone()
+                vstack.page.close(mut s, mut cmds)
+                if by_id(s, id) is .Some(own) && part_of(own) is .Sent { follow(mut s, id); settle(mut s) }
+            }
+        } else if s.ideas.open != "" && !(by_id(s, s.ideas.open) is .Some(own) && in_part(s, own)) { vstack.page.close(mut s, mut cmds) }
+    }
+    if s.ideas.trying {
+        s.ideas.trying = false
+        if shown(s) is .Some(own) && own.sent is .Some(sent) && vstack.page.ideas_sent.stage(sent) is .Closed { s.asks.push(.Say("T3 Code is still not open")) }
+    }
+    let wait: Option<i64> = .None
+    for own in all(s) { if own.sent is .Some(sent) && sent.waits {
+        if vstack.page.ideas_sent.stage(sent) is .OnWay { wait = .Some(SOON_MS) } else if wait is .None { wait = .Some(LATER_MS) }
+    } }
+    s.ideas.watch += 1u64
+    if s.screen is .Ideas && wait is .Some(ms) { cmds.after(std.time.millis(ms), .Ideas(.Watch(s.ideas.watch))) }
+}
+
+/// The board changed, and with it maybe the tasks that came of an idea.
+pub fn loaded(mut s: vstack.page.State) { if s.screen is .Ideas && all(s).any({ own => own.sent is .Some(_) }) { read(mut s) } }
+
+priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if key == "read" { s.ideas.report.read(status, body); heard(mut s, mut cmds); return }
+    // Whatever it says, the ideas say how it went.
+    if key == "retry" { read(mut s); return }
     let split = key.find(":") ?? return
     let (what, turn) = ("${key[..split]}", "${key[split + 1u64..]}")
     let good = s.ideas.report.saved(turn, status, body)
@@ -314,7 +406,17 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
             s.ideas.open = "${list[0u64].id}"
         }
         s.asks.push(.Say("Saved"))
-        settle(mut s)
+        heard(mut s, mut cmds)
+        return
+    }
+    if what == "send" { sent(mut s, good, mut cmds); return }
+    if what == "back" {
+        if good { s.asks.push(.Say("Back in Open")) } else {
+            s.asks.push(.Say("Not taken back. ${s.ideas.report.wrong}"))
+            s.ideas.report.wrong = ""
+            read(mut s)
+        }
+        heard(mut s, mut cmds)
         return
     }
     if what == "text" && std.mem.replace(mut s.ideas.saving, .None) is .Some(own) {
@@ -322,8 +424,70 @@ priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
         settle(mut s)
         // What was written while it was on its way.
         if good { keep(mut s) }
-    } else { settle(mut s) }
+        if s.ideas.send.held && s.ideas.saving is .None {
+            s.ideas.send.held = false
+            if good && !s.ideas.clash { post(mut s) } else {
+                s.ideas.send.waits = false
+                s.ideas.send.wrong = "Not sent. Its words could not be saved."
+            }
+        }
+    } else { heard(mut s, mut cmds) }
     if !good { s.asks.push(.Say("Not saved. ${s.ideas.report.wrong}")) }
+}
+
+priv fn ask_send(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(own) = shown(s) else { return }
+    stay(mut s, own.id)
+    if s.ideas.editing { done(mut s) }
+    let project = if own.sent is .Some(sent) { sent.project.clone() } else { own.project.clone() ?? "" }
+    s.ideas.send = Sending { id: own.id.clone(), project, last: last_of(own) }
+    s.pieces.write(MORE, "")
+    rise(mut s, .Send, opener, mut cmds)
+}
+
+/// Sends it, once what is written of it is saved.
+priv fn go(mut s: vstack.page.State) {
+    if s.ideas.send.waits || s.ideas.send.project == "" { return }
+    keep(mut s)
+    s.ideas.send.waits = true
+    s.ideas.send.wrong = ""
+    if s.ideas.saving is .Some(_) { s.ideas.send.held = true } else { post(mut s) }
+}
+
+priv fn post(mut s: vstack.page.State) {
+    let .Some(now) = s.ideas.report.data.clone() else { return }
+    let own = vstack.contracts.SendIdea { id: s.ideas.send.id.clone(), project: s.ideas.send.project.clone(), more: trimmed(s.pieces.written(MORE)), last: s.ideas.send.last.clone() }
+    let turn = s.ideas.report.change(move now)
+    send(mut s, "send", turn, "send", std.json.encode(own))
+}
+
+priv fn sent(mut s: vstack.page.State, good: bool, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.ideas.send.waits = false
+    if !good {
+        // The dialog stays with what was written, unless the next look says that it went all the same.
+        s.ideas.send.wrong = "Not sent. ${s.ideas.report.wrong}"
+        s.ideas.report.wrong = ""
+        if !is_sending(s) { s.asks.push(.Say("${s.ideas.send.wrong}")) }
+        read(mut s)
+        settle(mut s)
+        return
+    }
+    let id = s.ideas.send.id.clone()
+    if by_id(s, id) is .Some(own) && own.sent is .Some(it) { s.asks.push(.Say(vstack.page.ideas_sent.told(s, it))) }
+    if is_sending(s) {
+        vstack.page.close(mut s, mut cmds)
+        follow(mut s, id)
+    }
+    heard(mut s, mut cmds)
+}
+
+/// Asks the server to take back the one in view, or to open it again.
+priv fn take_back(mut s: vstack.page.State, path: str) {
+    let .Some(own) = shown(s) else { return }
+    let .Some(now) = s.ideas.report.data.clone() else { return }
+    stay(mut s, own.id)
+    let turn = s.ideas.report.change(move now)
+    send(mut s, "back", turn, path, std.json.encode(Name { id: own.id.clone() }))
 }
 
 priv fn add(mut s: vstack.page.State) {
@@ -420,7 +584,7 @@ priv fn archive(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     if s.overlay is .Screen { vstack.page.close(mut s, mut cmds) }
     s.ideas.open = ""
     change(mut s, vstack.contracts.IdeaChange { id: own.id.clone(), archived: .Some(!own.archived) }, "change")
-    s.asks.push(.Say(if own.archived { "Back in Open" } else { "Archived" }))
+    s.asks.push(.Say(if own.archived { if own.sent is .Some(_) { "Back in Sent" } else { "Back in Open" } } else { "Archived" }))
     settle(mut s)
 }
 
@@ -450,7 +614,7 @@ pub fn wrote(mut s: vstack.page.State, name: str, mut cmds: ui.Cmds<vstack.page.
 /// The new one opens when the keyboard comes to it, and does not fold under what the person goes on to press.
 pub fn looked(mut s: vstack.page.State) { for (name, own) in s.pieces.drafts { if name == NEW && own.focused { s.ideas.fresh.open = true } } }
 
-pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Look || msg is .Settled(_) }
+pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Look || msg is .Settled(_) || msg is .Watch(_) }
 
 pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
     match move msg {
@@ -524,6 +688,20 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .AskDelete(opener) => { if shown(s) is .Some(own) { stay(mut s, own.id) }; rise(mut s, .Delete, opener, mut cmds) }
         .Delete => delete(mut s, mut cmds),
+        .AskSend(opener) => ask_send(mut s, opener, mut cmds),
+        .SendTo(at) => {
+            s.ideas.list = ""
+            s.ideas.send.project = projects(s)[at].clone()
+            s.ideas.send.wrong = ""
+        }
+        .Send => go(mut s),
+        .Unsend => take_back(mut s, "unsend"),
+        .Reopen => take_back(mut s, "reopen"),
+        .TryNow => if shown(s) is .Some(own) && own.sent is .Some(sent) && !s.ideas.trying {
+            s.ideas.trying = true
+            s.asks.push(.Call { key: "ideas:retry", method: "POST", path: "/api/messages/${sent.id}/retry", body: "{}" })
+        },
+        .Watch(turn) => if turn == s.ideas.watch && s.screen is .Ideas && !s.hidden { read(mut s) },
         .Mine => {
             s.ideas.clash = false
             s.ideas.report.wrong = ""
@@ -535,6 +713,6 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             if shown(s) is .Some(own) { load(mut s, own) }
         }
         .Settled(typed) => if typed == s.ideas.typed { keep(mut s) },
-        .Answered(key, status, body) => answered(mut s, key, status, body),
+        .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
     }
 }

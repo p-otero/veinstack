@@ -1,0 +1,92 @@
+/// The dialog that sends an idea to the chat that coordinates a project.
+namespace vstack.page.ideas_send
+
+priv const REGULAR: u8 = vstack.kit.metrics.REGULAR
+priv const LEAST: f32 = 64.0
+pub const PROJECT: str = "Project"
+priv const CHOOSE: str = "Choose a project"
+priv const NOTE: str = "It goes with your words as they are, and asks the agent to talk it over with you before it makes any task."
+
+/// The chat that would get it.
+@derive(Copy)
+priv enum Way { Choose, None, To { liveness: Option<vstack.contracts.Liveness> } }
+
+priv fn way(s: vstack.page.State) -> Way {
+    let own = s.ideas.send.project
+    if own == "" { return .Choose }
+    let .Some(board) = s.board else { return .To { liveness: .None } }
+    for project in board.projects { if project.prefix == own { return if project.coordinator is .Some(chat) { .To { liveness: chat.liveness } } else { .None } } }
+    .None
+}
+
+priv fn choice(s: vstack.page.State, liveness: Option<vstack.contracts.Liveness>) -> vstack.kit.entry.Choice {
+    let now = match liveness {
+        .Some(.Running) => "At work now, and sees it all the same. ",
+        .Some(.WaitingInput) => "It waits for an answer of yours. ",
+        .Some(.SuspectDead) => "",
+        _ => "Free now. ",
+    }
+    vstack.kit.entry.Choice { title: "The Meta Thread of ${vstack.page.ideas.project_name(s, s.ideas.send.project)}", note: "${now}It knows the project and can turn the idea into tasks." }
+}
+
+priv fn missing(s: vstack.page.State) -> vstack.page.marks.Callout {
+    let name = vstack.page.ideas.project_name(s, s.ideas.send.project)
+    vstack.page.marks.Callout { tone: .Warning, mark: vstack.kit.icon.TRIANGLE_ALERT, title: "$name has no Meta Thread yet", text: "Write /vstack in one of its chats in T3 Code, and that chat coordinates it.", small: true }
+}
+
+priv fn spec(room: f32) -> vstack.page.area.Spec {
+    vstack.page.area.Spec { name: "${vstack.page.ideas.MORE}", after: vstack.page.dialog.button_id("Cancel"), label: "Add something for the agent (optional)", hint: "Add something for the agent (optional)", w: room, least: LEAST }
+}
+
+pub fn more_id() -> ui.Id { vstack.page.area.field_id(vstack.page.dialog.body_id(), vstack.page.ideas.MORE) }
+
+/// The heights of its parts, one after the other.
+priv fn height(s: vstack.page.State, way: Way, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    let h = vstack.kit.select.height(sp)
+    match way {
+        .Choose => {}
+        .None => h += sp.group + vstack.page.marks.callout_height(missing(s), room, sp),
+        .To { liveness } => h += vstack.kit.entry.choice_height(choice(s, liveness), room, sp) + vstack.page.area.height(s, spec(room), sp, sp.entry()) + vstack.kit.prose.height(NOTE, sp.body_small, REGULAR, room) + 3.0 * sp.group,
+    }
+    h
+}
+
+/// How far down its list of projects ends when it is open.
+priv fn drop_end(s: vstack.page.State, way: Way, room: f32, sp: vstack.kit.theme.Space) -> f32 {
+    if !vstack.page.ideas.is_listing(s, vstack.page.ideas.SEND_PROJECTS) { return 0.0 }
+    let top = if way is .To { liveness } { vstack.kit.entry.choice_height(choice(s, liveness), room, sp) + sp.group } else { 0.0 }
+    top + vstack.kit.select.height(sp) + vstack.kit.select.drop_height(vstack.page.ideas.projects(s).len(), sp)
+}
+
+pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    let .Some(own) = vstack.page.ideas.to_send(s) else { return }
+    let sp = t.space
+    let room = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, sp)
+    let way = way(s)
+    let face = vstack.view.note_face(own.text)
+    let said = vstack.kit.metrics.fit("“${if face.marked { face.title } else { own.text.replace("\n", " ") }}”", vstack.kit.theme.TEXT.size, REGULAR, room * 1.8)
+    let buttons: Vec<vstack.page.dialog.Button> = [vstack.page.dialog.Button { text: "Cancel", look: .Plain, msg: .Close }]
+    if way is .To { liveness: _ } { buttons.push(vstack.page.dialog.Button { text: "Send", look: .Primary, msg: .Ideas(.Send), waits: s.ideas.send.waits }) }
+    let frame = vstack.page.dialog.Frame { title: "Send this idea", about: said, maximizable: false, wrong: "${s.ideas.send.wrong}", body: height(s, way, room, sp).max(drop_end(s, way, room, sp)), buttons: move buttons }
+    vstack.page.dialog.draw_in(mut v, s, frame, t) { mut v, t => body(mut v, s, way, room, t) }
+}
+
+priv fn body(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, way: Way, room: f32, t: vstack.kit.theme.Theme) {
+    let sp = t.space
+    if way is .To { liveness } { vstack.kit.entry.only_choice(mut v, choice(s, liveness), room, t, t.dialog) }
+    let own = vstack.kit.select.Select {
+        name: "$PROJECT", options: [if prefix == "" { "$CHOOSE" } else { vstack.page.ideas.project_name(s, prefix) } for prefix in vstack.page.ideas.projects(s)]
+        picked: vstack.page.ideas.project_at(s, s.ideas.send.project), open: vstack.page.ideas.is_listing(s, vstack.page.ideas.SEND_PROJECTS)
+    }
+    let opener = vstack.kit.select.trigger_id(v.scope_id(), PROJECT)
+    vstack.kit.select.draw(mut v, own, room, t, t.dialog, .Ideas(.Turn("${vstack.page.ideas.SEND_PROJECTS}", opener)), |at: u64| -> vstack.page.Msg { .Ideas(.SendTo(at)) })
+    match way {
+        .Choose => {}
+        .None => vstack.page.marks.callout(mut v, "missing", missing(s), room, t, t.dialog, sp),
+        .To { liveness: _ } => {
+            v.key(.Enter, ui.Mods { cmd: true }, .Ideas(.Send))
+            vstack.page.area.draw(mut v, s, spec(room), t, sp.entry())
+            vstack.kit.prose.draw(mut v, "note", NOTE, sp.body_small, REGULAR, t.quiet, room)
+        }
+    }
+}

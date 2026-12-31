@@ -1,0 +1,128 @@
+namespace vstack.work
+
+priv const LATER: DrainLimits = DrainLimits { stale_sending_ms: STALE_SENDING_MS }
+
+priv fn new_idea(words: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } { vstack.store.add_idea(vstack.contracts.NewIdea { text: words.clone() })? }
+
+priv fn the_idea() -> vstack.contracts.Idea needs { vstack.store.Store } fails { vstack.contracts.VstackError } { vstack.store.list_ideas()?[0].clone() }
+
+priv fn last_of(own: vstack.contracts.Idea) -> Option<str> { if own.sent is .Some(sent) { .Some(sent.id.clone()) } else { .None } }
+
+/// The chat takes the words, as T3 Code writes them down.
+priv fn lands(state: str, text: str) needs { vstack.sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    let words = text.replace("\n", "\\n").replace("'", "''")
+    change(state, "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, updated_at, payload_json) VALUES ('landed', '$THREAD', 'r', 'user', '${minutes_ago(0)}', '', '{\"createdBy\":\"user\",\"text\":\"$words\"}')")?
+}
+
+test "an idea goes once, with its words, what the person adds and how to link its task" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-idea-sent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), chat_of(THREAD, "completed", minutes_ago(9), .Some(minutes_ago(8))))?
+        let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .None })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let id = new_idea("Swap berths\n\n- by phone")?
+                let ask = vstack.contracts.SendIdea { id: id.clone(), project: "T", more: "  Before summer. " }
+                assert said(try send_idea(ask)) == "no_coordinator: demo has no Meta Thread yet; write /vstack in one of its chats in T3 Code"
+                assert the_idea()?.sent is .None
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let message = send_idea(ask)?
+                assert said(try send_idea(ask)).starts_with("conflict: ")
+                assert said(try send_idea(vstack.contracts.SendIdea { last: last_of(the_idea()?), ..ask.clone() })).starts_with("conflict: ")
+                send_message(state, message)?
+                drain_coordinator_messages("", state, LATER)?
+                let sent = sent_so_far(fake)
+                assert sent.len() == 1
+                assert sent[0].starts_with("$THREAD: The person sends you an idea from VeinStack. Word for word:\n\nSwap berths\n\n- by phone\n\nWhat they add:\n\nBefore summer.\n\n")
+                assert sent[0].contains("--idea $id ")
+                assert the_idea()?.sent is .Some(own) && own.state is .Sent && !is_idea_waiting(own)
+                assert said(try unsend_idea(state, id)) == "conflict: it had already arrived"
+                // The same press again, from a window that still shows it open.
+                assert said(try send_idea(ask)).starts_with("conflict: ")
+                let again = send_idea(vstack.contracts.SendIdea { last: last_of(the_idea()?), more: "", ..ask.clone() })?
+                assert !again.text.contains("What they add") && again.id != message.id
+                assert said(try reopen_idea(id)).starts_with("conflict: ")
+                send_message(state, again)?
+                reopen_idea(id)?
+                assert the_idea()?.sent is .None && sent_so_far(fake).len() == 2
+            }
+        }
+    }
+}
+
+test "an idea cut half way is looked for in the chat, and never goes twice" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-idea-cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), chat_of(THREAD, "completed", minutes_ago(9), .Some(minutes_ago(8))))?
+        let fake = sender(.Failed { error_kind: "unreachable", reason: .Some("no answer") })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let id = new_idea("It's Swap berths")?
+                let ask = vstack.contracts.SendIdea { id: id.clone(), project: "T" }
+                let message = send_idea(ask)?
+                // VeinStack ends while it sends: nobody can say whether it arrived.
+                assert vstack.store.claim_message(message)?
+                assert said(try unsend_idea(state, id)).starts_with("conflict: it is being sent")
+                assert the_idea()?.sent is .Some(_)
+                lands(state, message.text)?
+                provide { Later(STALE_SENDING_MS + 1000) } { drain_coordinator_messages("", state, LATER)? }
+                assert sent_so_far(fake).is_empty()
+                assert the_idea()?.sent is .Some(own) && own.state is .Sent
+                // The next one fails and arrives all the same: it cannot be taken back.
+                let second = send_idea(vstack.contracts.SendIdea { last: last_of(the_idea()?), more: "again", ..ask.clone() })?
+                send_message(state, second)?
+                assert the_idea()?.sent is .Some(own) && own.state is .Failed && is_idea_waiting(own)
+                change(state, "DELETE FROM orchestration_v2_projection_messages")?
+                lands(state, second.text)?
+                assert said(try unsend_idea(state, id)) == "conflict: it had already arrived"
+                assert the_idea()?.sent is .Some(own) && own.state is .Sent
+                assert sent_so_far(fake).len() == 1
+            }
+        }
+    }
+}
+
+test "an idea that waits can be taken back, and one that cannot arrive can go again" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-idea-waits")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), chat_of(THREAD, "completed", minutes_ago(9), .Some(minutes_ago(8))))?
+        let closed = sender(.Failed { error_kind: "server_not_running", reason: .Some("T3 Code is closed") })
+        defer std.sync.Shared.release_mutex(move closed)
+        let gone = sender(.Failed { error_kind: "thread_not_found", reason: .Some("no such thread") })
+        defer std.sync.Shared.release_mutex(move gone)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let id = new_idea("Swap berths")?
+                let ask = vstack.contracts.SendIdea { id: id.clone(), project: "T" }
+                provide { FakeSender(closed) } {
+                    send_message(state, send_idea(ask)?)?
+                    assert the_idea()?.sent is .Some(own) && is_idea_waiting(own) && own.error is .Some(.ServerNotRunning)
+                    unsend_idea(state, id)?
+                    assert the_idea()?.sent is .None
+                    provide { Later(3_600_000) } { drain_coordinator_messages("", state, LATER)? }
+                    assert sent_so_far(closed).len() == 1
+                }
+                provide { FakeSender(gone) } {
+                    send_message(state, send_idea(ask)?)?
+                    assert the_idea()?.sent is .Some(own) && !is_idea_waiting(own)
+                    let again = send_idea(vstack.contracts.SendIdea { last: last_of(the_idea()?), ..ask.clone() })?
+                    assert vstack.store.list_undelivered_messages(vstack.domain.iso_text(now_ms()), "m")?.len() == 1
+                    assert again.state is .Pending
+                    // Removing the idea takes back what had not gone.
+                    vstack.store.remove_idea(id)?
+                    assert vstack.store.list_undelivered_messages(vstack.domain.iso_text(now_ms()), "m")?.is_empty()
+                }
+            }
+        }
+    }
+}
