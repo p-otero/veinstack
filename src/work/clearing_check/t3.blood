@@ -1,0 +1,88 @@
+/// An invented T3 Code. It keeps its chats as the real one does, and refuses to write in a chat while anything stands in the
+/// way: what the server sent then would be lost.
+namespace vstack.clearing_check
+
+priv const TABLES: str = "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT, thread_id TEXT, child_thread_id TEXT, started_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT, thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, thread_id TEXT, provider TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT, thread_id TEXT, provider_thread_id TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT, thread_id TEXT, kind TEXT, status TEXT, created_at TEXT, resolved_at TEXT);"
+
+@derive(sql.Row)
+priv struct TextRow { text: str }
+
+priv fn no_state(e: sql.Error) -> Wrong { wrong("the invented T3 Code keeps its chats", "$e") }
+
+priv fn create_state(state: str) needs { vstack.sqlite.Sys } fails { Wrong } {
+    try { provide { vstack.sqlite.Open(state, vstack.sqlite.Options {}) } { sql.exec_script(TABLES)? } } catch { e => fail no_state(e) }
+}
+
+/// All of them or none, so that nobody reads a turn without its message.
+priv fn change(state: str, changes: Vec<sql.Query>) needs { vstack.sqlite.Sys } fails { Wrong } {
+    try {
+        provide { vstack.sqlite.Open(state, vstack.sqlite.Options {}) } {
+            // Closing it with nothing committed leaves all as it was.
+            let id = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(id) } { for one in changes { let _ = one.exec()? } }
+            sql.Db.commit(id)?
+        }
+    } catch { e => fail no_state(e) }
+}
+
+/// The first column, called `text`, of each row.
+priv fn texts(state: str, query: sql.Query) -> Vec<str> needs { vstack.sqlite.Sys } fails { Wrong } {
+    try { provide { vstack.sqlite.Open(state, vstack.sqlite.Options {}) } { [row.text.clone() for row in query.query_as<TextRow>()?] } } catch { e => fail no_state(e) }
+}
+
+/// The context a chat has now.
+priv fn context_of(state: str, thread: str) -> str needs { vstack.sqlite.Sys } fails { Wrong } {
+    let found = texts(state, sql"SELECT json_extract(payload_json, '$$.activeProviderThreadId') AS text FROM orchestration_v2_projection_threads WHERE thread_id = $thread")?
+    if found.is_empty() { fail wrong("there is a chat $thread", "none") }
+    found[0].clone()
+}
+
+priv fn stands_in_the_way(state: str, thread: str, context: str) -> bool needs { vstack.sqlite.Sys } fails { Wrong } {
+    !texts(state, sql"SELECT run_id AS text FROM orchestration_v2_projection_runs WHERE thread_id = $thread AND status <> 'completed'
+        UNION ALL SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests WHERE thread_id = $thread AND resolved_at IS NULL
+        UNION ALL SELECT provider_thread_id FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = $context AND json_array_length(payload_json, '$$.pendingBackgroundTasks') > 0")?.is_empty()
+}
+
+/// Beside its database while the T3 Code is closed for the chat.
+priv fn closed_mark(state: str, thread: str) -> str { "$state.closed-${thread.replace(":", "-")}" }
+
+/// A turn that starts with a message of `by`.
+priv fn turn_begins(thread: str, id: str, at: str, by: str, text: str) -> Vec<sql.Query> {
+    [
+        sql"INSERT INTO orchestration_v2_projection_runs VALUES (${"run-$id"}, $thread, 9, 'running', $at, NULL, '{}')",
+        sql"INSERT INTO orchestration_v2_projection_messages VALUES (${"m-$id"}, $thread, ${"run-$id"}, 'user', $at, $at, json_object('createdBy', $by, 'text', $text))",
+    ]
+}
+
+/// `t3 thread send --json [--fresh] THREAD -`, with the text on stdin.
+priv fn answer_as_t3(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, vstack.sqlite.Sys } fails { Wrong, std.sys.IoError } {
+    let text = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+    let state = std.sys.Env.var("VSTACK_T3_STATE") ?? ""
+    let thread = args[args.len() - 2].clone()
+    if std.sys.Fs.exists(closed_mark(state, thread))? {
+        std.sys.Stdio.eprintln("T3 Code server is not running")
+        return 1
+    }
+    if stands_in_the_way(state, thread, context_of(state, thread)?)? {
+        std.sys.Stdio.eprintln("lost: something stood in the way")
+        return 3
+    }
+    let id = "${std.sys.Clock.now()}"
+    let changes: Vec<sql.Query> = []
+    if args.contains("--fresh") {
+        let context = "context-$id"
+        changes.push(sql"INSERT INTO orchestration_v2_projection_provider_threads VALUES ($context, $thread, 'x', '{}')")
+        changes.push(sql"UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$$.activeProviderThreadId', $context) WHERE thread_id = $thread")
+    }
+    for one in turn_begins(thread, id, now_text(), "agent", text) { changes.push(one.clone()) }
+    change(state, changes)?
+    std.sys.Stdio.write_out("{\"threadId\":${std.json.encode(thread)},\"messageId\":\"m-$id\",\"runId\":\"run-$id\",\"delivery\":\"started\"}\n")?
+    0
+}

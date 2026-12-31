@@ -1,0 +1,70 @@
+/// The two other ways in: the MCP server that a chat keeps open, and the board.
+namespace vstack.clearing_check
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":-1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"check\",\"version\":\"1\"}}}
+{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}
+"
+priv const MCP_NS: u64 = 15_000_000_000
+
+priv fn results_in(out: str) -> u64 { [line.clone() for line in out.split("\n") if line.contains("\"result\"")].len() }
+
+/// Reads until each of `calls` and the greeting have their answer, or time is up.
+priv fn read_answers(mut server: std.sys.IoChild, calls: u64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + MCP_NS
+    loop {
+        let text = std.text.from_utf8_lossy(out.view_of())
+        let now = std.sys.Clock.now()
+        if results_in(text) > calls || now >= until { return text }
+        if server.read_stdout_within(mut out, until - now)? == 0 { return std.text.from_utf8_lossy(out.view_of()) }
+    }
+}
+
+/// What each call of the `run` tool answers, in the order they were asked. `calls` are their arguments in JSON.
+pub fn Chat.by_mcp(chat: Chat, calls: Vec<str>) -> Vec<str> needs { World } fails { Wrong } {
+    let asked = HELLO.clone()
+    for at in 0u64..calls.len() { asked.push("{\"jsonrpc\":\"2.0\",\"id\":$at,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":${calls[at]}}}\n") }
+    let out = try {
+        let server = std.sys.spawn_io(vstack_of(chat.place, ["mcp"], chat.app, chat.thread), std.sys.SpawnOptions.piped())?
+        let sent: Result<(), std.sys.IoError> = try server.write_all(asked)
+        let read: Result<str, std.sys.IoError> = try read_answers(mut server, calls.len())
+        std.sys.IoChild.abort(move server)
+        sent?
+        read?
+    } catch { e => fail wrong("the answers by MCP", "$e") }
+    expect(results_in(out) > calls.len(), "the answers by MCP", out)?
+    let said: Vec<str> = ["" for _ in 0u64..calls.len()]
+    for line in out.trim().split("\n") {
+        let answer = json_in(line, "each answer by MCP is a line of JSON")?
+        let .Some(id) = field(answer, "id")?.as_i64() else { continue }
+        if id < 0 { continue }
+        let parts: Vec<str> = []
+        for part in list_in(field(answer, "result")?, "content")? { parts.push(text_in(part, "text")?) }
+        said[id.to_u64()] = std.text.join(parts, "\n")
+    }
+    said
+}
+
+/// An answer of the board, which has to be a good one.
+priv fn over_http(request: http.ClientRequest) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Wrong } {
+    provide { tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try { http.execute_with_redirects(request, http.RedirectConfig {})?.filter_status_ok()?.text()? } catch { e => fail wrong("the board answers", "$e") }
+    }
+}
+
+priv fn board_says(place: Place, path: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Wrong } {
+    over_http(http.ClientRequest.get("http://localhost:${place.port}$path"))?
+}
+
+/// The person chooses the first option of a question, as the page does.
+priv fn person_answers(place: Place, title: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Wrong } {
+    let token = before(after(board_says(place, "/")?, "\"token\":\"")?, "\"")
+    let waiting = board_says(place, "/api/questions?state=waiting")?
+    let found: Option<str> = .None
+    for own in list_in(json_in(waiting, "the questions are JSON")?, "questions")? { if text_in(own, "title")? == title { found = .Some(text_in(own, "id")?) } }
+    let .Some(id) = found else { fail wrong("$title waits on the board", waiting) }
+    let request = try {
+        http.ClientRequest.post("http://localhost:${place.port}/api/answers").with_header("origin", "http://localhost:${place.port}")?.with_header("content-type", "application/json")?.with_header("x-vstack-board-token", token)?
+    } catch { _ => fail wrong("the board gives a token", token) }
+    let _ = over_http(request.with_bytes_body(std.bytes.of_str("{\"answers\":[{\"question\":\"$id\",\"option\":\"o1\"}]}")))?
+}

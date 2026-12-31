@@ -1,0 +1,101 @@
+/// `EXE [FOLDER]`: how a long chat starts clean by itself, with the real program, its `vstack serve` and an invented T3 Code that
+/// is this same program. With FOLDER the first message of each chat is left there.
+namespace vstack.clearing_check
+
+/// What the environment of this computer says of these is not for the ones that are started here.
+priv fn env_of(dir: str) -> Vec<str> needs { std.sys.Env } {
+    let own: Vec<(str, str)> = [
+        ("VSTACK_HOME", "$dir/home"), ("NF_HOME", "$dir/nf"), ("LOCALAPPDATA", "$dir/local"), ("VSTACK_T3_STATE", "$dir/t3/userdata/statev2.sqlite"), ("VSTACK_T3_CLI", "$dir/bin/t3.cmd"),
+        ("NF_T3_STATE", "$dir/none"), ("VSTACK_PI_SESSIONS", "$dir/pi"), ("NF_PI_SESSIONS", "$dir/pi"), ("VSTACK_OFFLINE", "1"),
+    ]
+    let taken: Vec<str> = [name.clone() for (name, _) in own]
+    taken.push("T3CODE_THREAD_ID")
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { if !name.is_empty() && !name.starts_with("=") && !taken.contains(std.text.ascii_upper_str(name)) { out.push("$name=$value") } }
+    for (name, value) in own { out.push("$name=$value") }
+    out
+}
+
+priv fn free_port() -> i64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0), std.sys.ListenOptions {})?
+    let port: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(listener)
+    std.sys.Net.close_quiet(move listener)
+    port?.to_i64()
+}
+
+/// The server outlives this command, so its output is nobody's: a pipe would stay open with it.
+priv fn start_server(place: Place) needs { std.sys.Process } fails { Wrong } {
+    let ended = try {
+        let child = std.sys.spawn_io(vstack_of(place, ["serve", "--background", "--port", "${place.port}"], place.dir, ""), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true })?
+        std.sys.IoChild.wait(move child)?
+    } catch { e => fail no_system(e) }
+    expect(ended == .Code(0), "vstack serve starts", "it does not")?
+}
+
+priv fn told(place: Place, story: Story) -> Option<Wrong> needs { World, Online } {
+    let done: Result<(), Wrong> = try tell_story(place, story)
+    done.err()
+}
+
+/// How many stories were not so.
+priv fn all_stories(place: Place) -> u64 needs { World, Online, std.sys.Stdio, std.tasks.Tasks } fails { Wrong } {
+    put("${place.dir}/home/config.yaml", "serve:\n  autoStart: false\n")?
+    put("${place.dir}/t3/caches/harbour.json", "{\"instanceId\":\"harbour\",\"displayName\":\"harbour\",\"enabled\":true,\"installed\":true,\"models\":[{\"slug\":\"gull-5\",\"name\":\"Gull 5\"}]}")?
+    let own = try { std.sys.Process.self_path()? } catch { e => fail no_system(e) }
+    put("${place.dir}/bin/t3.cmd", "@\"$own\" %*\r\n")?
+    try { std.sys.Fs.make_dir_all("${place.dir}/t3/userdata")? } catch { e => fail no_system(e) }
+    create_state(place.state)?
+    let _ = new_chat(place, "first", "FT", .InItsTurns)?
+    start_server(place)?
+    // Each has its own projects, and most of what they do is wait.
+    let stories: Vec<Story> = [.InItsPlace(.InItsTurns), .InItsPlace(.AsAWhole), .PersonFirst, .WithoutAWord, .AskedInChat, .NobodyWrites]
+    let ends = std.tasks.par_map(stories.view_of(), { story => told(place, story) })
+    let failed: u64 = 0
+    for at in 0u64..stories.len() {
+        let name = name_of(stories[at])
+        if ends[at] is .Some(bad) {
+            failed += 1
+            say("FAIL $name\n     ${bad.what}: ${bad.there}")
+        } else { say("ok   $name") }
+    }
+    if failed > 0 { if (try std.sys.Fs.read("${place.dir}/home/serve.log")) is .Ok(log) { say(std.text.from_utf8_lossy(log)) } }
+    failed
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The server lets go of its files a moment after it ends.
+priv fn clear_away(place: Place) needs { World, std.sys.Stdio } {
+    let _ = try ran(vstack_of(place, ["serve", "stop"], place.dir, ""), "")
+    for _ in 0u64..50 {
+        let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(place.dir)
+        if gone is .Ok(_) { return }
+        wait_ms(100)
+    }
+    say("${place.dir} could not be removed")
+}
+
+fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(word) { args.push(word) }
+    provide { std.tasks.PoolTasks, vstack.sqlite.Sys, http.DnsLookup } {
+        if args.len() > 3 && args[0] == "thread" {
+            return try { answer_as_t3(args)? } catch { Wrong { what, there } => { std.sys.Stdio.eprintln("$what: $there"); 2u8 }, std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("${std.sys.IoError { kind, path }}"); 2u8 } }
+        }
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: blood run vstack.clearing_check.main -- VSTACK_EXE [FOLDER]")
+            return 2
+        }
+        let dir = "${std.sys.Fs.resolve(std.sys.temp_dir())?.replace("\\", "/")}/vstack-clear-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(dir)?
+        let keep: Option<str> = if args.len() > 1 { .Some(std.sys.Fs.resolve(args[1])?) } else { .None }
+        let place = Place { exe: std.sys.Fs.resolve(args[0])?, dir, state: "$dir/t3/userdata/statev2.sqlite", env: env_of(dir), port: free_port()?, keep }
+        let failed: Result<u64, Wrong> = try all_stories(place)
+        clear_away(place)
+        match failed {
+            .Ok(0) => 0,
+            .Ok(_) => 1,
+            .Err(bad) => { say("FAIL ${bad.what}: ${bad.there}"); 1 }
+        }
+    }
+}
