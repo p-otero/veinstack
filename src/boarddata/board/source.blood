@@ -7,6 +7,8 @@ pub struct LiveOptions {
     pub prices: vstack.usage.PriceFiles,
     /// Milliseconds between telemetry syncs; none leaves only the asked ones.
     pub sync_interval_ms: Option<i64>,
+    /// The folders of the person.
+    pub homes: vstack.disk.Homes,
 }
 
 /// What a running board keeps between requests.
@@ -18,20 +20,23 @@ pub struct LiveBoard {
     priv prices: vstack.usage.PriceMemory,
     priv scheduler: vstack.usage.SyncScheduler,
     priv outbox: vstack.work.Outbox,
+    priv freeing: Freeing,
 }
 
 pub fn LiveBoard.new(move options: LiveOptions) -> LiveBoard {
     let outbox = vstack.work.Outbox.new(options.t3_state, vstack.work.OUTBOX_INTERVAL_MS)
-    LiveBoard { options: move options, opened: std.sync.Shared.new_mutex(false), cache: BoardCache.new(), prices: vstack.usage.PriceMemory.new(), scheduler: vstack.usage.SyncScheduler.new(), outbox: move outbox }
+    let freeing = Freeing.new(FreePlace { home: options.store.home.clone(), t3_state: options.t3_state.clone(), homes: options.homes.clone() })
+    LiveBoard { options: move options, opened: std.sync.Shared.new_mutex(false), cache: BoardCache.new(), prices: vstack.usage.PriceMemory.new(), scheduler: vstack.usage.SyncScheduler.new(), outbox: move outbox, freeing: move freeing }
 }
 
 pub fn LiveBoard.release(move board: LiveBoard) {
-    let LiveBoard { opened, cache, prices, scheduler, outbox, .. } = move board
+    let LiveBoard { opened, cache, prices, scheduler, outbox, freeing, .. } = move board
     std.sync.Shared.release_mutex(move opened)
     BoardCache.release(move cache)
     vstack.usage.PriceMemory.release(move prices)
     vstack.usage.SyncScheduler.release(move scheduler)
     vstack.work.Outbox.release(move outbox)
+    Freeing.release(move freeing)
 }
 
 /// What reaches the store, for as many tasks as ask.
@@ -459,21 +464,29 @@ priv fn LiveBoard.run_outbox(board: LiveBoard, stopping: std.sync.Channel<bool>)
 
 /// The syncs have connections of their own, so the store is migrated here first: two that find a new
 /// home at once would both create it.
-priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git, vstack.work.T3Sender, vstack.usage.SyncWork, std.tasks.Tasks } {
+/// What the person asks to delete, and looking at what could be.
+priv fn LiveBoard.run_freeing(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.disk.DiskSystem, vstack.board.WindowsProcesses } {
+    provide { vstack.sqlite.Through } { board.freeing.work(stopping) }
+}
+
+priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, std.tasks.Tasks } {
     let _ = try board.open()
     // Read before anybody asks: Telemetry would wait for it the first time.
     let _ = try board.prices.load(board.options.prices)
     tidy_copies(board.options.store.home, true)
     scope {
         let outbox = fork { board.run_outbox(stopping) }
+        let freeing = fork { board.run_freeing(stopping) }
         board.scheduler.run(board.options.sync_interval_ms, vstack.usage.ATTEMPT_WATCH_INTERVAL_MS, stopping)
+        board.freeing.jobs.close()
         let _ = std.tasks.Task.join(move outbox)
+        let _ = std.tasks.Task.join(move freeing)
     }
 }
 
 /// The board's data from the store of this machine, its repositories, T3 and GitHub.
 pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.board.BoardSource needs {
-    SharedStore, vstack.store.Connection, vstack.sources.Git, Gh, Located, Icu, vstack.disk.DiskSystem, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.video.VideoDecoder, std.sys.Process, std.tasks.Tasks
+    SharedStore, vstack.store.Connection, vstack.sources.Git, Gh, Located, Icu, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.video.VideoDecoder, std.sys.Process, std.tasks.Tasks
 } {
     fn projects() -> Vec<vstack.board.ProjectRef> fails { vstack.board.SourceError } { answered(try read_projects(board))? }
     fn board(query: vstack.board.BoardQuery) -> vstack.board.BoardAnswer fails { vstack.board.SourceError } { answered(try read_board(board, query))? }
@@ -524,6 +537,10 @@ pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.b
     fn disk_warning() -> vstack.contracts.DiskWarning fails { vstack.board.SourceError } { read_disk_warning(board) }
     fn disk_projects(lately: vstack.contracts.DiskLately) -> vstack.contracts.DiskProjects fails { vstack.board.SourceError } { answered(try read_disk_projects(board, lately))? }
     fn watch_disk(on: bool) fails { vstack.board.SourceError } { answered(try write_disk_watch(board.options.store.home, on))? }
+    fn free_space() -> vstack.contracts.FreeReport fails { vstack.board.SourceError } { board.freeing.report() }
+    fn look_free() fails { vstack.board.SourceError } { board.freeing.look() }
+    fn delete_free(ids: Vec<str>) fails { vstack.board.SourceError } { answered(try board.freeing.delete(ids))? }
+    fn unask_free() fails { vstack.board.SourceError } { answered(try forget_asked(board.options.store.home))? }
     fn sorting(task: vstack.board.TaskRef) -> vstack.board.TaskSorting fails { vstack.board.SourceError } { answered(try read_sorting(board, task))? }
     fn sort_task(task: vstack.board.TaskRef, change: vstack.board.SortingChange) fails { vstack.board.SourceError } { answered(try write_sorting(board, task, change))? }
     fn retry_messages() {

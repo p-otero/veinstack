@@ -1,0 +1,222 @@
+namespace vstack.boarddata
+
+priv const THREE_DAYS: i64 = 259_200_000
+
+/// Everything of a computer that is made for a test: a project in its remote, T3 Code and the folders of a person.
+priv struct Bench {
+    base: str,
+    repo: str,
+    trees: str,
+    place: FreePlace,
+}
+
+priv fn write_in(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(.Windows, path) ?? path)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn is_at(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The chats of T3 Code, each with its folder and whether it was archived.
+priv fn write_chats(file: str, root: str, chats: Vec<(str, bool)>) needs { vstack.sqlite.Sys, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(.Windows, file) ?? file)?
+    provide { vstack.sqlite.Open(file, vstack.sqlite.Options {}) } {
+        sql.exec_script("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT); CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT)")?
+        let _ = sql"INSERT INTO projection_projects VALUES ('p', $root, NULL)".exec()?
+        for at in 0..chats.len() {
+            let archived: Option<str> = if chats[at].1 { .Some(AT) } else { .None }
+            let payload = "{\"worktreePath\":\"${chats[at].0.replace("\\", "\\\\")}\"}"
+            let _ = sql"INSERT INTO orchestration_v2_projection_threads VALUES (${"t$at"}, 'p', NULL, $archived, $payload)".exec()?
+        }
+    }
+}
+
+/// A project with everything in its remote and those worktrees of it, where T3 Code has them.
+priv fn bench(base: str, names: Vec<str>, chats: Vec<(str, bool)>) -> Bench needs { vstack.sqlite.Sys, std.sys.Fs, std.sys.Process } fails { sql.Error, std.sys.IoError, std.sys.Nonzero } {
+    let (repo, trees) = ("$base\\lumen", "$base\\t3\\worktrees\\lumen")
+    std.sys.Fs.make_dir_all("$base\\remote.git")?
+    let _ = git("$base\\remote.git", ["init", "-q", "--bare", "-b", "main"])?
+    write_in("$repo\\.gitignore", "node_modules/\nout/\n.env\n")?
+    write_in("$repo\\package.json", "{}")?
+    write_in("$repo\\pnpm-lock.yaml", "x")?
+    let _ = git(repo, ["init", "-q", "-b", "main"])?
+    let _ = git(repo, ["add", "-A"])?
+    let _ = git(repo, ["commit", "-q", "-m", "First"])?
+    let _ = git(repo, ["remote", "add", "origin", "$base\\remote.git"])?
+    let _ = git(repo, ["push", "-q", "-u", "origin", "main"])?
+    for name in names { let _ = git(repo, ["worktree", "add", "-q", "-b", "copy/$name", "$trees\\$name"])? }
+    let state = "$base\\t3\\userdata\\statev2.sqlite"
+    write_chats(state, "$base\\elsewhere", [("$trees\\${chat.0}", chat.1) for chat in chats])?
+    let homes = vstack.disk.Homes { user: "$base\\user", local: "$base\\user\\AppData\\Local", temp: "$base\\user\\AppData\\Local\\Temp" }
+    std.sys.Fs.make_dir_all(homes.temp)?
+    Bench { base: base.clone(), repo, trees, place: FreePlace { home: "$base\\home", t3_state: state, homes } }
+}
+
+/// What a look says: what can go, and each copy that stays with why.
+priv fn free_drawn(report: vstack.contracts.FreeReport) -> str {
+    let out: Vec<str> = ["+ ${one.name}: ${one.why}; ${one.back}" for one in report.things]
+    for one in report.copies { out.push("- ${one.name}: ${one.why.text()}, ${one.said}") }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+priv fn still_open() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+
+priv fn id_named(report: vstack.contracts.FreeReport, name: str) -> str {
+    for one in report.things { if one.name == name { return one.id.clone() } }
+    "none"
+}
+
+/// Somebody who writes in a folder just when it has got its other name.
+priv layer Meddling(at: str): vstack.disk.DiskSystem needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    fn programs() -> Vec<str> {
+        if std.sys.Fs.exists(at) ?? false { let _: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic("$at\\late.txt", b"late") }
+        vstack.disk.DiskSystem.programs()
+    }
+    ..
+}
+
+test "a copy is only offered when nobody needs it, and every other one says why it stays" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows } {
+        let dir = std.r#test.TempDir.with_prefix("vsfreeing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["free", "archived", "chat", "task", "ahead", "changed", "secret", "film", "runs", "linked"], [("chat", false), ("archived", true)])?
+        write_in("${own.trees}\\ahead\\more.txt", "x")?
+        let _ = git("${own.trees}\\ahead", ["add", "-A"])?
+        let _ = git("${own.trees}\\ahead", ["commit", "-q", "-m", "Only here"])?
+        write_in("${own.trees}\\changed\\package.json", "{ }")?
+        write_in("${own.trees}\\secret\\.env", "KEY=1")?
+        write_in("${own.trees}\\film\\out\\launch.mp4", "film")?
+        write_in("${own.trees}\\half\\left.txt", "x")?
+        write_in("${own.base}\\outside\\kept.txt", "kept")?
+        std.sys.Fs.make_dir_all("${own.trees}\\linked\\node_modules")?
+        let link = std.sys.command("cmd.exe")
+        link.args = ["/c", "mklink", "/J", "${own.trees}\\linked\\node_modules\\way", "${own.base}\\outside"]
+        let _ = std.sys.Process.run(link)?
+        std.sys.Fs.make_dir_all("${own.trees}\\runs\\node_modules")?
+        let _ = std.sys.Fs.copy_file("C:\\Windows\\System32\\PING.EXE", "${own.trees}\\runs\\node_modules\\ping.exe")?
+        let command = std.sys.command("${own.trees}\\runs\\node_modules\\ping.exe")
+        command.args = ["-n", "60", "127.0.0.1"]
+        let running = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move running)
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = new_project(own.repo)?
+                let attempt = started(project, new_task(project, "Still open", false)?)?
+                let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some("${own.trees}\\task")) })?
+                // Just made: all of it is too new.
+                look_for_free(own.place, progress, stopping)?
+                let fresh = free_report(own.place, progress)
+                assert free_drawn(fresh).contains("- free: recent, it has changed in the last 2 days")
+                assert fresh.things.is_empty()
+                provide { Later(THREE_DAYS) } {
+                    look_for_free(own.place, progress, stopping)?
+                    let report = free_report(own.place, progress)
+                    let safe = "In its remote, nothing unsaved, no open chat or task, still for 3 days; git worktree add"
+                    assert free_drawn(report) == std.text.join([
+                        "+ archived: $safe", "+ free: $safe", "+ linked: $safe"
+                        "- ahead: commits, 1 commit is only on this PC", "- changed: unsaved, 1 file with unsaved changes", "- chat: used, a chat of T3 Code works in it"
+                        "- film: alone, 1 thing in it is nowhere else", "- half: unknown, git does not answer: it is not a repository that can be read"
+                        "- runs: used, ping.exe runs from it", "- secret: alone, 1 thing in it is nowhere else", "- task: used, task T-001 is open"
+                    ], "\n")
+                    let alone: Vec<str> = []
+                    for copy in report.copies { for one in copy.lone { alone.push(one.path.clone()) } }
+                    alone.sort()
+                    assert alone == [".env", "out\\launch.mp4"]
+                    assert report.asked.is_empty() && report.gone.is_empty()
+
+                    // A folder with a link inside goes, and what the link leads to does not.
+                    let done = delete_free(own.place, [id_named(report, "linked")], progress, stopping)?
+                    assert done.len() == 1 && done[0].stayed == ""
+                    assert !is_at("${own.trees}\\linked") && is_at("${own.base}\\outside\\kept.txt")
+                    assert is_at("${own.trees}\\free")
+                }
+            }
+        }
+    } }
+}
+
+test "nothing is offered when T3 Code does not say who has what" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows, Later(THREE_DAYS) } {
+        let dir = std.r#test.TempDir.with_prefix("vsfreeing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["free"], [])?
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let _ = new_project(own.repo)?
+                look_for_free(own.place, progress, stopping)?
+                let id = id_named(free_report(own.place, progress), "free")
+                assert id != "none"
+                std.sys.Fs.write_atomic(own.place.t3_state, b"not a database")?
+                let said = delete_free(own.place, [id], progress, stopping)?
+                assert said.len() == 1 && said[0].count == 0 && said[0].stayed != ""
+                assert is_at("${own.trees}\\free\\package.json")
+                look_for_free(own.place, progress, stopping)?
+                let report = free_report(own.place, progress)
+                assert report.things.is_empty() && report.failed is .Some(_)
+                std.sys.Fs.remove(own.place.t3_state)?
+                look_for_free(own.place, progress, stopping)?
+                assert free_report(own.place, progress).failed is .Some(_)
+            }
+        }
+    } }
+}
+
+test "a copy is asked for again before it goes, and what goes says how it comes back" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows, Later(THREE_DAYS) } {
+        let dir = std.r#test.TempDir.with_prefix("vsfreeing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["free", "touched", "late"], [])?
+        write_in("${own.place.homes.temp}\\old.tmp", "x")?
+        write_in("${own.place.homes.temp}\\older.tmp", "x")?
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let _ = new_project(own.repo)?
+                look_for_free(own.place, progress, stopping)?
+                let report = free_report(own.place, progress)
+                let (free, touched, late) = (id_named(report, "free"), id_named(report, "touched"), id_named(report, "late"))
+                assert said(try delete_free(own.place, ["nothing"], progress, stopping)) == "not_found: nothing that can be deleted has the id nothing; look again"
+
+                // An agent can only ask.
+                assert ask_for_free(own.place.home, [touched.clone()])?.len() == 1
+                assert free_report(own.place, progress).asked == [touched.clone()]
+                assert is_at("${own.trees}\\touched")
+
+                // Somebody worked in it after it was shown.
+                write_in("${own.trees}\\touched\\new.txt", "x")?
+                // And in this one when it already had another name: it gets its own back.
+                provide { Meddling("${own.trees}\\.vstack-going-$late") } {
+                    let kept = delete_free(own.place, [touched.clone(), late.clone()], progress, stopping)?
+                    assert [one.stayed.clone() for one in kept] == ["1 file with unsaved changes", "1 file with unsaved changes"]
+                }
+                assert is_at("${own.trees}\\touched\\new.txt") && is_at("${own.trees}\\late\\late.txt") && is_at("${own.trees}\\late\\package.json")
+                assert free_report(own.place, progress).asked.is_empty()
+
+                let done = delete_free(own.place, [free, "temp-rest"], progress, stopping)?
+                assert ["${one.name} ${one.count} ${one.stayed}" for one in done] == ["free 1 ", "Everything else that is old 2 "] || ["${one.name} ${one.count} ${one.stayed}" for one in done] == ["Everything else that is old 2 ", "free 1 "]
+                assert !is_at("${own.trees}\\free") && !is_at("${own.place.homes.temp}\\old.tmp")
+                assert !is_at("${own.repo}\\.git\\worktrees\\free") && is_at("${own.repo}\\.git\\worktrees\\late")
+                let record = free_record(own.place.home)
+                assert record.len() == 4
+                let back = ""
+                for one in record { if one.name == "free" { back = one.back.clone() } }
+                assert back == "git --git-dir=\"${own.repo.replace("/", "\\")}\\.git\" worktree add \"${own.trees}\\free\" copy/free" || back.ends_with("worktree add \"${own.trees}\\free\" copy/free")
+                // The branch is still there, so that command brings the copy back.
+                let _ = git(own.repo, ["worktree", "add", "-q", "${own.trees}\\free", "copy/free"])?
+                assert is_at("${own.trees}\\free\\package.json")
+            }
+        }
+    } }
+}
