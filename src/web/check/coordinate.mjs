@@ -96,7 +96,7 @@ const stories = {
   "a project starts without a policy"() {
     did(MAIN, ["init", "--name", "tide", "--prefix", "TD"])
     const text = did(MAIN, ["coordinate"])
-    has(text, "COORD rev=", "proto=v2", "You coordinate tide (TD)", "Policy: none", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "Never paste every picture: at most three", "the link to its review", "at most three of them", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
+    has(text, "COORD rev=", "proto=v2", "You coordinate tide (TD)", "Policy: none", "Ask the person only what is theirs", "never answer, repeat or mention them", "Every question for the person goes to the board's inbox", "put it whole in the chat too", "every picture needed to answer", "Never paste every picture: at most three", "the link to its review", "at most three of them", "--picture", "only when the person asks for one (as it comes)", "Nothing is open.")
     read.coordinator = text.length
     const rev = text.match(/COORD rev=(\d+)/)[1]
     const noop = did(MAIN, ["coordinate", "--since", rev])
@@ -496,6 +496,7 @@ const stories = {
     await new Promise((done) => { late.server.on("exit", done); late.server.stdin.end() })
     has(text, "TD-025-A1: you do this yourself.", "RESULT: READY | CHOICE | DROP | BLOCKED - ", "\n  SHOW: ", "\n  GAPS: ", "vstack attempt report TD-025-A1 --kind result, with this form as its input:")
     has(text, "900 characters at most, or it is refused", "It answers one line: your whole last message")
+    has(text, "What is theirs and nothing here settles you never pick or leave to the report: ask before doing it", "What is technical you decide")
     lacks(text, "--check", "MIGRATIONS")
     read.worker = text.length
     has(did(MAIN, ["attempt", "show", "TD-025-A1"]), "TD-025-A1  active", `thread: ${quay}`)

@@ -467,6 +467,14 @@ mismo chat: la persona lo sigue viendo entero y los agentes que trabajan lo sigu
 - Mientras espera, el servidor MCP bloquea `~/.veinstack/asking/.<pregunta>.lock`, y la respuesta del Inbox no se manda además al
   chat. Si ese proceso muere, Windows suelta el archivo y la respuesta va al chat.
 - Si se para al agente, su pregunta se retira. Si se cierra T3 Code, sigue en el Inbox, y repetirla no crea otra.
+- **El encargo dice qué se pregunta** (`brief_text.blood`): solo lo que es de la persona y no contestan el encargo, sus palabras ni el
+  código. Es gusto o algo que se ve, el alcance, dinero, privacidad, publicar, lo que no se puede deshacer o algo contra lo que
+  dijo. Lo técnico lo decide el agente y lo cuenta. Una revisión y un chat que hace su propia tarea no llevan esta regla.
+- **La respuesta vuelve al coordinador en la frase de `RESULT`**, con las palabras de la persona: es lo único del informe que le llega
+  al terminar el agente. Se le pide al agente al darle la respuesta, porque dicho solo en el encargo lo olvidaba, y sin ella el
+  informe se rechaza.
+- **El coordinador no contesta esas preguntas ni las repite** (`coordinate_text.blood`). `task deliver`, `task show` y
+  `question list` le dicen lo que ya está contestado: cuando no lo encontraba, volvía a preguntarlo.
 
 **Las preguntas van al Inbox.** Un chat resumido olvidó esa norma y nadie lo notó, así que ahora se comprueba.
 
