@@ -15,7 +15,7 @@ export function start(command, args, { cwd, env }) {
     child.stdout.setEncoding("utf8").on("data", (chunk) => {
       out += chunk;
       const port = /http:\/\/localhost:(\d+)\//.exec(out)?.[1];
-      if (port !== undefined) found(Number(port));
+      if (port !== undefined) found((child.port = Number(port)));
     });
     child.once("exit", () => reject(new Error(`the server ended: ${out}`)));
   });
@@ -91,12 +91,12 @@ export function raw(method, path, headers = {}, text = "", options = {}) {
   return `${lines.join(CRLF)}${CRLF}${CRLF}${sent}`;
 }
 
+const end = (child) => new Promise((resume) => {
+  if (child.exitCode !== null) return resume();
+  child.once("exit", resume);
+  child.kill();
+});
+/** Ends the server that `start` left on that port. */
+export const stop = (port) => Promise.all(children.filter((child) => child.port === port).map(end));
 /** Ends what `start` started. */
-export const stopAll = () =>
-  Promise.all(
-    children.splice(0).map((child) => new Promise((resume) => {
-      if (child.exitCode !== null) return resume();
-      child.once("exit", resume);
-      child.kill();
-    })),
-  );
+export const stopAll = () => Promise.all(children.splice(0).map(end));

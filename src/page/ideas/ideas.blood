@@ -1,0 +1,540 @@
+/// Ideas: what the person writes down for later, for a project or for none. The words of the one in view save themselves;
+/// `ideas_page` draws it.
+namespace vstack.page.ideas
+
+pub struct State {
+    pub report: vstack.page.held.Held<vstack.contracts.IdeasReport> = vstack.page.held.empty<vstack.contracts.IdeasReport>()
+    /// How each one reads in the list, by the order of the report.
+    pub faces: Vec<Face> = []
+    pub part: Part = .Open
+    pub scope: Scope = .All
+    /// The tags to choose from are in view.
+    pub tags_shown: bool = false
+    pub find: str = ""
+    /// The search of a narrow page, which is a button until it is pressed.
+    pub finding: bool = false
+    pub most: u64 = PAGEFUL
+    pub fresh: Fresh = Fresh {}
+    /// The one the person chose. Without it the first of the list is beside it.
+    pub open: str = ""
+    /// The one whose words are in the text area, and those the server had when they were put there.
+    loaded: str = ""
+    base: str = ""
+    /// Its words are composed when it is not being edited.
+    pub marked: bool = false
+    pub editing: bool = false
+    /// Its words before it was edited.
+    origin: str = ""
+    /// Somebody else changed its words while the person was changing them.
+    pub clash: bool = false
+    /// The words on their way to the server, one change at a time.
+    saving: Option<Save> = .None
+    /// Which of the two takes a tag now, and the letters written so far.
+    pub tagging: Option<Whose> = .None
+    pub tag: str = ""
+    pub sheet: Sheet = .Idea
+    /// The list that is open in a sheet, which `Overlay.Menu` cannot be.
+    pub list: str = ""
+    typed: u64 = 0u64
+}
+
+pub struct Face { pub id: str, text: str, pub own: vstack.view.NoteFace }
+
+/// The idea that is being written.
+pub struct Fresh {
+    pub project: str = ""
+    pub tags: Vec<str> = []
+    /// It shows its project, its tags and its button.
+    pub open: bool = false
+    pub saving: bool = false
+    pub wrong: str = ""
+}
+
+priv struct Save { id: str, text: str, was: str }
+
+@derive(Copy, Eq, Show)
+pub enum Part { Open, Archived }
+
+/// Which of a part are in view.
+@derive(Eq, Show)
+pub enum Scope { All, Loose, Project(str), Tag(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Whose { Fresh, Open }
+
+/// What the dialog of the screen shows.
+@derive(Copy, Eq, Show)
+pub enum Sheet { Idea, Whole, Delete }
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The screen comes into view.
+    Opened
+    /// Another window, or the phone, may have changed them.
+    Look
+    Part(Part)
+    Scope(Scope)
+    Tags
+    More
+    Find(str)
+    Finding
+    /// Shows one; `ui.Id` is its row.
+    Open(str, ui.Id)
+    Save
+    Turn(str, ui.Id)
+    /// The project at a place of [[projects]].
+    Project(Whose, u64)
+    Tagging(Whose, ui.Id)
+    Tag(str)
+    AddTag(Whose, str)
+    DropTag(Whose, str)
+    Edit
+    Done
+    Cancel
+    Whole(ui.Id)
+    Archive
+    Menu(ui.Id)
+    Copy
+    AskDelete(ui.Id)
+    Delete
+    /// After a clash: what is written here stays, or what the other wrote.
+    Mine
+    Theirs
+    /// Nobody has written for a moment.
+    Settled(u64)
+    /// The server's answer to an `Ask.Call` whose key began with `ideas:`, without that start.
+    Answered(str, i64, str)
+}
+
+/// The names under which `pieces` keeps what is written and how far things have moved.
+pub const NEW: str = "idea-new"
+pub const TEXT: str = "idea-text"
+pub const PAGE: str = "ideas-page"
+pub const PANE: str = "ideas-pane"
+pub const PAPER: str = "idea-paper"
+/// The lists that open: the project of each one, and what else can be done with the one in view.
+pub const PROJECTS: str = "idea-project"
+pub const NEW_PROJECTS: str = "idea-new-project"
+pub const MENU: str = "idea-menu"
+
+/// As many as the list shows at first, and more each time it is asked to.
+pub const PAGEFUL: u64 = 100u64
+priv const API: str = "/api/ideas"
+/// Long enough to go on with a sentence.
+priv const PAUSE_MS: i64 = 700
+
+pub fn all(s: vstack.page.State) -> Vec<vstack.contracts.Idea> { if s.ideas.report.data is .Some(own) { own.ideas.clone() } else { [] } }
+
+pub fn in_part(s: vstack.page.State, own: vstack.contracts.Idea) -> bool { own.archived == (s.ideas.part is .Archived) }
+
+pub fn project_name(s: vstack.page.State, prefix: str) -> str {
+    let .Some(board) = s.board else { return "$prefix" }
+    vstack.page.model.name_of(board, .Some("$prefix")) ?? "$prefix"
+}
+
+/// The projects to choose from, by prefix, with none first.
+pub fn projects(s: vstack.page.State) -> Vec<str> {
+    let out: Vec<str> = [""]
+    if s.board is .Some(board) { for own in board.projects { out.push("${own.prefix}") } }
+    move out
+}
+
+pub fn project_at(s: vstack.page.State, prefix: str) -> u64 {
+    let list = projects(s)
+    for i in 0..list.len() { if list[i] == prefix { return i } }
+    0u64
+}
+
+pub fn has_scope(own: vstack.contracts.Idea, scope: Scope) -> bool {
+    match scope {
+        .All => true,
+        .Loose => own.project is .None,
+        .Project(prefix) => own.project == .Some("$prefix"),
+        .Tag(tag) => own.tags.contains(tag),
+    }
+}
+
+priv fn found(s: vstack.page.State, own: vstack.contracts.Idea) -> bool {
+    let wanted = vstack.domain.js_lower(vstack.domain.js_trim(s.ideas.find))
+    if wanted == "" { return true }
+    if vstack.domain.js_lower(own.text).contains(wanted) { return true }
+    for tag in own.tags { if "#$tag".contains(wanted) { return true } }
+    own.project is .Some(prefix) && vstack.domain.js_lower(project_name(s, prefix)).contains(wanted)
+}
+
+/// Where in the report the ones in view are.
+pub fn visible(s: vstack.page.State) -> Vec<u64> {
+    let .Some(own) = s.ideas.report.data else { return [] }
+    [i for i in 0..own.ideas.len() if in_part(s, own.ideas[i]) && has_scope(own.ideas[i], s.ideas.scope) && found(s, own.ideas[i])]
+}
+
+/// The idea in view: the one the person chose, wherever a change of its own took it, or the first of the list.
+pub fn shown(s: vstack.page.State) -> Option<vstack.contracts.Idea> {
+    let .Some(own) = s.ideas.report.data else { return .None }
+    if s.ideas.open != "" { for idea in own.ideas { if idea.id == s.ideas.open && in_part(s, idea) { return .Some(idea.clone()) } } }
+    let list = visible(s)
+    if list.is_empty() { .None } else { .Some(own.ideas[list[0u64]].clone()) }
+}
+
+/// Every tag there is, those of the newest ideas first.
+pub fn tags(s: vstack.page.State, part: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in all(s) { if !part || in_part(s, own) { for tag in own.tags { if !out.contains(tag) { out.push("$tag") } } } }
+    move out
+}
+
+/// What is written of the one in view.
+pub fn written(s: vstack.page.State) -> str { s.pieces.written(TEXT) }
+
+priv fn trimmed(text: str) -> str { vstack.domain.js_trim(text) }
+
+/// Whether the new one shows all it takes.
+pub fn is_writing(s: vstack.page.State) -> bool { s.ideas.fresh.open || trimmed(s.pieces.written(NEW)) != "" }
+
+/// Whether an idea opens beside the list instead of over it.
+pub fn is_beside(s: vstack.page.State) -> bool { !s.slim() && s.width - vstack.page.sidebar_width(s, s.theme().space) >= BESIDE }
+
+/// A page narrower than this has no room for both.
+pub const BESIDE: f32 = 900.0
+
+pub fn is_listing(s: vstack.page.State, list: str) -> bool { if s.overlay is .Screen { s.ideas.list == list } else { vstack.page.picks.is_open(s, list) } }
+
+// ---------------------------------------------------------------- the server
+
+priv fn read(mut s: vstack.page.State) { s.asks.push(.Call { key: "ideas:read", method: "GET", path: "$API", body: "" }) }
+
+priv fn send(mut s: vstack.page.State, what: str, turn: u64, path: str, body: str) { s.asks.push(.Call { key: "ideas:$what:$turn", method: "POST", path: "$API/$path", body: "$body" }) }
+
+/// Shows an idea as `with` leaves it and tells the server what changed.
+priv fn change(mut s: vstack.page.State, move own: vstack.contracts.IdeaChange, what: str) {
+    let .Some(now) = s.ideas.report.data.clone() else { return }
+    let next: Vec<vstack.contracts.Idea> = []
+    for idea in now.ideas {
+        let to = idea.clone()
+        if idea.id == own.id {
+            if own.text is .Some(text) { to.text = "$text" }
+            if own.project is .Some(prefix) { to.project = if prefix == "" { .None } else { .Some("$prefix") } }
+            if own.tags is .Some(tags) { to.tags = tags.clone() }
+            if own.archived is .Some(archived) { to.archived = archived }
+        }
+        next.push(move to)
+    }
+    let turn = s.ideas.report.change(vstack.contracts.IdeasReport { ideas: move next })
+    send(mut s, what, turn, "change", std.json.encode(own))
+}
+
+/// Saves the words of the one in view, if they are others and nothing is in the way.
+priv fn keep(mut s: vstack.page.State) {
+    if s.ideas.loaded == "" || s.ideas.clash || s.ideas.saving is .Some(_) { return }
+    let text = trimmed(written(s))
+    if text == "" || text == trimmed(s.ideas.base) { return }
+    let id = s.ideas.loaded.clone()
+    let was = s.ideas.base.clone()
+    s.ideas.saving = .Some(Save { id: id.clone(), text: text.clone(), was: was.clone() })
+    s.ideas.base = text.clone()
+    change(mut s, vstack.contracts.IdeaChange { id, text: .Some(text), was: .Some(was) }, "text")
+}
+
+/// Puts an idea in the text area.
+priv fn load(mut s: vstack.page.State, own: vstack.contracts.Idea) {
+    s.ideas.loaded = "${own.id}"
+    s.ideas.base = "${own.text}"
+    s.ideas.marked = vstack.view.note_face(own.text).marked
+    s.ideas.editing = false
+    s.ideas.clash = false
+    s.pieces.write(TEXT, own.text)
+}
+
+/// After anything that may bring another idea into view, or other words to the one that is.
+priv fn settle(mut s: vstack.page.State) {
+    let old = std.mem.take(mut s.ideas.faces)
+    let faces: Vec<Face> = []
+    for idea in all(s) {
+        let at = faces.len()
+        // They seldom move, so most are where they were.
+        if at < old.len() && old[at].id == idea.id && old[at].text == idea.text { faces.push(Face { id: "${idea.id}", text: "${idea.text}", own: old[at].own.clone() }); continue }
+        faces.push(Face { id: "${idea.id}", text: "${idea.text}", own: vstack.view.note_face(idea.text) })
+    }
+    s.ideas.faces = move faces
+    let .Some(now) = shown(s) else {
+        keep(mut s)
+        s.ideas.loaded = ""
+        return
+    }
+    if now.id != s.ideas.loaded {
+        keep(mut s)
+        load(mut s, now)
+        s.pieces.scroll(PAPER, vstack.kit.scroller.Offset {})
+        s.pieces.scroll(PANE, vstack.kit.scroller.Offset {})
+        if s.ideas.tagging is .Some(.Open) { s.ideas.tagging = .None }
+        return
+    }
+    if s.ideas.clash || s.ideas.saving is .Some(_) || now.text == s.ideas.base || trimmed(written(s)) != trimmed(s.ideas.base) { return }
+    let editing = s.ideas.editing
+    load(mut s, now)
+    s.ideas.editing = editing
+}
+
+/// The words did not reach the store: they come back into view, whatever took their place meanwhile.
+priv fn restore(mut s: vstack.page.State, own: Save, clash: bool) {
+    if s.ideas.loaded != own.id {
+        for idea in all(s) { if idea.id == own.id {
+            keep(mut s)
+            s.ideas.part = if idea.archived { .Archived } else { .Open }
+            s.ideas.open = "${own.id}"
+            load(mut s, idea)
+            s.pieces.write(TEXT, own.text)
+        } }
+    }
+    if s.ideas.loaded != own.id { return }
+    s.ideas.base = "${own.was}"
+    s.ideas.clash = clash
+}
+
+priv fn answered(mut s: vstack.page.State, key: str, status: i64, body: str) {
+    if key == "read" { s.ideas.report.read(status, body); settle(mut s); return }
+    let split = key.find(":") ?? return
+    let (what, turn) = ("${key[..split]}", "${key[split + 1u64..]}")
+    let good = s.ideas.report.saved(turn, status, body)
+    if what == "add" {
+        s.ideas.fresh.saving = false
+        if !good {
+            s.ideas.fresh.wrong = s.ideas.report.wrong.clone()
+            s.ideas.report.wrong = ""
+            s.asks.push(.Say("Not saved. ${s.ideas.fresh.wrong}"))
+            return
+        }
+        s.ideas.fresh = Fresh {}
+        s.pieces.write(NEW, "")
+        if s.ideas.tagging is .Some(.Fresh) { s.ideas.tagging = .None }
+        let list = all(s)
+        if !list.is_empty() {
+            s.ideas.part = .Open
+            if !has_scope(list[0u64], s.ideas.scope) || !found(s, list[0u64]) { s.ideas.scope = .All; s.ideas.find = "" }
+            s.ideas.open = "${list[0u64].id}"
+        }
+        s.asks.push(.Say("Saved"))
+        settle(mut s)
+        return
+    }
+    if what == "text" && std.mem.replace(mut s.ideas.saving, .None) is .Some(own) {
+        if !good { restore(mut s, own, status == 409); if status == 409 { read(mut s) } }
+        settle(mut s)
+        // What was written while it was on its way.
+        if good { keep(mut s) }
+    } else { settle(mut s) }
+    if !good { s.asks.push(.Say("Not saved. ${s.ideas.report.wrong}")) }
+}
+
+priv fn add(mut s: vstack.page.State) {
+    let text = trimmed(s.pieces.written(NEW))
+    if text == "" || s.ideas.fresh.saving { return }
+    let .Some(now) = s.ideas.report.data.clone() else { return }
+    // A tag that was written and not added yet is one of its tags.
+    if s.ideas.tagging is .Some(.Fresh) { let tag = s.ideas.tag.clone(); add_tag(mut s, .Fresh, tag) }
+    s.ideas.fresh.saving = true
+    s.ideas.fresh.wrong = ""
+    let fresh = s.ideas.fresh
+    let own = vstack.contracts.NewIdea { text, project: if fresh.project == "" { .None } else { .Some("${fresh.project}") }, tags: fresh.tags.clone() }
+    let turn = s.ideas.report.change(move now)
+    send(mut s, "add", turn, "add", std.json.encode(own))
+}
+
+// ---------------------------------------------------------------- what the person does
+
+pub fn tags_of(s: vstack.page.State, whose: Whose) -> Vec<str> {
+    match whose { .Fresh => s.ideas.fresh.tags.clone(), .Open => if shown(s) is .Some(own) { own.tags.clone() } else { [] } }
+}
+
+priv fn put_tags(mut s: vstack.page.State, whose: Whose, move tags: Vec<str>) {
+    match whose {
+        .Fresh => s.ideas.fresh.tags = move tags,
+        .Open => if shown(s) is .Some(own) { stay(mut s, own.id); change(mut s, vstack.contracts.IdeaChange { id: own.id.clone(), tags: .Some(move tags) }, "change") },
+    }
+}
+
+priv fn add_tag(mut s: vstack.page.State, whose: Whose, text: str) {
+    let tag = vstack.domain.idea_tag(text)
+    s.ideas.tag = ""
+    if tag == "" { return }
+    let now = tags_of(s, whose)
+    if now.contains(tag) { return }
+    now.push(tag)
+    put_tags(mut s, whose, move now)
+}
+
+/// Keeps the idea in view when what changes takes it out of the list.
+priv fn stay(mut s: vstack.page.State, id: str) { s.ideas.open = "$id" }
+
+/// Another list: the first of it is in view.
+priv fn listed(mut s: vstack.page.State) {
+    s.ideas.open = ""
+    s.ideas.most = PAGEFUL
+    s.ideas.tags_shown = false
+    s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+    settle(mut s)
+}
+
+priv fn turn(mut s: vstack.page.State, list: str, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if s.overlay is .Screen { s.ideas.list = if s.ideas.list == list { "" } else { "$list" }; return }
+    vstack.page.picks.turn(mut s, list, opener, mut cmds)
+}
+
+priv fn shut(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.ideas.list = ""
+    vstack.page.picks.shut(mut s, mut cmds)
+}
+
+/// Opens a dialog of the screen over whatever there is.
+priv fn rise(mut s: vstack.page.State, sheet: Sheet, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    shut(mut s, mut cmds)
+    s.ideas.sheet = sheet
+    s.pieces.first = ui.Id.none()
+    s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+    if s.overlay is .Screen { cmds.focus(vstack.page.dialog.close_id()) } else { vstack.page.on(mut s, .Open(.Screen, opener, vstack.page.dialog.close_id()), mut cmds) }
+}
+
+priv fn edit(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if s.overlay is .Screen && s.ideas.sheet is .Whole {
+        if is_beside(s) { vstack.page.close(mut s, mut cmds) } else { s.ideas.sheet = .Idea }
+    }
+    if shown(s) is .Some(own) { stay(mut s, own.id) }
+    s.ideas.editing = true
+    s.ideas.origin = written(s)
+    s.pieces.enter(TEXT)
+    cmds.focus(vstack.page.ideas_pane.text_id(s))
+}
+
+priv fn done(mut s: vstack.page.State) {
+    keep(mut s)
+    s.ideas.editing = false
+    let text = written(s)
+    if trimmed(text) == "" { s.pieces.write(TEXT, s.ideas.base) }
+    s.ideas.marked = vstack.view.note_face(written(s)).marked
+    s.pieces.rest()
+}
+
+priv fn archive(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(own) = shown(s) else { return }
+    keep(mut s)
+    if s.overlay is .Screen { vstack.page.close(mut s, mut cmds) }
+    s.ideas.open = ""
+    change(mut s, vstack.contracts.IdeaChange { id: own.id.clone(), archived: .Some(!own.archived) }, "change")
+    s.asks.push(.Say(if own.archived { "Back in Open" } else { "Archived" }))
+    settle(mut s)
+}
+
+priv fn delete(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let .Some(own) = shown(s) else { return }
+    let .Some(now) = s.ideas.report.data.clone() else { return }
+    vstack.page.close(mut s, mut cmds)
+    s.ideas.open = ""
+    s.ideas.loaded = ""
+    let turn = s.ideas.report.change(vstack.contracts.IdeasReport { ideas: [idea.clone() for idea in now.ideas if idea.id != own.id] })
+    send(mut s, "remove", turn, "remove", std.json.encode(Name { id: own.id.clone() }))
+    settle(mut s)
+}
+
+@derive(std.Json)
+priv struct Name { id: str }
+
+/// The page has written in the text area `name`.
+pub fn wrote(mut s: vstack.page.State, name: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if name == NEW { s.ideas.fresh.wrong = "" }
+    if name != TEXT { return }
+    if shown(s) is .Some(own) { stay(mut s, own.id) }
+    s.ideas.typed += 1u64
+    cmds.after(std.time.millis(PAUSE_MS), .Ideas(.Settled(s.ideas.typed)))
+}
+
+/// The new one opens when the keyboard comes to it, and does not fold under what the person goes on to press.
+pub fn looked(mut s: vstack.page.State) { for (name, own) in s.pieces.drafts { if name == NEW && own.focused { s.ideas.fresh.open = true } } }
+
+pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Look || msg is .Settled(_) }
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Opened => {
+            s.ideas.report.wrong = ""
+            if trimmed(s.pieces.written(NEW)) == "" && s.ideas.fresh.tags.is_empty() && s.ideas.fresh.project == "" { s.ideas.fresh = Fresh {} }
+            s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+            read(mut s)
+        }
+        .Look => {
+            read(mut s)
+            // Words that did not reach the server before.
+            keep(mut s)
+        }
+        .Part(part) => { s.ideas.part = part; s.ideas.scope = .All; listed(mut s) }
+        .Scope(scope) => { s.ideas.scope = if scope == s.ideas.scope { .All } else { move scope }; listed(mut s) }
+        .Tags => s.ideas.tags_shown = !s.ideas.tags_shown,
+        .More => s.ideas.most += PAGEFUL,
+        .Find(text) => { s.ideas.find = move text; listed(mut s) }
+        .Finding => {
+            s.ideas.finding = !s.ideas.finding
+            if s.ideas.finding { cmds.focus(vstack.page.ideas_list.find_id()) } else if s.ideas.find != "" { s.ideas.find = ""; listed(mut s) }
+        }
+        .Open(id, row) => {
+            if s.ideas.editing { done(mut s) }
+            s.ideas.open = move id
+            if trimmed(s.pieces.written(NEW)) == "" { s.ideas.fresh = Fresh {} }
+            settle(mut s)
+            if !is_beside(s) { rise(mut s, .Idea, row, mut cmds) }
+        }
+        .Save => add(mut s),
+        .Turn(list, opener) => turn(mut s, list, opener, mut cmds),
+        .Menu(opener) => if vstack.page.picks.is_open(s, MENU) { shut(mut s, mut cmds) } else { vstack.page.picks.turn_to(mut s, MENU, opener, vstack.page.item_id(vstack.page.ideas_pane.menu_id(), 0u64), mut cmds) },
+        .Project(whose, at) => {
+            shut(mut s, mut cmds)
+            let prefix = projects(s)[at].clone()
+            match whose {
+                .Fresh => s.ideas.fresh.project = prefix,
+                .Open => if shown(s) is .Some(own) {
+                    if (own.project ?? "") == prefix { return }
+                    stay(mut s, own.id)
+                    change(mut s, vstack.contracts.IdeaChange { id: own.id.clone(), project: .Some(prefix) }, "change")
+                },
+            }
+        }
+        .Tagging(whose, field) => {
+            let open = s.ideas.tagging == .Some(whose)
+            s.ideas.tagging = if open { .None } else { .Some(whose) }
+            s.ideas.tag = ""
+            if !open { cmds.focus(field) }
+        }
+        .Tag(text) => s.ideas.tag = move text,
+        .AddTag(whose, text) => {
+            // Enter with nothing written ends it.
+            if vstack.domain.idea_tag(text) == "" { s.ideas.tagging = .None }
+            add_tag(mut s, whose, text)
+        }
+        .DropTag(whose, tag) => put_tags(mut s, whose, [own.clone() for own in tags_of(s, whose) if own != tag]),
+        .Edit => edit(mut s, mut cmds),
+        .Done => done(mut s),
+        .Cancel => {
+            s.pieces.write(TEXT, s.ideas.origin)
+            done(mut s)
+        }
+        .Whole(opener) => rise(mut s, .Whole, opener, mut cmds),
+        .Archive => archive(mut s, mut cmds),
+        .Copy => {
+            shut(mut s, mut cmds)
+            vstack.page.on(mut s, .Piece(.Copy(trimmed(written(s)))), mut cmds)
+            s.asks.push(.Say("Copied"))
+        }
+        .AskDelete(opener) => { if shown(s) is .Some(own) { stay(mut s, own.id) }; rise(mut s, .Delete, opener, mut cmds) }
+        .Delete => delete(mut s, mut cmds),
+        .Mine => {
+            s.ideas.clash = false
+            s.ideas.report.wrong = ""
+            if shown(s) is .Some(own) { s.ideas.base = own.text.clone() }
+            keep(mut s)
+        }
+        .Theirs => {
+            s.ideas.report.wrong = ""
+            if shown(s) is .Some(own) { load(mut s, own) }
+        }
+        .Settled(typed) => if typed == s.ideas.typed { keep(mut s) },
+        .Answered(key, status, body) => answered(mut s, key, status, body),
+    }
+}

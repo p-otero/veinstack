@@ -1,0 +1,73 @@
+namespace vstack.store
+
+priv fn kept(text: str) -> vstack.contracts.Idea needs { Store } fails { vstack.contracts.VstackError } {
+    for own in list_ideas()? { if own.text == text { return own.clone() } }
+    fail rejection("not_found", text)
+}
+
+test "an idea needs only its words, and takes a project and tags at any time" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let _ = demo()?
+        let id = add_idea(vstack.contracts.NewIdea { text: "  A radio for small harbours\n" })?
+        let second = add_idea(vstack.contracts.NewIdea { text: "Swap berths", project: .Some("T"), tags: ["#Bookings", "bookings", "Next year"] })?
+        assert [own.id.clone() for own in list_ideas()?] == [second.clone(), id.clone()]
+        let bare = kept("A radio for small harbours")?
+        assert bare.project is .None && bare.tags.is_empty() && !bare.archived
+        let whole = kept("Swap berths")?
+        assert whole.project == .Some("T") && whole.tags == ["bookings", "next-year"]
+        change_idea(vstack.contracts.IdeaChange { id: id.clone(), project: .Some("T"), tags: .Some(["radio"]) })?
+        assert kept("A radio for small harbours")?.project == .Some("T")
+        change_idea(vstack.contracts.IdeaChange { id: id.clone(), project: .Some(""), archived: .Some(true) })?
+        let archived = kept("A radio for small harbours")?
+        assert archived.project is .None && archived.archived && archived.tags == ["radio"]
+        change_idea(vstack.contracts.IdeaChange { id: id.clone(), archived: .Some(false) })?
+        assert !kept("A radio for small harbours")?.archived
+        remove_idea(id)?
+        assert [own.id.clone() for own in list_ideas()?] == [second.clone()]
+        assert number(sql"SELECT COUNT(*) FROM idea_tags WHERE idea_id = $id")? == 0
+    }
+}
+
+test "words written meanwhile somewhere else are not written over" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let _ = demo()?
+        let id = add_idea(vstack.contracts.NewIdea { text: "one" })?
+        change_idea(vstack.contracts.IdeaChange { id: id.clone(), text: .Some("two"), was: .Some("one") })?
+        let late = try change_idea(vstack.contracts.IdeaChange { id: id.clone(), text: .Some("three"), was: .Some("one"), tags: .Some(["late"]) })
+        assert late is .Err(e) && e.code == "conflict"
+        assert kept("two")?.tags.is_empty()
+        change_idea(vstack.contracts.IdeaChange { id: id.clone(), text: .Some("two"), was: .Some("one") })?
+        change_idea(vstack.contracts.IdeaChange { id: id.clone(), text: .Some("three"), was: .Some("two") })?
+        assert kept("three")?.id == id
+    }
+}
+
+test "what an idea cannot be is refused and leaves nothing behind" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let _ = demo()?
+        let empty = try add_idea(vstack.contracts.NewIdea { text: " \n " })
+        assert empty is .Err(e) && said(e) == "invalid_value: idea must not be empty"
+        let nowhere = try add_idea(vstack.contracts.NewIdea { text: "x", project: .Some("NO") })
+        assert nowhere is .Err(e) && said(e) == "not_found: project 'NO' is not registered"
+        let blank = try add_idea(vstack.contracts.NewIdea { text: "x", tags: ["#"] })
+        assert blank is .Err(e) && said(e) == "invalid_value: a tag needs a word"
+        let long = try add_idea(vstack.contracts.NewIdea { text: "x".repeat(LONGEST_IDEA + 1) })
+        assert long is .Err(e) && e.code == "invalid_value"
+        assert list_ideas()?.is_empty()
+        let gone = try change_idea(vstack.contracts.IdeaChange { id: "none", archived: .Some(true) })
+        assert gone is .Err(e) && e.code == "not_found"
+        let twice = try remove_idea("none")
+        assert twice is .Err(e) && e.code == "not_found"
+    }
+}
+
+test "a project that goes leaves its ideas without one" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let project = demo()?
+        let _ = add_idea(vstack.contracts.NewIdea { text: "Swap berths", project: .Some("T"), tags: ["bookings"] })?
+        let _ = remove_project(project)?
+        let own = kept("Swap berths")?
+        assert own.project is .None && own.tags == ["bookings"]
+        assert number(sql"SELECT COUNT(*) FROM pragma_foreign_key_check")? == 0
+    }
+}

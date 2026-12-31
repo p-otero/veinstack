@@ -496,6 +496,25 @@ chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen des
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
 `asked`.
 
+## Las ideas
+
+«Ideas» (`src/page/ideas`) guarda lo que la persona apunta para luego, de un proyecto o de ninguno. No es la bandeja «Inbox», que son
+preguntas de los agentes.
+
+- **Ningún agente las lee** (P). No hay orden de `vstack` ni herramienta de MCP que las dé, y ni los encargos ni un chat que empieza limpio
+  las nombran. `coordinate.mjs` deja una escrita y mira que no salga en nada de lo que leen.
+- **El Markdown se nota solo.** Una nota corta se cambia donde se lee. Si el texto lleva marcas (`vstack.view.note_face`), se lee compuesto y
+  «Edit» enseña lo escrito.
+- **Se guarda sola**: al dejar de escribir un momento y al salir. Cada cambio de texto lleva el que había (`was`): si otro lo cambió
+  entretanto, el servidor lo rechaza y la persona elige con cuál se queda.
+- **Quitar un proyecto no quita sus ideas**: se quedan sin proyecto. Las etiquetas van en minúsculas y con guiones (`vstack.domain.idea_tag`),
+  y una deja de existir cuando no la lleva ninguna idea.
+- En el móvil se entra por el menú lateral: la barra de abajo no la lleva (P).
+- Se leen al entrar en la pantalla y al volver a la ventana. Una que sigue a la vista no se entera por sí misma de lo escrito en el móvil.
+
+Están en las tablas `ideas` e `idea_tags`. Las rutas, en `src/board/server/idea_routes.blood`: `GET /api/ideas` y `POST /api/ideas/add`,
+`change` y `remove`. Todas responden con la lista entera.
+
 ## Un proyecto con varios repositorios
 
 El de `vstack init` es el **principal**. Los que están dentro de su carpeta son del proyecto por estar ahí; uno de fuera se nombra una vez

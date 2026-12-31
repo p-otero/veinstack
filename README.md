@@ -71,6 +71,7 @@ You approve it or send it back with your notes.
 
 ## The rest of the stack
 
+- **Ideas**: what comes to your mind, in Markdown, for a project or for none, with tags. No agent reads them.
 - **Git**: the branches, commits and worktrees of every repository of the project.
 - **Environments**: each worktree runs its app with its own address and its own `.env`, so several run at once.
 - **Disk**: with under 50 GB free every screen says so. Turn on its watching, which only reads, and it shows what fills the

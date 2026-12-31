@@ -2,7 +2,7 @@
 namespace vstack.page
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Tasks, Inbox, Git, Environments, Memory, Policies, Models, Telemetry, Disk }
+pub enum Screen { Tasks, Inbox, Ideas, Git, Environments, Memory, Policies, Models, Telemetry, Disk }
 
 @derive(Copy, Eq, Show)
 pub enum TasksView { Board, Table, Backlog }
@@ -114,6 +114,7 @@ pub enum Msg {
     /// The server's answer to `Ask.Call`: its key, its status and its body.
     Answered(str, i64, str)
     Inbox(inbox.Msg)
+    Ideas(ideas.Msg)
     Git(git.Msg)
     Environments(project.Msg)
     Memory(memory.Msg)
@@ -178,6 +179,7 @@ pub struct State {
     pub pieces: pieces.State = pieces.State {}
     pub reject: reject.State = reject.State {}
     pub inbox: inbox.State = inbox.State {}
+    pub ideas: ideas.State = ideas.State {}
     pub git: git.State = git.State {}
     pub environments: project.State = project.State {}
     pub memory: memory.State = memory.State {}
@@ -330,6 +332,7 @@ priv fn answered(mut s: State, key: str, status: i64, said: str, mut cmds: ui.Cm
     if key[0u64..split] == "inbox" { inbox.on(mut s, .Answered("$rest", status, "$said"), mut cmds); return }
     let body = if status == 0 { std.json.encode(Unheard { error: "$said" }) } else { "$said" }
     match key[0u64..split] {
+        "ideas" => ideas.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "git" => git.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "project" => project.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "memory" => memory.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
@@ -427,6 +430,7 @@ pub const FOLDED_WIDTH: f32 = 42.0
 priv fn by_hand(msg: Msg) -> bool {
     if msg is .Detail(own) { return !detail.is_quiet(own) }
     if msg is .Environments(own) { return !project.is_quiet(own) }
+    if msg is .Ideas(own) { return !ideas.is_quiet(own) }
     if msg is .Memory(own) { return !(own is .Answered(_, _, _) || own is .Look) }
     if msg is .Disk(own) { return !disk.is_quiet(own) }
     if msg is .Policies(own) { return !(own is .Answered(_, _, _) || own is .Look) }
@@ -446,8 +450,8 @@ priv fn moves(msg: Msg) -> bool {
     match msg {
         .Piece(_) | .Focus(_) | .Pan(_) | .Task(_) | .Trial(_) | .Env(_) | .Place(_) => true,
         .Detail(own) => detail.is_apart(own),
-        .Environments(_) | .Memory(_) | .Policies(_) | .Models(_) | .Disk(_) => true,
-        .Answered(key, _, _) => ["git:", "project:", "diff:", "try:", "env:", "memory:", "policies:", "models:", "disk:", "places:"].any(|own: str| -> bool { key.starts_with(own) }),
+        .Environments(_) | .Ideas(_) | .Memory(_) | .Policies(_) | .Models(_) | .Disk(_) => true,
+        .Answered(key, _, _) => ["git:", "ideas:", "project:", "diff:", "try:", "env:", "memory:", "policies:", "models:", "disk:", "places:"].any(|own: str| -> bool { key.starts_with(own) }),
         .All(list) => {
             for own in list { if !moves(own) { return false } }
             true
@@ -529,6 +533,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if !came { return }
             match screen {
                 .Inbox => inbox.on(mut s, .Opened, mut cmds),
+                .Ideas => ideas.on(mut s, .Opened, mut cmds),
                 .Git => git.on(mut s, .Opened, mut cmds),
                 .Environments => project.on(mut s, .Opened, mut cmds),
                 .Memory => memory.on(mut s, .Opened, mut cmds),
@@ -568,6 +573,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             trial.seen(mut s, mut cmds)
             update.on(mut s, .Look, mut cmds)
             disk.on(mut s, .Glance, mut cmds)
+            if s.screen is .Ideas { ideas.on(mut s, .Look, mut cmds) }
             if s.screen is .Memory { memory.on(mut s, .Look, mut cmds) }
             if s.screen is .Policies { policies.on(mut s, .Look, mut cmds) }
             if s.screen is .Models { quota.on(mut s, .Look, mut cmds) }
@@ -636,13 +642,15 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Piece(act) => {
             let written = pieces.written_by(act)
             pieces.on(mut s, move act, mut cmds)
-            if written is .Some(name) { inbox.wrote(mut s, name) }
+            if written is .Some(name) { inbox.wrote(mut s, name); ideas.wrote(mut s, name, mut cmds) }
+            if s.screen is .Ideas { ideas.looked(mut s) }
             reject.written(mut s)
         }
         .All(list) => for own in list { take(mut s, own.clone(), mut cmds) },
         .Choose(key, value) => choose(mut s, key, value),
         .Answered(key, status, body) => answered(mut s, key, status, body, mut cmds),
         .Inbox(own) => inbox.on(mut s, move own, mut cmds),
+        .Ideas(own) => ideas.on(mut s, move own, mut cmds),
         .Git(own) => git.on(mut s, move own, mut cmds),
         .Environments(own) => project.on(mut s, move own, mut cmds),
         .Memory(own) => memory.on(mut s, move own, mut cmds),
@@ -669,9 +677,10 @@ pub struct Command {
     pub current: bool
 }
 
-priv const VIEWS: [(Screen, str, str, str); 9] = [
+priv const VIEWS: [(Screen, str, str, str); 10] = [
     (.Tasks, "Tasks", vstack.kit.icon.KANBAN, "board table backlog"),
     (.Inbox, "Inbox", vstack.kit.icon.INBOX, "questions answers"),
+    (.Ideas, "Ideas", vstack.kit.icon.LIGHTBULB, "notes write later tags"),
     (.Git, "Git", vstack.kit.icon.GIT_BRANCH, "history commits branches worktrees changes"),
     (.Environments, "Environments", vstack.kit.icon.APP_WINDOW, "worktrees ports env start"),
     (.Memory, "Memory", vstack.kit.icon.SCROLL_TEXT, "agents coordinator notes limits decisions goal"),
