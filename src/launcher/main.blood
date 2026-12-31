@@ -1,0 +1,102 @@
+namespace vstack.launcher
+
+/// Longer than any other program writes to the board. After it, the chat starts with everything.
+priv const WAIT_MS: u32 = 250
+/// CreateProcessW takes 32,767 characters with the zero at the end.
+priv const LINE_MOST: u64 = 32_766
+priv const NOT_FOUND: u32 = 127
+
+/// Why a chat starts with everything although it may be the one that coordinates.
+priv struct Unsure { priv why: str }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { vstack.sqlite.Sys, Windows } {
+        Windows.exit(launch())
+        1
+    }
+}
+
+priv fn launch() -> u32 needs { Windows, vstack.sqlite.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(program) = find_claude() else {
+        std.sys.Stdio.eprintln("vstack: claude.exe is not in PATH nor in ~/.local/bin, so Claude cannot start")
+        return NOT_FOUND
+    }
+    let line: Vec<u16> = std.utf16.utf8_to_utf16("\"$program\"")
+    for c in after_program(own_line()) { line.push(c) }
+    let thread = std.sys.Env.var("T3CODE_THREAD_ID") ?? ""
+    let args = own_args()
+    if !thread.is_empty() && is_chat(args) {
+        let home = vstack.sources.vstack_home()
+        let light: Result<Option<Vec<u16>>, Unsure> = try light_line(program, args, home, thread)
+        match light {
+            .Ok(found) => {
+                vstack.sources.forget_full_start(home, thread)
+                if found is .Some(short) { line = short.clone() }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vstack: this chat starts with all its tools: ${e.why}")
+                vstack.sources.note_full_start(home, thread, e.why)
+            }
+        }
+    }
+    let .Some(code) = run_in_place(program, line) else {
+        std.sys.Stdio.eprintln("vstack: Windows did not start $program")
+        return NOT_FOUND
+    }
+    code
+}
+
+priv fn own_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    while std.sys.Env.arg(out.len()) is .Some(word) { out.push(word) }
+    out
+}
+
+/// The command line of a chat that coordinates now, none for any other.
+priv fn light_line(program: str, args: Vec<str>, home: str, thread: str) -> Option<Vec<u16>> needs { vstack.sqlite.Sys, std.sys.Env, std.sys.Fs } fails { Unsure } {
+    if !coordinates(home, thread)? { return .None }
+    let settings = light_settings(settings_text(args)?, skills_here()) ?? fail Unsure { why: "what T3 Code gives Claude as --settings is not JSON" }
+    let words: Vec<str> = [quoted(word) for word in light_args(args, settings)]
+    let line: Vec<u16> = std.utf16.utf8_to_utf16("\"$program\" ${std.text.join(words, " ")}")
+    if line.len() > LINE_MOST { fail Unsure { why: "its command line would be too long" } }
+    .Some(line)
+}
+
+priv fn coordinates(home: str, thread: str) -> bool needs { vstack.sqlite.Sys } fails { Unsure } {
+    try {
+        provide { vstack.sqlite.Open(vstack.store.db_path(home), vstack.sqlite.Options { read_only: true, journal_wal: false, busy_ms: WAIT_MS }) } {
+            vstack.store.project_coordinated_by(thread)? is .Some(_)
+        }
+    } catch {
+        vstack.contracts.VstackError { message, .. } => fail Unsure { why: "the data of VeinStack in $home cannot be read: $message" }
+        _ => fail Unsure { why: "the data of VeinStack in $home cannot be opened" }
+    }
+}
+
+priv fn settings_text(args: Vec<str>) -> str needs { std.sys.Fs } fails { Unsure } {
+    let .Some(given) = settings_given(args) else { return "{}" }
+    if given.trim().starts_with("{") { return given.clone() }
+    let read: Option<str> = (try std.sys.Fs.read(given)).ok().map({ move bytes => std.text.from_utf8_lossy(bytes) })
+    read ?? fail Unsure { why: "the settings in $given cannot be read" }
+}
+
+/// The skills of the person and those of the repository, which are the ones that Claude would tell the chat about.
+priv fn skills_here() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let own = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "${std.sys.home_dir() ?? ""}/.claude"
+    add_skills("$own/skills", mut out)
+    let folder = (try std.sys.Fs.resolve(".")).ok() ?? "."
+    loop {
+        add_skills("$folder/.claude/skills", mut out)
+        if std.sys.Fs.exists("$folder/.git") ?? true { break }
+        let above = (try std.path.parent_in(std.path.host_flavor(), folder)).ok() ?? ""
+        if above.is_empty() || above == folder { break }
+        folder = above
+    }
+    out
+}
+
+priv fn add_skills(folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return }
+    for entry in entries { if !entry.name.starts_with(".") && !out.contains(entry.name) { out.push(entry.name.clone()) } }
+}

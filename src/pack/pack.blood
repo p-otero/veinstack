@@ -7,6 +7,9 @@ priv const LATE_DLLS: [str; 19] = [
     "MFPlat", "MFReadWrite", "d3d11", "d3d11",
 ]
 
+/// The launcher goes before every chat, and most need none of these.
+priv const LAUNCHER_LINK: str = "/DELAYLOAD:winsqlite3.dll /DELAYLOAD:WS2_32.dll /DELAYLOAD:bcrypt.dll /OPT:REF /OPT:ICF"
+
 priv fn link_flags() -> str {
     let parts: Vec<str> = []
     for i in 0u64..18u64 { parts.push("/DELAYLOAD:${LATE_DLLS[i]}.dll") }
@@ -221,6 +224,7 @@ priv struct BuildPlan {
     work: str,
     prog_path: str,
     page_path: str,
+    launcher_path: str,
     need_prog: bool,
     need_page: bool,
     quick: bool,
@@ -231,6 +235,7 @@ priv struct BuildPlan {
 priv fn build_parts(plan: BuildPlan, base_env: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { PackError } {
     let prog_err: Option<str> = .None
     let page_err: Option<str> = .None
+    let launcher_err: Option<str> = .None
     scope {
         let t_prog = fork {
             if !plan.need_prog {
@@ -265,11 +270,21 @@ priv fn build_parts(plan: BuildPlan, base_env: Vec<(str, str)>) needs { std.sys.
                 match res { .Ok(_) => Option<str>.None, .Err(e) => Option<str>.Some(e.message) }
             }
         }
+        let t_launcher = fork {
+            let dir_c = join_path(plan.work, "c")
+            let res: Result<(), PackError> = try {
+                copy_sources(plan.root, dir_c)?
+                let _ = run_cmd(plan.blood, ["build", "vstack.launcher.main", "--release", "--opt", "s", "--lto", "full", "-o", plan.launcher_path.clone()], dir_c, base_env, [("_LINK_", LAUNCHER_LINK)])?
+            }
+            match res { .Ok(_) => Option<str>.None, .Err(e) => Option<str>.Some(e.message) }
+        }
         if std.tasks.Task.join(move t_prog) is .Ok(e) { prog_err = e }
         if std.tasks.Task.join(move t_page) is .Ok(e) { page_err = e }
+        if std.tasks.Task.join(move t_launcher) is .Ok(e) { launcher_err = e }
     }
     if prog_err is .Some(msg) { fail pack_err(msg) }
     if page_err is .Some(msg) { fail pack_err(msg) }
+    if launcher_err is .Some(msg) { fail pack_err(msg) }
 }
 
 priv fn run_pack(root: str, args: Vec<str>) needs { WinRes, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { PackError } {
@@ -309,18 +324,21 @@ priv fn run_pack(root: str, args: Vec<str>) needs { WinRes, std.sys.Env, std.sys
     let need_prog = prog_arg is .None
     let need_page = page_arg is .None
     let prog_path = join_path(work, "vstack.exe")
+    let launcher_path = join_path(work, "vstack-claude.exe")
     let page_path = page_arg ?? join_path(work, "page")
     let base_env = std.sys.Env.vars()
-    build_parts(BuildPlan { root: root.clone(), work: work.clone(), prog_path: prog_path.clone(), page_path: page_path.clone(), need_prog, need_page, quick, blood, node }, base_env)?
+    build_parts(BuildPlan { root: root.clone(), work: work.clone(), prog_path: prog_path.clone(), page_path: page_path.clone(), launcher_path: launcher_path.clone(), need_prog, need_page, quick, blood, node }, base_env)?
     if prog_arg is .Some(given) { copy_file(given, prog_path)? }
+    let launcher_bytes = try { std.sys.Fs.read(launcher_path)? } catch { e => fail pack_err("read $launcher_path: $e") }
     let prog_bytes = try { std.sys.Fs.read(prog_path)? } catch { e => fail pack_err("read $prog_path: $e") }
-    if contains_ascii_ci(prog_bytes.view_of(), "vcruntime140") {
-        fail pack_err("the program needs VCRUNTIME140.dll, which a PC may not have")
+    for bytes in [prog_bytes.view_of(), launcher_bytes.view_of()] {
+        if contains_ascii_ci(bytes, "vcruntime140") { fail pack_err("the program needs VCRUNTIME140.dll, which a PC may not have") }
     }
     let version_bytes = try { std.sys.Fs.read(join_path(root, "src/cli/version.blood"))? } catch { e => fail pack_err("read version.blood: $e") }
     let version_source = std.text.from_utf8_lossy(version_bytes.view_of())
     let pictures = load_icon_pictures(root)?
     let carried = carried_files(root, page_path)?
+    carried.push(("launcher/vstack-claude.exe", launcher_bytes))
     let blob = pack_files_blob(mut carried)?
     set_resources(prog_path, blob, version_source, pictures)?
     copy_file(prog_path, out_path)?

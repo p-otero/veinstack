@@ -312,6 +312,25 @@ un turno para buscarla.
 - `vstack guide direct|setup|policy` es lo que lee un agente para hacer la tarea en su chat, proponer cómo arranca un
   proyecto o proponer una política. Antes eran skills. `vstack skills link` y `vstack setup` quitan los enlaces viejos.
 
+### El hilo que coordina arranca ligero
+
+T3 Code deja elegir qué programa arranca cada proveedor («Command»). `vstack launcher` deja en
+`%LOCALAPPDATA%\VeinStack\launcher\vstack-claude.exe` el de Claude (`src/launcher`) y dice su ruta; en T3 Code la pone la persona.
+
+- **Mira qué hilo es** (`T3CODE_THREAD_ID`) y si coordina ahora un proyecto, en `coordinators`, solo leyendo. Si coordina, Claude arranca
+  con el buscador de herramientas, VeinStack y T3 Code: sin consola, ficheros, skills ni conectores. Lo que T3 Code puso en `--settings` se
+  conserva y se le suma lo nuestro.
+- **Los demás hilos reciben su línea de órdenes letra a letra**, con los mismos canales, consola, carpeta y código de salida.
+- **Ante la duda, Claude arranca entero.** Si la base falta, está rota u ocupada más de 250 ms, o no se entienden los ajustes, lo
+  dice por stderr y lo apunta en `~/.veinstack/launcher`; la siguiente respuesta de `vstack` al coordinador lo cuenta una vez (`ALL TOOLS`).
+- **Se decide al arrancar Claude.** Un chat que empieza a coordinar se aligera en el siguiente arranque, que es cuando se vacía, y uno que
+  deja de hacerlo recupera sus herramientas también al arrancar.
+- **Windows no sabe cambiar un proceso por otro**, así que el arrancador espera a que Claude acabe y sale con él. Un trabajo (job) con
+  Claude dentro hace que tampoco Claude quede vivo si T3 Code mata al arrancador. Lo que Claude arranca queda fuera de ese trabajo.
+- Es un `.exe` aparte, de medio mega, porque va delante de todos los chats. `vstack serve` lo pone al día tras una actualización.
+- Busca `claude.exe` en el PATH, también el que deja npm, y luego en `~/.local/bin`.
+- Desinstalar VeinStack lo deja en su sitio: sin él, T3 Code no podría arrancar Claude hasta vaciar «Command».
+
 ### Las pruebas fuera del chat
 
 `vstack check feat/a feat/b [--base main]` junta las ramas, pasa todas las comprobaciones del proyecto y, al acabar, manda una
