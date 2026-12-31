@@ -37,7 +37,7 @@ Blood builds from a short path and once at a time per folder. If yours is long, 
 | `node --no-warnings src/web/check/services.mjs EXE` | The services of a project, with a fake Docker of Windows and of WSL: who may do what, that nothing starts from a Compose file nobody has read, that no value gets out, and what the person does on the page. `--docker` makes a short walk with the Docker of this computer |
 | `node src/web/check/real.mjs FOLDER EXE HOME` | The page against the real program. `NF_STACK` names a checkout of nf-stack, which writes the invented data |
 | `blood run vstack.disk_probe.main -- 'C:\' FOLDER [TASKS] [CALM]` | How long the disk engine takes to read a disk, only reading it, with its processor and memory. `follow 'C:\' FOLDER [ROUNDS] [SECONDS]` goes on from there with what changed. Build it with `--release` to compare |
-| `node src/samples/run.mjs FOLDER web` | The samples of drawings, diffs and logs |
+| `node src/samples/run.mjs FOLDER web` | The samples of drawings, diffs, logs and what an agent said |
 | [`src/assets/logo`](../src/assets/logo/README.md) | How to draw the logo again in all its sizes |
 
 Tests set a temporary `VSTACK_HOME` and `LOCALAPPDATA`, and a port. Without a port, `vstack serve` takes 4674, where the

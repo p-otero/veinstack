@@ -178,6 +178,11 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 - `detail_reader` lee los de texto: Markdown compuesto, parches en rojo y verde, y código con colores y números de línea. El
   servidor dice en `AttachmentView.text` cuáles puede leer. Los de más de 2 MiB, los binarios y los de una copia fija del tablero
   se abren como fichero.
+- `page/parts/paper` pone y pinta todo el Markdown: el de un documento (`markdown`) y el de lo que dice un agente (`said`), que
+  conserva sus saltos de línea, sus `Vec<str>` y sus rutas. `draw` lo mueve por sí mismo y solo pinta lo que se ve; `show` lo pinta
+  entero dentro de lo que ya se mueve, y `cut` lo deja en unas líneas sin partir ninguna marca. Un texto de `said` se pone otra vez
+  cuando `places` sabe de más rutas. Cada párrafo, título o celda es un solo texto para un lector de pantalla, y
+  `web/page/text.js` le dice además el nivel de cada título y qué textos son una lista.
 - El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono de T3 Code. La flecha enseña todos
   los que trabajaron en ella, cada uno con el icono de su proveedor.
 

@@ -33,6 +33,9 @@ pub struct MarkPart {
     pub sign: str = ""
     /// Whether it follows the one before without air between, as the items of a tight list.
     pub close: bool = false
+    /// Which item of its list it opens, from 1, and how many there are; 0 for what opens none.
+    pub item: u64 = 0u64
+    pub items: u64 = 0u64
 }
 
 /// How the words now read are set, and those read so far.
@@ -42,7 +45,13 @@ priv struct Reading {
     slanted: u64 = 0u64
     gone: u64 = 0u64
     href: Option<str> = .None
+    how: Writing = .Document
 }
+
+/// Who wrote a text. In a document, as on GitHub, a line break is only a space and HTML is set or left out. What an agent
+/// says is read as it was typed: each line apart and every tag shown. In both, `Vec<str>` and `C:\x\.cache` stay whole.
+@derive(Copy, Eq, Show)
+pub enum Writing { Document, Said }
 
 priv fn Reading.add(mut r: Reading, text: str, code: bool = false, href: Option<str> = .None) {
     if text == "" { return }
@@ -63,7 +72,10 @@ priv fn Reading.take(mut r: Reading, own: md.Inline) {
     match own {
         .Text { text } => r.add(text_in(text)),
         .Code { text } => r.add(text_in(text), true),
-        .Html { text } => if vstack.domain.js_lower(text_in(text)).starts_with("<br") { r.add("\n") },
+        .Html { text } => {
+            let tag = text_in(text)
+            if tag_name(tag) == "br" { r.add("\n") } else if !tag.starts_with("<!--") && (r.how is .Said || !is_html(tag_name(tag))) { r.add(tag) }
+        }
         .Autolink { text, .. } => {
             let said = text_in(text)
             r.add(said, false, web_address(said))
@@ -72,19 +84,106 @@ priv fn Reading.take(mut r: Reading, own: md.Inline) {
         .Close { tag } => match tag { .Strong => r.strong -= 1u64, .Em => r.slanted -= 1u64, .Del => r.gone -= 1u64 },
         .Link { dest, .. } | .Image { dest, .. } => r.href = web_address(text_in(dest)),
         .EndLink | .EndImage => r.href = .None,
-        .Break { kind } => r.add(if kind is .Soft { " " } else { "\n" }),
+        .Break { kind } => r.add(if kind is .Soft && r.how is .Document { " " } else { "\n" }),
     }
 }
 
-priv fn words_in(text: [u8], mut inlines: md.Inlines) -> Vec<MarkWords> {
-    let r = Reading {}
-    inlines.parse(text) { own => r.take(own) }
-    move r.words
+/// The tags that GitHub sets or leaves out. Any other, as in `Vec<str>`, is something the text says.
+priv const HTML: str = " a abbr b bdi bdo big blockquote br caption center cite code col colgroup dd del details dfn div dl dt em figcaption figure font h1 h2 h3 h4 h5 h6 hr i img input ins kbd li mark ol p picture pre q rp rt ruby s samp small source span strike strong sub summary sup table tbody td tfoot th thead time tr tt u ul var video wbr "
+
+priv fn is_html(name: str) -> bool { name != "" && HTML.contains(" $name ") }
+
+priv fn tag_name(tag: str) -> str {
+    let bytes: [u8] = tag
+    let from = if bytes.len() > 1u64 && bytes[1] == '/' { 2u64 } else { 1u64 }
+    let to = from
+    while to < bytes.len() && std.text.is_ascii_alnum(bytes[to]) { to += 1u64 }
+    if to <= from { "" } else { vstack.domain.js_lower("${tag[from..to]}") }
 }
 
-priv fn cell_words(text: [u8], mut inlines: md.Inlines) -> Vec<MarkWords> {
-    let r = Reading {}
-    inlines.parse_cell(text) { own => r.take(own) }
+priv fn begins_path(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '.' || c == '~' || c == '\\' || c >= 128u8 }
+
+priv fn is_separator(c: u8) -> bool { c == '/' || c == '\\' }
+
+/// Where the path that begins at `from` may end: at a space, a bracket, a quote or a star that is not one of its names.
+priv fn path_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len {
+        let c = text[at]
+        if c == '*' {
+            let stars = if at + 1u64 < text.len && text[at + 1u64] == '*' { 2u64 } else { 1u64 }
+            let after = at + stars
+            if !is_separator(text[at - 1u64]) || stars == 2u64 && !(after < text.len && is_separator(text[after])) { return at }
+            at = after
+            continue
+        }
+        if c <= ' ' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '`' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' { return at }
+        at += 1u64
+    }
+    at
+}
+
+/// Whether those bytes name a path, and not a word that has a sign kept by a backslash, as `snake\_case`.
+priv fn is_place(own: [u8]) -> bool {
+    if own.len > 3u64 && own[0] == 'w' && own[1] == 'w' && own[2] == 'w' && own[3] == '.' { return false }
+    let found = false
+    for at in 0..own.len {
+        if own[at] == '/' { if at > 0u64 && own[at - 1u64] == ':' { return false }; found = true }
+        if own[at] != '\\' || at + 1u64 >= own.len { continue }
+        let next = own[at + 1u64]
+        if std.text.is_ascii_alnum(next) || at == 2u64 && own[1] == ':' { found = true }
+        if next == '.' && at > 0u64 && std.text.is_ascii_alpha(own[at - 1u64]) && at + 2u64 < own.len && std.text.is_ascii_alpha(own[at + 2u64]) { found = true }
+    }
+    found
+}
+
+/// The end of the code that opens at `from`, or of its marks when nothing closes it.
+priv fn code_end(text: [u8], from: u64) -> u64 {
+    let open = from
+    while open < text.len && text[open] == '`' { open += 1u64 }
+    let at = open
+    while at < text.len {
+        if text[at] != '`' { at += 1u64; continue }
+        let start = at
+        while at < text.len && text[at] == '`' { at += 1u64 }
+        if at - start == open - from { return at }
+    }
+    open
+}
+
+/// The words of a block with the paths they name kept from Markdown, which takes the backslash of `\.cache` and the lines of `/__init__.py`.
+priv fn kept_paths(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len + 16u64)
+    let at: u64 = 0u64
+    while at < text.len {
+        let end = at + 1u64
+        if text[at] == '`' { end = code_end(text, at) } else if begins_path(text[at]) {
+            end = std.num.max(path_end(text, at), at + 1u64)
+            // Signs around the whole path are of the text.
+            while end > at + 1u64 && (text[end - 1u64] == '_' || text[end - 1u64] == '~') && at > 0u64 && text[at - 1u64] == text[end - 1u64] { end -= 1u64 }
+            if is_place(text[at..end]) {
+                let from = at
+                while at < end {
+                    let c = text[at]
+                    // A path whose backslashes are written twice, as Markdown asks for, is right as it is.
+                    let twice = c == '\\' && at > from && at + 1u64 < end && text[at + 1u64] == '\\'
+                    if c == '\\' || c == '_' || c == '*' || c == '~' { out.push('\\') }
+                    out.push(c)
+                    at += if twice { 2u64 } else { 1u64 }
+                }
+                continue
+            }
+        }
+        for c in text[at..end] { out.push(c) }
+        at = end
+    }
+    move out
+}
+
+priv fn words_in(text: [u8], mut inlines: md.Inlines, how: Writing, cell: bool = false) -> Vec<MarkWords> {
+    let r = Reading { how }
+    let own = kept_paths(text)
+    if cell { inlines.parse_cell(own) { one => r.take(one) } } else { inlines.parse(own) { one => r.take(one) } }
     move r.words
 }
 
@@ -109,11 +208,11 @@ priv fn cells_of(line: [u8]) -> Vec<[u8]> {
     move out
 }
 
-priv fn table_in(text: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines) -> MarkBlock {
+priv fn table_in(text: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines, how: Writing) -> MarkBlock {
     let heads: Vec<Vec<MarkWords>> = []
     let sides: Vec<MarkSide> = []
     for own in columns {
-        heads.push(cell_words(own.cell.slice(text), mut inlines))
+        heads.push(words_in(own.cell.slice(text), mut inlines, how, true))
         sides.push(match own.align { .Right => .Right, .Center => .Center, _ => .Left })
     }
     let rows: Vec<Vec<Vec<MarkWords>>> = []
@@ -121,7 +220,7 @@ priv fn table_in(text: [u8], columns: [md.TableColumn], body: u64, mut inlines: 
     while at < text.len {
         let end = std.bytes.find_byte(text, at, text.len, 10u8)
         let row: Vec<Vec<MarkWords>> = []
-        for cell in cells_of(text[at..end]) { if row.len() < heads.len() { row.push(cell_words(cell, mut inlines)) } }
+        for cell in cells_of(text[at..end]) { if row.len() < heads.len() { row.push(words_in(cell, mut inlines, how, true)) } }
         while row.len() < heads.len() { row.push([]) }
         rows.push(move row)
         at = end + 1u64
@@ -129,22 +228,42 @@ priv fn table_in(text: [u8], columns: [md.TableColumn], body: u64, mut inlines: 
     .Table { heads: move heads, sides: move sides, rows: move rows }
 }
 
+/// A list that is open, with the part that each of its items begins at.
+priv struct OpenList {
+    tight: bool
+    items: Vec<u64> = []
+}
+
 priv struct Blocks {
     parts: Vec<MarkPart> = []
-    /// Whether each list that is open is tight.
-    lists: Vec<bool> = []
+    lists: Vec<OpenList> = []
     quotes: u64 = 0u64
     sign: str = ""
 }
 
 priv fn Blocks.put(mut b: Blocks, move block: MarkBlock) {
-    let close = b.lists.len() > 0u64 && b.lists[b.lists.len() - 1u64] && !b.parts.is_empty() && b.parts[b.parts.len() - 1u64].lists > 0u64
-    b.parts.push(MarkPart { block: move block, lists: b.lists.len(), quotes: b.quotes, sign: "${b.sign}", close })
+    let top = b.lists.len()
+    let close = top > 0u64 && b.lists[top - 1u64].tight && !b.parts.is_empty() && b.parts[b.parts.len() - 1u64].lists > 0u64
+    let item: u64 = 0u64
+    if b.sign != "" && top > 0u64 {
+        b.lists[top - 1u64].items.push(b.parts.len())
+        item = b.lists[top - 1u64].items.len()
+    }
+    b.parts.push(MarkPart { block: move block, lists: top, quotes: b.quotes, sign: "${b.sign}", close, item })
     b.sign = ""
 }
 
+/// Closes the lists that are open past the first `left`, when it is known how long they are.
+priv fn Blocks.shut(mut b: Blocks, left: u64) {
+    while b.lists.len() > left {
+        let items = b.lists[b.lists.len() - 1u64].items.clone()
+        for at in items { b.parts[at].items = items.len() }
+        b.lists.truncate(b.lists.len() - 1u64)
+    }
+}
+
 priv fn Blocks.item(mut b: Blocks, kind: md.ListKind, position: md.ItemPosition, task: md.TaskState) {
-    if position is .First { fit } { b.lists.push(fit is .Tight) }
+    if position is .First { fit } { b.lists.push(OpenList { tight: fit is .Tight }) }
     // An item with nothing in it still shows its sign.
     if b.sign != "" { b.put(.Para([])) }
     b.sign = match task {
@@ -160,7 +279,7 @@ pub const MARK_DONE: str = "[x]"
 pub const MARK_OPEN: str = "[ ]"
 
 /// The blocks of a text in GitHub's Markdown. Raw HTML stays as its source, for a page never runs it.
-pub fn markdown(text: str) -> Vec<MarkPart> {
+pub fn markdown(text: str, how: Writing = .Document) -> Vec<MarkPart> {
     let b = Blocks {}
     md.parse_events(text, .Gfm) { batch, mut inlines =>
         for own in batch.events {
@@ -169,21 +288,22 @@ pub fn markdown(text: str) -> Vec<MarkPart> {
                 .EndQuote { count } => b.quotes -= std.num.min(count, b.quotes),
                 .EndList { count, .. } => {
                     if b.sign != "" { b.put(.Para([])) }
-                    b.lists.truncate(b.lists.len() - std.num.min(count, b.lists.len()))
+                    b.shut(b.lists.len() - std.num.min(count, b.lists.len()))
                 }
                 .Item { kind, position, task } => b.item(kind, position, task),
                 .EndItem => if b.sign != "" { b.put(.Para([])) },
-                .Heading { level, text: own_text } => b.put(.Heading { level, words: words_in(own_text.slice(batch.text), mut inlines) }),
-                .Para { text: own_text, .. } => b.put(.Para(words_in(own_text.slice(batch.text), mut inlines))),
+                .Heading { level, text: own_text } => b.put(.Heading { level, words: words_in(own_text.slice(batch.text), mut inlines, how) }),
+                .Para { text: own_text, .. } => b.put(.Para(words_in(own_text.slice(batch.text), mut inlines, how))),
                 .Rule => b.put(.Rule),
                 .Code { info, text: own_text } => b.put(.Code { language: text_in(info.slice(batch.text)), text: "${text_in(own_text.slice(batch.text)).trim_matches("\n")}" }),
                 .Raw { text: own_text } => {
                     let raw = vstack.domain.js_trim(text_in(own_text.slice(batch.text)))
                     if !(raw.starts_with("<!--") && raw.ends_with("-->")) { b.put(.Code { language: "html", text: move raw }) }
                 }
-                .Table { text: own_text, layout } => b.put(table_in(own_text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut inlines)),
+                .Table { text: own_text, layout } => b.put(table_in(own_text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut inlines, how)),
             }
         }
     }
+    b.shut(0u64)
     move b.parts
 }

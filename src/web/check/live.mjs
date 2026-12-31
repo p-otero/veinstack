@@ -553,13 +553,18 @@ const CASES = {
     const own = server.task("TDW-005"), attempt = own.attempts.at(-1).id
     const file = (id, name, text, own) => ({ id, attempt, name, kind: "file", src: `/artifacts/${id}`, href: `/artifacts/${id}`, alt: name, text, file: own })
     own.attachments = [file("M1", "Report", "md", "tide-report.md"), file("K1", "Every layer", "ts", "layers.ts"), file("P1", "The fix", "patch", "tide.patch")]
-    server.files["/artifacts/M1"] = "# Tide report\n\nThe **height** of [the map](https://example.com/map).\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+    server.files["/artifacts/M1"] = "# Tide report\n\nThe **height** of [the map](https://example.com/map).\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- at dawn\n- at dusk\n\n```make\ntide:\n\tpump\n```\n"
     server.files["/artifacts/K1"] = Array.from({ length: 5000 }, (_, i) => `export const tide${i} = ${i} // ñ`).join("\n")
     server.files["/artifacts/P1"] = "diff --git a/tide.ts b/tide.ts\n--- a/tide.ts\n+++ b/tide.ts\n@@ -1 +1 @@\n-const tide = 1\n+const tide = 2\n"
     const page = await open({ query: "?project=TDW&task=TDW-005" })
     await shows(page, "Tide report", 3000)
     assert(await control(page, "Open layers.ts, Every layer"), "a file is called by its name")
+    const roles = () => page.evaluate("[document.querySelector('.words [role=heading][aria-level=\"1\"]')?.textContent, ...[...document.querySelectorAll('.words [role=listitem]')].map(own => own.getAttribute('aria-owns').split(' ').map(id => document.getElementById(id).textContent).join())]")
+    await until("the title and the list, for a screen reader", async () => (await roles()).join("|") === "Tide report|• at dawn|• at dusk", 2000)
     assert(!(await seen(page, "# Tide")) && !(await seen(page, "**")), "Markdown without its signs")
+    await hit(page, "Copy code")
+    await until("the button of the code to say so", () => control(page, "Copied"), 1500)
+    same((await page.evaluate("navigator.clipboard.readText()")).replaceAll("\r", ""), "tide:\n\tpump", "code is copied as it was written")
     await shot(page, "read-markdown")
     await hit(page, "Open layers.ts")
     await shows(page, "export const tide0 = 0 // ñ", 3000)
