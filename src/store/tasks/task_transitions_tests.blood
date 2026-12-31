@@ -171,11 +171,57 @@ test "a person approves over what is not passing and it stays said, and what els
         let app = new_task(id, "app")?
         let _ = child_task(id, "child", app)?
         exec(sql"UPDATE tasks SET status = 'review' WHERE key = $app")?
-        assert approval_refusal(id, app, [])? == .Some("Its subtasks are not done: T-003.")
+        assert approval_refusal(id, app, [])? is .None
+        assert ["${own.key} ${own.keeps ?? "may close"}" for own in open_subtasks(id, app)?] == ["T-003 may close"]
         assert refused(try accept_task(id, app, AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true })).starts_with("children_incomplete")
         let screen = add_task(id, AddTaskInput { title: "s", goal: "g", acceptance: ["a"], ui: true })?.key.clone()
         exec(sql"UPDATE tasks SET status = 'review' WHERE key = $screen")?
         assert approval_refusal(id, screen, [.Light, .Dark])? == .Some("It changes what is seen and lacks pictures of it.")
+    }
+}
+
+test "the subtasks a person says are inside close with their parent, and one with work of its own does not" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let app = new_task(id, "app")?
+        let part = child_task(id, "part", app)?
+        let screen = add_task(id, AddTaskInput { title: "screen", goal: "g", acceptance: ["a"], parent: .Some(app.clone()) })?.key.clone()
+        let apart = child_task(id, "apart", app)?
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $app")?
+        let yes = AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true }
+        let implementing = StartAttemptInput { kind: "implementation", mechanism: "delegate_task", provider: .Some("codex"), model: .Some("gpt-x"), reason: .Some("test") }
+        let work = start_attempt(id, apart, implementing)?.key.clone()
+        assert approval_refusal(id, app, [])? == .Some("Its subtasks are not done: $part, $screen, $apart ($work has not finished yet).")
+        let _ = finish_attempt(id, work, FinishAttemptInput { status: "succeeded" })?
+        exec(sql"INSERT INTO attempt_commits (attempt_id, position, sha) SELECT id, 1, 'abc' FROM attempts WHERE key = $work")?
+        assert approval_refusal(id, app, [])? == .Some("Its subtasks are not done: $part, $screen, $apart (it has work of its own, approve it on its own).")
+        assert refused(try accept_task(id, app, AcceptOptions { close_subtasks: [apart.clone()], ..yes.clone() })) == "children_incomplete: $app: $apart cannot close with it; it has work of its own, approve it on its own"
+        exec(sql"UPDATE tasks SET status = 'done' WHERE key = $apart")?
+        assert approval_refusal(id, app, [])? is .None
+        // Unsaid ones still refuse, and nothing closes by halves.
+        assert refused(try accept_task(id, app, yes)).starts_with("children_incomplete")
+        assert refused(try accept_task(id, app, AcceptOptions { close_subtasks: [part.clone()], ..yes.clone() })).starts_with("children_incomplete")
+        assert get_task(id, part)?.status is .Todo
+        assert refused(try accept_task(id, app, AcceptOptions { close_subtasks: [part.clone(), screen.clone()] })).starts_with("invalid_value")
+        let decided = accept_task(id, app, AcceptOptions { close_subtasks: [part.clone(), screen.clone()], ..yes.clone() })?
+        assert decided.task.status is .Done && decided.closed == [part.clone(), screen.clone()]
+        assert get_task(id, part)?.status is .Done && get_task(id, screen)?.status is .Done
+        assert [e.note.clone() ?? "" for e in list_events(id, part)? if e.kind == "accept"] == ["closed with $app: its work is inside it"]
+    }
+}
+
+test "a subtask that changes what is seen closes only with a parent that shows it" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let app = new_task(id, "app")?
+        let screen = add_task(id, AddTaskInput { title: "screen", goal: "g", acceptance: ["a"], ui: true, parent: .Some(app.clone()) })?.key.clone()
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $app")?
+        assert approval_refusal(id, app, [])? == .Some("Its subtasks are not done: $screen (it changes what is seen and this task has no pictures of it).")
+        exec(sql"UPDATE tasks SET ui = 1 WHERE key = $app")?
+        assert approval_refusal(id, app, [.Light, .Dark])? == .Some("It changes what is seen and lacks pictures of it.")
+        // Its pictures are still asked for, and the subtask stays open with it.
+        assert refused(try accept_task(id, app, AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true, close_subtasks: [screen.clone()] })).starts_with("ui_not_approved")
+        assert get_task(id, screen)?.status is .Todo
     }
 }
 
