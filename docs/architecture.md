@@ -476,8 +476,15 @@ chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen des
 - La tarjeta solo tiene Approve y Decline. Sin opciones son sí y no. Con opciones, Approve elige la señalada y Decline pasa a la
   siguiente; tras la última, o si se descarta la tarjeta, la pregunta sigue en el Inbox.
 - Vale la primera respuesta, de la tarjeta o del Inbox, y la otra se retira.
-- Solo con `claude-code` y en un hilo con encargo: a Codex en acceso completo, T3 Code le contesta que sí sin enseñar nada. Los demás
-  dejan la pregunta en el Inbox y siguen, como antes.
+- Solo con `claude-code` y en un hilo con encargo: a Codex en acceso completo, T3 Code le contesta que sí sin enseñar nada. A los
+  demás no se les pide ninguna tarjeta, y su pregunta solo se contesta en el Inbox.
+- **Pi y Codex también esperan dentro de la llamada**, sin tarjeta (`patience_of`). Si su turno acabara ahí, T3 Code despertaría al hilo
+  que dio el encargo. Pi espera lo que haga falta, porque cada señal de vida alarga su plazo de 60 segundos. Codex corta a los 300
+  aunque las reciba, así que a los 240 se le contesta que nadie ha respondido. Su espera gasta algo de Codex, que mira la llamada cada
+  medio minuto y vuelve a leer su chat; la de Pi no gasta nada.
+- **Quien no espera más, o no se sabe cuánto espera** (Antigravity y cualquier otro), acaba su turno con una sola línea,
+  `BLOCKED, waiting for APP-Q3`. Eso despierta una vez al hilo que dio el encargo, sin la pregunta. La respuesta va al chat del
+  agente, que sigue desde ahí.
 - Mientras espera, el servidor MCP bloquea `~/.veinstack/asking/.<pregunta>.lock`, y la respuesta del Inbox no se manda además al
   chat. Si ese proceso muere, Windows suelta el archivo y la respuesta va al chat.
 - Si se para al agente, su pregunta se retira. Si se cierra T3 Code, sigue en el Inbox, y repetirla no crea otra.
