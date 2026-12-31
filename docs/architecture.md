@@ -552,7 +552,8 @@ Cada diez minutos, y al acabar un intento, se leen los turnos de T3 Code y las s
 ## Dónde está el espacio del disco
 
 `vstack disk`, `disk map` y `disk moved` contestan con lo que ya sabe un motor (`vstack.disk`) que lleva `vstack serve`,
-y nunca leen el disco para contestar. Está apagado hasta que la persona lo enciende con `vstack disk watch on`. No borra nada.
+y nunca leen el disco para contestar. Está apagado hasta que la persona lo enciende con `vstack disk watch on`. El motor
+no borra nada: eso es de «Liberar lo seguro», más abajo.
 
 1. **Una pasada completa**, con dos tareas y la prioridad más baja: cualquier otro programa va antes. Lista cada carpeta
    por su número de NTFS, sin abrir ficheros, y cuenta lo que ocupan de verdad en el disco.
@@ -625,6 +626,44 @@ Lo que no sabe:
 - NTFS solo apunta el tamaño de un fichero cuando se cierra: uno que crece abierto se ve al cerrarlo.
 - El diario de un disco con mucho movimiento guarda pocos minutos. Si `vstack serve` está parado más que eso, hay otra pasada.
 - Las carpetas sin permiso, y lo que el disco guarda para sí, salen aparte en `vstack disk`, no se esconden.
+
+### Liberar lo seguro
+
+«Free up space» en la pantalla «Disk», `vstack disk free` y `vstack disk delete` ofrecen lo que se puede borrar sin perder
+nada: copias que dejaron los agentes, compilaciones y paquetes de una copia o de un proyecto, cachés de paquetes y Temp.
+Lo mira `vstack.boarddata` (`free/`) con lo que sabe de carpetas `vstack.disk` (`free/`) y lo que git dice de una copia
+(`vstack.git`, `losses`), leído de sus ficheros, sin `git.exe`.
+
+**Nada va marcado y nada se borra sin que la persona lo marque y lo confirme.** El servidor recibe identificadores de lo
+que él mismo encontró, nunca una ruta. `vstack disk delete` pregunta en un terminal y no tiene opción para saltárselo. A
+un agente, por MCP o por la consola, le deja la petición en la pantalla y no borra: la persona la marca allí.
+
+Una carpeta no sale nunca si:
+
+- tiene commits que no están en su remoto, algo en `git stash` o cambios sin guardar;
+- git ignora en ella algo que no se rehace. Solo se rehacen las carpetas de una lista corta, y los paquetes si al lado
+  está el fichero que dice cuáles son. `out`, `dist` y `build` no están en la lista, y `.env`, vídeos, voces, partidas y
+  claves no se dan nunca por rehacibles, estén donde estén;
+- la usa un chat de T3 Code sin archivar, una tarea abierta, una app en prueba o un programa que se ejecuta desde ella;
+- algo de ella se creó o cambió en los últimos 2 días. Para las cachés de paquetes, que se rehacen solas, basta 1 hora;
+- git no contesta. Si no contestan T3 Code o Windows no se ofrece nada de nada.
+
+**Orden al borrar cada cosa:** volver a preguntarlo todo, cambiarle el nombre a `.vstack-going-…` en su misma carpeta,
+volver a preguntar con el nombre nuevo y, solo entonces, borrar. Un enlace o una unión se quita sin entrar en él. Si algo
+se opone después del cambio de nombre, recupera el suyo y se dice por qué. Si el PC se apaga a medias, el diario
+`going.jsonl` sabe qué era y la próxima vez sale como «a medio borrar».
+
+En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos; `free-asked.json`, lo que pide un agente;
+`freed.jsonl`, lo borrado con lo que lo devuelve (para una copia, su `git worktree add` completo), que se ve en
+«What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
+vez.
+
+Lo que no sabe:
+
+- Un programa que tiene abierto un fichero de una carpeta sin ejecutarse desde ella solo se nota al cambiarle el nombre o
+  al borrar: entonces Windows se niega y la carpeta se queda.
+- pnpm enlaza el mismo fichero en varios sitios. Borrar uno de ellos libera menos de lo que dice la pantalla.
+- Lo que ocupa una copia que se queda solo se sabe con el disco vigilado.
 
 ## Cambios grandes
 
