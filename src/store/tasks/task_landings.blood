@@ -1,0 +1,120 @@
+namespace vstack.store
+
+/// What git last said of the work of a task.
+pub struct Seen {
+    pub state: vstack.contracts.LandingState,
+    /// Why, in words for whoever reads the board.
+    pub detail: str,
+    /// What it was worked out from: with the same one there is nothing new to look at.
+    pub mark: str = "",
+}
+
+/// A task beside what git last said of its work.
+pub struct TaskLanding {
+    pub key: str,
+    pub title: str,
+    pub status: vstack.contracts.TaskStatus,
+    pub approved: bool,
+    pub seen: Option<Seen>,
+}
+
+@derive(sql.Row)
+priv struct LandingRow {
+    priv key: str,
+    priv title: str,
+    priv status: Word<vstack.contracts.TaskStatus>,
+    priv approved_at: Option<str>,
+    priv state: Option<Word<vstack.contracts.LandingState>>,
+    priv detail: Option<str>,
+    priv mark: Option<str>,
+}
+
+priv fn landing(row: LandingRow) -> TaskLanding {
+    let state = known(row.state)
+    TaskLanding {
+        key: row.key.clone(),
+        title: row.title.clone(),
+        status: row.status.value,
+        approved: row.approved_at is .Some(_),
+        seen: if state is .Some(it) { Option<Seen>.Some(Seen { state: it, detail: row.detail.clone() ?? "", mark: row.mark.clone() ?? "" }) } else { Option<Seen>.None },
+    }
+}
+
+priv fn landing_rows(condition: sql.Query) -> Vec<TaskLanding> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [landing(row) for row in rows<LandingRow>(sql"SELECT t.key, t.title, t.status, t.approved_at, l.state, l.detail, l.mark
+        FROM tasks t LEFT JOIN task_landings l ON l.task_id = t.id WHERE $condition")?]
+}
+
+/// The tasks whose work git has to be asked about: every approved or open one that somebody has worked on, and the
+/// newest `most` done ones that nobody has looked at yet or that were still outside the last time.
+pub fn landings_to_look_at(project_id: str, most: i64) -> Vec<TaskLanding> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = landing_rows(sql"t.project_id = $project_id AND t.status IN ('working','review','blocked')
+        AND (t.approved_at IS NOT NULL OR EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = t.id)) ORDER BY t.approved_at IS NULL, t.seq")?
+    for it in landing_rows(sql"t.project_id = $project_id AND t.status = 'done' AND l.state = 'waiting' ORDER BY t.seq")? { found.push(it.clone()) }
+    for it in landing_rows(sql"t.project_id = $project_id AND t.status = 'done' AND l.state IS NULL ORDER BY t.updated_at DESC, t.seq DESC LIMIT $most")? { found.push(it.clone()) }
+    found
+}
+
+/// Where the board and git disagree: approved and not merged, done and not merged, and merged with nobody having
+/// accepted it, in that order.
+pub fn merge_gaps(project_id: str) -> Vec<TaskLanding> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    landing_rows(sql"t.project_id = $project_id AND (t.approved_at IS NOT NULL
+        OR (t.status = 'done' AND l.state = 'waiting')
+        OR (t.status IN ('working','review','blocked') AND l.state = 'landed'))
+        ORDER BY CASE WHEN t.approved_at IS NOT NULL THEN 0 WHEN t.status = 'done' THEN 1 ELSE 2 END, t.seq")?
+}
+
+pub fn keep_landing(project_id: str, ref_text: str, seen: Seen) needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { put_landing(find_task_row(project_id, ref_text)?.id, seen)? } }?
+}
+
+/// Whether what git says of the task is not what its state says.
+priv fn is_gap(task_id: str) -> bool needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exists(sql"SELECT 1 AS found FROM tasks t JOIN task_landings l ON l.task_id = t.id WHERE t.id = $task_id
+        AND ((t.status = 'done' AND l.state = 'waiting') OR (t.status IN ('working','review','blocked') AND l.state = 'landed'))")?
+}
+
+/// A task that starts or stops being where its state does not say is a change for whoever coordinates.
+priv fn put_landing(task_id: str, seen: Seen) needs { Store } fails { vstack.contracts.VstackError } {
+    let before = is_gap(task_id)?
+    exec(sql"INSERT INTO task_landings (task_id, state, detail, mark, seen_at)
+        VALUES ($task_id, ${seen.state.text()}, ${seen.detail}, ${seen.mark}, ${now_text()})
+        ON CONFLICT (task_id) DO UPDATE SET state = excluded.state, detail = excluded.detail, mark = excluded.mark, seen_at = excluded.seen_at")?
+    if is_gap(task_id)? != before { exec(sql"INSERT INTO coord_changes (project_id, kind, ref_id) SELECT project_id, 'task', id FROM tasks WHERE id = $task_id")? }
+}
+
+/// What git said is of the work as it was before the task moved.
+priv fn forget_landing(task_id: str) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exec(sql"DELETE FROM task_landings WHERE task_id = $task_id")?
+}
+
+/// Closes an approved task, or stops the warning of a done one, though its work is not in the integration branch.
+pub fn waive_merge(project_id: str, ref_text: str, why: str, actor: vstack.contracts.ActorRole) -> vstack.contracts.Task needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { waive(project_id, ref_text, why, actor)? } }?
+}
+
+priv fn waive(project_id: str, ref_text: str, why: str, actor: vstack.contracts.ActorRole) -> vstack.contracts.Task needs { Store } fails { vstack.contracts.VstackError } {
+    let row = find_task_row(project_id, ref_text)?
+    let reason = vstack.domain.text("reason", .Some(why.clone()))?
+    if row.approved_at is .Some(_) { let _ = land(project_id, ref_text, "closed without a merge: $reason")? } else if !(row.status.value is .Done) {
+        fail rejection("illegal_transition", "${row.key} is ${row.status.value.text()}; only an approved or a done task goes without a merge: accept it first")
+    }
+    put_landing(row.id, Seen { state: .Waived, detail: reason.clone() })?
+    let _ = event(row.id, "merge_waived", actor, EventExtra { note: .Some(reason) })?
+    get_task(project_id, ref_text)?
+}
+
+/// The branches that the attempts of other tasks of the project say are theirs, and the titles of those tasks.
+pub fn others_work(project_id: str, key: str) -> (Vec<str>, Vec<str>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let branches = cells(sql"SELECT a.branch AS cell FROM attempts a JOIN tasks t ON t.id = a.task_id
+        WHERE t.project_id = $project_id AND t.key <> $key AND a.branch IS NOT NULL
+        UNION SELECT r.branch FROM attempt_repositories r JOIN attempts a ON a.id = r.attempt_id JOIN tasks t ON t.id = a.task_id
+        WHERE t.project_id = $project_id AND t.key <> $key AND r.branch IS NOT NULL")?
+    let titles = cells(sql"SELECT title AS cell FROM tasks WHERE project_id = $project_id AND key <> $key")?
+    (branches, titles)
+}
+
+pub fn landing_of_task(project_id: str, ref_text: str) -> Option<Seen> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = landing_rows(sql"t.id = ${find_task_row(project_id, ref_text)?.id}")?
+    if found.is_empty() { .None } else { found[0].seen.clone() }
+}

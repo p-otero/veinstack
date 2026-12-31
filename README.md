@@ -66,6 +66,8 @@ Finished work waits for you with what its agent advises, what proves each check 
   chat and without touching any branch. The Meta thread gets one line: passed, or what failed.
 - **`vstack merge`**: with your yes and a check that passed, joins the task to the main branch of your PC and closes it. It
   never pushes. A conflict goes back by itself to the agent that did the task.
+- **Done means merged**: an approved task waits as *Approved, to merge* and is done by itself once its work is in the branch
+  you chose for the project, however it got there: a merge, a rebase or a squash. The board says which tasks do not match.
 
 You approve it or send it back with your notes.
 
@@ -188,6 +190,18 @@ vstack check feat/health feat/home
 ```
 
 Once it passes and you have approved them, `vstack merge OR-004 OR-005` joins both to your local main branch.
+
+### Where finished work goes
+
+A task is done when its work is in the main branch of the repository. If your project uses another one, say which:
+
+```powershell
+vstack project set --branch dev
+vstack project set --branch main --repo harbour-web
+```
+
+`--branch none` goes back to the main branch. For work that will never be merged:
+`vstack task accept OR-006 --no-merge --reason "it was only a trial"`.
 
 ## Structure
 

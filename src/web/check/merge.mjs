@@ -59,7 +59,9 @@ const project = (name, prefix) => {
 }
 
 let failed = 0
-const story = (name, run) => { if (failed) return; try { run(); console.log(`ok   ${name}`) } catch (error) { failed += 1; console.log(`FAIL ${name}\n     ${error.message}`) } }
+/** `integration` runs only the stories of that name and `!integration` the others, which follow from one another. */
+const only = process.argv[3] ?? "", wanted = (name) => only.startsWith("!") ? !name.includes(only.slice(1)) : name.includes(only)
+const story = (name, run) => { if (failed || !wanted(name)) return; try { run(); console.log(`ok   ${name}`) } catch (error) { failed += 1; console.log(`FAIL ${name}\n     ${error.message}`) } }
 const commands = {}
 const began = Date.now()
 
@@ -134,6 +136,47 @@ story("a clash goes back by itself to who did it, and comes again without anothe
   quay.ok("attempt", "finish", `${green.key}-A2`, "--status", "cancelled"); writeFileSync(down, "Thread chat:x was not found\r\n")
   quay.no(["merge", green.key, "--said", "vale"], "T3 Code refused the message", "--to <provider:model>")
   rmSync(down)
+})
+story("integration: an approved task is DONE once somebody merges it, in any of the ways git has", () => {
+  const dock = project("dock", "DK"), plain = dock.task("plain", "plain.txt", "plain\n"), moved = dock.task("moved", "moved.txt", "moved\n"), pressed = dock.task("pressed", "pressed.txt", "pressed\n")
+  dock.write(pressed.tree, "second.txt", "second\n"); dock.ok("attempt", "update", `${pressed.key}-A1`, "--add-commit", dock.git("rev-parse", pressed.branch))
+  const three = [plain, moved, pressed]
+  for (const one of three) has(dock.ok("task", "accept", one.key, "--said", "vale"), `${one.key}  review`, "approved, not DONE yet", `on ${one.branch} is not in main`)
+  has(dock.ok("coordinate"), "Approved, to merge", ...three.map((one) => one.key))
+  same(three.map(dock.status), ["review", "review", "review"], "approved is not DONE")
+  dock.write(dock.root, "other.txt", "of somebody else\n")
+  dock.git("merge", "-q", "--no-ff", plain.branch); dock.git("cherry-pick", moved.branch); dock.git("merge", "-q", "--squash", pressed.branch); dock.git("commit", "-qm", "Both at once")
+  dock.write(dock.root, "pressed.txt", "changed later\n")
+  assert(!dock.ok("coordinate").includes("Approved, to merge"), "nothing waits")
+  same(three.map(dock.status), ["done", "done", "done"], "merge, rebase and squash")
+})
+story("integration: each project says its branch, and the tasks that do not match it are listed", () => {
+  const pier = project("pier", "PR"), first = pier.task("first", "first.txt", "1\n"), second = pier.task("second", "second.txt", "2\n")
+  pier.git("merge", "-q", "--no-ff", first.branch); has(pier.ok("task", "accept", first.key, "--said", "vale"), `${first.key}  done`)
+  pier.no(["project", "set", "--branch", "dev"], "dev")
+  pier.git("branch", "dev", "main~1"); pier.ok("project", "set", "--branch", "dev")
+  has(readFileSync(join(home, "projects/PR.yaml"), "utf8"), "defaultBranch: dev", "suite.mjs")
+  has(pier.ok("coordinate"), "NOT merged", first.key, "is not in dev")
+  same(pier.status(first), "done", "it says so and changes nothing")
+  pier.git("merge", "-q", "--no-ff", second.branch); has(pier.ok("task", "accept", second.key, "--said", "vale"), "is not in dev")
+  pier.git("branch", "-f", "dev", "main"); assert(!pier.ok("coordinate").includes("NOT merged"), "dev has it now")
+  same(pier.status(second), "done", "in dev it is DONE")
+  const third = pier.task("third", "third.txt", "3\n")
+  pier.git("checkout", "-q", "dev"); pier.git("merge", "-q", "--no-ff", third.branch)
+  has(pier.ok("coordinate"), "Merged and not DONE", third.key); same(pier.status(third), "review", "nobody accepted it")
+  const none = pier.task("none", "none.txt", "4\n"); pier.no(["task", "accept", none.key, "--no-merge"], "--reason")
+  has(pier.ok("task", "accept", none.key, "--no-merge", "--reason", "it was only a trial"), `${none.key}  done`)
+  assert(!pier.ok("coordinate").includes("NOT merged"), "it is not listed as unmerged")
+})
+story("integration: the branch of an agent that recorded nothing is found", () => {
+  const reef = project("reef", "RF"), key = reef.ok("task", "add", "--title", "Paint the hull", "--goal", "g", "--acceptance", "a", "--no-ui").match(/\w+-\d+/)[0], tree = join(dir, "far"), branch = `feat/${key.toLowerCase()}-hull`
+  reef.ok("attempt", "start", key, "--kind", "implementation", "--mechanism", "direct", "--provider", "harbour", "--model", "gull-5")
+  reef.git("worktree", "add", "-q", "-b", branch, tree, "main"); reef.write(tree, "hull.txt", "red\n")
+  reef.ok("attempt", "finish", `${key}-A1`, "--status", "succeeded", "--outcome", "painted"); reef.ok("task", "check", key, "--item", "1", "--result", "pass"); reef.ok("task", "set", key, "--status", "review")
+  has(reef.ok("task", "accept", key, "--said", "vale"), `on ${branch} is not in main`)
+  const attempt = JSON.parse(reef.ok("attempt", "show", `${key}-A1`, "--json"))
+  same([attempt.branch, attempt.commits.at(-1)], [branch, reef.git("rev-parse", branch)], "it is written down")
+  reef.git("merge", "-q", "--no-ff", branch); reef.ok("coordinate"); same(reef.status({ key }), "done", "and closes like the others")
 })
 story("nothing went out of this computer", () => {
   same(quay.git("ls-remote", "origin").split("\n").filter((one) => one.includes("refs/")).length, 1, "the origin has only its main branch")

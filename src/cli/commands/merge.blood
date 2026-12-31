@@ -31,7 +31,8 @@ priv fn side_text(side: vstack.sources.JoinSide) -> str { "${side.name}@${side.s
 
 /// The main branch as it is on this computer.
 priv fn local_trunk(root: str, configured: Option<str>) -> vstack.sources.JoinSide needs { Work } fails { vstack.contracts.VstackError } {
-    let .Some(found) = vstack.sources.default_branch(root, configured) else { fail vstack.contracts.VstackError { code: "no_branch", message: "$root has no main branch; say which one it is with defaultBranch in the project's file" } }
+    if configured is .Some(name) && vstack.work.resolve_commit(root, "refs/heads/$name") is .None { fail vstack.contracts.VstackError { code: "no_branch", message: "this project puts finished work in $name, and $root has no such branch on this computer; make it, or say another with vstack project set --branch <name>" } }
+    let .Some(found) = vstack.sources.default_branch(root, configured) else { fail vstack.contracts.VstackError { code: "no_branch", message: "$root has no main branch; say which one it is with vstack project set --branch <name>" } }
     if vstack.work.resolve_commit(root, "refs/heads/${found.name}") is .None { fail vstack.contracts.VstackError { code: "no_branch", message: "${found.name} has no branch on this computer to merge into" } }
     vstack.sources.JoinSide { name: found.name, sha: found.sha }
 }
@@ -72,13 +73,15 @@ priv fn merge(cli: Cli, a: Args) needs { Work, vstack.work.T3Sender } fails { Us
 
 priv fn merge_one(cli: Cli, project: vstack.contracts.Project, key: str, said: Option<str>) -> MergeView needs { Work, vstack.work.T3Sender } fails { vstack.contracts.VstackError } {
     let task = vstack.store.get_task(project.id, key)?
+    let looked = trunks(cli, project)?
+    vstack.work.find_work(mut looked, task)?
     let attempts = vstack.store.list_attempts(project.id, key)?
     let config = vstack.sources.load_project_config(cli.home, project.prefix)?
     let work = vstack.work.work_to_merge(vstack.work.repositories_of(project)?, task, attempts)?
     let trunk = local_trunk(work.root, config.default_branch)?
     let yes = yes_of(project, task.key, work, attempts, said)?
     let own = Merge { project: project.clone(), task: task.clone(), work: work.clone(), trunk: trunk.clone(), yes }
-    if vstack.work.contains(work.root, work.side.sha, trunk.sha) {
+    if vstack.sources.is_landed(work.root, trunk.sha, work.side.sha) {
         let closed = settle(cli, own, .None)?
         let text = "${task.key} is DONE: ${side_text(work.side)} was in ${side_text(trunk)} already.${closed.more}"
         return MergeView { task: task.key, merged: true, branch: .Some(work.side), trunk: .Some(trunk), text }
@@ -124,6 +127,7 @@ priv fn settle(cli: Cli, own: Merge, commit: Option<str>) -> Settled needs { Wor
                 // The last thing: what fails after a branch has moved would leave it moved.
                 vstack.sources.land(own.work.root, own.trunk, sha, "vstack merge ${own.task.key}")?
             }
+            vstack.store.keep_landing(id, own.task.key, vstack.store.Seen { state: .Landed, detail: "${side_text(own.work.side)} is in ${own.trunk.name}" })?
             vstack.store.get_task(id, own.task.key)?
         }
     }?
