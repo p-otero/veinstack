@@ -1,7 +1,7 @@
 // node src/web/check/page.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : tries the built page as a person would.
 import { boardServer } from "./board-server.mjs"
 import { serve, sleep, until } from "./browser.mjs"
-import { assert, box, hit, option, press, runCases, same, seen } from "./person.mjs"
+import { assert, box, control, hit, option, press, runCases, same, seen } from "./person.mjs"
 
 const CTRL = 2, SHIFT = 8
 const top = (page) => page.evaluate("mainArea().scrollTop")
@@ -253,6 +253,30 @@ const CASES = {
     await page.key("k", { code: "KeyK", vk: 75, modifiers: CTRL })
     await page.settle(300)
     assert(await page.evaluate("document.activeElement.tagName === 'INPUT'"), "and after Ctrl+K with words selected")
+  },
+  "the line between the sides of a review follows the pointer and the arrows, and is kept": async (open) => {
+    const page = await open({ query: "?project=TDW&task=TDW-005" })
+    const line = async () => (await until("the line", () => control(page, "Width of the left side"))).x
+    const shape = async (x) => {
+      await page.mouse("mouseMoved", x, 500)
+      await page.settle()
+      return page.evaluate(`getComputedStyle(document.elementFromPoint(${x}, 500)).cursor`)
+    }
+    const start = await line()
+    same([await shape(start), await shape(start + 60)].map((own) => own === "ew-resize"), [true, false], "the pointer says that it moves")
+    for (const [by, key, vk, step] of [[80, "ArrowRight", 39, 24], [-30, "ArrowLeft", 37, -24]]) {
+      const from = await line()
+      await page.drag([from, 500], [from + by, 500])
+      await page.settle()
+      same((await line()) - from, by, "it follows the pointer")
+      await page.key(key, { vk })
+      await page.settle()
+      same((await line()) - from, by + step, "the arrows go on from there")
+    }
+    const kept = await line()
+    await page.call("Page.reload")
+    await until("the review again", () => seen(page, "Checked"))
+    same(await line(), kept, "the next visit")
   },
   "touch": async (open, shot) => {
     const page = await open({ width: 390, height: 320, scale: 3, touch: true, query: "" })

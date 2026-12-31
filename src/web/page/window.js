@@ -74,6 +74,14 @@ const kept = () => {
 }
 const keep = (key, value) => { try { localStorage.setItem(key, value) } catch {} }
 
+/** The control with the keyboard, when the press is on it: nothing says again that it takes it. */
+const heldAt = ({ clientX, clientY }) => {
+  const active = document.activeElement
+  if (!active?.matches('button')) return undefined
+  const { left, top, right, bottom } = active.getBoundingClientRect()
+  return clientX >= left && clientX < right && clientY >= top && clientY < bottom ? active : undefined
+}
+
 /** Lets a press become a selection: once text is being selected the app no longer has the pointer. */
 const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage, onQuote) => {
   let press = null, touched = false
@@ -81,7 +89,7 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage
   listen('pointerdown', e => {
     touched = e.pointerType === 'touch'
     if (!e.isPrimary || e.button !== 0) return
-    press = surface.contains(e.target) ? { id: e.pointerId, selecting: false } : null
+    press = surface.contains(e.target) ? { id: e.pointerId, selecting: false, held: heldAt(e) } : null
     if (press && e.pointerType !== 'touch' && !e.shiftKey && !isTyping(e.target) && !onQuote(e)) getSelection().removeAllRanges()
   })
   listen('pointermove', e => {
@@ -111,7 +119,7 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage
     if (press?.id !== e.pointerId) return
     blockTouch(false)
     if (press.selecting) e.stopImmediatePropagation()
-    else if (getSelection().isCollapsed) takeKeyboard(surface, press.control)
+    else if (getSelection().isCollapsed) takeKeyboard(surface, press.control ?? press.held)
     press = null
   })
   listen('pointercancel', e => {
@@ -260,6 +268,7 @@ export async function openWindow(bytes, width, height, reduced) {
     words.sync(() => new Uint8Array(blood.memory.buffer, at, length))
     panes()
     pinch.follow()
+    surface.classList.toggle('across', blood.over_edge(handle) !== 0)
     settle()
     pictures.release()
   }
