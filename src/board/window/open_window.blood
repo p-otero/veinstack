@@ -1,11 +1,13 @@
 /// The windows of a home that are open, and how the server asks one of them to show a task. They are two processes, so
 /// each window has two files in `<home>/window`: `<pid>.json` says that it is open, and `<pid>.ask` what to show. The
-/// window takes the second one away, which is its yes.
+/// window takes the second one away, which is its yes. With none open, the server starts one.
 namespace vstack.board
 
 /// How long a window has to say yes. One that is drawing a large page may take a moment.
 priv const YES_MS: i64 = 3_000
 priv const YES_STEP_MS: i64 = 25
+/// The first one after Windows starts waits for the disk and for the antivirus.
+priv const WINDOW_START_MS: i64 = 15_000
 priv const RECORD_END: str = ".json"
 
 /// The page of a task that a link names. `tab` is empty for its review, which is how the page's own address says it.
@@ -22,30 +24,67 @@ priv struct WindowRecord {
     window: i64,
 }
 
+@derive(Copy, Eq, Show)
+pub enum WindowAnswer {
+    Shown,
+    /// It did not start, or it does not answer.
+    Failed,
+    /// There are no windows here.
+    None,
+}
+
 pub shareable service OpenWindow {
-    /// Shows it in the window the person opened last. False when none is open or it does not answer.
-    fn show(place: TaskPlace) -> bool
+    /// Shows it in the window the person opened last, or in a new one.
+    fn show(place: TaskPlace) -> WindowAnswer
 }
 
 pub layer OpenWindow.None: OpenWindow {
-    fn show(_place: TaskPlace) -> bool { false }
+    fn show(_place: TaskPlace) -> WindowAnswer { .None }
 }
 
-pub layer OpenWindow.Live(home: str): OpenWindow needs { std.sys.Clock, std.sys.Fs, WindowsProcesses } {
-    fn show(place: TaskPlace) -> bool {
-        let .Some(own) = last_window(home) else { return false }
-        let path = ask_file(home, own.who.pid)
-        if (try write_file(path, vstack.contracts.encode(place))) is .Err(_) { return false }
-        wake_window(own.window)
-        let until = now_ms() + YES_MS
-        while now_ms() < until {
-            if !exists(path) { return true }
-            pause_ms(YES_STEP_MS)
-        }
-        let left: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
-        // It was taken at the last moment.
-        if left is .Err(e) { e.kind is .NotFound } else { false }
+/// One link at a time: the second of two quick ones finds the window that the first started.
+pub layer OpenWindow.Live(caller: Caller): OpenWindow needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WindowsProcesses } {
+    let turn: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(true)
+    fn show(place: TaskPlace) -> WindowAnswer {
+        std.sync.Shared.with_mutex(turn, |mut _held: bool| -> WindowAnswer { show_in_window(caller, place) })
     }
+}
+
+priv fn show_in_window(caller: Caller, place: TaskPlace) -> WindowAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WindowsProcesses } {
+    if !is_windows() { return .None }
+    let .Some(own) = open_or_started(caller) else { return .Failed }
+    if takes(caller.home, own, place) { .Shown } else { .Failed }
+}
+
+priv fn open_or_started(caller: Caller) -> Option<WindowRecord> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WindowsProcesses } {
+    let open = last_window(caller.home)
+    if open is .Some(_) { open } else { started_window(caller) }
+}
+
+/// Starts a window and waits until it says that it is open.
+priv fn started_window(caller: Caller) -> Option<WindowRecord> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, WindowsProcesses } {
+    let pid = start_window(caller) ?? return .None
+    let until = now_ms() + WINDOW_START_MS
+    while now_ms() < until && born_now(pid) is .Some(_) {
+        if last_window(caller.home) is .Some(own) { return .Some(own.clone()) }
+        pause_ms(YES_STEP_MS)
+    }
+    .None
+}
+
+/// Asks a window to show a task and waits for its yes.
+priv fn takes(home: str, own: WindowRecord, place: TaskPlace) -> bool needs { std.sys.Clock, std.sys.Fs, WindowsProcesses } {
+    let path = ask_file(home, own.who.pid)
+    if (try write_file(path, vstack.contracts.encode(place))) is .Err(_) { return false }
+    wake_window(own.window)
+    let until = now_ms() + YES_MS
+    while now_ms() < until {
+        if !exists(path) { return true }
+        pause_ms(YES_STEP_MS)
+    }
+    let left: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    // It was taken at the last moment.
+    if left is .Err(e) { e.kind is .NotFound } else { false }
 }
 
 priv fn window_dir(home: str) -> str { child_path(home, "window") }

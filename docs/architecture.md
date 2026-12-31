@@ -182,14 +182,17 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 
 ### El enlace de una tarea
 
-`http://localhost:<puerto>/open/<TAREA>/<pestaña>` abre la tarea en la ventana o, si no hay ninguna abierta, en la web, con la
-pestaña `review`, `try`, `changes` o `details`. Lo dan `vstack task show` y `vstack task deliver`, y así también el servidor MCP.
+`http://localhost:<puerto>/open/<TAREA>/<pestaña>` abre la tarea en la ventana, y la arranca si no hay ninguna, con la pestaña
+`review`, `try`, `changes` o `details`. Lo dan `vstack task show` y `vstack task deliver`, y así también el servidor MCP.
 
-- Es un enlace web porque T3 Code no abre otra cosa: descarta sin avisar los que empiezan por un nombre propio, como
-  `vstack://`. Los web los abre en el navegador del sistema o, si la persona lo eligió en sus ajustes, en el suyo.
+- Es un enlace web porque T3 Code no abre otra cosa: pinta los que empiezan por un nombre propio, como `veinstack://`, pero
+  les quita la dirección, y su programa tampoco los abriría. Los web los abre en el navegador del sistema o, si la persona lo
+  eligió en «Open links in», en el suyo.
+- La página que queda en el navegador se cierra sola. Chrome, Edge y los que salen de Chromium dejan cerrarse a la pestaña que
+  no ha enseñado otra cosa, como la que abre un chat. La de T3 Code no se cierra nunca: ahí dice que ya se puede cerrar.
 - El servidor y la ventana son dos procesos y se hablan por ficheros de `~/.veinstack/window` (`src/board/window`). Cada
   ventana deja el suyo al abrirse; el servidor escribe al lado qué enseñar y la despierta, y la ventana lo recoge, que es su
-  sí. Si en tres segundos no lo recoge, el navegador va a la web.
+  sí. Si no arranca en quince segundos o no lo recoge en tres, el navegador lo dice y enlaza a la misma pestaña de la web.
 - La tarea se abre sobre lo que la persona tenía a la vista, así que al cerrarla vuelve ahí.
 - Solo mueve la ventana quien sigue el enlace en este PC (`Sec-Fetch-Dest: document`). El móvil, un agente que lee la dirección
   o una imagen en otra página van a la web o no hacen nada.

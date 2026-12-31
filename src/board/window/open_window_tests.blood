@@ -17,9 +17,10 @@ priv fn window_files(home: str) -> Vec<str> needs { std.sys.Fs } {
 
 priv fn from_browser(target: str) -> Ask { with(get(target), "sec-fetch-dest", "document") }
 
-/// The answer to a link: its status, and where it leads or what it says.
-priv fn followed(ask: Ask, home: str) -> (u16, str) needs { std.sys.Fs, std.sys.Clock, WindowsProcesses } {
-    provide { BoardSource.Memory(memory(home)), Errands.Direct, Explorer.Never, PhoneAccess.Never, OpenWindow.Live(home), vstack.update.Updates.Never("0.9.0"), PrivateAccess.Off, Services.Idle, Trials.Idle } {
+/// The answer to a link: its status, and where it leads or what it says. `program` is what a window would start with.
+priv fn followed(ask: Ask, home: str, program: str = "") -> (u16, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, WindowsProcesses } {
+    let caller = Caller { home: home.clone(), cwd: home.clone(), env: read_env(), version: "0.9.0", program: if program == "" { child_path(home, "absent.exe") } else { program.clone() } }
+    provide { BoardSource.Memory(memory(home)), Errands.Direct, Explorer.Never, PhoneAccess.Never, OpenWindow.Live(caller), vstack.update.Updates.Never("0.9.0"), PrivateAccess.Off, Services.Idle, Trials.Idle } {
         let reply = respond(ask, site(home))
         (reply.status, reply.header("Location") ?? std.text.from_utf8_lossy(reply.body.view_of()))
     }
@@ -40,6 +41,7 @@ test "a link shows its task in the open window, and only when a person follows i
         }
         assert seen == .Some(TaskPlace { task: "BX-001", tab: "changes" })
         assert answer.0 == 200 && answer.1.contains("BX-001 is open in the VeinStack window") && answer.1.contains("href=\"/?project=BX&amp;task=BX-001&amp;tab=changes\"")
+        assert answer.1.contains("<script>window.close()</script>")
         // An agent that reads it, a picture of another page and a browser that looks ahead move nothing.
         for ask in [get("/open/BX-001"), with(get("/open/BX-001"), "sec-fetch-dest", "image"), with(from_browser("/open/BX-001"), "sec-purpose", "prefetch")] {
             assert followed(ask, home) == (302, "/?project=BX&task=BX-001")
@@ -50,21 +52,26 @@ test "a link shows its task in the open window, and only when a person follows i
     }
 }
 
-test "without a window that answers, a link leads to the same place of the board" {
+test "when no window opens, a link says so and leads to the same place of the board" {
     provide { std.sys.Host, WindowsProcesses } {
         let dir = std.r#test.TempDir.with_prefix("vstack-window")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = "${dir.path()}"
-        assert followed(from_browser("/open/BX-001/review"), home) == (302, "/?project=BX&task=BX-001")
+        let absent = followed(from_browser("/open/BX-001/review"), home)
+        assert absent.0 == 200 && absent.1.contains("The VeinStack window did not open") && absent.1.contains("href=\"/?project=BX&amp;task=BX-001\"") && !absent.1.contains("<script>")
+        // One that ends before it opens is not waited for.
+        let began = now_ms()
+        assert followed(from_browser("/open/BX-001/try"), home, child_path(env_value(read_env(), "SystemRoot") ?? "C:\\Windows", "System32\\whoami.exe")).1.contains("tab=try")
+        assert now_ms() - began < 5_000
         // One that crashed left its record, and its pid may be of another process now.
         let .Some(own) = born_now(own_pid()) else { assert false; return }
         std.sys.Fs.make_dir_all(window_dir(home))?
         std.sys.write_text(window_file(home, own.pid), vstack.contracts.encode(WindowRecord { who: Born { pid: own.pid, at: own.at - 1 }, window: 0 }))?
-        assert followed(from_browser("/open/BX-001/try"), home) == (302, "/?project=BX&task=BX-001&tab=try")
+        assert followed(from_browser("/open/BX-001/try"), home).1.contains("tab=try")
         assert window_files(home).is_empty()
         // One that is stuck does not keep what it did not take.
         record_window(home, 0)
-        assert followed(from_browser("/open/BX-001/details"), home) == (302, "/?project=BX&task=BX-001&tab=details")
+        assert followed(from_browser("/open/BX-001/details"), home).1.contains("tab=details")
         assert window_files(home) == ["${own.pid}.json"]
     }
 }
