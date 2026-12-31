@@ -1,0 +1,160 @@
+/// A project and the chat that coordinates it, by the commands of the real program.
+namespace vstack.clearing_check
+
+pub bundle World = { std.sys.Fs, std.sys.Clock, std.sys.Process, vstack.sqlite.Sys }
+
+/// Where all of it happens: a folder of its own, that goes at the end.
+pub struct Place {
+    exe: str,
+    dir: str,
+    state: str,
+    /// Of every program that is started.
+    env: Vec<str>,
+    port: i64 = 0,
+    /// Where the first message of each chat is left.
+    keep: Option<str> = .None,
+}
+
+/// One provider says what its context holds while the turn goes on, the other once it ended.
+@derive(Copy)
+pub enum Tells { InItsTurns, AsAWhole }
+
+pub struct Chat {
+    place: Place,
+    name: str,
+    prefix: str,
+    thread: str,
+    app: str,
+    tells: Tells,
+}
+
+/// Long enough for a busy computer; one that takes longer is stuck.
+priv const COMMAND_NS: u64 = 120_000_000_000
+
+priv fn no_system(e: std.sys.IoError) -> Wrong { wrong("the computer does its part", "$e") }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Wrong } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+        std.sys.write_text(path, text)?
+    } catch { e => fail no_system(e) }
+}
+
+priv fn ran(command: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { Wrong } {
+    let limited = command.clone()
+    limited.timeout_ns = COMMAND_NS
+    try {
+        let child = std.sys.spawn_io(limited, std.sys.SpawnOptions.piped())?
+        // One that does not read it closes its end.
+        let _ = try child.write_all(input)
+        child.close_stdin()
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail no_system(e) }
+}
+
+priv fn vstack_of(place: Place, args: Vec<str>, cwd: str, who: str) -> std.sys.Command {
+    let command = std.sys.command(place.exe)
+    command.args = args.clone()
+    command.cwd = cwd.clone()
+    let env = place.env.clone()
+    if !who.is_empty() { env.push("T3CODE_THREAD_ID=$who") }
+    command.env = .Some(env)
+    command
+}
+
+pub fn Chat.git(chat: Chat, args: Vec<str>) needs { std.sys.Process } fails { Wrong } {
+    let command = std.sys.command("git")
+    command.args = ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false"]
+    for word in args { command.args.push(word.clone()) }
+    command.cwd = chat.app.clone()
+    let done = ran(command, "")?
+    expect(done.status == .Code(0), "git ${std.text.join(args, " ")}", done.stderr)?
+}
+
+/// What `who` gets from a command that has to work.
+pub fn Chat.by(chat: Chat, who: str, args: Vec<str>, input: str = "") -> std.sys.Output needs { std.sys.Process } fails { Wrong } {
+    let done = ran(vstack_of(chat.place, args, chat.app, who), input)?
+    expect(done.status == .Code(0), "vstack ${std.text.join(args, " ")}", "${done.stderr}${done.stdout}")?
+    done
+}
+
+pub fn Chat.did(chat: Chat, args: Vec<str>) -> str needs { std.sys.Process } fails { Wrong } { chat.by(chat.thread, args)?.stdout }
+
+/// What a command says of the chat itself.
+pub fn Chat.told(chat: Chat, args: Vec<str>) -> str needs { std.sys.Process } fails { Wrong } { chat.by(chat.thread, args)?.stderr }
+
+pub fn Chat.refused(chat: Chat, args: Vec<str>, why: str) needs { std.sys.Process } fails { Wrong } {
+    let done = ran(vstack_of(chat.place, args, chat.app, chat.thread), "")?
+    expect(done.status != .Code(0) && done.stderr.contains(why), "vstack ${std.text.join(args, " ")} says $why", "${done.stderr}${done.stdout}")?
+}
+
+pub fn Chat.context(chat: Chat) -> str needs { vstack.sqlite.Sys } fails { Wrong } { context_of(chat.place.state, chat.thread)? }
+
+pub fn Chat.change(chat: Chat, query: sql.Query) needs { vstack.sqlite.Sys } fails { Wrong } { change(chat.place.state, [query.clone()])? }
+
+/// How many tokens its context holds from now on.
+pub fn Chat.holds(chat: Chat, tokens: i64) needs { std.sys.Clock, vstack.sqlite.Sys } fails { Wrong } {
+    let context = chat.context()?
+    match chat.tells {
+        .InItsTurns => chat.change(sql"INSERT INTO orchestration_v2_projection_provider_turns VALUES (${"t-${chat.name}-${std.sys.Clock.now()}"}, ${chat.thread}, $context, ${now_text()}, NULL, json_object('tokenUsage', json_object('usedTokens', $tokens)))")?,
+        .AsAWhole => chat.change(sql"UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_object('contextUsage', json_object('usedTokens', $tokens)) WHERE provider_thread_id = $context")?,
+    }
+}
+
+pub fn Chat.turn(chat: Chat, tokens: i64, by: str = "user", text: str = "sigue") needs { std.sys.Clock, vstack.sqlite.Sys } fails { Wrong } {
+    change(chat.place.state, turn_begins(chat.thread, "${chat.name}-${std.sys.Clock.now()}", now_text(), by, text))?
+    chat.holds(tokens)?
+}
+
+/// Its turn ends, as if it had been `minutes` ago.
+pub fn Chat.ends(chat: Chat, minutes: i64 = 0) needs { std.sys.Clock, vstack.sqlite.Sys } fails { Wrong } {
+    chat.change(sql"UPDATE orchestration_v2_projection_runs SET status = 'completed', requested_at = CASE WHEN $minutes > 0 THEN ${ago(minutes + 1)} ELSE requested_at END, completed_at = ${ago(minutes)}
+        WHERE thread_id = ${chat.thread} AND status = 'running'")?
+}
+
+/// What it answers in the turn that goes on.
+pub fn Chat.says(chat: Chat, text: str) needs { std.sys.Clock, vstack.sqlite.Sys } fails { Wrong } {
+    chat.change(sql"INSERT INTO orchestration_v2_projection_messages SELECT 'a-' || run_id, thread_id, run_id, 'assistant', ${now_text()}, '', json_object('text', $text)
+        FROM orchestration_v2_projection_runs WHERE thread_id = ${chat.thread} AND status = 'running'")?
+}
+
+/// Everything that was written to it, the oldest first.
+pub fn Chat.messages(chat: Chat) -> Vec<str> needs { vstack.sqlite.Sys } fails { Wrong } {
+    texts(chat.place.state, sql"SELECT json_extract(payload_json, '$$.text') AS text FROM orchestration_v2_projection_messages WHERE thread_id = ${chat.thread} AND role = 'user' ORDER BY created_at, rowid")?
+}
+
+pub fn Chat.by_veinstack(chat: Chat) -> Vec<str> needs { vstack.sqlite.Sys } fails { Wrong } {
+    let sent = texts(chat.place.state, sql"SELECT json_extract(payload_json, '$$.text') AS text FROM orchestration_v2_projection_messages
+        WHERE thread_id = ${chat.thread} AND role = 'user' AND json_extract(payload_json, '$$.createdBy') = 'agent' ORDER BY created_at, rowid")?
+    [text.clone() for text in sent if text.starts_with("[VeinStack]")]
+}
+
+pub fn Chat.leaves_context(chat: Chat, old: str, what: str, ms: i64) needs { std.sys.Clock, vstack.sqlite.Sys } fails { Wrong } {
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    while chat.context()? == old {
+        if std.sys.Clock.now() > until { fail wrong(what, "not in $ms ms") }
+        wait_ms(25)
+    }
+}
+
+/// Leaves a message where the person asked for them.
+pub fn Chat.keeps(chat: Chat, name: str, text: str) needs { std.sys.Fs } fails { Wrong } {
+    if chat.place.keep is .Some(folder) { put("$folder/first-$name.txt", text)? }
+}
+
+priv fn new_chat(place: Place, name: str, prefix: str, tells: Tells) -> Chat needs { World } fails { Wrong } {
+    let chat = Chat { place: place.clone(), name: name.clone(), prefix: prefix.clone(), thread: "chat:$name", app: "${place.dir}/$name", tells }
+    put("${chat.app}/tide.txt", "low\n")?
+    chat.git(["init", "-q", "-b", "main"])?
+    chat.git(["add", "."])?
+    chat.git(["commit", "-qm", "low tide"])?
+    let provider = match tells { .InItsTurns => "harbour", .AsAWhole => "reef" }
+    change(place.state, [
+        sql"INSERT INTO orchestration_v2_projection_threads VALUES (${chat.thread}, $name, ${ago(90)}, NULL, NULL,
+            json_object('activeProviderThreadId', ${"old-$name"}, 'modelSelection', json_object('instanceId', $provider, 'model', 'gull-5')))",
+        sql"INSERT INTO orchestration_v2_projection_provider_threads VALUES (${"old-$name"}, ${chat.thread}, $provider, '{}')",
+    ])?
+    let _ = chat.did(["init", "--name", name.clone(), "--prefix", prefix.clone()])?
+    let _ = chat.did(["coordinate"])?
+    chat
+}
