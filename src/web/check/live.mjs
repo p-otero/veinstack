@@ -66,6 +66,13 @@ const onFrame = (page, wanted) => until(`frame ${wanted}`, async () => {
   const { painted, said } = await frames(page)
   return painted === wanted && said === wanted
 }, 4000).catch(async (error) => { throw Error(`${error.message}, it is ${JSON.stringify(await frames(page))}`) })
+/** Every point of the task passes, so a card approves it without asking. */
+const allPassing = (server) => {
+  for (const item of server.task("TDW-005").acceptance) {
+    item.result = "pass"
+    delete item.staleSince
+  }
+}
 const filmed = (server) => {
   const own = server.task("TDW-005")
   own.attachments = [{ id: "V1", attempt: "TDW-005-A2", name: "greys.mp4", kind: "video", src: "/artifacts/V1", href: "/artifacts/V1", alt: "The greys of the tide" }]
@@ -165,6 +172,7 @@ const CASES = {
     await until("a read as soon as it is seen", () => reads(server) > before, 1000)
   },
   "approves once, says what was seen and reads the board at once": async (open, server) => {
+    allPassing(server)
     const page = await open()
     await shows(page, "Approve")
     const task = server.task("TDW-005"), was = task.updatedAt, before = reads(server)
@@ -730,6 +738,10 @@ const CASES = {
     await tap(page, "Show 14 tasks")
     await tap(page, "Review, ")
     await tap(page, "Approve TDW-005")
+    await shows(page, "Approve anyway", 2000)
+    same(posts(server).length, 0, "a card with a point that is not passing asks first")
+    await shot(page, "phone-approve-anyway")
+    await tap(page, "Approve anyway")
     await until("the approval", () => posts(server).length === 1, 3000)
     await until("the card to go to Done", () => control(page, "Review, 1"), 3000)
     await tap(page, "Done, ")
@@ -948,6 +960,7 @@ const CASES = {
     assert(found.colour.length > 0, "the colour around the page", found.colour)
   },
   "a server that starts again takes decisions": async (open, server) => {
+    allPassing(server)
     const page = await open()
     await shows(page, "Approve")
     await server.stop()
@@ -958,6 +971,7 @@ const CASES = {
     same([tokens.length, new Set(tokens).size], [2, 2], "one refusal and one new token")
   },
   "a late answer from before a decision is not shown": async (open, server) => {
+    allPassing(server)
     const page = await open()
     await shows(page, "Approve")
     let held = 0

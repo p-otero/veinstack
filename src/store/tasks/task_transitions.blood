@@ -23,6 +23,8 @@ pub struct TransitionOptions {
     pub previous_ui: bool = false,
     /// The acceptance list before the caller's own edits: a close does not drop a check that fails.
     pub previous_acceptance: Vec<vstack.contracts.AcceptanceItem> = [],
+    /// A person who saw what is not passing approves all the same; the results stay and are audited as an override.
+    pub despite_unmet: bool = false,
 }
 
 pub struct AcceptOptions {
@@ -33,6 +35,7 @@ pub struct AcceptOptions {
     /// The project's `ui.review` verdict; an absent one keeps the change on the user.
     pub ui_change: Option<vstack.domain.UiChange> = .None,
     pub override: bool = false,
+    pub despite_unmet: bool = false,
 }
 
 /// A decided task and the `task_events` row of the decision; the notice outbox keys on it.
@@ -219,7 +222,7 @@ priv fn settle_acceptance(row: TaskRow, opts: TransitionOptions) needs { Store }
         if vstack.domain.is_passing(item) { continue }
         if opts.person_approved && (vstack.domain.needs_check(item) || vstack.domain.asks_for_person_approval(item.text)) { approved.push(item.clone()) } else { bad.push(vstack.domain.unmet_ref(row.key, item)) }
     }
-    if bad.len() > 0 { fail rejection("acceptance_incomplete", "${row.key}: cannot be done; acceptance not passing: ${std.text.join(bad, ", ")}") }
+    if bad.len() > 0 && !opts.despite_unmet { fail rejection("acceptance_incomplete", "${row.key}: cannot be done; acceptance not passing: ${std.text.join(bad, ", ")}") }
     let dropped = [vstack.domain.result_ref(item) for item in opts.previous_acceptance if !vstack.domain.is_passing(item)]
     if dropped.len() > 0 {
         fail rejection("acceptance_incomplete", "${row.key}: cannot be done; this call drops acceptance that is not passing: ${std.text.join(dropped, ", ")}; edit the list in a separate call")
@@ -228,6 +231,23 @@ priv fn settle_acceptance(row: TaskRow, opts: TransitionOptions) needs { Store }
         record_result(row.id, item.position, Checked { result: .Pass, evidence: .Some("approved by the user"), at: now_text() })?
         let _ = event(row.id, "check", .User, EventExtra { note: .Some("#${item.position} pass: approved by the user") })?
     }
+    if bad.len() > 0 { let _ = event(row.id, "override", opts.actor, EventExtra { note: .Some("approved with acceptance not passing: ${std.text.join(bad, ", ")}") })? }
+}
+
+/// Why a person's approval of a task in review would be refused, in words for them; `.None` when it would be taken.
+/// What is not passing is no reason: a person approves over it.
+pub fn approval_refusal(project_id: str, ref_text: str, themes: Vec<vstack.contracts.AttachmentTheme>) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let row = find_task_row(project_id, ref_text)?
+    let live = one<AttemptRefRow>(sql"SELECT id, key, status FROM attempts
+        WHERE task_id = ${row.id} AND status IN ('dispatching','active','unknown') ORDER BY seq LIMIT 1")?
+    if live is .Some(attempt) { return .Some("${attempt.key} has not finished yet.") }
+    let open = vstack.domain.unfinished_children(vstack.domain.children_gating_accept(row.status.value, dependents_of(row.id)?))
+    if open.len() > 0 { return .Some("Its subtasks are not done: ${std.text.join([child.key.clone() for child in open], ", ")}.") }
+    if standing_changes(task_node(row))? is .Some(_) { return .Some("A review asked for changes that nothing has answered yet.") }
+    if is_ui(row) && !(row.kind.value is .Design) && missing_screenshots(row.id, evidence_attempt(row.id)?, themes)?.len() > 0 {
+        return .Some("It changes what is seen and lacks pictures of it.")
+    }
+    .None
 }
 
 priv fn transition(project_id: str, ref_text: str, to: str, opts: TransitionOptions) -> TaskDecision needs { Store } fails { vstack.contracts.VstackError } {
@@ -294,6 +314,7 @@ priv fn accept(project_id: str, ref_text: str, opts: AcceptOptions) -> TaskDecis
         themes: opts.themes.clone(),
         ui_change: opts.ui_change.clone(),
         override: opts.override,
+        despite_unmet: opts.despite_unmet,
         allowed_from: if from_parent { [status] } else { [] },
     })?
 }
