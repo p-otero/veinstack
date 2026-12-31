@@ -1,0 +1,94 @@
+/// Whether the work of a branch is in another one, also when it was rebased or squashed on the way and no commit of it is there.
+namespace vstack.sources
+
+/// A branch and where it is, local or the copy of the one on origin.
+@derive(Eq, Show)
+pub struct BranchTip {
+    pub name: str,
+    pub sha: str,
+    /// When its last commit was made, in milliseconds.
+    pub at: i64,
+    pub on_origin: bool,
+}
+
+/// Every branch of the repository, the local ones first.
+pub fn branch_tips(repo: str) -> Vec<BranchTip> needs { Git } {
+    let listed = Git.text_or_none(repo, ["for-each-ref", "--format=%(objectname) %(committerdate:unix) %(refname)", "refs/heads", "refs/remotes/origin"]) ?? ""
+    let out: Vec<BranchTip> = []
+    for line in std.text.split(listed, "\n") {
+        let parts = std.text.splitn(line, " ", 3)
+        if parts.len() != 3 || !is_sha(parts[0]) { continue }
+        let origin = parts[2].starts_with("refs/remotes/origin/")
+        let name = "${parts[2][if origin { 20 } else { 11 }..]}"
+        if origin && name == "HEAD" { continue }
+        out.push(BranchTip { name, sha: parts[0].clone(), at: (leading_int(parts[1]) ?? 0) * 1000, on_origin: origin })
+    }
+    out
+}
+
+/// A commit as a rebase leaves it: who wrote it, when and what it says.
+priv struct Written {
+    what: str,
+    /// When this copy of it was made.
+    at: i64,
+}
+
+priv fn written_in(repo: str, from: str, to: str) -> Vec<Written> needs { Git } {
+    let listed = Git.text_or_none(repo, ["log", "--no-merges", "--format=%ct %at %ae %s", "$from..$to", "--"]) ?? ""
+    let out: Vec<Written> = []
+    for line in std.text.split(listed, "\n") {
+        let parts = std.text.splitn(line, " ", 2)
+        if parts.len() == 2 { out.push(Written { what: parts[1].clone(), at: leading_int(parts[0]) ?? 0 }) }
+    }
+    out
+}
+
+/// Whether every change that `git cherry` lists is on the other side too.
+priv fn all_there(listed: Option<str>) -> bool {
+    let .Some(text) = listed else { return false }
+    let any = false
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("+") { return false }
+        if line.starts_with("-") { any = true }
+    }
+    any
+}
+
+/// Whether each commit has its copy there, made later: a rebase that had to settle a clash changes what the commit does, and
+/// not who wrote it, when or its title. One amended after it was merged is newer than its copy, so it is not there.
+priv fn all_copied(repo: str, fork: str, tip: str, head: str) -> bool needs { Git } {
+    let own = written_in(repo, fork, head)
+    if own.is_empty() { return false }
+    let there: Map<str, i64> = Map.new()
+    for it in written_in(repo, fork, tip) { there.insert(it.what.clone(), std.num.max(it.at, there.lookup(it.what) ?? 0)) }
+    for it in own {
+        let .Some(copied) = there.lookup(it.what) else { return false }
+        if copied < it.at { return false }
+    }
+    true
+}
+
+/// Whether joining `head` to `tip` would change no file of it.
+priv fn adds_nothing(repo: str, tip: str, head: str) -> bool needs { Git } {
+    let .Some(tree) = tree_of(repo, tip) else { return false }
+    Git.text_or_none(repo, ["merge-tree", "--write-tree", "--no-messages", tip.clone(), head.clone()]) == .Some(tree)
+}
+
+/// Whether one commit there does all that the branch does, as a squash leaves it.
+priv fn is_squashed(repo: str, fork: str, tip: str, head: str) -> bool needs { Git } {
+    let .Some(tree) = tree_of(repo, head) else { return false }
+    let args: Vec<str> = [word.clone() for word in JOIN_AUTHOR]
+    let made: Vec<str> = ["commit-tree", tree, "-p", fork.clone(), "-m", "Squash"]
+    for word in made { args.push(word.clone()) }
+    let .Some(whole) = Git.text_or_none(repo, args) else { return false }
+    all_there(Git.text_or_none(repo, ["cherry", tip.clone(), whole]))
+}
+
+/// Whether all that `head` has over `tip` is in `tip`: itself, rebased or squashed.
+pub fn is_landed(repo: str, tip: str, head: str) -> bool needs { Git } {
+    if !is_sha(tip) || !is_sha(head) { return false }
+    let .Some(fork) = Git.text_or_none(repo, ["merge-base", tip.clone(), head.clone()]) else { return false }
+    if fork == head { return true }
+    if fork == tip { return false }
+    all_there(Git.text_or_none(repo, ["cherry", tip.clone(), head.clone()])) || adds_nothing(repo, tip, head) || all_copied(repo, fork, tip, head) || is_squashed(repo, fork, tip, head)
+}
