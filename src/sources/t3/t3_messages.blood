@@ -23,6 +23,12 @@ priv struct MessageRow {
     priv payload_json: Cell,
 }
 
+@derive(sql.Row)
+priv struct ToldRow {
+    priv thread_id: Cell,
+    priv payload_json: Cell,
+}
+
 priv fn landed_row(query: LandedQuery) -> Option<LandedMessage> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     if !has_table("orchestration_v2_projection_messages")? { return .None }
     let rows: Vec<MessageRow> = source_rows(sql"""
@@ -39,6 +45,35 @@ priv fn landed_row(query: LandedQuery) -> Option<LandedMessage> needs { sql.Db, 
         }
     }
     .None
+}
+
+/// The chat that has a message of a person or an agent, written at or after `since`, which ends with `text`.
+priv fn told_row(text: str, since: str) -> Option<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if !has_table("orchestration_v2_projection_messages")? { return .None }
+    let rows: Vec<ToldRow> = source_rows(sql"""
+        SELECT thread_id, payload_json
+        FROM orchestration_v2_projection_messages
+        WHERE role = 'user' AND created_at >= $since
+        ORDER BY created_at, message_id
+    """)?
+    for row in rows {
+        let .Some(thread) = row.thread_id.text else { continue }
+        let .Some(payload) = object_of(row.payload_json) else { continue }
+        if vstack.domain.text_field(payload, "text") is .Some(own) && own.ends_with(text) { return .Some(thread.clone()) }
+    }
+    .None
+}
+
+/// In which chat there is a message that ends with `text`, for whoever opened one with it and never got its answer.
+pub fn find_chat_told(file: str, text: str, since: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    read_source(file) {
+        try {
+            provide { vstack.sqlite.Open(file, open_source()), Snapshot } { .Ok(told_row(text, since)?) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
 }
 
 /// The user message T3 projected for `query.thread_id` at or after `query.since` whose text is exactly

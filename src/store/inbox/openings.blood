@@ -1,0 +1,40 @@
+/// The messages for a project that no chat coordinates. They wait without a chat until one is opened for them, and only
+/// one of them opens it.
+namespace vstack.store
+
+/// In the place of the chat of a message while there is none. No chat of T3 Code can be called so.
+pub const TO_OPEN: str = "a chat to open"
+
+/// Those that wait on this machine for the project to have a chat, whoever opens it first. One that T3 Code refused waits
+/// for nothing.
+priv fn opening(project_id: str) -> sql.Query needs { Records } {
+    sql"project_id = $project_id AND machine_id = ${Records.machine()} AND thread_id = $TO_OPEN AND state <> 'sent'
+        AND (error_kind IS NULL OR error_kind NOT IN ('thread_not_found','rejected'))"
+}
+
+pub fn messages_to_open(project_id: str) -> Vec<vstack.contracts.CoordinatorMessage> needs { Store } fails { vstack.contracts.VstackError } {
+    messages(sql"WHERE ${opening(project_id)} ORDER BY created_at, id")?
+}
+
+/// Takes the message to open the chat with it; false when another one goes first or a sender has it.
+pub fn claim_opening(seen: vstack.contracts.CoordinatorMessage) -> bool needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { claim_first(seen)? } }?
+}
+
+priv fn claim_first(seen: vstack.contracts.CoordinatorMessage) -> bool needs { Store } fails { vstack.contracts.VstackError } {
+    let all = messages_to_open(seen.project_id)?
+    if all.is_empty() || all[0].id != seen.id || all.any({ own => own.state is .Sending }) { return false }
+    claim_message(seen)?
+}
+
+/// The sender is still at it: nobody takes the message for abandoned.
+pub fn renew_claim(id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE coordinator_messages SET updated_at = ${now_text()} WHERE id = $id AND state = 'sending'")?
+}
+
+/// The message, and what a project told with it, goes to this chat.
+pub fn address_message(id: str, thread: str) -> vstack.contracts.CoordinatorMessage needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE coordinator_messages SET thread_id = $thread WHERE id = $id AND thread_id = $TO_OPEN")?
+    exec(sql"UPDATE coordinator_tells SET thread_id = $thread WHERE message_id = $id AND thread_id = $TO_OPEN")?
+    load_message(id)?
+}

@@ -1,0 +1,104 @@
+/// The chat that is opened to coordinate a project when nobody does and there is something for it. It costs quota, so there
+/// is one for all that waits: the oldest message opens it, and the rest go to it.
+namespace vstack.work
+
+/// What T3 Code calls the first message of a chat is not in its answer.
+priv const OPENING_MESSAGE: str = "opened-the-chat"
+
+/// Whether a chat was opened with this message.
+pub fn opened_a_chat(message: vstack.contracts.CoordinatorMessage) -> bool { message.t3_message_id == .Some(OPENING_MESSAGE) }
+
+/// The chat that coordinates a project, only when it is there. When T3 Code cannot be read nobody can say, and it counts.
+pub fn living_coordinator(t3_state: str, project_id: str) -> Option<str> needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    let .Some(thread) = vstack.store.project_coordinator(project_id)? else { return .None }
+    let chat: Option<Option<vstack.sources.T3Chat>> = try vstack.sources.read_chat(t3_state, thread)
+    if chat is .Some(.Some(own)) && own.gone { .None } else { .Some(thread) }
+}
+
+/// The first message of the chat. It ends with the message as it was kept, by which it is found. T3 Code calls the chat by
+/// its first line.
+priv fn opening_text(project: vstack.contracts.Project, text: str) -> str {
+    "Coordinator of ${project.name}\n\nVeinStack opened this chat because no chat coordinates ${project.name} (${project.prefix}) and there is a message for it. You coordinate it from now on. First call the run tool of the vstack MCP server with {\"commands\":[[\"coordinate\",\"--project\",\"${project.prefix}\"],[\"models\"]]} and follow what it answers. If you do not have that tool, say so and stop. Then see to this:\n\n$text"
+}
+
+/// The chat that an earlier try opened with the message without anybody knowing.
+priv fn chat_opened_with(t3_state: str, message: vstack.contracts.CoordinatorMessage) -> Option<str> needs { T3State } fails { vstack.contracts.VstackError } {
+    let read: Result<Option<str>, vstack.contracts.VstackError> = try vstack.sources.find_chat_told(t3_state, message.text, message.created_at)
+    match read {
+        .Ok(found) => found.clone(),
+        .Err(e) => if e.code == vstack.sources.SOURCE_MISSING { .None } else { fail e.clone() },
+    }
+}
+
+/// The chat is there and has the message. It coordinates the project unless somebody else began to meanwhile.
+priv fn settle_opening(t3_state: str, message: vstack.contracts.CoordinatorMessage, thread: str) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { note_opening(t3_state, message, thread)? } }?
+}
+
+priv fn note_opening(t3_state: str, message: vstack.contracts.CoordinatorMessage, thread: str) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store, T3State } fails { vstack.contracts.VstackError } {
+    if living_coordinator(t3_state, message.project_id)? is .None { let _ = vstack.store.take_seat(message.project_id, thread)? }
+    let _ = vstack.store.address_message(message.id, thread)?
+    vstack.store.mark_message_result(message.id, .Sent { delivery: "started", message_id: OPENING_MESSAGE, run_id: .None })?
+}
+
+/// Asks T3 Code for a chat in each repository of the project until one is of a project of its own. Only a refusal goes on to
+/// the next: after anything else there may be a chat already.
+priv fn open_somewhere(message: vstack.contracts.CoordinatorMessage) -> Opened needs { Delivery } fails { vstack.contracts.VstackError } {
+    let project = vstack.store.get_project(message.project_id)?
+    let text = opening_text(project, message.text)
+    let whys: Vec<str> = []
+    for own in repositories_of(project)?.among(vstack.sources.scan_repositories(project.root_path)) {
+        vstack.store.renew_claim(message.id)?
+        let opened = T3Sender.open(own.path, text)
+        let .Refused { error_kind, reason } = opened.clone() else { return opened }
+        if !needs_person(.Some(error_kind)) { return opened }
+        if !whys.contains(reason) { whys.push("$reason") }
+    }
+    .Refused { error_kind: .Rejected, reason: "no chat could be opened to coordinate ${project.name}: ${std.text.join(whys, "; ")}. The person can solve that in T3 Code, or write /vstack in a chat about the project" }
+}
+
+/// Delivers a message that waits for its project to have a chat, and with it all that waits for the same. None means that it
+/// waits for another one, which opens the chat.
+priv fn deliver_opening(t3_state: str, message: vstack.contracts.CoordinatorMessage) -> Option<vstack.contracts.CoordinatorMessage> needs { Delivery } fails { vstack.contracts.VstackError } {
+    if chat_opened_with(t3_state, message)? is .Some(thread) {
+        let done = settle_opening(t3_state, message, thread)?
+        deliver_waiting(t3_state, message.project_id)
+        return .Some(done)
+    }
+    if living_coordinator(t3_state, message.project_id)? is .Some(thread) { return deliver_message(t3_state, vstack.store.address_message(message.id, thread)?)? }
+    if !vstack.store.claim_opening(message)? { return .None }
+    // Whoever had the turn before may have opened it since it was looked at.
+    if living_coordinator(t3_state, message.project_id)? is .Some(thread) {
+        let own = vstack.store.address_message(message.id, thread)?
+        return .Some(vstack.store.mark_message_result(own.id, T3Sender.send(thread, own.text))?)
+    }
+    let done = match open_somewhere(message)? {
+        .Started { thread } => settle_opening(t3_state, message, thread)?,
+        .Refused { error_kind, reason } => {
+            let failed_one = vstack.store.mark_message_result(message.id, .Failed { error_kind: error_kind.text(), reason: .Some(reason) })?
+            // It may have been opened all the same, and then T3 Code has it by now.
+            let late: Option<str> = if error_kind is .Unreachable { chat_opened_with(t3_state, message)? } else { .None }
+            if late is .Some(thread) { settle_opening(t3_state, message, thread)? } else { failed_one }
+        },
+    }
+    if done.state is .Sent { deliver_waiting(t3_state, message.project_id) }
+    .Some(done)
+}
+
+/// What else waited for the project to have a chat. What does not get there now goes with the next look of the board.
+priv fn deliver_waiting(t3_state: str, project_id: str) needs { Delivery } {
+    let waiting: Option<Vec<vstack.contracts.CoordinatorMessage>> = try vstack.store.messages_to_open(project_id)
+    for other in waiting ?? [] {
+        if other.state is .Sending { continue }
+        let _: Result<Option<vstack.contracts.CoordinatorMessage>, vstack.contracts.VstackError> = try deliver_message(t3_state, other)
+    }
+}
+
+/// Before a message that cannot go first: the one that does, when it is certain that it never reached T3 Code. One that may
+/// have is only looked for.
+priv fn deliver_first(t3_state: str, message: vstack.contracts.CoordinatorMessage) needs { Delivery } fails { vstack.contracts.VstackError } {
+    let all = vstack.store.messages_to_open(message.project_id)?
+    if all.is_empty() || all[0].id == message.id || all[0].state is .Sending { return }
+    let first = all[0].clone()
+    if first.state is .Pending || vstack.store.never_reached_t3(first.error_kind) || chat_opened_with(t3_state, first)? is .Some(_) { let _ = deliver_opening(t3_state, first)? }
+}
