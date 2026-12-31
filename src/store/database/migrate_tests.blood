@@ -204,3 +204,27 @@ test "an attempt goes to the coordinator whose turn was closest before it, else 
         }
     }
 }
+
+test "a v32 store stops waiting for its cancelled tasks and keeps its parent edges" {
+    provide { std.sys.Host, vstack.sqlite.Sys, Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-v32")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        store_at(home, 32)?
+        raw(home, "UPDATE tasks SET status = 'cancelled' WHERE id = 't2';
+            INSERT INTO tasks (id, machine_id, project_id, seq, key, title, goal, status, created_at, updated_at) VALUES
+                ('t3', 'm', 'p1', 19, 'T-019', 'part', 'g', 'todo', 't', 't'), ('t4', 'm', 'p1', 20, 'T-020', 'open', 'g', 'todo', 't', 't');
+            INSERT INTO task_deps (task_id, depends_on_task_id, kind) VALUES ('t3', 't2', 'parent'), ('t1', 't4', 'needs')")?
+        let file = db_path(home)
+        let before = vstack.domain.UlidClock.new()
+        let from = before.next(wall_ms() - 5, std.sys.Random.bytes(10)?)
+        open_and(Options { home: home.clone() }, "")?
+        let after = vstack.domain.UlidClock.new()
+        let to = after.next(wall_ms() + 5, std.sys.Random.bytes(10)?)
+        assert cell(file, "SELECT group_concat(task_id || '>' || depends_on_task_id || ' ' || kind) FROM (SELECT * FROM task_deps ORDER BY task_id, depends_on_task_id)")? == "t1>t4 needs,t3>t2 parent"
+        assert cell(file, "SELECT group_concat(task_id || ' ' || kind || ' ' || actor_role || ': ' || note) FROM task_events WHERE id <> 'e1'")? == "t1 dependency system: no longer depends on T-002, which was cancelled"
+        let written = cell(file, "SELECT id FROM task_events WHERE id <> 'e1'")?
+        assert written.len() == 26 && written[..10] >= from[..10] && written[..10] <= to[..10]
+        assert cell(file, "SELECT count(*) FROM tasks WHERE updated_at > '2026-01-02' AND id = 't1'")? == "1"
+    }
+}
