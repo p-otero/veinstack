@@ -1,0 +1,203 @@
+/// `vstack merge`: a finished task into the main branch of this computer, or back to who did it when it clashes.
+namespace vstack
+
+priv const CLASHES_NAMED: u64 = 12
+priv const CHANGES_NAMED: u64 = 6
+
+@derive(std.Json)
+priv struct MergeView {
+    task: str,
+    merged: bool,
+    @std.Json(omit_empty: true) branch: Option<vstack.sources.JoinSide> = .None,
+    /// Where the main branch is now.
+    @std.Json(omit_empty: true) trunk: Option<vstack.sources.JoinSide> = .None,
+    @std.Json(omit_empty: true) check: Option<i64> = .None,
+    @std.Json(omit_empty: true) clashes: Vec<str> = [],
+    /// Who solves them.
+    @std.Json(omit_empty: true) repair: Option<str> = .None,
+    text: str,
+}
+
+/// A task about to be merged, with all that lets it.
+priv struct Merge {
+    project: vstack.contracts.Project,
+    task: vstack.contracts.Task,
+    work: vstack.work.MergeWork,
+    trunk: vstack.sources.JoinSide,
+    yes: vstack.work.PersonYes,
+}
+
+priv fn side_text(side: vstack.sources.JoinSide) -> str { "${side.name}@${side.sha[..7]}" }
+
+/// The main branch as it is on this computer.
+priv fn local_trunk(root: str, configured: Option<str>) -> vstack.sources.JoinSide needs { Work } fails { vstack.contracts.VstackError } {
+    let .Some(found) = vstack.sources.default_branch(root, configured) else { fail vstack.contracts.VstackError { code: "no_branch", message: "$root has no main branch; say which one it is with defaultBranch in the project's file" } }
+    if vstack.work.resolve_commit(root, "refs/heads/${found.name}") is .None { fail vstack.contracts.VstackError { code: "no_branch", message: "${found.name} has no branch on this computer to merge into" } }
+    vstack.sources.JoinSide { name: found.name, sha: found.sha }
+}
+
+/// What the person says now, or their yes that the task already has.
+priv fn yes_of(project: vstack.contracts.Project, key: str, work: vstack.work.MergeWork, attempts: Vec<vstack.contracts.Attempt>, said: Option<str>) -> vstack.work.PersonYes needs { Work } fails { vstack.contracts.VstackError } {
+    if said is .Some(words) { return vstack.work.PersonYes { words: "${vstack.work.PERSON_SAID}\"$words\"", at: vstack.domain.iso_text(vstack.board.now_ms()) } }
+    let how = "they approve it on the board, or say so in the chat and then: vstack merge $key --said \"<their words>\""
+    let .Some(yes) = vstack.work.person_yes(vstack.store.list_events(project.id, key)?, attempts) else {
+        fail vstack.contracts.VstackError { code: "not_approved", message: "$key has no yes of the person for ${side_text(work.side)}: $how" }
+    }
+    if !vstack.work.covers(work.root, yes, work.side.sha) { fail vstack.contracts.VstackError { code: "not_approved", message: "${side_text(work.side)} is newer than the yes of the person for $key: $how" } }
+    yes
+}
+
+/// One task after another, each into what the one before left. One that cannot be merged does not stop the others: each is looked at
+/// by itself.
+priv fn merge(cli: Cli, a: Args) needs { Work, vstack.work.T3Sender } fails { UsageError, ExitStatus, vstack.contracts.VstackError } {
+    let first = a.pos(0, "task")?
+    let said = filled(a.text("said"))
+    if a.has("said") && said is .None { fail UsageError { message: "--said needs the words of the person" } }
+    let project = current_project(cli)?
+    refuse_relieved(project, first)?
+    let views: Vec<MergeView> = []
+    for key in a.positionals {
+        let done: Result<MergeView, vstack.contracts.VstackError> = try merge_one(cli, project, key, said)
+        match done {
+            .Ok(view) => views.push(view.clone()),
+            .Err(e) => {
+                if a.positionals.len() == 1 { fail e.clone() }
+                views.push(MergeView { task: key.clone(), merged: false, text: if e.message.contains(key) { e.message.clone() } else { "$key is not merged: ${e.message}" } })
+            },
+        }
+    }
+    emit(cli, views, std.text.join([view.text.clone() for view in views], "\n"))
+    if views.any({ view => !view.merged }) { fail ExitStatus { code: 1 } }
+}
+
+priv fn merge_one(cli: Cli, project: vstack.contracts.Project, key: str, said: Option<str>) -> MergeView needs { Work, vstack.work.T3Sender } fails { vstack.contracts.VstackError } {
+    let task = vstack.store.get_task(project.id, key)?
+    let attempts = vstack.store.list_attempts(project.id, key)?
+    let config = vstack.sources.load_project_config(cli.home, project.prefix)?
+    let work = vstack.work.work_to_merge(vstack.work.repositories_of(project)?, task, attempts)?
+    let trunk = local_trunk(work.root, config.default_branch)?
+    let yes = yes_of(project, task.key, work, attempts, said)?
+    let own = Merge { project: project.clone(), task: task.clone(), work: work.clone(), trunk: trunk.clone(), yes }
+    if vstack.work.contains(work.root, work.side.sha, trunk.sha) {
+        let closed = settle(cli, own, .None)?
+        let text = "${task.key} is DONE: ${side_text(work.side)} was in ${side_text(trunk)} already.${closed.more}"
+        return MergeView { task: task.key, merged: true, branch: .Some(work.side), trunk: .Some(trunk), text }
+    }
+    let joined = vstack.sources.join_branches(work.root, trunk, [work.side.clone()])?
+    if !joined.clashes.is_empty() { return send_back(own, [clash.file.clone() for clash in joined.clashes]) }
+    let _ = check_settings(cli, project, config)?
+    let landing = vstack.check.Landing { trunk: trunk.clone(), side: work.side.clone(), joined: joined.commit.clone() }
+    let ask = match vstack.check.proof_of(cli.home, project.prefix, landing) {
+        .Passed { ask } => ask.clone(),
+        .Missing { why } => fail vstack.contracts.VstackError { code: "not_checked", message: "${task.key} is not merged: $why. vstack check ${work.side.name}, and merge it once it passes" },
+    }
+    let commit = vstack.sources.landing_commit(work.root, trunk, work.side, joined.commit)?
+    let closed = settle(cli, own, .Some(commit.clone()))?
+    let now = vstack.sources.JoinSide { name: trunk.name.clone(), sha: commit.clone() }
+    let left = [side.name.clone() for side in ask.branches if !vstack.work.contains(work.root, side.sha, commit)]
+    let with = if left.is_empty() { "" } else { " C${ask.number} ran it with ${std.text.join(left, ", ")}, still to be merged." }
+    let text = "${task.key} is DONE: ${side_text(work.side)} is in ${side_text(now)}, checked by C${ask.number}, not pushed.$with${closed.more}"
+    MergeView { task: task.key, merged: true, branch: .Some(work.side), trunk: .Some(now), check: .Some(ask.number), text }
+}
+
+/// What closing the task leaves to say, in the same line.
+priv struct Settled { more: str }
+
+/// Closes the task and moves the branch, both or none.
+priv fn settle(cli: Cli, own: Merge, commit: Option<str>) -> Settled needs { Work } fails { vstack.contracts.VstackError } {
+    let closing = closing_ui(cli, own.project, own.task.key)?
+    let was_done = own.task.status is .Done
+    let id = own.project.id.clone()
+    let task = vstack.store.transaction { tx =>
+        provide { sql.InTx(tx) } {
+            if !was_done {
+                let _ = vstack.store.accept_task(id, own.task.key, vstack.store.AcceptOptions {
+                    reason: .Some(own.yes.words.clone()),
+                    approved_by_user: true,
+                    themes: closing.themes.clone(),
+                    ui_change: closing.ui_change.clone(),
+                })?
+            }
+            let at = commit ?? own.trunk.sha
+            let _ = vstack.store.event(own.task.id, vstack.work.MERGED_EVENT, .Coordinator, vstack.store.EventExtra { attempt_id: .Some(own.work.attempt.id.clone()), note: .Some("${side_text(own.work.side)} is in ${own.trunk.name}@${at[..7]}") })?
+            // The last thing: what fails after a branch has moved would leave it moved.
+            if commit is .Some(sha) { vstack.sources.land(own.work.root, own.trunk, sha, "vstack merge ${own.task.key}")? }
+            vstack.store.get_task(id, own.task.key)?
+        }
+    }?
+    if was_done { return Settled { more: "" } }
+    Settled { more: "${freed_by(own.project, task)?}${clean_next(own.project, task)?}".replace("\n", " ") }
+}
+
+/// What the main branch did in each file since the branch left it, for who has to join both.
+priv fn changes_there(own: Merge, files: Vec<str>) -> str needs { Work } {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(files.len(), CHANGES_NAMED) {
+        let said = vstack.sources.Git.text_or_none(own.work.root, ["log", "-n", "3", "--no-merges", "--format=%h %s", "${own.work.side.sha}..${own.trunk.sha}", "--", ":(literal)${files[i]}"]) ?? ""
+        if !said.is_empty() { out.push("${files[i]}: ${said.replace("\n", "; ")}") }
+    }
+    if out.is_empty() { "" } else { " What ${own.trunk.name} did there: ${std.text.join(out, " | ")}." }
+}
+
+priv fn named_files(files: Vec<str>) -> str {
+    let said: Vec<str> = [files[i].clone() for i in 0..std.num.min(files.len(), CLASHES_NAMED)]
+    "${std.text.join(said, ", ")}${if files.len() > said.len() { " and ${files.len() - said.len()} more" } else { "" }}"
+}
+
+/// The repair of a clash with the message that starts it.
+priv struct SentBack {
+    attempt: vstack.contracts.Attempt,
+    message: vstack.contracts.CoordinatorMessage,
+}
+
+/// Records the repair, keeps the yes of the person and leaves the message to be sent: all or nothing.
+priv fn record_clash(own: Merge, files: Vec<str>, clash: str) -> SentBack needs { Work } fails { vstack.contracts.VstackError } {
+    let (id, trunk, side) = (own.project.id.clone(), own.trunk.clone(), own.work.side.clone())
+    let instructions = "${side.name} clashes with ${trunk.name} in: ${std.text.join(files, ", ")}. Bring ${trunk.name} at ${trunk.sha[..12]} into ${side.name}, with a rebase or a merge in your own checkout, and solve them so that what both sides do still works.${changes_there(own, files)} Nothing else changes. Do not touch ${trunk.name} and do not push. Commit it, try again each point of the task and report it."
+    vstack.store.transaction { tx =>
+        provide { sql.InTx(tx) } {
+            if own.task.status is .Done { let _ = vstack.store.set_status(id, own.task.key, "todo", vstack.store.TransitionOptions { reason: .Some(clash.clone()), reopen: true })? }
+            let task = vstack.store.get_task(id, own.task.key)?
+            let (attempt, thread) = start_repair(own.project, task, own.work.attempt, RepairAsk { why: .Some(clash.clone()), instructions: .Some(instructions.clone()) })?
+            let _ = vstack.store.event(own.task.id, vstack.work.MERGE_CLASH_EVENT, .Coordinator, vstack.store.EventExtra { attempt_id: .Some(attempt.id.clone()), note: .Some("$clash\n${own.yes.words}") })?
+            let message = vstack.store.insert_message(vstack.store.InsertMessageInput {
+                project_id: id.clone(), machine_id: vstack.store.Records.machine(), thread_id: thread, text: repair_message(own.work.attempt, attempt, "clashes with what ${trunk.name} has now"),
+            })?
+            SentBack { attempt, message }
+        }
+    }?
+}
+
+/// Nothing moves; who did it gets it back by itself, and whoever merges reads one line.
+priv fn send_back(own: Merge, files: Vec<str>) -> MergeView needs { Work, vstack.work.T3Sender } {
+    let clash = "${side_text(own.work.side)} clashes with ${side_text(own.trunk)} in ${named_files(files)}"
+    let start = "${own.task.key} is not merged and nothing moved: $clash."
+    let view = MergeView { task: own.task.key.clone(), merged: false, branch: .Some(own.work.side.clone()), trunk: .Some(own.trunk.clone()), clashes: files.clone(), text: "" }
+    let by = own.work.attempt.thread_id.clone()
+    if by is .Some(_) && by == own_thread() {
+        view.text = "$start This chat wrote it: bring ${own.trunk.name} into it, commit, deliver it and merge it again."
+        return view
+    }
+    let kept: Result<SentBack, vstack.contracts.VstackError> = try record_clash(own, files, clash)
+    match kept {
+        .Err(e) => { view.text = "$start It could not go back to who did it: ${e.message}" },
+        .Ok(sent) => {
+            let told: Result<Option<vstack.contracts.CoordinatorMessage>, vstack.contracts.VstackError> = try vstack.work.deliver_message(vstack.sources.t3_state_path(), sent.message)
+            view.repair = .Some(sent.attempt.key.clone())
+            view.text = "$start ${sent.attempt.key} solves it in the chat of who did it${told_text(own, sent.attempt, told)}"
+        },
+    }
+    view
+}
+
+/// Whether the message got there, and what comes next.
+priv fn told_text(own: Merge, repair: vstack.contracts.Attempt, told: Result<Option<vstack.contracts.CoordinatorMessage>, vstack.contracts.VstackError>) -> str {
+    let next = "End your turn; once it is delivered, vstack check ${own.work.side.name} and vstack merge ${own.task.key} again."
+    let .Ok(.Some(message)) = told else { return ", once T3 Code takes its message: VeinStack tries again by itself. $next" }
+    if message.state is .Sent { return ", which already knows. $next" }
+    let why = message.reason ?? "no reason given"
+    if message.error_kind is .Some(.ThreadNotFound | .Rejected) {
+        return ", but T3 Code refused the message ($why): vstack attempt finish ${repair.key} --status cancelled, and vstack delegate ${own.task.key} --repair-of ${own.work.attempt.key} --to <provider:model>"
+    }
+    ", once T3 Code takes its message ($why): VeinStack tries again by itself. $next"
+}

@@ -1,0 +1,87 @@
+/// What a merge takes of a task, and the yes of the person that lets it.
+namespace vstack.work
+
+/// The branch of a task clashed and went back to who did it. What the person said goes with it, after the first line.
+pub const MERGE_CLASH_EVENT: str = "merge_clash"
+pub const MERGED_EVENT: str = "merged"
+/// How the history of a task keeps what the person said in the chat.
+pub const PERSON_SAID: str = "The person said: "
+
+/// The work of a task that a merge takes, all of it in one repository.
+pub struct MergeWork {
+    pub root: str,
+    /// Who did it, or repaired it last.
+    pub attempt: vstack.contracts.Attempt,
+    pub side: vstack.sources.JoinSide,
+}
+
+/// The branch of the newest attempt that names one: a repair in the same chat goes on in the one before.
+priv fn branch_of(attempts: Vec<vstack.contracts.Attempt>) -> Option<str> {
+    let i = attempts.len()
+    while i > 0 {
+        i -= 1
+        if !vstack.domain.delivers_task_change(attempts[i].kind, attempts[i].repair_of) { continue }
+        if attempts[i].branch is .Some(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The commit to merge: where its branch is, which has to be what it delivered.
+pub fn work_to_merge(all: Repositories, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> MergeWork needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    if task.status is .Cancelled { fail vstack_error("illegal_state", "${task.key} is cancelled") }
+    if attempts.find({ attempt => attempt.status.is_live() }) is .Some(live) { fail vstack_error("live_attempt", "${live.key} is still ${live.status.text()}; it is merged once that one is delivered") }
+    let works = work_by_repository(all, attempts)
+    if works.len() > 1 || !all.is_main(works[0].root) {
+        fail vstack_error("other_repositories", "${task.key} changes ${std.text.join([all.name_of(own.root) for own in works], ", ")}, and vstack check and vstack merge only know the main repository of the project")
+    }
+    let .Some(attempt) = subject_of(works[0].attempts) else { fail vstack_error("nothing_to_merge", "nobody has written code for ${task.key}") }
+    if !(attempt.status is .Succeeded) { fail vstack_error("illegal_state", "${attempt.key} is ${attempt.status.text()}; only what was delivered is merged") }
+    let root = works[0].root.clone()
+    let branch = branch_of(works[0].attempts)
+    let tip: Option<str> = if branch is .Some(name) { resolve_commit(root, "refs/heads/$name") } else { .None }
+    let recorded: Option<str> = if last_text(attempt.commits) is .Some(last) { resolve_commit(root, last) } else { .None }
+    if tip is .Some(at) && recorded is .Some(said) && at != said {
+        fail vstack_error("not_delivered", "${branch ?? ""} is at ${at[..7]}, but ${attempt.key} delivered ${said[..7]}. If that commit is its work too: vstack attempt update ${attempt.key} --add-commit ${at[..12]}")
+    }
+    let .Some(sha) = (if tip is .Some(_) { tip } else { recorded }) else { fail vstack_error("nothing_to_merge", "nobody recorded the branch of ${attempt.key}: vstack attempt update ${attempt.key} --branch <branch>") }
+    MergeWork { root, attempt, side: vstack.sources.JoinSide { name: branch ?? sha[..12].clone(), sha } }
+}
+
+@derive(Eq, Show)
+pub struct PersonYes {
+    /// As the history of the task keeps it.
+    pub words: str,
+    pub at: str,
+    /// It was kept while who did it brought its branch up to date.
+    pub after_clash: bool = false,
+}
+
+/// The yes that stands: the last one, unless the person sent the task back, it was opened again or somebody has written since.
+pub fn person_yes(events: Vec<vstack.contracts.TaskEvent>, attempts: Vec<vstack.contracts.Attempt>) -> Option<PersonYes> {
+    let yes: Option<PersonYes> = .None
+    for event in events {
+        let note = event.note.clone() ?? ""
+        match event.kind {
+            "accept" => {
+                if event.actor_role is .User { yes = .Some(PersonYes { words: if note.is_empty() { "The person approved it on the board" } else { "The person approved it on the board: $note" }, at: event.created_at.clone() }) }
+                else if note.starts_with(PERSON_SAID) { yes = .Some(PersonYes { words: note, at: event.created_at.clone() }) }
+            },
+            "merge_clash" => {
+                let lines = std.text.splitn(note, "\n", 2)
+                if lines.len() == 2 { yes = .Some(PersonYes { words: lines[1].clone(), at: event.created_at.clone(), after_clash: true }) }
+            },
+            "review_rejected" | "reopen" => { yes = .None },
+            "attempt_started" => { if attempts.any({ attempt => event.attempt_id == .Some(attempt.id.clone()) && attempt.kind.is_writing() }) { yes = .None } },
+            _ => (),
+        }
+    }
+    yes
+}
+
+/// Whether the commit was there when the person said yes, or only brings up to date what they saw.
+pub fn covers(root: str, yes: PersonYes, sha: str) -> bool needs { vstack.sources.Git } {
+    if yes.after_clash { return true }
+    let said = vstack.sources.Git.text_or_none(root, ["show", "-s", "--format=%ct", sha.clone(), "--"]) ?? ""
+    let seconds: Option<i64> = try std.num.parse_i64(said)
+    if seconds is .Some(at) { at * 1000 <= ms_of(yes.at) } else { false }
+}

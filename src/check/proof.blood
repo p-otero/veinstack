@@ -1,0 +1,59 @@
+/// Whether what a branch would leave in the main one is what a check passed over.
+namespace vstack.check
+
+pub enum Proof {
+    Passed { ask: CheckAsk },
+    /// In words that say what to do about it.
+    Missing { why: str },
+}
+
+/// A merge as it would be: `joined` has the files of `trunk` with `side` in it.
+pub struct Landing {
+    pub trunk: vstack.sources.JoinSide,
+    pub side: vstack.sources.JoinSide,
+    pub joined: str,
+}
+
+/// The branches of the check that are joined to the trunk as it is now give the same files that it ran over: whatever came to the
+/// trunk since was in the check too.
+priv fn still_holds(ask: CheckAsk, landing: Landing) -> bool needs { vstack.sources.Git } {
+    let found: Option<vstack.sources.Joined> = try vstack.sources.join_branches(ask.repo, landing.trunk, ask.branches)
+    let .Some(now) = found else { return false }
+    let checked = vstack.sources.tree_of(ask.repo, ask.commit)
+    now.clashes.is_empty() && checked is .Some(_) && checked == vstack.sources.tree_of(ask.repo, now.commit)
+}
+
+/// The newest check of exactly those files decides; else one that ran over them with other branches that have not come yet.
+pub fn proof_of(home: str, project: str, landing: Landing) -> Proof needs { std.sys.Clock, std.sys.Fs, vstack.board.WindowsProcesses, vstack.sources.Git } {
+    let numbers = check_numbers(home, project)
+    let files: Option<str> = .None
+    let wider: Option<CheckAsk> = .None
+    let why: Option<str> = .None
+    let name = "${landing.side.name}@${landing.side.sha[..7]}"
+    let i = numbers.len()
+    while i > 0 {
+        i -= 1
+        let .Some(ask) = read_check(home, project, numbers[i]) else { continue }
+        if !ask.branches.any({ side => side.sha == landing.side.sha }) { continue }
+        if files is .None { files = vstack.sources.tree_of(ask.repo, landing.joined) }
+        let is_exact = files is .Some(_) && vstack.sources.tree_of(ask.repo, ask.commit) == files
+        let .Some(end) = read_end(home, project, ask.number) else {
+            if why is .None && stage_of(home, ask, vstack.board.now_ms()) is .Waiting | .Running { why = .Some("C${ask.number} has not ended yet; its line comes to the chat that asked for it") }
+            continue
+        }
+        match end.outcome {
+            .Passed => {
+                if is_exact { return .Passed { ask } }
+                if wider is .None && still_holds(ask, landing) { wider = .Some(ask.clone()) }
+                if why is .None { why = .Some("C${ask.number} passed on $name, but over a ${landing.trunk.name} that is not the one of now") }
+            },
+            .Failed => {
+                if is_exact { return .Missing { why: "C${ask.number} failed on $name" } }
+                if why is .None { why = .Some("C${ask.number}, the last with $name, failed") }
+            },
+            .Stopped | .Lost => (),
+        }
+    }
+    if wider is .Some(ask) { return .Passed { ask: ask.clone() } }
+    .Missing { why: why ?? "no check has passed on $name" }
+}

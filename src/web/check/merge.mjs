@@ -1,0 +1,158 @@
+// node --no-warnings src/web/check/merge.mjs VSTACK_EXE : how finished tasks get to the main branch with the real program, in invented
+// projects with an invented T3 Code that keeps what it is sent. It says who may, what is refused with nothing moved, what a clash does
+// by itself, and how many commands three tasks take, by hand and with vstack merge.
+import { execFileSync, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { assert, same } from "./person.mjs"
+
+const exe = resolve(process.argv[2]), dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-merge-"))), home = join(dir, "home")
+const put = (name, text) => { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text) }
+const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), `it says ${part}`, text) }
+const sent = join(dir, "sent.txt"), down = join(dir, "down.txt")
+put("home/config.yaml", "serve:\n  autoStart: false\n")
+put("t3.cmd", `@echo off\r\nif exist "${down}" (type "${down}" 1>&2 & exit /b 1)\r\necho to %4>>"${sent}"\r\nfindstr "^">>"${sent}"\r\necho {"threadId":"x","messageId":"m1","delivery":"started"}\r\n`)
+const soon = new Date(Date.now() + 3600_000).toISOString()
+put("t3/caches/harbour.json", JSON.stringify({ instanceId: "harbour", displayName: "harbour", enabled: true, installed: true, models: [{ slug: "gull-5", name: "Gull 5" }], usageLimits: { windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 1, resetsAt: soon }] } }))
+const env = { ...process.env, VSTACK_HOME: home, NF_HOME: join(dir, "nf"), LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "t3/userdata/statev2.sqlite"), VSTACK_T3_CLI: join(dir, "t3.cmd"), NF_T3_STATE: join(dir, "none"), VSTACK_PI_SESSIONS: join(dir, "pi"), NF_PI_SESSIONS: join(dir, "pi"), VSTACK_OFFLINE: "1", GIT_CONFIG_GLOBAL: join(dir, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1" }
+put("gitconfig", "[user]\n\tname = Somebody\n\temail = somebody@example.test\n[core]\n\tautocrlf = false\n")
+const told = () => existsSync(sent) ? readFileSync(sent, "utf8").replaceAll("\r", "") : ""
+const MAIN = "chat:main"
+
+/** A project with its origin, whose suite fails while there is a bad.txt. */
+const project = (name, prefix) => {
+  const root = join(dir, name), used = { count: 0 }
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }).trim()
+  const inside = (folder, thread, args, input = "") => spawnSync(exe, args, { cwd: folder, encoding: "utf8", input, env: { ...env, T3CODE_THREAD_ID: thread } })
+  const ask = (...args) => { used.count += 1; return inside(root, MAIN, args) }
+  const ok = (...args) => { const made = ask(...args); assert(made.status === 0, `vstack ${args.join(" ")}`, made.stderr + made.stdout); return made.stdout }
+  const state = () => [git("for-each-ref", "--format=%(refname) %(objectname)"), git("status", "--porcelain")].join("\n")
+  /** Nothing moves when it is refused. */
+  const no = (args, ...why) => { const before = state(), made = ask(...args); assert(made.status !== 0, `vstack ${args.join(" ")} is refused`, made.stdout); has(made.stderr + made.stdout, ...why); same(state(), before, "no branch and no file moved"); return made.stdout }
+  put(`${name}/lamp.txt`, "off\n")
+  put(`${name}/suite.mjs`, `import { existsSync } from "node:fs"\nprocess.exit(existsSync("bad.txt") ? 1 : 0)\n`)
+  put(`home/projects/${prefix}.yaml`, `check:\n  steps:\n    - command: '"${process.execPath}" suite.mjs'\n`)
+  git("init", "-q", "-b", "main"); git("add", "-A"); git("commit", "-qm", "start")
+  git("init", "-q", "--bare", join(dir, `${name}.git`)); git("remote", "add", "origin", join(dir, `${name}.git`)); git("push", "-q", "-u", "origin", "main")
+  ok("init", "--name", name, "--prefix", prefix)
+  const write = (tree, file, text) => { writeFileSync(join(tree, file), text); const run = (...args) => execFileSync("git", args, { cwd: tree, encoding: "utf8", env }); run("add", "-A"); run("commit", "-qm", `Write ${file}`) }
+  const report = (task, attempt) => { const made = inside(task.tree, task.chat, ["attempt", "report", `${task.key}-${attempt}`, "--kind", "result", "--check", "1=seen"], "RESULT: READY - done\n"); assert(made.status === 0, "it reports", made.stderr); ok("task", "deliver", task.key, "--pass", "all") }
+  /** A task done by an agent in its own worktree, and delivered. */
+  const task = (branch, file, text) => {
+    const key = ok("task", "add", "--title", branch, "--goal", "g", "--acceptance", "a", "--no-ui").match(/\w+-\d+/)[0]
+    const own = { key, branch: `feat/${branch}`, tree: join(dir, `${name}-${branch}`), chat: `chat:${name}-${branch}` }
+    ok("delegate", key, "--to", "harbour:gull-5", "--why", "x", "--worktree")
+    git("worktree", "add", "-q", "-b", own.branch, own.tree, "main")
+    const made = inside(own.tree, own.chat, ["brief", `${key}-A1`]); assert(made.status === 0, "it reads its brief", made.stderr)
+    write(own.tree, file, text); report(own, "A1")
+    return own
+  }
+  const status = (one) => JSON.parse(inside(root, MAIN, ["task", "show", one.key, "--json"]).stdout).status
+  /** Asks for a check and waits for its line; only the asking counts. */
+  const check = (...tasks) => {
+    const number = ok("check", ...tasks.map((one) => one.branch)).match(/C(\d+)/)[0]
+    for (const end = Date.now() + 30_000; Date.now() < end;) { const said = inside(root, MAIN, ["check", "status", number]).stdout; if (/PASS|FAIL|LOST/.test(said)) return said }
+    throw Error(`${number} did not end`)
+  }
+  return { root, git, ask, ok, no, write, report, task, status, check, inside, used }
+}
+
+let failed = 0
+const story = (name, run) => { if (failed) return; try { run(); console.log(`ok   ${name}`) } catch (error) { failed += 1; console.log(`FAIL ${name}\n     ${error.message}`) } }
+const commands = {}
+const began = Date.now()
+
+const quay = project("quay", "QY")
+story("nothing is merged without the yes of the person, nor without a check of that same commit", () => {
+  const pier = quay.task("pier", "pier.txt", "a pier\n")
+  quay.no(["merge", pier.key], "has no yes of the person", "--said")
+  quay.no(["merge", pier.key, "--said", "sube el muelle"], "no check has passed on feat/pier@", "vstack check feat/pier")
+  same(quay.status(pier), "review", "it still waits")
+  quay.write(pier.tree, "bad.txt", "x\n"); quay.no(["merge", pier.key, "--said", "sí"], "but QY-001-A1 delivered")
+  quay.ok("attempt", "update", `${pier.key}-A1`, "--add-commit", execFileSync("git", ["rev-parse", "HEAD"], { cwd: pier.tree, encoding: "utf8" }).trim())
+  has(quay.check(pier), "FAIL"); quay.no(["merge", pier.key, "--said", "sí"], "C1 failed on feat/pier@")
+  quay.ok("task", "reject", pier.key, "--comment", "it is bad"); quay.ok("delegate", pier.key, "--repair-of", `${pier.key}-A1`)
+  quay.no(["merge", pier.key, "--said", "sí"], "QY-001-A2 is still")
+  rmSync(join(pier.tree, "bad.txt")); quay.write(pier.tree, "pier.txt", "a good pier\n"); quay.report(pier, "A2")
+  has(quay.check(pier), "PASS")
+  const line = quay.ok("merge", pier.key, "--said", "mergea el muelle")
+  has(line, "QY-001 is DONE: feat/pier@", " is in main@", "checked by C2, not pushed.")
+  same(line.trim().split("\n").length, 1, "one line")
+  same([quay.status(pier), quay.git("status", "--porcelain"), readFileSync(join(quay.root, "pier.txt"), "utf8")], ["done", "", "a good pier\n"], "it is done and its files are there")
+  has(quay.ok("task", "show", pier.key, "--events"), "The person said: \"mergea el muelle\"", "merged")
+  has(quay.ok("merge", pier.key), "was in main@", "already")
+})
+story("a check of other files is not enough, and work without a commit is not written over", () => {
+  const bell = quay.task("bell", "bell.txt", "a bell\n"), rope = quay.task("rope", "rope.txt", "a rope\n")
+  has(quay.check(bell), "PASS"); has(quay.check(rope), "PASS")
+  quay.ok("task", "accept", bell.key, "--actor", "user"); quay.ok("task", "accept", rope.key, "--actor", "user")
+  quay.ok("merge", bell.key)
+  quay.no(["merge", rope.key], "passed on feat/rope@", "not the one of now")
+  has(quay.check(rope), "PASS")
+  put("quay/rope.txt", "mine\n"); quay.no(["merge", rope.key], "rope.txt")
+  same(readFileSync(join(quay.root, "rope.txt"), "utf8"), "mine\n", "what was there stays")
+  rmSync(join(quay.root, "rope.txt"))
+  // Nobody is on main: only the branch moves.
+  quay.git("checkout", "-q", "--detach")
+  quay.ok("merge", rope.key)
+  assert(!existsSync(join(quay.root, "rope.txt")) && quay.git("ls-tree", "--name-only", "main").includes("rope.txt"), "the branch has it and the checkout is as it was")
+  quay.git("checkout", "-q", "main")
+  same(quay.git("log", "-1", "--format=%an %s"), "Somebody Merge branch 'feat/rope'", "signed by who commits there")
+})
+story("a yes is of what the person saw", () => {
+  const late = quay.task("late", "late.txt", "late\n")
+  quay.ok("task", "accept", late.key, "--actor", "user")
+  const at = new Date(Date.now() + 60_000).toISOString()
+  writeFileSync(join(late.tree, "more.txt"), "x\n"); execFileSync("git", ["add", "-A"], { cwd: late.tree, env }); execFileSync("git", ["commit", "-qm", "More"], { cwd: late.tree, env: { ...env, GIT_COMMITTER_DATE: at } })
+  quay.ok("attempt", "update", `${late.key}-A1`, "--add-commit", quay.git("rev-parse", late.branch))
+  quay.no(["merge", late.key], "is newer than the yes of the person")
+  has(quay.check(late), "PASS"); quay.ok("merge", late.key, "--said", "eso también")
+})
+story("a clash goes back by itself to who did it, and comes again without another yes", () => {
+  const red = quay.task("red", "lamp.txt", "red\n"), blue = quay.task("blue", "lamp.txt", "blue\n"), green = quay.task("green", "lamp.txt", "green\n")
+  has(quay.check(red), "PASS")
+  quay.ok("task", "accept", red.key, "--actor", "user"); quay.ok("task", "accept", blue.key, "--said", "me gusta")
+  quay.ok("merge", red.key)
+  const line = quay.no(["merge", blue.key], `${blue.key} is not merged and nothing moved`, "feat/blue@", "clashes with main@", "lamp.txt", `${blue.key}-A2 solves it`, "which already knows")
+  same(line.trim().split("\n").length, 1, "the coordinator reads one line"); commands.clash = line.length
+  has(told(), `to ${blue.chat}\n`, `clashes with what main has now, and you go on with it as ${blue.key}-A2`)
+  same(quay.status(blue), "working", "it is being done again")
+  quay.no(["merge", blue.key], `${blue.key}-A2 is still`)
+  const brief = quay.inside(blue.tree, blue.chat, ["brief", `${blue.key}-A2`]).stdout
+  has(brief, "lamp.txt", "feat/blue")
+  has(quay.inside(blue.tree, blue.chat, ["brief", `${blue.key}-A2`, "--full"]).stdout, "Bring main at", "Write lamp.txt", "do not push")
+  spawnSync("git", ["rebase", "main"], { cwd: blue.tree, env }); writeFileSync(join(blue.tree, "lamp.txt"), "red and blue\n")
+  execFileSync("git", ["add", "-A"], { cwd: blue.tree, env }); execFileSync("git", ["-c", "core.editor=true", "rebase", "--continue"], { cwd: blue.tree, env, stdio: "ignore" })
+  quay.report(blue, "A2")
+  quay.no(["merge", blue.key], "no check has passed on feat/blue@")
+  has(quay.check(blue), "PASS"); has(quay.ok("merge", blue.key), "is DONE")
+  same([quay.status(blue), readFileSync(join(quay.root, "lamp.txt"), "utf8")], ["done", "red and blue\n"], "both are there")
+  // T3 Code does not answer, and then it says that the chat is gone.
+  writeFileSync(down, "Could not reach the T3 Code server \r\n")
+  quay.no(["merge", green.key, "--said", "vale"], `${green.key}-A2 solves it`, "VeinStack tries again by itself")
+  quay.ok("attempt", "finish", `${green.key}-A2`, "--status", "cancelled"); writeFileSync(down, "Thread chat:x was not found\r\n")
+  quay.no(["merge", green.key, "--said", "vale"], "T3 Code refused the message", "--to <provider:model>")
+  rmSync(down)
+})
+story("nothing went out of this computer", () => {
+  same(quay.git("ls-remote", "origin").split("\n").filter((one) => one.includes("refs/")).length, 1, "the origin has only its main branch")
+  same(quay.git("rev-parse", "origin/main"), quay.git("rev-list", "--max-parents=0", "main"), "where it was")
+})
+story("three tasks take at most half of the commands", () => {
+  const three = (name, prefix) => { const own = project(name, prefix), tasks = [own.task("a", "a.txt", "a\n"), own.task("b", "b.txt", "b\n"), own.task("c", "c.txt", "c\n")]; own.used.count = 0; return { own, tasks } }
+  const hand = three("hand", "HD"), tool = three("tool", "TL")
+  has(hand.own.check(...hand.tasks), "PASS")
+  for (const one of hand.tasks) { hand.own.git("merge", "-q", "--no-ff", one.branch); hand.own.used.count += 1; hand.own.ok("task", "accept", one.key, "--said", "mergea las tres") }
+  commands.byHand = hand.own.used.count
+  has(tool.own.check(...tool.tasks), "PASS")
+  const lines = tool.own.ok("merge", ...tool.tasks.map((one) => one.key), "--said", "mergea las tres").trim().split("\n")
+  commands.withMerge = tool.own.used.count
+  same(lines.length, 3, "a line for each"); has(lines[0], "C1 ran it with feat/b, feat/c, still to be merged."); assert(!lines[2].includes("still to be merged"), "the last one leaves nothing", lines[2])
+  const files = (own) => own.git("rev-parse", "main^{tree}")
+  same([files(tool.own), tool.tasks.map(tool.own.status)], [files(hand.own), ["done", "done", "done"]], "and both ways end the same")
+  assert(commands.withMerge * 2 <= commands.byHand, "at most half", commands)
+})
+rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+console.log(`commands: ${JSON.stringify(commands)}, in ${Math.round((Date.now() - began) / 1000)} s`)
+process.exit(failed ? 1 : 0)

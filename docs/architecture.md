@@ -332,6 +332,24 @@ línea al chat que lo pidió. El coordinador no gasta su conversación en la sal
 Los comandos están en `check:` de `~/.veinstack/projects/<PREFIJO>.yaml`. Los escribe la persona y nunca se leen de la rama. Una
 versión de VeinStack que no conozca `check:` rechaza el archivo entero, así que se escribe después de actualizar.
 
+### Juntar una tarea
+
+`vstack merge OR-004 [OR-005…] [--said "<lo que dijo la persona>"]` lleva cada tarea a la rama principal de este PC, la marca DONE y
+contesta una línea por tarea. Nunca sube nada.
+
+- **El sí de la persona** es su aprobación en el tablero, o lo que dijo en el chat. Deja de valer si la devuelve, si se reabre o
+  si alguien vuelve a escribir en ella (`merge_task.blood`).
+- **La comprobación tiene que ser de esos mismos archivos** (`check/proof.blood`). Se comparan árboles de git: juntar hoy a la
+  rama principal lo que llevaba la comprobación ha de dar justo lo que se probó. Por eso una sola comprobación de tres tareas
+  vale para las tres, y deja de valer en cuanto entra otra cosa. La línea dice si se probó con otra rama que aún no ha entrado.
+- **Primero se junta en la base de datos de git.** La rama solo se mueve al final, con `git merge --ff-only` en el checkout que la
+  tenga o con `git update-ref` si no la tiene ninguno (`git_land.blood`), dentro de la misma transacción que cierra la tarea. Si
+  ese checkout tiene sin guardar un archivo que cambia, se niega.
+- **Un conflicto no mueve nada.** VeinStack abre la reparación y escribe él mismo al chat de quien hizo la tarea, con los
+  archivos, la rama y qué cambió allí. El sí de la persona se guarda con el conflicto (`merge_clash`) y vale para esa reparación.
+  Si T3 Code no contesta, el mensaje queda en la cola de `vstack serve`.
+- Solo conoce el repositorio principal del proyecto, como `vstack check`.
+
 ### Los topes de lo que llega al chat
 
 - Por MCP, una respuesta de más de 4 KB se corta en una línea y dice en qué archivo está entera (`~/.veinstack/answers`, las 40

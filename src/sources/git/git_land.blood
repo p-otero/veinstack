@@ -1,0 +1,50 @@
+/// A branch of the person taken to a commit that has it already. The only write to a repository of theirs: nothing goes out of
+/// this computer, and what a checkout has without a commit is never lost.
+namespace vstack.sources
+
+/// A merge that would write over loose changes is refused, not put aside and brought back.
+priv const LAND_SETTINGS: [str; 2] = ["-c", "merge.autoStash=false"]
+priv const LAND_NS: u64 = 600_000_000_000
+
+/// The files of a commit, as one name; none when the commit is not there any more.
+pub fn tree_of(repo: str, commit: str) -> Option<str> needs { Git } { Git.text_or_none(repo, ["rev-parse", "--verify", "--quiet", "$commit^{tree}"]) }
+
+/// What `trunk` becomes with `side` in it: the commit of the side when the trunk has nothing else, or a merge of both signed by
+/// whoever commits in the repository. `joined` is a commit that has the files of both.
+pub fn landing_commit(repo: str, trunk: JoinSide, side: JoinSide, joined: str) -> str needs { Git } fails { vstack.contracts.VstackError } {
+    if Git.text_or_none(repo, ["merge-base", trunk.sha.clone(), side.sha.clone()]) == .Some(trunk.sha.clone()) { return side.sha.clone() }
+    let .Some(tree) = tree_of(repo, joined) else { fail git_failed(repo, ["rev-parse"], "$joined is not there") }
+    let into = if trunk.name == "main" || trunk.name == "master" { "" } else { " into ${trunk.name}" }
+    git_text(repo, ["commit-tree", tree, "-p", trunk.sha.clone(), "-p", side.sha.clone(), "-m", "Merge branch '${side.name}'$into"])?
+}
+
+priv fn write_with_git(folder: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { vstack.contracts.VstackError } {
+    let command = std.sys.command("git")
+    for word in LAND_SETTINGS { command.args.push(word.clone()) }
+    for word in args { command.args.push(word.clone()) }
+    command.cwd = folder.clone()
+    command.env = .Some(read_only_env())
+    command.timeout_ns = LAND_NS
+    try { std.sys.Process.run_status(command)? } catch { e => fail git_failed(folder, args, start_error(e)) }
+}
+
+/// Why git did not move a checkout, in one line: the files it would have written over, or its first words.
+priv fn not_moved(folder: str, said: str) -> str {
+    let files = [vstack.domain.js_trim(line) for line in said.split("\n") if line.starts_with("\t")]
+    if files.is_empty() { return "$folder could not move: ${vstack.domain.js_trim(said).split("\n")[0]}" }
+    "$folder has work without a commit in ${std.text.join(files, ", ")}, which the merge would write over"
+}
+
+/// Takes the local branch `trunk` to `commit`, with the checkout that is on it, if there is one. It refuses when the branch is
+/// no longer where `trunk` says.
+pub fn land(repo: str, trunk: JoinSide, commit: str, why: str) needs { Git, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
+    for place in list_worktrees(repo)? {
+        if place.branch != .Some(trunk.name.clone()) || !path_exists(place.path) { continue }
+        let done = write_with_git(place.path, ["merge", "--ff-only", "--quiet", commit.clone()])?
+        if done.status is .Code(0) && !done.timed_out { return }
+        fail vstack_error("not_merged", not_moved(place.path, done.stderr))
+    }
+    let args: Vec<str> = ["update-ref", "-m", why.clone(), "refs/heads/${trunk.name}", commit.clone(), trunk.sha.clone()]
+    let done = write_with_git(repo, args)?
+    if !(done.status is .Code(0)) || done.timed_out { fail vstack_error("not_merged", "${trunk.name} moved while it was merged; run it again") }
+}

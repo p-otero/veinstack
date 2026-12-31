@@ -221,14 +221,21 @@ priv fn places_of(cli: Cli, a: Args, all: vstack.work.Repositories, task: vstack
     })?
 }
 
-/// A repair without `--to` goes on in the chat of who did it, which already knows the work.
-priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task, source: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
-    if a.has("kind") || a.has("effort") { fail UsageError { message: "a repair in the same chat keeps its kind and its effort; pass --to to give it to another" } }
-    let before = vstack.store.get_attempt(project.id, source)?
+/// What a repair in the same chat is asked for with.
+priv struct RepairAsk {
+    why: Option<str>,
+    instructions: Option<str>,
+    base_commit: Option<str> = .None,
+    insisted: bool = false,
+    actor: vstack.contracts.ActorRole = .Coordinator,
+}
+
+/// Records that who did `before` goes on with it, and answers the chat to tell.
+priv fn start_repair(project: vstack.contracts.Project, task: vstack.contracts.Task, before: vstack.contracts.Attempt, ask: RepairAsk) -> (vstack.contracts.Attempt, str) needs { Work } fails { vstack.contracts.VstackError } {
     if before.provider_instance_id is .Some(provider) && before.model is .Some(id) {
-        let _ = chosen_model(vstack.contracts.RouteRef { provider: provider.clone(), model: id.clone() }, vstack.usage.model_providers(vstack.sources.t3_state_path())?, a.flag("override"))?
+        let _ = chosen_model(vstack.contracts.RouteRef { provider: provider.clone(), model: id.clone() }, vstack.usage.model_providers(vstack.sources.t3_state_path())?, ask.insisted)?
     }
-    let found = vstack.work.repair_start(vstack.work.RepairStartInput { task: task.clone(), repair_of: source.clone(), repositories: vstack.work.repositories_of(project)?, base_commit: a.text("base-commit"), actor: a.actor(.Coordinator)? })?
+    let found = vstack.work.repair_start(vstack.work.RepairStartInput { task: task.clone(), repair_of: before.key.clone(), repositories: vstack.work.repositories_of(project)?, base_commit: ask.base_commit.clone(), actor: ask.actor })?
     let attempt = vstack.store.start_attempt(project.id, task.key, vstack.store.StartAttemptInput {
         kind: found.kind.text(),
         mechanism: found.mechanism.text(),
@@ -241,18 +248,29 @@ priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, ta
         repository: found.repository.clone(),
         worktree: before.worktree.clone(),
         other_repositories: found.others.clone(),
-        repair_of: .Some(source.clone()),
-        reason: .Some(a.text("why") ?? "goes on with what it did in ${before.key}"),
-        instructions: a.text("do"),
+        repair_of: .Some(before.key.clone()),
+        reason: .Some(ask.why.clone() ?? "goes on with what it did in ${before.key}"),
+        instructions: ask.instructions.clone(),
         coordinator_thread: own_thread(),
-        override: a.flag("override"),
-        actor: a.actor(.Coordinator)?,
+        override: ask.insisted,
+        actor: ask.actor,
     })?
-    let call = RepairCall {
-        threadId: found.source_thread,
-        message: "Your work in ${before.key} is not right yet, and you go on with it as ${attempt.key}. Call the run tool of the vstack MCP server with {\"commands\":[[\"brief\",\"${attempt.key}\"]]}: it says what is wrong and how to report it.",
-        clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone(),
-    }
+    (attempt, found.source_thread)
+}
+
+/// What the chat of who did it reads first; the rest is in the brief.
+priv fn repair_message(before: vstack.contracts.Attempt, attempt: vstack.contracts.Attempt, why: str) -> str {
+    "Your work in ${before.key} $why, and you go on with it as ${attempt.key}. Call the run tool of the vstack MCP server with {\"commands\":[[\"brief\",\"${attempt.key}\"]]}: it says what is wrong and how to report it."
+}
+
+/// A repair without `--to` goes on in the chat of who did it, which already knows the work.
+priv fn delegate_repair(cli: Cli, a: Args, project: vstack.contracts.Project, task: vstack.contracts.Task, source: str) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    if a.has("kind") || a.has("effort") { fail UsageError { message: "a repair in the same chat keeps its kind and its effort; pass --to to give it to another" } }
+    let before = vstack.store.get_attempt(project.id, source)?
+    let (attempt, thread) = start_repair(project, task, before, RepairAsk {
+        why: a.text("why"), instructions: a.text("do"), base_commit: a.text("base-commit"), insisted: a.flag("override"), actor: a.actor(.Coordinator)?,
+    })?
+    let call = RepairCall { threadId: thread, message: repair_message(before, attempt, "is not right yet"), clientRequestId: attempt.client_request_id.clone() ?? attempt.key.clone() }
     let human = "${attempt.key} is recorded. Now call t3_thread_send with exactly this, and end your turn:\n${vstack.contracts.encode(call)}"
     emit(cli, DelegateView { attempt, tool: "t3_thread_send", arguments: json_of(call) }, human)
 }

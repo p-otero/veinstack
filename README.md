@@ -64,6 +64,8 @@ Finished work waits for you with what its agent advises, what proves each check 
   sees the need.
 - **`vstack check`**: before a merge, joins the finished branches in a copy and runs your tests over the result, outside the
   chat and without touching any branch. The Meta thread gets one line: passed, or what failed.
+- **`vstack merge`**: with your yes and a check that passed, joins the task to the main branch of your PC and closes it. It
+  never pushes. A conflict goes back by itself to the agent that did the task.
 
 You approve it or send it back with your notes.
 
@@ -163,6 +165,8 @@ check:
 ```powershell
 vstack check feat/health feat/home
 ```
+
+Once it passes and you have approved them, `vstack merge OR-004 OR-005` joins both to your local main branch.
 
 ## Structure
 
