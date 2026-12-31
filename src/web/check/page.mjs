@@ -1,7 +1,7 @@
 // node src/web/check/page.mjs FOLDER [--browser chrome|edge] [--only WORD] [--shots FOLDER] : tries the built page as a person would.
 import { boardServer } from "./board-server.mjs"
-import { serve, sleep } from "./browser.mjs"
-import { assert, box, option, press, runCases, same, seen } from "./person.mjs"
+import { serve, sleep, until } from "./browser.mjs"
+import { assert, box, hit, option, press, runCases, same, seen } from "./person.mjs"
 
 const CTRL = 2, SHIFT = 8
 const top = (page) => page.evaluate("mainArea().scrollTop")
@@ -301,20 +301,35 @@ const CASES = {
       await page.settle(300)
     }
     const control = (name) => page.evaluate(`(() => { const own = document.querySelector('[aria-label=${JSON.stringify(name)}]')?.getBoundingClientRect(); return own && { left: own.left, top: own.top, right: own.right, bottom: own.bottom, x: (own.left + own.right) / 2, y: (own.top + own.bottom) / 2 } })()`)
-    const menu = await control("Appearance")
+    const menu = await control("Collapse sidebar")
     assert(menu.bottom - menu.top < 44, "the button is small for a finger", menu)
     await tap(menu.x, menu.bottom + 3)
-    assert(await seen(page, "Dark"), "a tap under the button opens its menu")
-    await page.key("Escape", { vk: 27 })
-    await page.settle(300)
+    assert(await control("Expand sidebar"), "a tap under the button presses it")
     await tap(menu.x, menu.bottom + 30)
-    assert(!(await seen(page, "Dark")), "and one far from it does not")
+    assert(await control("Expand sidebar"), "and one far from it does not")
     await page.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
     await page.settle(300)
     const drawer = await control("Open navigation")
     await tap(drawer.x, drawer.y)
     const [row] = await page.evaluate("[...document.querySelectorAll('#access-overlay [aria-label^=Tasks]')].map(own => own.getBoundingClientRect().height)")
     same(row, 44, "the height of a row of the drawer")
+  },
+  "settings are kept for the next visit": async (open, shot) => {
+    for (const [name, size] of [["wide", {}], ["phone", { width: 390, height: 844, scale: 2, touch: true }]]) {
+      const page = await open(size)
+      const colours = () => page.evaluate("document.documentElement.dataset.scheme")
+      same(await colours(), "light", "what it starts with")
+      if (name === "phone") await hit(page, "Open navigation")
+      await hit(page, "Settings")
+      assert((await page.evaluate("location.search")).includes("view=settings"), "the address names it")
+      for (const choice of ["Dark", "Compact", "Full"]) await hit(page, choice)
+      same(await page.evaluate("['color-scheme', 'density', 'radius'].map(key => localStorage.getItem('vstack-board.' + key))"), ["dark", "compact", "full"], "what is kept")
+      await page.evaluate("location.reload()").catch(() => {})
+      await until("the page again", () => seen(page, "Appearance"))
+      await page.settle(300)
+      same(await colours(), "dark", "the colours after a reload")
+      await shot(page, `settings-${name}`)
+    }
   },
   "nothing stops a long press": async (open) => {
     const page = await open({ width: 390, height: 844, scale: 2, touch: true })
