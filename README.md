@@ -152,11 +152,24 @@ chat does it, and it stays on the board. Asking for it in your own words does th
 
 ### Several repositories
 
-The repositories inside the project's folder are already part of it. Name once each one that is somewhere else:
+The repositories inside the project's folder are already part of it. Name once each one that is somewhere else, and list or remove them with:
 
 ```powershell
-vstack project repo add C:\work\harbour-web
+vstack project repo list
+vstack project repo add C:\work\harbour-web      # --name web to choose how the project calls it
+vstack project repo remove web                   # the folder and its work stay
 ```
+
+A repository belongs to one project. A task that changes several, such as the back and the front, names each one with
+`--repo <name>` (repeatable) in `vstack task add` or `vstack task set`. Its review groups the changes by repository, and
+changes an agent makes in another repository are recorded when its report names that folder.
+
+**Try it** starts the parts of every repository together, as one environment: the back and the front come up with one
+name and port block, each from the branch of its repository. The project's `try` block in
+`~/.veinstack/projects/<PREFIX>.yaml` says which repository each part, prepare step or database belongs to with
+`repository:`, and each repository keeps its own `.env`; `{url:api}` gives another part's address. A repository the task
+did not change starts from its main checkout or from the branch you pick in Try it. See
+[environments.md](docs/environments.md#varios-repositorios) for the whole file.
 
 ### Your tests before a merge
 

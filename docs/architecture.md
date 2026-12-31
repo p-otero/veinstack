@@ -552,7 +552,9 @@ Están en las tablas `ideas` e `idea_tags`. Las rutas, en `src/board/server/idea
 ## Un proyecto con varios repositorios
 
 El de `vstack init` es el **principal**. Los que están dentro de su carpeta son del proyecto por estar ahí; uno de fuera se nombra una vez
-con `vstack project repo add`. Un repositorio es de un solo proyecto, y uno registrado aparte sigue siendo suyo aunque esté dentro de otro.
+con `vstack project repo add <carpeta> [--name <nombre>]`, y `vstack project repo list` enseña cómo se llama cada uno y si es el principal,
+está dentro o está fuera. `vstack project repo remove <nombre>` quita uno añadido así, sin borrar su carpeta ni lo que sus tareas hicieron.
+Un repositorio es de un solo proyecto, y uno registrado aparte sigue siendo suyo aunque esté dentro de otro.
 
 - `current_project` busca, por orden: `--project`, un proyecto registrado justo ahí, uno que lo nombró, el mismo remoto si solo hay uno, y
   el proyecto más cercano cuya carpeta lo contiene. Vale también desde un worktree o un submódulo.

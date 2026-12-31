@@ -149,7 +149,12 @@ cada arranque.
 
 ### Varios repositorios
 
-Una tarea de un proyecto con varios repositorios (`vstack project repo`) es **un solo entorno**: un nombre, un bloque de
+Un proyecto tiene los repositorios que están dentro de su carpeta y los que se añaden con
+`vstack project repo add <carpeta> [--name <nombre>]`. `vstack project repo list` dice cómo se llama cada uno y si es el principal, está
+dentro o está fuera; `vstack project repo remove <nombre>` quita uno añadido así sin borrar su carpeta ni lo que sus tareas hicieron. Una
+tarea que toca varios, como el back y el front, los nombra con `--repo <nombre>` (repetible) en `vstack task add` o `vstack task set`.
+
+Una tarea de un proyecto con varios repositorios es **un solo entorno**: un nombre, un bloque de
 puertos y un arranque, así que la cookie de sesión llega al back y al front (P). No hay una ficha por repositorio: el
 bloque `try` del proyecto dice de cuál es cada cosa.
 
