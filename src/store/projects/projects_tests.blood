@@ -31,6 +31,7 @@ test "a project is registered once per folder and keeps what a repeat does not g
         let taken = try register_project(RegisterProjectInput { root_path: "C:/third", prefix: .Some("nf") })
         assert taken is .Err(e) && said(e) == "conflict: prefix NF is already used by project 'nf-stack'"
         assert resolve_project("nf-stack")?.id == other.id
+        assert resolve_project("nf")?.id == other.id
         assert resolve_project(id)?.name == "demo"
         assert resolve_project("C:/WORK/demo")?.id == id
         let missing = try resolve_project("nothing")
@@ -53,5 +54,80 @@ test "a new prefix re-keys tasks and attempts and a repeated or taken one does n
         assert get_project(id)?.prefix == "STACK"
         let missing = try get_project("p9")
         assert missing is .Err(e) && said(e) == "not_found: project p9 not found"
+    }
+}
+
+priv fn project_rows(id: str) -> i64 needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    number(sql"SELECT (SELECT COUNT(*) FROM projects WHERE id = $id)
+        + (SELECT COUNT(*) FROM coordinator_threads WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM coordinator_notices WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM coordinator_messages WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM questions WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM question_files WHERE question_id IN (SELECT id FROM questions WHERE project_id = $id))
+        + (SELECT COUNT(*) FROM notes WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM coordinators WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM coord_changes WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM project_repositories WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM chat_clears WHERE project_id = $id)
+        + (SELECT COUNT(*) FROM chat_questions WHERE project_id = $id)")?
+}
+
+test "an empty project and its own rows go while another project stays" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let other = register_project(RegisterProjectInput { name: .Some("other"), prefix: .Some("OT"), root_path: "C:/work/other" })?.project.id
+        sql.exec_script("INSERT INTO coordinator_threads (project_id, thread_id, created_at) VALUES ('$id', 'th-a', '1');
+            INSERT INTO coordinators (project_id, thread_id, since) VALUES ('$id', 'th-a', '1');
+            INSERT INTO coordinator_messages (id, project_id, machine_id, thread_id, text, state, created_at, updated_at) VALUES ('msg-1', '$id', 'm', 'th-a', 'hello', 'sent', '1', '1');
+            INSERT INTO questions (id, project_id, seq, machine_id, thread_id, title, options, state, message_id, asked_at, updated_at) VALUES ('q-1', '$id', 1, 'm', 'th-a', 'Which', '[]', 'waiting', 'msg-1', '1', '1');
+            INSERT INTO question_files (id, machine_id, question_id, kind, name, path, bytes, sha256, created_at) VALUES ('qf-1', 'm', 'q-1', 'file', 'n', 'C:/x', 1, 'a', '1');
+            INSERT INTO notes (id, project_id, seq, machine_id, task_id, kind, text, state, replaced_by, created_at, updated_at) VALUES ('n-2', '$id', 2, 'm', NULL, 'goal', 'second', 'kept', NULL, '1', '1');
+            INSERT INTO notes (id, project_id, seq, machine_id, task_id, kind, text, state, replaced_by, created_at, updated_at) VALUES ('n-1', '$id', 1, 'm', NULL, 'goal', 'first', 'kept', 'n-2', '1', '1');
+            INSERT INTO project_repositories (id, machine_id, project_id, path, name, remote_url, created_at) VALUES ('repo-1', 'm', '$id', 'C:/elsewhere', 'extra', NULL, '1');
+            INSERT INTO chat_clears (id, machine_id, project_id, thread_id, kind, state, created_at, updated_at) VALUES ('cc-1', 'm', '$id', 'th-a', 'clear', 'sent', '1', '1');
+            INSERT INTO chat_questions (id, machine_id, project_id, thread_id, run_id, words, state, told, asked_at, ended_at) VALUES ('cq-1', 'm', '$id', 'th-a', 'run-1', 'words', 'open', 0, '1', '1');
+            INSERT INTO notes (id, project_id, seq, machine_id, task_id, kind, text, state, replaced_by, created_at, updated_at) VALUES ('on-1', '$other', 1, 'm', NULL, 'goal', 'other', 'kept', NULL, '1', '1')")?
+        let other_before = project_rows(other)?
+        assert project_rows(id)? > 0 && other_before == 3
+        let removed = remove_project(id)?
+        assert removed.name == "demo" && removed.prefix == "T"
+        assert project_rows(id)? == 0 && project_rows(other)? == other_before
+        assert [project.id.clone() for project in list_projects()?] == [other]
+        assert number(sql"SELECT COUNT(*) FROM pragma_foreign_key_check")? == 0
+        let again = try remove_project(id)
+        assert again is .Err(e) && said(e) == "not_found: project $id not found"
+    }
+}
+
+test "a project with tasks or attempts cannot be removed" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let task = add_task(id, AddTaskInput { title: "Keep me", goal: "g", acceptance: ["stays"] })?
+        let refused = try remove_project(id)
+        assert refused is .Err(e) && said(e) == "conflict: cannot remove demo [T]: it has 1 task and 0 attempts; only a project with no tasks or attempts can be removed"
+        sql.exec_script("INSERT INTO attempts (id, machine_id, task_id, seq, key, kind, status, mechanism, started_at, updated_at) VALUES ('a1', 'm', '${task.id}', 1, 'T-001-A1', 'review', 'active', 'fork', '1', '1')")?
+        let kept = try remove_project(id)
+        assert kept is .Err(e) && said(e) == "conflict: cannot remove demo [T]: it has 1 task and 1 attempt; only a project with no tasks or attempts can be removed"
+        assert get_project(id)?.name == "demo" && list_tasks(.Some(id.clone()), .None)?.len() == 1
+        assert number(sql"SELECT COUNT(*) FROM attempts")? == 1
+    }
+}
+
+test "removing a project does not reuse change numbers" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let other = register_project(RegisterProjectInput { name: .Some("other"), prefix: .Some("OT"), root_path: "C:/work/other" })?.project.id
+        let _ = add_task(other, AddTaskInput { title: "Other", goal: "g", acceptance: ["a"] })?
+        let before_seq = number(sql"SELECT COALESCE(MAX(seq), 0) FROM task_changes")?
+        sql.exec_script("INSERT INTO notes (id, project_id, seq, machine_id, task_id, kind, text, state, replaced_by, created_at, updated_at) VALUES ('n-1', '$id', 1, 'm', NULL, 'goal', 'gone', 'kept', NULL, '1', '1')")?
+        let before_rev = number(sql"SELECT COALESCE(MAX(rev), 0) FROM coord_changes")?
+        assert before_seq > 0 && before_rev > 0
+        let _ = remove_project(id)?
+        let next = register_project(RegisterProjectInput { name: .Some("later"), root_path: "C:/later" })?.project.id
+        sql.exec_script("INSERT INTO notes (id, project_id, seq, machine_id, task_id, kind, text, state, replaced_by, created_at, updated_at) VALUES ('n-2', '$next', 1, 'm', NULL, 'goal', 'next', 'kept', NULL, '1', '1')")?
+        let _ = add_task(next, AddTaskInput { title: "Later", goal: "g", acceptance: ["a"] })?
+        assert number(sql"SELECT COALESCE(MAX(seq), 0) FROM task_changes")? > before_seq
+        assert number(sql"SELECT COALESCE(MAX(rev), 0) FROM coord_changes")? > before_rev
+        assert coord_rev(next)? > before_rev
     }
 }
