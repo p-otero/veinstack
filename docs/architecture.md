@@ -438,6 +438,8 @@ cambio trae solo lo que cambió.
 - **La primera respuesta no espera a git ni a GitHub**, que tardan segundos, y más con la red mal. Sale sin el sitio del código y con
   `"locating": true`: la página enseña las tarjetas, pone «—» en el número de cada etapa y no filtra por ellas. El servidor lo lee
   después de contestar (`read_codes`), y la siguiente pregunta lo trae. Quien pide `/api/board` sin `changes` sí espera.
+- Abrir una tarea tampoco los espera: si el tablero aún no tiene el sitio del código, la tarea sale sin él y la página la pide otra
+  vez cuando llega.
 - Durante cuatro segundos, si la base no se ha movido, el 304 no mira nada más. Git, GitHub y T3 Code se miran después.
 - La página guarda ya leídos los tableros de seis proyectos (`src/page/shell/shelf.blood`), y volver a uno es inmediato.
 
