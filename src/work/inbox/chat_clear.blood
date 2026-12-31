@@ -2,7 +2,7 @@
 /// one costs more with each. It runs in `vstack serve`, because T3 Code ends whatever the chat itself had started.
 namespace vstack.work
 
-/// From here on a coordinator is told to start clean.
+/// From here on the context of a coordinator is emptied as soon as its turn ends.
 pub const CONTEXT_MOST: i64 = 150_000
 /// What a context that has just started clean may hold; below it there is nothing to gain.
 pub const CONTEXT_CLEAN: i64 = 80_000
@@ -16,9 +16,10 @@ priv const IDLE_LOOK_MS: i64 = 5_000
 priv const IDLE_ASK_MS: i64 = 30_000
 priv const CLEAR_MAX_TRIES: i64 = 5
 
-/// Writes the first message of an empty context, with everything that happened until now.
+/// Writes the first message of an empty context, with everything that happened until now and, word for word, what has
+/// just arrived for it.
 pub service FirstMessage {
-    fn compose(project_id: str, thread: str) -> str fails { vstack.contracts.VstackError }
+    fn compose(project_id: str, thread: str, arrived: Vec<str>) -> str fails { vstack.contracts.VstackError }
 }
 
 /// Everything clearing a chat touches.
@@ -61,25 +62,37 @@ pub fn is_idle(chat: vstack.sources.ChatActivity, last: Option<vstack.store.Chat
     quiet >= IDLE_MS && quiet < CACHE_MS
 }
 
+/// Whether its context is so long that it is emptied when nothing stands in the way. One that was just emptied, or that
+/// could not be, is left alone until somebody writes to it again.
+pub fn is_long(chat: vstack.sources.ChatActivity, last: Option<vstack.store.ChatClear>) -> bool {
+    let (.Some(tokens), .Some(asked)) = (chat.tokens, chat.last_asked_at.clone()) else { return false }
+    if tokens < CONTEXT_MOST { return false }
+    !(last is .Some(own) && !(own.state is .Withdrawn) && ms_of(own.updated_at) >= ms_of(asked))
+}
+
 priv fn idle_text(tokens: i64) -> str {
     "[VeinStack] Nobody has written here for ${IDLE_MS / 60_000} minutes and this chat holds ${tokens / 1000}k tokens, which every answer reads again. Start it clean now: vstack coordinate clean, note what is missing, and what it says next. Start no other work."
 }
 
-/// Reads what each coordinator asked only in its chat, and asks those that nobody writes to that they start clean, once
-/// until somebody does.
-priv fn look_at_chats(t3_state: str, now: i64) needs { Clearing } fails { vstack.contracts.VstackError } {
+/// Leaves the long chats waiting to be emptied, without a word from their model. With `idle` it also reads what each
+/// coordinator asked only in its chat, and asks those that nobody writes to that they start clean, once until somebody does.
+priv fn look_at_chats(t3_state: str, now: i64, idle: bool) needs { Clearing } fails { vstack.contracts.VstackError } {
     for project in vstack.store.list_projects()? {
         let seat = vstack.store.seat(project.id)?
         let .Some(thread) = seat.thread_id else { continue }
         // Without T3 Code there is nothing to read.
-        let _ = try note_chat_questions(t3_state, project.id, thread)
+        if idle { let _ = try note_chat_questions(t3_state, project.id, thread) }
         if !(seat.clean is .Whole) { continue }
         let last = vstack.store.last_clear(thread)?
         if last is .Some(own) && (own.state is .Waiting | .Sending) { continue }
         let read: Option<vstack.sources.ChatActivity> = try vstack.sources.read_activity(t3_state, thread)
         let .Some(chat) = read else { continue }
-        if chat.gone || !is_idle(chat, last, now) || hold_of(chat, unanswered(t3_state, thread)?) is .Some(_) { continue }
-        vstack.store.ask_clear(project.id, thread, .Ask, chat.tokens)?
+        let long = is_long(chat, last)
+        if chat.gone || !(long || idle && is_idle(chat, last, now)) { continue }
+        if long { note_chat_questions(t3_state, project.id, thread)? }
+        if hold_of(chat, unanswered(t3_state, thread)?) is .Some(_) { continue }
+        if long { vstack.store.mark_cleaned_alone(project.id)? }
+        vstack.store.ask_clear(project.id, thread, if long { .Clear } else { .Ask }, chat.tokens)?
     }
 }
 
@@ -133,9 +146,19 @@ priv fn settle_clear(t3_state: str, clear: vstack.store.ChatClear, now: i64) nee
     if clear.tries > 0 && already_there(t3_state, clear)? { return }
     if clear.state is .Waiting && clear.tries > 0 && since < CLOSED_T3_RETRY_MS { return }
     if !may_send(t3_state, clear)? { return }
-    let text = if clear.kind is .Ask { idle_text(clear.tokens ?? 0) } else { FirstMessage.compose(clear.project_id, clear.thread_id)? }
+    if clear.kind is .Ask {
+        let text = idle_text(clear.tokens ?? 0)
+        if vstack.store.claim_clear(clear, text)? { note_result(clear, T3Sender.send(clear.thread_id, text))? }
+        return
+    }
+    let arrived = arrived_for(t3_state, clear, now)?
+    let text = FirstMessage.compose(clear.project_id, clear.thread_id, [arrived_text(one) for one in arrived])?
     if !may_send(t3_state, clear)? || !vstack.store.claim_clear(clear, text)? { return }
-    note_result(clear, if clear.kind is .Ask { T3Sender.send(clear.thread_id, text) } else { T3Sender.start_clean(clear.thread_id, text) })?
+    let taken: Vec<Arrived> = []
+    for one in arrived { if claim_arrived(one)? { taken.push(one.clone()) } }
+    let result = T3Sender.start_clean(clear.thread_id, text)
+    for one in taken { note_arrived(one, result)? }
+    note_result(clear, result)?
 }
 
 /// When each of its looks was last done.
@@ -148,10 +171,12 @@ pub struct ClearWatch {
 /// not stop the others, and is said after them.
 pub fn ClearWatch.step(mut watch: ClearWatch, t3_state: str) -> i64 needs { Clearing } fails { vstack.contracts.VstackError } {
     let now = now_ms()
+    let idle = false
     if now - watch.idle_at >= IDLE_ASK_MS {
         watch.idle_at = now
-        look_at_chats(t3_state, now)?
+        idle = true
     }
+    look_at_chats(t3_state, now, idle)?
     let waiting = vstack.store.open_clears()?
     let wrong: Option<vstack.contracts.VstackError> = .None
     for clear in waiting { if (try settle_clear(t3_state, clear, now)) is .Err(e) { wrong = .Some(e.clone()) } }

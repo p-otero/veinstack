@@ -1,7 +1,9 @@
 namespace vstack.work
 
 /// Says which chat it is for, and nothing else.
-priv layer Brief(): FirstMessage { fn compose(project_id: str, thread: str) -> str { "first of $thread" } }
+priv layer Brief(): FirstMessage {
+    fn compose(project_id: str, thread: str, arrived: Vec<str>) -> str { if arrived.is_empty() { "first of $thread" } else { "first of $thread $ARRIVED ${std.text.join(arrived, " + ")}" } }
+}
 
 /// A coordinator's chat that holds `tokens`, whose last turn ended `quiet` minutes ago.
 priv fn full_chat(tokens: i64, quiet: i64) -> Vec<str> needs { std.sys.Clock } {
@@ -39,7 +41,7 @@ test "a chat starts clean only once nothing stands in the way" {
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-clear")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        let state = t3_state(dir.path(), full_chat(100_000, 1))?
         let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .Some("run-2") })
         defer std.sync.Shared.release_mutex(move fake)
         provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
@@ -84,7 +86,7 @@ test "whoever writes first, or takes the project, keeps the chat as it is" {
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-clear")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        let state = t3_state(dir.path(), full_chat(100_000, 1))?
         let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .None })
         defer std.sync.Shared.release_mutex(move fake)
         provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
@@ -112,7 +114,7 @@ test "T3 Code closed is waited for, and a send nobody knows the end of is not re
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-clear")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let state = t3_state(dir.path(), full_chat(186_000, 1))?
+        let state = t3_state(dir.path(), full_chat(100_000, 1))?
         let fake = sender(.Failed { error_kind: "server_not_running", reason: .Some("closed") })
         defer std.sync.Shared.release_mutex(move fake)
         provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
@@ -154,6 +156,103 @@ test "a chat nobody writes to is asked once, while its provider still remembers 
                 for _ in 0..2 { let _ = looks_anew(state)? }
                 let sent = sent_so_far(fake)
                 assert sent.len() == 1 && sent[0].contains("[VeinStack] Nobody has written here for 50 minutes and this chat holds 120k tokens")
+            }
+        }
+    }
+}
+
+/// What the board has for the chat, and its id.
+priv fn a_message(project: str, text: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.insert_message(vstack.store.InsertMessageInput { project_id: project.clone(), machine_id: "m", thread_id: THREAD, text: text.clone() })?.id.clone()
+}
+
+test "a long chat is emptied when its turn ends, once, and what waited for it goes in the same message" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(CONTEXT_MOST, 1))?
+        let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .Some("run-2") })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                change(state, "UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL")?
+                let first = a_message(project, "VS-Q1 answered")?
+                assert tell_chat(state, project, .None, "C1 PASS", minutes_ago(1), true)? is .Sent { delivery, .. } && delivery == "queued"
+                drain_coordinator_messages(state, DrainLimits {})?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake).is_empty() && vstack.store.last_clear(THREAD)? is .None
+                // Something it left running would end with its context, so nothing waits for that.
+                change(state, "UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_set(payload_json, '$.pendingBackgroundTasks', json('[{\"command\":\"node wait.mjs\"}]'))")?
+                assert !goes_with_clean(state, project, THREAD, now_ms())
+                change(state, "UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_remove(payload_json, '$.pendingBackgroundTasks')")?
+                change(state, "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '${minutes_ago(0)}'")?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake) == ["$THREAD: CLEAN first of $THREAD $ARRIVED VS-Q1 answered + C1 PASS"]
+                assert vstack.store.find_message(first)? is .Some(message) && message.state is .Sent && message.t3_run_id == .Some("run-2")
+                assert vstack.store.seat(project)?.cleaned_alone()
+                drain_coordinator_messages(state, DrainLimits {})?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake).len() == 1
+                // It is as long as before, but nobody has written to it.
+                assert !goes_with_clean(state, project, THREAD, now_ms())
+            }
+        }
+    }
+}
+
+test "a long chat is left as it is while the person has to answer, or when they want to say when" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(CONTEXT_MOST, 1))?
+        let fake = sender(.Sent { delivery: "started", message_id: "m", run_id: .None })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let question = asked(project, THREAD, "Blue or green?")?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake).is_empty() && vstack.store.seat(project)?.cleaned_at is .None
+                assert !goes_with_clean(state, project, THREAD, now_ms())
+                vstack.store.set_clean_when(project, .Asked)?
+                let _ = answer_on_board([BoardAnswer { question: question.id, text: .Some("Blue") }])?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake).is_empty()
+                vstack.store.set_clean_when(project, .Whole)?
+                // The answer goes with the clean that it lets happen. Where nobody cleans it goes alone, half a minute later.
+                assert goes_with_clean(state, project, THREAD, now_ms()) && !goes_with_clean(state, project, THREAD, now_ms() - CLEAN_GRACE_MS - 1)
+                let _ = looks_anew(state)?
+                let sent = sent_so_far(fake)
+                assert sent.len() == 1 && sent[0].contains("CLEAN") && sent[0].contains("Blue or green?") && sent[0].contains("Blue")
+            }
+        }
+    }
+}
+
+test "what went in a first message that nobody knows if it arrived is not sent again" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), full_chat(CONTEXT_MOST, 1))?
+        let fake = sender(.Failed { error_kind: "unreachable", reason: .Some("t3 did not answer") })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/work/demo")?
+                let _ = vstack.store.take_seat(project, THREAD)?
+                let id = a_message(project, "VS-Q1 answered")?
+                let _ = looks_anew(state)?
+                assert sent_so_far(fake).len() == 1 && became()?.0 is .Waiting && vstack.store.find_message(id)? is .Some(failed) && failed.state is .Failed
+                change(state, "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, role, created_at, updated_at, payload_json) VALUES ('x', '$THREAD', 'run-9', 'user', '${vstack.domain.iso_text(now_ms() + 60_000)}', '', '{\"createdBy\":\"agent\",\"text\":\"first of $THREAD $ARRIVED VS-Q1 answered\"}')")?
+                provide { Later(120_000) } {
+                    let _ = looks_anew(state)?
+                    let _ = deliver_message(state, vstack.store.find_message(id)? ?? fail vstack.contracts.VstackError { code: "none", message: "none" })?
+                }
+                assert sent_so_far(fake).len() == 1 && became()?.0 is .Sent
+                assert vstack.store.find_message(id)? is .Some(message) && message.state is .Sent && message.t3_message_id == .Some("x")
             }
         }
     }
