@@ -96,7 +96,7 @@ test "a copy is only offered when nobody needs it, and every other one says why 
         std.sys.Fs.make_dir_all("${own.trees}\\runs\\node_modules")?
         let _ = std.sys.Fs.copy_file("C:\\Windows\\System32\\PING.EXE", "${own.trees}\\runs\\node_modules\\ping.exe")?
         let command = std.sys.command("${own.trees}\\runs\\node_modules\\ping.exe")
-        command.args = ["-n", "60", "127.0.0.1"]
+        command.args = ["-n", "900", "127.0.0.1"]
         let running = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
         defer std.sys.IoChild.abort(move running)
         let progress = Progress.new()
@@ -216,6 +216,48 @@ test "a copy is asked for again before it goes, and what goes says how it comes 
                 // The branch is still there, so that command brings the copy back.
                 let _ = git(own.repo, ["worktree", "add", "-q", "${own.trees}\\free", "copy/free"])?
                 assert is_at("${own.trees}\\free\\package.json")
+            }
+        }
+    } }
+}
+
+test "a build goes from a copy that stays, and only while git ignores it and nobody touches it" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows } {
+        let dir = std.r#test.TempDir.with_prefix("vsfreeing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["ahead", "kept"], [("kept", false)])?
+        let heavy = "0123456789abcdef".repeat(LEAST_BUILD / 16 + 1)
+        for name in ["ahead", "kept"] {
+            write_in("${own.trees}\\$name\\more.txt", "x")?
+            let _ = git("${own.trees}\\$name", ["add", "-A"])?
+            let _ = git("${own.trees}\\$name", ["commit", "-q", "-m", "Only here"])?
+            write_in("${own.trees}\\$name\\node_modules\\big.bin", heavy)?
+        }
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }), Later(THREE_DAYS) } {
+                let _ = new_project(own.repo)?
+                look_for_free(own.place, progress, stopping)?
+                let report = free_report(own.place, progress)
+                assert free_drawn(report) == std.text.join([
+                    "+ ahead\\node_modules: The file that lists them stays, no program runs from it, still for 3 days; pnpm install"
+                    "- ahead: commits, 1 commit is only on this PC", "- kept: used, a chat of T3 Code works in it"
+                ], "\n")
+                let id = id_named(report, "ahead\\node_modules")
+                // Without that file what comes back would not be the same.
+                std.sys.Fs.rename("${own.trees}\\ahead\\pnpm-lock.yaml", "${own.trees}\\ahead\\other.yaml")?
+                assert delete_free(own.place, [id.clone()], progress, stopping)?[0].stayed != ""
+                assert is_at("${own.trees}\\ahead\\node_modules\\big.bin")
+                std.sys.Fs.rename("${own.trees}\\ahead\\other.yaml", "${own.trees}\\ahead\\pnpm-lock.yaml")?
+                look_for_free(own.place, progress, stopping)?
+                let done = delete_free(own.place, [id], progress, stopping)?
+                assert done[0].stayed == "" && done[0].back == "pnpm install in ${own.trees}\\ahead"
+                assert !is_at("${own.trees}\\ahead\\node_modules") && is_at("${own.trees}\\ahead\\more.txt") && is_at("${own.trees}\\kept\\node_modules\\big.bin")
+                // It lost nothing else: its commit and its place in git are there.
+                assert git("${own.trees}\\ahead", ["status", "--porcelain"])? == ""
             }
         }
     } }
