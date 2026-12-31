@@ -1,0 +1,227 @@
+/// Free up space, over the page of Disk: what can go without losing anything, what the person marks and how it goes.
+/// Nothing comes marked, and nothing goes before the person has seen it listed and said yes.
+namespace vstack.page.disk_free
+
+/// What is in view of it: one of the groups, or what was deleted.
+@derive(Copy, Eq, Show)
+pub enum Part { Temp, Agents, Packages, Gone }
+
+/// The word of each one in an address.
+pub const PARTS: [(Part, str); 4] = [(.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Gone, "free-deleted")]
+pub const WORD: str = "free"
+
+pub struct State {
+    pub open: bool = false
+    pub report: Option<vstack.contracts.FreeReport> = .None
+    /// Why the last read failed.
+    pub error: Option<str> = .None
+    /// None while the person has not picked: a narrow page has the list of them, a wide one shows the biggest.
+    pub part: Option<Part> = .None
+    pub marked: Vec<str> = []
+    /// The copies that stay are listed one by one.
+    pub unfolded: bool = false
+    /// What was confirmed is on its way to the server.
+    pub sending: bool = false
+    pub wrong: str = ""
+    /// What went the last time is said until the person has seen it.
+    pub told: bool = false
+    going: bool = false
+    turn: u64 = 0u64
+    ask: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Open
+    Leave
+    Part(Option<Part>)
+    Mark(str)
+    Unmark
+    Fold
+    /// Looks at the disk again.
+    Again
+    Read
+    /// Shows what is marked and asks, from that button.
+    Ask(ui.Id)
+    Confirm
+    /// Marks what an agent asked for, or lets it be.
+    MarkAsked
+    Unask
+    Seen
+    Poll(u64)
+}
+
+pub const PAGE: str = "disk-free"
+priv const API: str = "/api/disk/free"
+priv const POLL_MS: i64 = 15_000
+priv const BUSY_MS: i64 = 1_000
+
+pub fn is_quiet(msg: Msg) -> bool { msg is .Poll(_) || msg is .Read }
+
+pub fn part_of(group: vstack.contracts.FreeGroup) -> Part { match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages } }
+
+pub fn group_of(part: Part) -> Option<vstack.contracts.FreeGroup> { match part { .Temp => .Some(.Temp), .Agents => .Some(.Agents), .Packages => .Some(.Packages), .Gone => .None } }
+
+pub fn things_of(own: vstack.contracts.FreeReport, part: Part) -> Vec<vstack.contracts.FreeThing> { [one.clone() for one in own.things if part_of(one.group) == part] }
+
+pub fn sum(things: Vec<vstack.contracts.FreeThing>) -> i64 {
+    let out: i64 = 0
+    for one in things { out += one.bytes }
+    out
+}
+
+/// What is in view. A wide page starts with the group that frees the most.
+pub fn State.part_now(f: State, wide: bool) -> Option<Part> {
+    if !wide || f.part is .Some(_) { return f.part }
+    let best = Part.Agents
+    let bytes: i64 = 0
+    if f.report is .Some(own) { for part in [Part.Temp, Part.Agents, Part.Packages] { let own_bytes = sum(things_of(own, part)); if own_bytes > bytes { best = part; bytes = own_bytes } } }
+    .Some(best)
+}
+
+pub fn State.is_marked(f: State, id: str) -> bool { f.marked.any({ own => own == id }) }
+
+pub fn State.marked_things(f: State) -> Vec<vstack.contracts.FreeThing> { if f.report is .Some(own) { [one.clone() for one in own.things if f.is_marked(one.id)] } else { [] } }
+
+/// What an agent asks for and is not marked yet.
+pub fn State.asked(f: State) -> Vec<vstack.contracts.FreeThing> {
+    let .Some(own) = f.report else { return [] }
+    if own.asked.all({ id => f.is_marked(id) }) { return [] }
+    [one.clone() for one in own.things if own.asked.any({ id => id == one.id })]
+}
+
+pub fn State.deleting(f: State) -> Option<vstack.contracts.FreeDoing> {
+    let .Some(own) = f.report else { return .None }
+    let .Some(doing) = own.doing else { return .None }
+    if doing.deleting { .Some(doing.clone()) } else { .None }
+}
+
+/// The word of what is in view for the address, empty while it is closed.
+pub fn State.word(f: State) -> str {
+    if !f.open { return "" }
+    for (part, name) in PARTS { if f.part == .Some(part) { return "$name" } }
+    "$WORD"
+}
+
+/// What takes the screen from the word of one address to that of another.
+pub fn way(from: str, word: str) -> Option<vstack.page.Msg> {
+    if word == from { return .None }
+    for (part, name) in PARTS { if name == word { return .Some(.Disk(.Free(.Part(.Some(part))))) } }
+    .Some(.Disk(.Free(if word == WORD { .Part(.None) } else { .Leave })))
+}
+
+priv fn call(mut s: vstack.page.State, what: str, way: str, body: str) { s.asks.push(.Call { key: "disk:free:$what", method: "POST", path: "$API/$way", body: "$body" }) }
+
+priv fn read(mut s: vstack.page.State) {
+    s.disk.free.ask += 1u64
+    s.asks.push(.Call { key: "disk:free:read:${s.disk.free.ask}", method: "GET", path: "$API", body: "" })
+}
+
+priv fn arm(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let busy = if s.disk.free.report is .Some(own) { own.doing is .Some(_) } else { false }
+    s.disk.free.turn += 1u64
+    cmds.after(std.time.millis(if busy { BUSY_MS } else { POLL_MS }), .Disk(.Free(.Poll(s.disk.free.turn))))
+}
+
+priv fn open(mut s: vstack.page.State) {
+    if s.disk.free.open { return }
+    s.disk.free.open = true
+    s.disk.free.wrong = ""
+    s.disk.free.unfolded = false
+    s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+    read(mut s)
+}
+
+/// What is of this report: marks of what is no longer there go, and the end of a deletion is said.
+priv fn learn(mut s: vstack.page.State, own: vstack.contracts.FreeReport) {
+    s.disk.free.marked = [id.clone() for id in s.disk.free.marked if own.things.any({ one => one.id == id })]
+    s.disk.free.report = .Some(own.clone())
+    if s.disk.free.deleting() is .Some(_) { s.disk.free.going = true; s.disk.free.told = false; return }
+    if !s.disk.free.going || own.doing is .Some(_) { return }
+    s.disk.free.going = false
+    if own.failed is .None { s.disk.free.told = true; s.asks.push(.Say(vstack.page.disk_free_words.result_title(own))) }
+}
+
+/// The answer to one of these, by the key of its call.
+pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let cut = key.find(":") ?? key.len()
+    let (what, ask) = (key[..cut].clone(), key[std.num.min(cut + 1u64, key.len())..].clone())
+    let got = vstack.page.project.fetched<vstack.contracts.FreeReport>(.None, status, body)
+    if what == "read" {
+        if ask != "${s.disk.free.ask}" { return }
+        s.disk.free.error = got.error.clone()
+        if got.data is .Some(own) { learn(mut s, own) }
+        if s.disk.free.open { arm(mut s, mut cmds) }
+        return
+    }
+    if what == "delete" { s.disk.free.sending = false }
+    let .Some(own) = got.data else {
+        s.disk.free.wrong = got.error.clone() ?? ""
+        s.asks.push(.Say(s.disk.free.wrong.clone()))
+        return
+    }
+    // A read that was on its way is from before.
+    s.disk.free.ask += 1u64
+    if what == "delete" {
+        s.disk.free.marked = []
+        s.disk.free.going = true
+        s.disk.free.told = false
+        if s.overlay is .Screen && s.screen is .Disk { vstack.page.close(mut s, mut cmds) }
+    }
+    learn(mut s, own)
+    if s.disk.free.open { arm(mut s, mut cmds) }
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Open => { s.disk.free.part = .None; open(mut s) }
+        .Leave => {
+            if !s.disk.free.open { return }
+            s.disk.free.open = false
+            s.disk.free.told = false
+            s.pieces.scroll(vstack.page.disk.PAGE, vstack.kit.scroller.Offset {})
+        }
+        .Part(part) => {
+            open(mut s)
+            s.disk.free.part = part
+            s.disk.free.unfolded = false
+            s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
+        }
+        .Mark(id) => {
+            let left: Vec<str> = [own.clone() for own in s.disk.free.marked if own != id]
+            if left.len() == s.disk.free.marked.len() { left.push(move id) }
+            s.disk.free.marked = move left
+            s.disk.free.wrong = ""
+        }
+        .Unmark => s.disk.free.marked = [],
+        .Fold => s.disk.free.unfolded = !s.disk.free.unfolded,
+        .Again => call(mut s, "look", "look", "{}"),
+        .Read => if s.disk.free.open { read(mut s) },
+        .Ask(opener) => {
+            if s.disk.free.marked.is_empty() || !(s.overlay is .None) { return }
+            s.disk.free.wrong = ""
+            s.opener = opener
+            s.overlay = .Screen
+            s.pieces.first = vstack.page.dialog.button_id("Cancel")
+            s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+            cmds.focus(vstack.page.dialog.button_id("Cancel"))
+        }
+        .Confirm => {
+            if s.disk.free.sending || s.disk.free.marked.is_empty() || !(s.overlay is .Screen) { return }
+            s.disk.free.sending = true
+            s.disk.free.wrong = ""
+            call(mut s, "delete", "delete", "{\"ids\":${std.json.encode(s.disk.free.marked)}}")
+        }
+        .MarkAsked => {
+            let asked = s.disk.free.asked()
+            for one in asked { if !s.disk.free.is_marked(one.id) { s.disk.free.marked.push(one.id.clone()) } }
+            if !asked.is_empty() { s.disk.free.part = .Some(part_of(asked[0].group)) }
+        }
+        .Unask => call(mut s, "unask", "unask", "{}"),
+        .Seen => s.disk.free.told = false,
+        .Poll(turn) => {
+            if turn != s.disk.free.turn || !s.disk.free.open || !(s.screen is .Disk) { return }
+            if s.hidden || s.detail.task != "" { arm(mut s, mut cmds) } else { read(mut s) }
+        }
+    }
+}
