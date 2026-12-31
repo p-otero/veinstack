@@ -1,5 +1,5 @@
 /// Disk: what fills this computer, folder by folder and project by project, and what moved. It shows what the engine
-/// keeps and changes only whether the disk is watched. `disk_page` draws it.
+/// keeps and changes only whether the disk is watched. `disk_page` draws it, and `disk_free` is what can be deleted.
 namespace vstack.page.disk
 
 pub struct State {
@@ -31,6 +31,8 @@ pub struct State {
     looks: u64 = 0u64
     /// It has been said aloud, and is not again until a good part comes back.
     told: bool = false
+    /// What can be deleted, over the rest of the screen while it is open.
+    pub free: vstack.page.disk_free.State = vstack.page.disk_free.State {}
 }
 
 /// How the space is split. A narrow page also has there what moved.
@@ -53,6 +55,7 @@ pub enum Msg {
     View(View)
     Lately(vstack.contracts.DiskLately)
     Watch(bool)
+    Free(vstack.page.disk_free.Msg)
     /// The server's answer to an `Ask.Call` whose key began with `disk:`, without that start.
     Answered(str, i64, str)
 }
@@ -66,7 +69,7 @@ priv const WARNING_MS: i64 = 30_000
 /// With this much over the limit again, the next time is news.
 priv const RECOVERED: i64 = 10_737_418_240
 
-pub fn is_quiet(msg: Msg) -> bool { msg is .Answered(_, _, _) || msg is .Poll(_) || msg is .Look || msg is .Glance || msg is .Due(_) }
+pub fn is_quiet(msg: Msg) -> bool { (if msg is .Free(own) { vstack.page.disk_free.is_quiet(own) } else { false }) || msg is .Answered(_, _, _) || msg is .Poll(_) || msg is .Look || msg is .Glance || msg is .Due(_) }
 
 /// Little is free in the disk in view.
 pub fn State.is_low(d: State) -> bool { if d.report is .Some(own) { own.low is .Some(_) } else { false } }
@@ -185,17 +188,18 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
     match move msg {
         .Opened => {
             s.disk.turn += 1u64
+            s.disk.free.open = false
             s.disk.wrong = ""
             s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
             read(mut s)
             read_projects(mut s)
             arm(s, mut cmds)
         }
-        .Look => { read(mut s); read_projects(mut s) }
+        .Look => if s.disk.free.open { vstack.page.disk_free.on(mut s, .Read, mut cmds) } else { read(mut s); read_projects(mut s) },
         .Poll(turn) => {
             if turn != s.disk.turn || !(s.screen is .Disk) { return }
             arm(s, mut cmds)
-            if !s.hidden && s.detail.task == "" { read(mut s) }
+            if !s.hidden && s.detail.task == "" && !s.disk.free.open { read(mut s) }
         }
         .Glance => if s.disk.looks > 0u64 { glance(mut s) },
         .Due(at) => if at == s.disk.looks { glance(mut s); plan(mut s, mut cmds) },
@@ -203,6 +207,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             s.disk.folder = move folder
             s.disk.from = from
             s.disk.view = .Some(.Folders)
+            s.disk.free.open = false
             read(mut s)
         }
         .Disk(name) => {
@@ -226,7 +231,14 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             s.disk.wrong = ""
             s.asks.push(.Call { key: "disk:watch", method: "POST", path: "$API/watch", body: std.json.encode(Watch { on }) })
         }
+        .Free(own) => {
+            let was = s.disk.free.open
+            vstack.page.disk_free.on(mut s, move own, mut cmds)
+            // What went is no longer in what the page says.
+            if was && !s.disk.free.open { read(mut s) }
+        }
         .Answered(key, status, body) => {
+            if key.starts_with("free:") { vstack.page.disk_free.answered(mut s, key[5u64..].clone(), status, body, mut cmds); return }
             let waited = s.disk.report is .None || (if s.disk.report is .Some(own) { !own.on } else { false })
             answered(mut s, key, status, body)
             // From here on it is asked at the pace of a first pass.

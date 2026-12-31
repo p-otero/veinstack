@@ -75,3 +75,53 @@ priv fn disk_watch(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError
     let limit = vstack.disk.limit_of(home).to_i64()
     emit(cli, WatchJson { on, running, limitBytes: limit }, "${watch_text(on, running)}\n${limit_text(limit)}")
 }
+
+priv fn free_place(cli: Cli) -> vstack.boarddata.FreePlace needs { std.sys.Env, std.sys.Fs } {
+    vstack.boarddata.FreePlace { home: disk_home(cli), t3_state: vstack.sources.t3_state_path(), homes: vstack.boarddata.homes_here() }
+}
+
+/// `vstack disk free`.
+priv fn disk_free(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+    let progress = vstack.boarddata.Progress.new()
+    defer vstack.boarddata.Progress.release(move progress)
+    let stopping = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move stopping)
+    provide { vstack.disk.DiskSystem.Windows } {
+        let place = free_place(cli)
+        let own = vstack.boarddata.free_or_look(place, a.flag("again"), progress, stopping)?
+        if a.flag("copies") { own.copies = vstack.boarddata.free_copies(place.home) }
+        emit(cli, free_view(own, a.flag("copies")), free_text(own, a.flag("copies"), vstack.board.now_ms()))
+    }
+}
+
+/// `vstack disk delete`. Only a person at a terminal deletes; anybody else leaves it asked on the board.
+priv fn disk_delete(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let ids: Vec<str> = []
+    for id in a.positionals { if !ids.any({ one => one == id }) { ids.push(id.clone()) } }
+    if ids.is_empty() { fail UsageError { message: "say which ones, with the ids of 'vstack disk free'" } }
+    let place = free_place(cli)
+    let chosen = vstack.boarddata.free_things(place.home, ids)?
+    let person = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) && vstack.board.agent_name(vstack.board.read_env()) is .None
+    if !person {
+        vstack.boarddata.ask_for_free(place.home, ids)?
+        emit(cli, DeleteJson { asked: ids.clone(), deleted: [] }, asked_free_text(chosen))
+        return
+    }
+    if !person_accepts(confirm_text(chosen)) { fail vstack.contracts.VstackError { code: "not_confirmed", message: "nothing was deleted" } }
+    let progress = vstack.boarddata.Progress.new()
+    defer vstack.boarddata.Progress.release(move progress)
+    let stopping = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move stopping)
+    provide { vstack.disk.DiskSystem.Windows } {
+        let gone = vstack.boarddata.delete_free(place, ids, progress, stopping)?
+        emit(cli, DeleteJson { asked: [], deleted: gone.clone() }, deleted_text(gone, vstack.board.now_ms()))
+    }
+}
+
+/// `vstack disk deleted`.
+priv fn disk_deleted(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError } {
+    let top = at_least(parse(argv, "disk deleted", 0)?, "top", MAP_TOP, 1)?
+    let all = vstack.boarddata.free_record(disk_home(cli))
+    let gone: Vec<vstack.contracts.FreeGone> = [all[i].clone() for i in 0..std.num.min(all.len(), top.to_u64())]
+    emit(cli, DeletedJson { deleted: gone.clone(), total: all.len().to_i64() }, if gone.is_empty() { "vstack has deleted nothing from this disk" } else { deleted_text(gone, vstack.board.now_ms()) })
+}

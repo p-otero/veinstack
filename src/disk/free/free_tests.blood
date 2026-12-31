@@ -1,0 +1,257 @@
+namespace vstack.disk
+
+priv const NOW: i64 = 4_000_000_000_000
+
+/// A folder for a test, as Windows writes it.
+priv fn base_of(temp: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = temp.join("w")?.replace("/", "\\")
+    std.sys.Fs.make_dir_all(base)?
+    base
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(split_path(path).0)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn cmd(words: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("cmd.exe")
+    command.args = ["/c"]
+    for word in words { command.args.push(word.clone()) }
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn is_here(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn no_keep() -> Keep { Keep { never: [], whole: [] } }
+
+priv fn nobody() -> Users { Users { folders: [], programs: [] } }
+
+priv fn quiet_channel() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+
+priv fn refusal(said: Result<Aside, DiskError>) -> str { match said { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "only what a list knows comes back, and only with the file that says how" {
+    let told: Vec<str> = []
+    for (name, near) in [("node_modules", "package.json pnpm-lock.yaml"), ("node_modules", "package.json"), ("node_modules", "readme.md"), ("target", "cargo.toml"), ("target", "readme.md"), (".next", ""), ("obj", "game.csproj"), ("obj", ""), (".venv", "requirements.txt"), ("out", "package.json"), ("dist", "package.json"), ("build", ""), ("Assets", "")] {
+        told.push("$name: ${match comes_back(name, [one.clone() for one in near.split(" ")]) { .Some(back) => back.with.clone(), .None => "no" }}")
+    }
+    assert std.text.join(told, ", ") == "node_modules: pnpm install, node_modules: npm install, node_modules: no, target: the next build, target: no, .next: the next build, obj: the next build, obj: no, .venv: pip install, out: no, dist: no, build: no, Assets: no"
+}
+
+test "what looks like the only one there is is told by its name" {
+    for name in [".env", ".env.local", ".git", "id_rsa", "Voice.WAV", "film.mp4", "slot1.sav", "key.pem"] { assert is_only_one(name) }
+    for name in ["notes.txt", "app.exe", "env", "mp4", "a.mp4.part"] { assert !is_only_one(name) }
+}
+
+test "what git ignores is sorted, and an unknown folder is told as it is" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        put("$base\\package.json", "{}")?
+        put("$base\\pnpm-lock.yaml", "")?
+        put("$base\\node_modules\\a\\index.js", "x")?
+        put("$base\\web\\node_modules\\b.js", "x")?
+        put("$base\\web\\.env", "KEY=1")?
+        put("$base\\out\\launch.mp4", "film")?
+        for name in ["one", "two", "three", "four"] { put("$base\\old\\$name.png", "x")? }
+        put("$base\\tools\\.git\\HEAD", "x")?
+        put("$base\\thumbs.db", "x")?
+        std.sys.Fs.make_dir_all("$base\\empty")?
+        std.sys.Fs.make_dir_all("$base\\elsewhere")?
+        cmd(["mklink", "/J", "$base\\linked", "$base\\elsewhere"])?
+        let own = sort_ignored(base, ["node_modules/", "web/", "out/", "old/", "tools/", "thumbs.db", "empty/", "linked"])?
+        assert std.text.join(["${one.path} by ${one.back.with}" for one in own.remakable], ", ") == "node_modules by pnpm install, web\\node_modules by pnpm install"
+        assert std.text.join(["${one.path}${if one.is_folder { "\\" } else { "" }}" for one in own.lone], ", ") == "web\\.env, out\\launch.mp4, old\\, tools\\"
+    } }
+}
+
+test "a disk, a folder of the person and what never goes are refused, whoever asks" {
+    let keep = Keep { never: ["C:\\Users\\ada\\.ssh"], whole: ["C:\\Users\\ada", "C:/Work/lumen"] }
+    for path in ["C:\\", "C:\\Users", "C:\\Users\\ada", "c:\\users\\ADA\\", "C:\\Users\\ada\\.ssh", "C:\\Users\\ada\\.ssh\\id", "C:\\Work\\lumen", "C:\\Work\\lumen\\.git\\objects", "C:\\Work\\lumen\\..\\other", "\\\\server\\share\\a", "work\\lumen"] { assert keep.takes(path) }
+    for path in ["C:\\Work\\lumen\\target", "C:\\Work\\lumen-old", "C:\\Users\\ada\\copies\\a"] { assert !keep.takes(path) }
+}
+
+test "a folder goes with everything inside, and what its links lead to stays" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let home = "$base\\home"
+        put("$base\\outside\\kept.txt", "kept")?
+        put("$base\\copy\\a\\b\\c.txt", "x")?
+        put("$base\\copy\\locked.txt", "x")?
+        cmd(["attrib", "+R", "$base\\copy\\locked.txt"])?
+        cmd(["mklink", "/J", "$base\\copy\\a\\link", "$base\\outside"])?
+        let long = "$base\\copy"
+        for _ in 0u64..12 { long.push("\\a-folder-with-a-long-name-1234") }
+        cmd(["mkdir", "\\\\?\\$long"])?
+        let own = set_aside(home, no_keep(), "one", "$base\\copy")?
+        assert !is_here("$base\\copy")
+        let done = erase(home, own)?
+        assert "${done.files} ${done.left}" == "3 0"
+        assert !is_here(own.to)
+        assert is_here("$base\\outside\\kept.txt")
+        assert half_gone(home).is_empty()
+        assert !is_here(free_file(home, "going.jsonl"))
+        // A link by itself is never taken: it could be a whole project.
+        cmd(["mklink", "/J", "$base\\way", "$base\\outside"])?
+        assert refusal(try set_aside(home, no_keep(), "two", "$base\\way")) == "it is a link to another place"
+        assert refusal(try set_aside(home, no_keep(), "two", "$base\\nothing")) == "it is no longer there"
+        assert refusal(try set_aside(home, Keep { never: [], whole: ["$base\\outside\\kept.txt"] }, "two", "$base\\outside")).ends_with("is never deleted")
+        assert is_here("$base\\outside\\kept.txt")
+    } }
+}
+
+test "a folder with a file open, or with somebody inside, keeps its name" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let home = "$base\\home"
+        put("$base\\copy\\deep\\open.txt", "x")?
+        let held = std.sys.Fs.open("$base\\copy\\deep\\open.txt", .Read)?
+        let said = refusal(try set_aside(home, no_keep(), "one", "$base\\copy"))
+        std.sys.Fs.close_quiet(move held)
+        assert said == "a program has it open"
+        assert is_here("$base\\copy\\deep\\open.txt")
+        assert half_gone(home).is_empty()
+        let command = std.sys.command("cmd.exe")
+        command.args = ["/c", "pause"]
+        command.cwd = "$base\\copy\\deep"
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        std.sys.Clock.sleep(std.time.millis(300))
+        let inside = refusal(try set_aside(home, no_keep(), "two", "$base\\copy"))
+        child.close_stdin()
+        let _: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child)
+        assert inside == "a program has it open"
+        assert is_here("$base\\copy\\deep\\open.txt")
+    } }
+}
+
+test "what somebody cut in the middle is known: what was not sure gets its name back" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let home = "$base\\home"
+        put("$base\\doubtful\\a.txt", "x")?
+        put("$base\\sure\\a.txt", "x")?
+        put("$base\\changed\\a.txt", "x")?
+        let _ = set_aside(home, no_keep(), "one", "$base\\doubtful")?
+        let sure = set_aside(home, no_keep(), "two", "$base\\sure")?
+        add_line(home, "going.jsonl", std.json.encode(Step { id: "two", from: sure.from.clone(), to: sure.to.clone(), folder: true, sure: true }))?
+        // Another one, whose old name somebody has taken meanwhile.
+        let _ = set_aside(home, no_keep(), "three", "$base\\changed")?
+        put("$base\\changed\\new.txt", "x")?
+        let left = half_gone(home)
+        assert std.text.join([one.id.clone() for one in left], ", ") == "two"
+        assert is_here("$base\\doubtful\\a.txt")
+        assert is_here("$base\\changed\\new.txt") && is_here("$base\\.vstack-going-three\\a.txt")
+        assert !is_here("$base\\sure")
+        let _ = erase(home, left[0])?
+        assert !is_here("$base\\.vstack-going-two")
+    } }
+}
+
+test "a repository only forgets the copy that is gone" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let kept = "$base\\lumen\\.git\\worktrees\\copy"
+        put("$kept\\gitdir", "${base.replace("\\", "/")}/copy/.git\n")?
+        put("$kept\\logs\\HEAD", "x")?
+        for (folder, copy) in [("$base\\lumen\\.git", "$base\\copy"), (kept.clone(), "$base\\other"), ("$base\\lumen\\.git\\worktrees", "$base\\copy")] {
+            let said: Result<(), DiskError> = try forget_copy(folder, copy)
+            assert said is .Err(_)
+        }
+        assert is_here("$kept\\logs\\HEAD")
+        forget_copy(kept, "$base\\copy")?
+        assert !is_here(kept)
+        assert is_here("$base\\lumen\\.git\\worktrees")
+    } }
+}
+
+priv fn names_of_paths(paths: Vec<str>) -> str { std.text.join([split_path(path).1.clone() for path in paths], " ") }
+
+/// Everything that a look says, in one line for each thing.
+priv fn told_look(looked: Looked) -> str {
+    let out: Vec<str> = ["${one.thing.name} (${one.thing.count}) ${names_of_paths(one.paths)}" for one in looked.found]
+    out.sort()
+    let kept: Vec<str> = ["${one.why.text()} ${one.count}" for one in looked.kept]
+    kept.sort()
+    "${std.text.join(out, "\n")}\nkept: ${std.text.join(kept, ", ")}"
+}
+
+test "in Temp only what is old, of nobody and not the only one there is can go" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let homes = Homes { user: "$base\\user", local: "$base\\local", temp: "$base\\temp" }
+        put("$base\\temp\\my-test-1\\a.txt", "x")?
+        put("$base\\temp\\setup.msi", "x")?
+        put("$base\\temp\\app.dmp", "x")?
+        put("$base\\temp\\notes.tmp", "x")?
+        put("$base\\temp\\repo-test\\.git\\HEAD", "x")?
+        put("$base\\temp\\voices\\ada.wav", "x")?
+        put("$base\\temp\\secrets\\.env", "x")?
+        put("$base\\temp\\chat\\a.txt", "x")?
+        put("$base\\temp\\running\\app.exe", "x")?
+        put("$base\\temp\\.vstack-going-old\\a.txt", "x")?
+        put("$base\\outside\\a.txt", "x")?
+        cmd(["mklink", "/J", "$base\\temp\\way", "$base\\outside"])?
+        let users = Users { folders: [Used { folder: "$base\\temp\\chat\\deep", by: "a chat works in it" }], programs: ["$base\\temp\\running\\app.exe"] }
+        let stopping = quiet_channel()
+        defer std.sync.Channel.release(move stopping)
+        let looked = Looked.new()
+        look_at_temp(homes, users, NOW, mut looked, stopping)?
+        assert told_look(looked) == "Crash reports (1) app.dmp\nEverything else that is old (1) notes.tmp\nFolders of finished tests (1) my-test-1\nInstallers already used (1) setup.msi\nkept: alone 3, unknown 1, used 2"
+        // All of it was made just now, so by the real clock nothing is still for 2 days, whatever a file says of itself.
+        cmd(["powershell", "-NoProfile", "-Command", "(Get-Item '$base\\temp\\notes.tmp').LastWriteTime = '2001-01-01'"])?
+        let fresh = Looked.new()
+        look_at_temp(homes, users, std.sys.Clock.wall().ns / 1_000_000, mut fresh, stopping)?
+        assert told_look(fresh) == "\nkept: recent 9, unknown 1, used 2" || told_look(fresh) == "\nkept: recent 7, unknown 1, used 2"
+        // Asked again just before.
+        assert loose_objection(homes, "$base\\temp\\notes.tmp", "$base\\temp\\notes.tmp", .Temp, users, NOW) == Option<str>.None
+        assert loose_objection(homes, "$base\\temp\\chat", "$base\\temp\\chat", .Temp, users, NOW) == Option<str>.Some("somebody is using it now")
+        assert loose_objection(homes, "$base\\outside", "$base\\outside", .Temp, users, NOW) is .Some(_)
+    } }
+}
+
+test "packages go unless somebody is installing, and a build cache only when its folder is gone" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfree")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let homes = Homes { user: "$base\\user", local: "$base\\local", temp: "$base\\temp" }
+        // Windows keeps a very small file without taking any room of the disk for it.
+        let heavy = std.text.join(["something" for _ in 0u64..2000], " ")
+        put("$base\\local\\npm-cache\\a", heavy)?
+        put("$base\\user\\.nuget\\packages\\b", heavy)?
+        let ws = "$base\\local\\blood\\cache\\v1\\ws"
+        std.sys.Fs.make_dir_all("$base\\alive")?
+        for (name, owner) in [("one", "$base\\gone"), ("two", "$base\\alive"), ("four", "Q:\\work\\gone")] {
+            put("$ws\\$name\\store", heavy)?
+            put("$ws\\$name\\origin", std.json.encode(Origin { physical_path: owner.clone() }))?
+        }
+        put("$ws\\three\\store", heavy)?
+        let users = Users { folders: [], programs: ["$base\\user\\.nuget\\packages\\tool.exe"] }
+        let stopping = quiet_channel()
+        defer std.sync.Channel.release(move stopping)
+        let looked = Looked.new()
+        look_at_packages(homes, users, NOW, mut looked, stopping)
+        look_at_orphans(homes, users, NOW, mut looked, stopping)
+        assert told_look(looked) == "gone (1) one\nnpm (1) npm-cache\nkept: used 1"
+        let fresh = Looked.new()
+        look_at_packages(homes, nobody(), std.sys.Clock.wall().ns / 1_000_000, mut fresh, stopping)
+        look_at_orphans(homes, nobody(), std.sys.Clock.wall().ns / 1_000_000, mut fresh, stopping)
+        assert told_look(fresh) == "\nkept: recent 2"
+        assert loose_objection(homes, "$ws\\one", "$ws\\one", .Agents, nobody(), NOW) == Option<str>.None
+        assert loose_objection(homes, "$ws\\two", "$ws\\two", .Agents, nobody(), NOW) is .Some(_)
+        assert loose_objection(homes, "$ws\\three", "$ws\\three", .Agents, nobody(), NOW) is .Some(_)
+        assert loose_objection(homes, "$base\\alive", "$base\\alive", .Packages, nobody(), NOW) is .Some(_)
+    } }
+}

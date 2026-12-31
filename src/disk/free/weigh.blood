@@ -1,0 +1,113 @@
+/// How much something takes, when it last changed and what of it is nowhere else.
+namespace vstack.disk
+
+priv const DEEPEST: u64 = 128
+/// How many things of a folder are told one by one; more than these are told as the folder.
+priv const TOLD_APART: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub struct Weighed {
+    pub bytes: u64 = 0,
+    pub files: u64 = 0,
+    /// The latest that anything in it was made or changed, in milliseconds.
+    pub newest: i64 = 0,
+}
+
+fn Weighed.add(mut own: Weighed, thing: Thing) {
+    own.bytes += thing.bytes
+    if !(thing.is is .Folder) { own.files += 1 }
+    own.newest = std.num.max(own.newest, thing.newest)
+}
+
+/// Everything in a folder and the folder itself is not. `only_one` gets the first name that looks like the only one
+/// there is, from the folder. Nothing is told unless all of it can be read.
+pub fn weigh(folder: str, mut only_one: Option<str>) -> Weighed needs { DiskSystem } fails { DiskError } {
+    let out = Weighed {}
+    let waiting: Vec<(str, u64)> = [("", 0)]
+    while waiting.len() > 0 {
+        let (within, depth) = waiting.pop() ?? break
+        if depth > DEEPEST { fail DiskError { message: "$folder is too deep" } }
+        for thing in DiskSystem.things(if within.is_empty() { folder.clone() } else { part(folder, within) })? {
+            out.add(thing)
+            let path = if within.is_empty() { thing.name.clone() } else { "$within\\${thing.name}" }
+            if only_one is .None && is_only_one(thing.name) { only_one = .Some(path.clone()) }
+            if thing.is is .Folder { waiting.push((path, depth + 1)) }
+        }
+    }
+    out
+}
+
+/// Something that git does not have and nothing makes again.
+@derive(Eq, Show)
+pub struct Lone {
+    /// From the top of the copy.
+    pub path: str,
+    pub is_folder: bool,
+    pub bytes: u64,
+}
+
+/// A folder that can be made again.
+@derive(Eq, Show)
+pub struct Remakable {
+    pub path: str,
+    pub back: Return,
+}
+
+/// What git does not look at in a copy, sorted by whether it comes back.
+pub struct Ignored {
+    pub lone: Vec<Lone>,
+    pub remakable: Vec<Remakable>,
+}
+
+priv fn names_in(things: Vec<Thing>, top: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [std.text.ascii_lower_str(thing.name) for thing in things]
+    for name in top { out.push(name.clone()) }
+    out
+}
+
+priv fn split_path(path: str) -> (str, str) {
+    let at = path.rfind("\\") ?? return ("", path.clone())
+    (path[..at].clone(), path[at + 1..].clone())
+}
+
+/// Sorts what git ignores in a copy, as git lists it.
+pub fn sort_ignored(copy: str, ignored: Vec<str>) -> Ignored needs { DiskSystem } fails { DiskError } {
+    let out = Ignored { lone: [], remakable: [] }
+    let top = names_in(DiskSystem.things(copy)?, [])
+    for entry in ignored {
+        let path = plain(entry)
+        let (within, name) = split_path(path)
+        let beside = DiskSystem.things(if within.is_empty() { copy.clone() } else { part(copy, within) })?
+        let .Some(at) = beside.find_index({ thing => same_name(thing.name, name) }) else { continue }
+        sort_thing(copy, path, beside[at], names_in(beside, top), top, 0, mut out)?
+    }
+    out
+}
+
+priv fn sort_thing(copy: str, path: str, thing: Thing, near: Vec<str>, top: Vec<str>, depth: u64, mut out: Ignored) needs { DiskSystem } fails { DiskError } {
+    match thing.is {
+        // Only the link goes: what it leads to stays where it is.
+        .LinkToFile | .LinkToFolder => return,
+        .File => {
+            if !is_left_by_tools(thing.name) { out.lone.push(Lone { path: path.clone(), is_folder: false, bytes: thing.bytes }) }
+            return
+        }
+        .Folder => (),
+    }
+    if depth > DEEPEST { fail DiskError { message: "$path is too deep" } }
+    if comes_back(thing.name, near) is .Some(back) { out.remakable.push(Remakable { path: path.clone(), back }); return }
+    let inside = DiskSystem.things(part(copy, path))?
+    // Another repository answers for itself, and nobody has asked it.
+    if inside.any({ one => one.name == ".git" }) { out.lone.push(whole(copy, path)?); return }
+    let own = Ignored { lone: [], remakable: [] }
+    let names = names_in(inside, top)
+    for one in inside { sort_thing(copy, "$path\\${one.name}", one, names, top, depth + 1, mut own)? }
+    if own.remakable.is_empty() && own.lone.len() > TOLD_APART { out.lone.push(whole(copy, path)?); return }
+    for one in own.lone { out.lone.push(one.clone()) }
+    for one in own.remakable { out.remakable.push(one.clone()) }
+}
+
+priv fn whole(copy: str, path: str) -> Lone needs { DiskSystem } fails { DiskError } {
+    let nothing: Option<str> = .None
+    Lone { path: path.clone(), is_folder: true, bytes: weigh(part(copy, path), mut nothing)?.bytes }
+}

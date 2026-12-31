@@ -1,0 +1,98 @@
+namespace vstack
+
+/// What `vstack disk free` says. The record and what is being done are for the board.
+@derive(std.Json)
+priv struct FreeView {
+    free: i64,
+    looked_at: Option<i64>,
+    failed: Option<str>,
+    things: Vec<vstack.contracts.FreeThing>,
+    kept: Vec<vstack.contracts.FreeKept>,
+    asked: Vec<str>,
+    /// Only with `--copies`: they can be hundreds.
+    copies: Option<Vec<vstack.contracts.FreeCopy>>,
+}
+
+@derive(std.Json)
+priv struct DeleteJson { asked: Vec<str>, deleted: Vec<vstack.contracts.FreeGone> }
+
+@derive(std.Json)
+priv struct DeletedJson { deleted: Vec<vstack.contracts.FreeGone>, total: i64 }
+
+priv fn free_view(own: vstack.contracts.FreeReport, copies: bool) -> FreeView {
+    FreeView {
+        free: own.free, looked_at: own.looked_at, failed: own.failed.clone(), things: own.things.clone(), kept: own.kept.clone(), asked: own.asked.clone()
+        copies: if copies { .Some(own.copies.clone()) } else { .None }
+    }
+}
+
+priv fn group_text(group: vstack.contracts.FreeGroup) -> str { match group { .Temp => "temporary files", .Agents => "left by agents", .Packages => "package caches" } }
+
+priv fn back_text(back: str) -> str { if back == "" { "nothing needs it again" } else { "comes back with: $back" } }
+
+priv fn stays_line(why: vstack.contracts.FreeStays) -> str {
+    match why {
+        .Used => "in use",
+        .Commits => "with commits only on this PC",
+        .Unsaved => "with changes that are not saved",
+        .Alone => "with files that git does not have and nothing makes again",
+        .Recent => "touched in the last days",
+        .Unknown => "not known",
+    }
+}
+
+priv fn free_text(own: vstack.contracts.FreeReport, copies: bool, now: i64) -> str {
+    let age = if own.looked_at is .Some(at) { vstack.domain.relative_age(.Some(std.num.max(now - at, 0))) } else { "—" }
+    let lines: Vec<str> = []
+    if own.failed is .Some(why) { lines.push("nothing is offered, looked $age: $why") }
+    let sum: i64 = 0
+    for one in own.things { sum += one.bytes }
+    if own.failed is .None { lines.push("${size_text(own.free)} free. ${size_text(sum)} can be deleted without losing anything, looked $age") }
+    for group in vstack.contracts.FreeGroup.all() {
+        let head = false
+        for one in own.things {
+            if one.group != group { continue }
+            if !head { lines.push(group_text(group)); head = true }
+            lines.push("${pad_start(size_text(one.bytes), 10)}  ${one.id}  ${one.name}  (${one.place})")
+            lines.push("            ${one.why}; ${back_text(one.back)}")
+        }
+        let stay: Vec<str> = ["${many_text(one.count)} ${stays_line(one.why)}${if one.bytes is .Some(bytes) { ", ${size_text(bytes)}" } else { "" }}" for one in own.kept if one.group == group]
+        if !stay.is_empty() { lines.push("  ${if head { "" } else { "${group_text(group)}: " }}stay: ${std.text.join(stay, "; ")}") }
+    }
+    if copies {
+        for one in own.copies {
+            lines.push("stays  ${one.path}: ${one.said}")
+            for thing in one.lone { lines.push("       only there: ${thing.path}, ${size_text(thing.bytes)}") }
+        }
+    }
+    if !own.asked.is_empty() { lines.push("asked on the board, waiting for the person: ${std.text.join(own.asked, ", ")}") }
+    lines.push("delete some: vstack disk delete <id>...   what stays, one by one: vstack disk free --copies")
+    std.text.join(lines, "\n")
+}
+
+priv fn chosen_lines(chosen: Vec<vstack.contracts.FreeThing>) -> str {
+    std.text.join(["${pad_start(size_text(one.bytes), 10)}  ${one.name}  ${one.path}\n            ${back_text(one.back)}\n" for one in chosen], "")
+}
+
+priv fn sum_text(chosen: Vec<vstack.contracts.FreeThing>) -> str {
+    let sum: i64 = 0
+    for one in chosen { sum += one.bytes }
+    size_text(sum)
+}
+
+priv fn confirm_text(chosen: Vec<vstack.contracts.FreeThing>) -> str { "${chosen_lines(chosen)}They do not go to the Recycle Bin. One that has changed or that somebody uses stays.\nDelete ${sum_text(chosen)}? [y/N] " }
+
+priv fn asked_free_text(chosen: Vec<vstack.contracts.FreeThing>) -> str {
+    "nothing was deleted: only a person confirms it. It is asked on the board, in Disk, 'Free up space': ${sum_text(chosen)}\n${chosen_lines(chosen)}'vstack disk deleted' says what went once the person has confirmed"
+}
+
+priv fn deleted_text(gone: Vec<vstack.contracts.FreeGone>, now: i64) -> str {
+    let lines: Vec<str> = []
+    for one in gone {
+        let when = vstack.domain.relative_age(.Some(std.num.max(now - one.at, 0)))
+        if one.count == 0 && one.stayed != "" { lines.push("stayed      ${one.name}  ${one.path}, $when: ${one.stayed}"); continue }
+        lines.push("${pad_start(size_text(one.bytes), 10)}  ${one.name}  ${one.path}, $when; ${back_text(one.back)}")
+        if one.stayed != "" { lines.push("            ${one.stayed}") }
+    }
+    std.text.join(lines, "\n")
+}

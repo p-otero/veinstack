@@ -1,0 +1,193 @@
+/// Which copies of the repositories can be deleted. Everybody who could need one is asked, and a question without an
+/// answer keeps it where it is.
+namespace vstack.boarddata
+
+/// Less than this is not worth a line of its own.
+priv const LEAST_BUILD: u64 = 52_428_800
+/// How many things of a copy that stays are told by name.
+priv const LONE_TOLD: u64 = 6
+
+/// What is known of a copy once it has been asked for.
+priv enum Verdict {
+    Goes { losses: vstack.git.Losses, weighed: vstack.disk.Weighed },
+    Stays { why: vstack.contracts.FreeStays, said: str, lone: Vec<vstack.disk.Lone> },
+}
+
+priv fn stays(why: vstack.contracts.FreeStays, said: str) -> Verdict { .Stays { why, said: said.clone(), lone: [] } }
+
+priv fn many(count: u64, one: str, more: str) -> str { if count == 1 { "1 $one" } else { "$count $more" } }
+
+/// When git last moved the head of a copy, which leaves no mark in the copy.
+priv fn head_moved(linked: str) -> i64 needs { std.sys.Fs } {
+    if linked.is_empty() { return 0 }
+    let seen: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat("$linked/logs/HEAD")
+    if seen is .Ok(stat) { stat.modified.ns / 1_000_000 } else { 0 }
+}
+
+/// Asks everybody for the copy `folder`, that is now at `at`.
+priv fn judge(mut known: vstack.git.Repositories, users: vstack.disk.Users, folder: str, at: str, now: i64) -> Verdict needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    if users.of(folder) is .Some(by) { return stays(.Used, by) }
+    if users.of(at) is .Some(by) { return stays(.Used, by) }
+    let asked: Result<vstack.git.Losses, vstack.git.Unanswered> = try vstack.git.losses(mut known, at)
+    let losses = match asked { .Ok(told) => told.clone(), .Err(no) => return stays(.Unknown, no.why) }
+    if losses.commits > 0 { return stays(.Commits, "${many(losses.commits, "commit is", "commits are")} only on this PC") }
+    if losses.stashed { return stays(.Commits, "it has changes put aside with git stash") }
+    if losses.unsaved > 0 { return stays(.Unsaved, "${many(losses.unsaved, "file", "files")} with unsaved changes") }
+    let sorted: Result<vstack.disk.Ignored, vstack.disk.DiskError> = try vstack.disk.sort_ignored(at, losses.ignored)
+    match sorted {
+        .Err(e) => return stays(.Unknown, e.message),
+        .Ok(ignored) => if ignored.lone.len() > 0 {
+            return .Stays { why: .Alone, said: "${many(ignored.lone.len(), "thing in it is", "things in it are")} nowhere else", lone: [one.clone() for one in ignored.lone] }
+        }
+    }
+    let nothing: Option<str> = .Some("")
+    let measured: Result<vstack.disk.Weighed, vstack.disk.DiskError> = try vstack.disk.weigh(at, mut nothing)
+    let weighed = match measured { .Ok(own) => own, .Err(e) => return stays(.Unknown, e.message) }
+    let newest = std.num.max(weighed.newest, head_moved(losses.linked))
+    if now - newest < vstack.disk.STILL_MS { return stays(.Recent, "it has changed in the last 2 days") }
+    .Goes { losses, weighed: vstack.disk.Weighed { bytes: weighed.bytes, files: weighed.files, newest } }
+}
+
+/// The copies that T3 Code has or had, also those that no repository knows any more.
+priv fn copies_in(worktrees: str) -> Vec<str> needs { vstack.disk.DiskSystem } {
+    let out: Vec<str> = []
+    let read: Option<Vec<vstack.disk.Thing>> = try vstack.disk.DiskSystem.things(worktrees)
+    let .Some(projects) = read else { return out }
+    for project in projects {
+        if !(project.is is .Folder) { continue }
+        let inside: Option<Vec<vstack.disk.Thing>> = try vstack.disk.DiskSystem.things("$worktrees\\${project.name}")
+        let .Some(copies) = inside else { continue }
+        for copy in copies { if copy.is is .Folder && !copy.name.starts_with(".vstack-going-") { out.push("$worktrees\\${project.name}\\${copy.name}") } }
+    }
+    out
+}
+
+/// Every copy once, without the folders of the projects themselves.
+priv fn all_copies(owners: Vec<DiskOwner>, t3_state: str) -> Vec<str> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let listed: Vec<str> = []
+    for own in owners { for tree in own.worktrees { listed.push(windows_path(tree)) } }
+    let flavor = std.path.host_flavor()
+    let t3 = std.path.parent_in(flavor, std.path.parent_in(flavor, windows_path(t3_state)) ?? "") ?? ""
+    if !t3.is_empty() { for copy in copies_in("$t3\\worktrees") { listed.push(copy.clone()) } }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for copy in listed {
+        if owners.any({ own => vstack.disk.is_within(copy, own.root) }) || !seen.insert(std.text.ascii_lower_str(copy)) { continue }
+        out.push(copy.clone())
+    }
+    out
+}
+
+/// As Windows writes it, with its long names.
+priv fn windows_path(path: str) -> str needs { std.sys.Fs } {
+    let own = vstack.paths.long_path(path.replace("\\", "/")).replace("/", "\\")
+    while own.len() > 3 && own.ends_with("\\") { own = own[..own.len() - 1].clone() }
+    own
+}
+
+priv fn parent_place(homes: vstack.disk.Homes, path: str) -> str {
+    vstack.disk.short_place(homes, std.path.parent_in(.Windows, path) ?? path)
+}
+
+/// The command that brings a copy back as it was.
+priv fn restore_of(folder: str, losses: vstack.git.Losses) -> str {
+    if losses.linked.is_empty() { return "git clone \"${losses.remote}\" \"$folder\"" }
+    let git = "git --git-dir=\"${losses.repository}\" worktree add"
+    if losses.branch is .Some(branch) { "$git \"$folder\" $branch" } else { "$git --detach \"$folder\" ${losses.commit}" }
+}
+
+priv fn copy_found(homes: vstack.disk.Homes, folder: str, losses: vstack.git.Losses, weighed: vstack.disk.Weighed, now: i64) -> vstack.disk.Found {
+    let is_linked = !losses.linked.is_empty()
+    vstack.disk.Found {
+        thing: vstack.contracts.FreeThing {
+            id: vstack.disk.id_of(folder), group: .Agents, name: folder_name(folder), place: "${if is_linked { "Worktree" } else { "Repository" }} in ${parent_place(homes, folder)}", path: folder.clone()
+            why: "${if losses.remote.contains("github.com") { "On GitHub" } else { "Pushed" }}, nothing unsaved, no open chat or task, still for ${vstack.disk.days_text(weighed.newest, now)}"
+            back: if is_linked { "git worktree add" } else { "git clone" }, bytes: weighed.bytes.to_i64(), count: 1
+        }
+        paths: [folder.clone()], restore: restore_of(folder, losses)
+    }
+}
+
+/// What a build or an install left in a copy that stays, or in the folder of a project, that nobody is using.
+priv fn look_at_builds(mut known: vstack.git.Repositories, homes: vstack.disk.Homes, users: vstack.disk.Users, base: str, now: i64, mut looked: vstack.disk.Looked) needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let asked: Option<vstack.git.Losses> = try vstack.git.losses(mut known, base)
+    let .Some(losses) = asked else { return }
+    let sorted: Option<vstack.disk.Ignored> = try vstack.disk.sort_ignored(base, losses.ignored)
+    let .Some(ignored) = sorted else { return }
+    for one in ignored.remakable {
+        let path = "$base\\${one.path}"
+        if users.of(path) is .Some(_) { continue }
+        let nothing: Option<str> = .Some("")
+        let measured: Option<vstack.disk.Weighed> = try vstack.disk.weigh(path, mut nothing)
+        let .Some(weighed) = measured else { continue }
+        if weighed.bytes < LEAST_BUILD || now - weighed.newest < vstack.disk.STILL_MS { continue }
+        let installed = one.back.is is .Installed
+        looked.found.push(vstack.disk.Found {
+            thing: vstack.contracts.FreeThing {
+                id: vstack.disk.id_of(path), group: .Agents, name: "${folder_name(base)}\\${one.path}", place: "${if installed { "Packages" } else { "Build output" }} in ${parent_place(homes, base)}", path: path.clone()
+                why: "${if installed { "Its lock file stays" } else { "Git ignores it" }}, no program runs from it, still for ${vstack.disk.days_text(weighed.newest, now)}"
+                back: one.back.with.clone(), bytes: weighed.bytes.to_i64(), count: 1
+            }
+            paths: [path.clone()], restore: if installed { "${one.back.with} in ${std.path.parent_in(.Windows, path) ?? base}" } else { "" }, within: base.clone()
+        })
+    }
+}
+
+priv fn copy_kept(folder: str, why: vstack.contracts.FreeStays, said: str, lone: Vec<vstack.disk.Lone>, bytes: Option<i64>) -> vstack.contracts.FreeCopy {
+    let told: Vec<vstack.contracts.FreeLone> = [vstack.contracts.FreeLone { path: one.path.clone(), is_folder: one.is_folder, bytes: one.bytes.to_i64() } for one in lone]
+    told.sort_by({ a, b => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { a.path.cmp(b.path) } })
+    told.truncate(std.num.min(told.len(), LONE_TOLD))
+    vstack.contracts.FreeCopy { name: folder_name(folder), path: folder.clone(), why, said: said.clone(), bytes, lone: told, lones: lone.len().to_i64() }
+}
+
+/// What the copies that stay take, from what the engine keeps of the disk. It says nothing while nobody watches it.
+priv fn copy_sizes(home: str, copies: Vec<str>, now: i64) -> Vec<Option<i64>> needs { vstack.disk.DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let groups: Vec<Vec<str>> = [[copy.clone()] for copy in copies]
+    let read: Option<vstack.disk.Shares> = try vstack.disk.shares_of(home, groups, .Day, now)
+    let .Some(shares) = read else { return [Option<i64>.None for _ in copies] }
+    let out: Vec<Option<i64>> = []
+    for share in shares.groups { out.push(if share is .Some(own) && own.bytes > 0 { .Some(own.bytes.to_i64()) } else { .None }) }
+    out
+}
+
+/// The copies first, those with things that are nowhere else before the rest, then the biggest.
+priv fn told_first(mut copies: Vec<vstack.contracts.FreeCopy>) {
+    copies.sort_by({ a, b =>
+        let (x, y) = (a.why is .Alone, b.why is .Alone)
+        if x != y { if x { .Less } else { .Greater } } else {
+            let (m, n) = (a.bytes ?? 0, b.bytes ?? 0)
+            if m > n { .Less } else if m < n { .Greater } else { a.path.cmp(b.path) }
+        }
+    })
+}
+
+/// Asks for every copy and says which can go. `tell` hears how far it is.
+priv fn look_at_copies(place: FreePlace, users: vstack.disk.Users, owners: Vec<DiskOwner>, now: i64, mut looked: vstack.disk.Looked, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeCopy> needs { vstack.disk.DiskSystem, vstack.sqlite.Sys, std.sys.Fs, std.sys.Clock } {
+    let known = vstack.git.Repositories.new()
+    let copies = all_copies(owners, place.t3_state)
+    let kept: Vec<(str, vstack.contracts.FreeStays, str, Vec<vstack.disk.Lone>)> = []
+    for at in 0..copies.len() {
+        if stopping.is_closed() || progress.is_hurried() { return [] }
+        progress.say(at, copies.len(), folder_name(copies[at]))
+        match judge(mut known, users, copies[at], copies[at], now) {
+            .Goes { losses, weighed } => looked.found.push(copy_found(place.homes, copies[at], losses, weighed, now)),
+            .Stays { why, said, lone } => {
+                if !(why is .Used) && !(why is .Unknown) { look_at_builds(mut known, place.homes, users, copies[at], now, mut looked) }
+                kept.push((copies[at].clone(), why, said.clone(), [one.clone() for one in lone]))
+            }
+        }
+    }
+    for own in owners {
+        if stopping.is_closed() || progress.is_hurried() { return [] }
+        let root = windows_path(own.root)
+        if users.of(root) is .None { look_at_builds(mut known, place.homes, users, root, now, mut looked) }
+    }
+    let sizes = copy_sizes(place.home, [one.0.clone() for one in kept], now)
+    let out: Vec<vstack.contracts.FreeCopy> = []
+    for at in 0..kept.len() {
+        looked.keep(.Agents, kept[at].1, sizes[at])
+        out.push(copy_kept(kept[at].0, kept[at].1, kept[at].2, kept[at].3, sizes[at]))
+    }
+    told_first(mut out)
+    out
+}
