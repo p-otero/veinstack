@@ -220,6 +220,12 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
           node.ariaLevel = '2'
         } else node.removeAttribute('role')
       }
+      // Its lines are not broken where the painted ones are: loose, they would make the page longer than it is.
+      const whole = item.flags & UNSEEN
+      if (whole || old?.flags & UNSEEN) {
+        if (whole || !item.align) style.width = whole ? `${item.w}px` : ''
+        style.height = whole ? `${item.h}px` : ''
+      }
       return
     }
     if (!old || old.w !== item.w) style.width = `${item.w}px`
