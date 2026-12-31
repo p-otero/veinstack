@@ -80,7 +80,7 @@ const CASES = {
     await page.settle(400)
     const at = await box(page, "Invoice as")
     assert(at.top > 0 && at.bottom < 600 && at.right <= 1440, "the page scrolls to it", at)
-    assert((await top(page)) > 0 && (await page.evaluate("[...document.querySelectorAll('.area')].some(a => a.scrollLeft > 64)")), "the app scrolled both ways")
+    assert(await page.evaluate("(() => { const all = [...document.querySelectorAll('.area')]; return all.some(a => a.scrollTop > 0) && all.some(a => a.scrollLeft > 64) })()"), "the app scrolled both ways")
     await shot(page, "scrolled-to")
   },
   "find a card that is not drawn": async (open) => {
@@ -113,17 +113,17 @@ const CASES = {
     same(await changed(), 0, "and leave it afterwards")
   },
   "press, drag and scroll the app": async (open) => {
-    const page = await open()
+    const page = await open({ height: 600 })
     await press(page, "Table")
     assert(!(await seen(page, "Awaiting a decision")) || (await seen(page, "Table")), "the view changed")
     await press(page, "Board")
     const before = await box(page, "TDW-010")
-    await page.wheel(700, 600, 0, 40)
+    await page.wheel(before.x, before.y + 40, 0, 40)
     await page.settle(200)
     const after = await box(page, "TDW-010")
     assert(Math.abs(before.top - after.top - 40) < 1.5, "the text follows the wheel", before.top - after.top)
     const side = await box(page, "TDW-009")
-    await page.wheel(700, 600, 60, 0)
+    await page.wheel(side.x, side.y, 60, 0)
     await page.settle(200)
     assert(Math.abs(side.left - (await box(page, "TDW-009")).left - 60) < 1.5, "the text follows a sideways wheel")
     await press(page, "Any profile")
@@ -132,6 +132,7 @@ const CASES = {
   },
   "keys": async (open) => {
     const page = await open({ height: 600 })
+    await press(page, "Table")
     const most = await page.evaluate("mainArea().scrollHeight - mainArea().clientHeight")
     await page.click(1150, 20)
     const step = async (key, vk, want, what) => {
