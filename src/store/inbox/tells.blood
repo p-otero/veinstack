@@ -1,0 +1,123 @@
+/// What the coordinator of a project tells that of another one. The words go as one more message to a chat; this keeps
+/// who wrote them, about which task and how it ended, which outlives the message.
+namespace vstack.store
+
+pub struct InsertTellInput {
+    /// The project that writes.
+    pub project: vstack.contracts.Project,
+    pub task_id: Option<str>,
+    pub to: vstack.contracts.Project,
+    pub thread_id: str,
+    /// Its own words.
+    pub text: str,
+}
+
+@derive(sql.Row)
+priv struct TellRow {
+    priv prefix: str,
+    priv seq: i64,
+    priv task: Option<str>,
+    priv to_name: str,
+    priv to_prefix: str,
+    priv thread_id: str,
+    priv text: str,
+    priv outcome: Option<Word<vstack.contracts.TellState>>,
+    priv why: Option<str>,
+    priv created_at: str,
+    priv ended_at: Option<str>,
+    priv message_id: Option<str>,
+    priv state: Option<Word<vstack.contracts.CoordinatorMessageState>>,
+    priv error_kind: Option<Word<vstack.contracts.NoticeErrorKind>>,
+    priv reason: Option<str>,
+    priv delivery: Option<Word<vstack.contracts.NoticeDelivery>>,
+    priv moved_at: Option<str>,
+}
+
+priv fn tell_of(row: TellRow) -> vstack.contracts.Tell {
+    let error = known(row.error_kind)
+    let state: vstack.contracts.TellState = if known(row.outcome) is .Some(end) { end } else {
+        match known(row.state) {
+            .Some(.Sent) => .Sent,
+            .Some(.Failed) => if error is .Some(.ThreadNotFound | .Rejected) { .Refused } else { .Waiting },
+            _ => .Waiting,
+        }
+    }
+    vstack.contracts.Tell {
+        key: "${row.prefix}-M${row.seq}", task: row.task.clone(), to: row.to_name.clone(), to_prefix: row.to_prefix.clone(), thread: row.thread_id.clone(), text: row.text.clone(), state, error
+        reason: if row.why is .Some(_) { row.why.clone() } else { row.reason.clone() }
+        delivery: known(row.delivery), written_at: row.created_at.clone(), at: row.ended_at.clone() ?? row.moved_at.clone() ?? row.created_at.clone(), message_id: row.message_id.clone()
+    }
+}
+
+priv fn tells(rest: sql.Query) -> Vec<vstack.contracts.Tell> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [tell_of(row) for row in rows<TellRow>(sql"SELECT p.prefix, o.seq, t.key AS task, o.to_name, o.to_prefix, o.thread_id, o.text, o.outcome, o.reason AS why,
+            o.created_at, o.ended_at, o.message_id, m.state, m.error_kind, m.reason, m.delivery, m.updated_at AS moved_at
+        FROM coordinator_tells o JOIN projects p ON p.id = o.project_id LEFT JOIN tasks t ON t.id = o.task_id
+        LEFT JOIN coordinator_messages m ON m.id = o.message_id $rest")?]
+}
+
+/// The number the next one of a project takes.
+pub fn next_tell(project_id: str) -> i64 needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    number(sql"SELECT COALESCE(MAX(seq), 0) + 1 FROM coordinator_tells WHERE project_id = $project_id")?
+}
+
+/// Keeps what is told and queues `message`, all that the other chat reads. Inside the transaction that asked for `seq`.
+pub fn insert_tell(input: InsertTellInput, seq: i64, message: str) -> vstack.contracts.Tell needs { Store } fails { vstack.contracts.VstackError } {
+    let queued = insert_message(InsertMessageInput { project_id: input.to.id.clone(), machine_id: Records.machine(), thread_id: input.thread_id.clone(), text: message.clone() })?
+    exec(sql"INSERT INTO coordinator_tells (id, machine_id, project_id, seq, task_id, to_project_id, to_name, to_prefix, thread_id, text, message_id, created_at)
+        VALUES (${Records.fresh_id()?}, ${Records.machine()}, ${input.project.id}, $seq, ${input.task_id}, ${input.to.id}, ${input.to.name}, ${input.to.prefix},
+            ${input.thread_id}, ${input.text}, ${queued.id}, ${queued.created_at})")?
+    tell_at(input.project.id, seq)?
+}
+
+pub fn tell_at(project_id: str, seq: i64) -> vstack.contracts.Tell needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = tells(sql"WHERE o.project_id = $project_id AND o.seq = $seq")?
+    if found.is_empty() { fail rejection("not_found", "there is no message M$seq from this project to another: vstack coordinator told") }
+    found[0].clone()
+}
+
+/// The one a coordinator calls `VS-M3` or `M3`.
+pub fn find_tell(project: vstack.contracts.Project, text: str) -> vstack.contracts.Tell needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let said = vstack.domain.js_upper(vstack.domain.js_trim(text))
+    let dash = "${project.prefix}-"
+    let own: str = if said.starts_with(dash) { said[dash.len()..].clone() } else { said }
+    let number_of_it = if own.starts_with("M") { std.num.parse_i64(own[1..]) ?? 0 } else { 0 }
+    if number_of_it < 1 { fail rejection("invalid_value", "'$text' is no message to another project; they are called ${project.prefix}-M1: vstack coordinator told") }
+    tell_at(project.id, number_of_it)?
+}
+
+/// The same words from a project to another, written after `since` and not taken back.
+pub fn same_tell(project_id: str, to_id: str, text: str, since: str) -> Option<vstack.contracts.Tell> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let found = tells(sql"WHERE o.project_id = $project_id AND o.to_project_id = $to_id AND o.text = $text AND o.created_at > $since AND o.outcome IS NULL ORDER BY o.seq DESC LIMIT 1")?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// What a project told others about one of its tasks, the oldest first.
+pub fn tells_of_task(task_id: str) -> Vec<vstack.contracts.Tell> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    tells(sql"WHERE o.task_id = $task_id ORDER BY o.seq")?
+}
+
+/// The last ones a project told others, the newest first.
+pub fn last_tells(project_id: str, most: i64) -> Vec<vstack.contracts.Tell> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    tells(sql"WHERE o.project_id = $project_id ORDER BY o.seq DESC LIMIT $most")?
+}
+
+/// It does not go, and nothing of it is left to send. Inside a transaction: when a sender got the message first, nothing changes.
+pub fn end_tell(message: vstack.contracts.CoordinatorMessage, outcome: vstack.contracts.TellState, reason: Option<str>) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE coordinator_tells SET message_id = NULL, outcome = ${outcome.text()}, reason = $reason, ended_at = ${now_text()} WHERE message_id = ${message.id}")?
+    drop_message(message)?
+}
+
+/// Forgets a message that has not arrived, as it was read.
+priv fn drop_message(seen: vstack.contracts.CoordinatorMessage) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let gone = changed(sql"DELETE FROM coordinator_messages WHERE id = ${seen.id} AND state IN ('pending','failed') AND updated_at = ${seen.updated_at} AND tries = ${seen.tries} RETURNING 1 AS found")?
+    if !gone { fail rejection("conflict", "it is being sent right now; look again in a moment") }
+}
+
+/// A project that goes takes with it what it told others. Those who told it something keep it, with how it ended.
+priv fn forget_tells(project_id: str) needs { sql.Db, vstack.sqlite.Info, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    exec(sql"DELETE FROM coordinator_tells WHERE project_id = $project_id")?
+    exec(sql"UPDATE coordinator_tells SET outcome = CASE WHEN (SELECT state FROM coordinator_messages m WHERE m.id = message_id) = 'sent' THEN 'sent' ELSE 'withdrawn' END,
+        reason = 'that project is no longer in VeinStack', ended_at = ${now_text()}, message_id = NULL WHERE to_project_id = $project_id AND outcome IS NULL")?
+    exec(sql"UPDATE coordinator_tells SET to_project_id = NULL WHERE to_project_id = $project_id")?
+}

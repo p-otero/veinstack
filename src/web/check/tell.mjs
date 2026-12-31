@@ -1,0 +1,176 @@
+// node --no-warnings src/web/check/tell.mjs VSTACK_EXE [--only WORD] : the coordinator of a project tells that of another one something.
+// The real program with a home of its own for each case and a T3 Code that is only a script: it can be closed, or take the message and
+// then not answer. What arrived is what the chat has. The cases go at the same time, and the longest waits for a retry of the board.
+import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { start, stopAll } from "../../board/fixtures/servers.mjs"
+import { until } from "./browser.mjs"
+import { freePort } from "./harbour.mjs"
+import { assert, option, same } from "./person.mjs"
+
+const exe = resolve(process.argv[2]), only = option("--only"), dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-tell-")))
+const BOSS = "chat:harbour", GULL = "chat:gull", WORKER = "chat:worker", TOLD = "Version 3 is out: the port is now 4100"
+const now = () => new Date().toISOString()
+
+const T3 = `import { appendFileSync, existsSync, readFileSync } from "node:fs"
+import { DatabaseSync } from "node:sqlite"
+const at = (name) => new URL(name, import.meta.url)
+if (existsSync(at("closed"))) { console.error("No running T3 Code server uses C:/harbour/t3."); process.exit(1) }
+const words = process.argv.slice(2), chat = words.at(-2), text = readFileSync(0, "utf8"), db = new DatabaseSync(at("statev2.sqlite"), { timeout: 5000 }), id = "m" + Date.now()
+db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'r1', 'user', ?, ?, ?)").run(id, chat, new Date().toISOString(), new Date().toISOString(), JSON.stringify({ createdBy: "agent", text }))
+db.close()
+appendFileSync(at("asked"), words.join(" ") + "\\n")
+if (existsSync(at("lost"))) { console.error("fetch failed"); process.exit(1) }
+console.log(JSON.stringify({ threadId: chat, messageId: id, delivery: "started", runId: "r1" }))
+`
+let made = 0
+const site = () => {
+  const root = join(dir, `${++made}`), home = join(root, "home"), t3 = join(root, "t3"), state = join(t3, "statev2.sqlite")
+  for (const folder of [home, t3]) mkdirSync(folder, { recursive: true })
+  writeFileSync(join(home, "config.yaml"), "serve:\n  autoStart: false\n")
+  writeFileSync(join(t3, "t3.mjs"), T3)
+  writeFileSync(join(t3, "t3.cmd"), `@"${process.execPath}" --no-warnings "%~dp0t3.mjs" %*\r\n`)
+  writeFileSync(join(t3, "environment-id"), "11111111-2222-4333-8444-555555555555")
+  const write = (file, sql) => { const own = new DatabaseSync(file, { timeout: 5000 }); try { own.exec(sql) } finally { own.close() } }
+  const read = (file, sql) => { const own = new DatabaseSync(file, { readOnly: true, timeout: 5000 }); try { return own.prepare(sql).all().map((row) => ({ ...row })) } finally { own.close() } }
+  write(state, `CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT DEFAULT '{}');
+    INSERT INTO orchestration_v2_projection_threads VALUES ('${BOSS}', 'Harbour works', 'x', NULL, NULL, '{}'), ('${GULL}', 'Gull works', 'x', NULL, NULL, '{}'), ('chat:tide', 'Tide works', 'x', NULL, NULL, '{}');
+    INSERT INTO orchestration_v2_projection_runs VALUES ('g1', '${GULL}', 1, 'completed', '2026-01-02T03:00:00.000Z', '2026-01-02T03:04:00.000Z', '{}')`)
+  const env = { ...process.env, VSTACK_HOME: home, NF_HOME: join(root, "nf"), LOCALAPPDATA: join(root, "local"), USERPROFILE: join(root, "nobody"), HOME: join(root, "nobody"), VSTACK_T3_STATE: state, VSTACK_T3_CLI: join(t3, "t3.cmd"), NF_T3_STATE: join(root, "none"), VSTACK_PI_SESSIONS: join(root, "pi"), NF_PI_SESSIONS: join(root, "pi"), VSTACK_OFFLINE: "1" }
+  delete env.T3CODE_THREAD_ID
+  const as = (chat) => (chat ? { ...env, T3CODE_THREAD_ID: chat } : env)
+  const chat = (who, args, input, cwd = join(root, "harbour")) => { const ran = spawnSync(exe, args, { cwd, encoding: "utf8", input, env: as(who) }); return { bad: ran.status !== 0, text: ran.stdout + ran.stderr } }
+  const did = (...given) => { const ran = chat(...given); assert(!ran.bad, `vstack ${given[1].join(" ")}`, ran.text); return ran.text }
+  const project = (folder, name, prefix, boss, remote) => {
+    const cwd = join(root, folder)
+    mkdirSync(cwd, { recursive: true })
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd })
+    if (remote) execFileSync("git", ["remote", "add", "origin", remote], { cwd })
+    did(null, ["init", "--name", name, "--prefix", prefix], "", cwd)
+    if (boss) did(boss, ["coordinate"], "", cwd)
+  }
+  project("harbour", "Harbour", "HB", BOSS)
+  project("gull-app", "GullStudio", "GLS", GULL, "https://example.test/birds/gull-works.git")
+  did(BOSS, ["task", "add", "--title", "New port", "--goal", "The port is new", "--acceptance", "It answers"])
+  const store = join(home, "veinstack.db")
+  const own = {
+    root, chat, did, project, as,
+    write: (sql) => write(store, sql), rows: (sql) => read(store, sql), t3: (sql) => write(state, sql),
+    got: () => read(state, "SELECT thread_id, payload_json FROM orchestration_v2_projection_messages ORDER BY created_at").map((row) => ({ chat: row.thread_id, text: JSON.parse(row.payload_json).text })),
+    asked: () => (existsSync(join(t3, "asked")) ? readFileSync(join(t3, "asked"), "utf8").trim().split("\n").length : 0),
+    is: (name, on) => (on ? writeFileSync(join(t3, name), "") : rmSync(join(t3, name), { force: true })),
+    tell: (to, ...more) => chat(BOSS, ["coordinator", "tell", to, "--task", "HB-001", "--text", TOLD, ...more]),
+    kept: () => ["coordinator_tells", "coordinator_messages"].map((table) => read(store, `SELECT count(*) AS n FROM ${table}`)[0].n),
+    serve: async () => { const port = await freePort(); await start(exe, ["serve", "--port", String(port)], { cwd: join(root, "harbour"), env }) },
+  }
+  return own
+}
+const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), `it says ${part}`, text) }
+const nothing = (own, ran, code, ...parts) => { assert(ran.bad, "it is refused", ran.text); has(ran.text, ...parts); same([own.kept(), own.got()], [[0, 0], []], `nothing is sent or kept: ${code}`) }
+
+/** One call of the only tool that a light coordinator has. */
+const byMcp = (own, commands, input = "") => new Promise((done, failed) => {
+  const server = spawn(exe, ["mcp"], { cwd: join(own.root, "harbour"), env: own.as(BOSS) }), late = setTimeout(() => failed(Error("no answer by MCP")), 60_000)
+  let left = ""
+  const say = (id, method, params) => server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+  server.stdout.on("data", (bytes) => {
+    left += bytes
+    for (let end; (end = left.indexOf("\n")) >= 0; left = left.slice(end + 1)) {
+      const said = JSON.parse(left.slice(0, end))
+      if (said.id === 1) { server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`); say(2, "tools/call", { name: "run", arguments: { commands, input } }) }
+      if (said.id === 2) { clearTimeout(late); server.kill(); done({ bad: said.result.isError === true, text: said.result.content[0].text }) }
+    }
+  })
+  say(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "check", version: "1" } })
+})
+
+const cases = {
+  "one command finds it, delivers and says where"(own) {
+    const ran = own.tell("GullStudio")
+    assert(!ran.bad, "it goes", ran.text)
+    has(ran.text, "HB-M1 is in the chat that coordinates GullStudio (GLS): “Gull works”", "link: t3code://threads/11111111-2222-4333-8444-555555555555/chat%3Agull", "kept on HB-001")
+    const [one, ...more] = own.got()
+    same([one.chat, more.length], [GULL, 0], "once, in the chat that coordinates")
+    has(one.text, "For the coordinator of GullStudio (GLS). The coordinator of Harbour (HB)", "about its task HB-001 (New port)", `\n\n${TOLD}\n\n`, "not from the person")
+    has(own.did(BOSS, ["task", "show", "HB-001"]), "told to other projects:", "HB-M1  to GullStudio (GLS), about HB-001", "arrived", TOLD)
+    same(JSON.parse(own.did(BOSS, ["task", "show", "HB-001", "--json"]).split("\n")[0]).told.map((it) => [it.to, it.text, it.state]), [["GullStudio", TOLD, "sent"]], "and so for a program")
+    has(own.tell("gullstudio").text, "You already told it this, as HB-M1")
+    same(own.got().length, 1, "asked twice, it goes once")
+    assert(own.chat(BOSS, ["coordinator", "withdraw", "HB-M1"]).text.includes("had already arrived"), "one that arrived is not taken back")
+  },
+  async "a coordinator with only the tool of VeinStack does the same"(own) {
+    const ran = await byMcp(own, [["coordinator", "tell", "gull-app", "--task", "HB-001", "--text", "-"]], TOLD)
+    assert(!ran.bad, "it goes", ran.text)
+    has(ran.text, "GullStudio (GLS)", "link: t3code://threads/")
+    has(own.got()[0].text, TOLD)
+  },
+  "the folder and a repository name it too, and a prefix alone does not"(own) {
+    nothing(own, own.tell("GLS"), "prefix", "only the prefix of GullStudio", 'coordinator tell "GullStudio"')
+    for (const [i, name] of ["GULL-APP", join(own.root, "gull-app"), "Gull-Works", "birds/gull-works"].entries()) {
+      const ran = own.chat(BOSS, ["coordinator", "tell", name, "--text", `${TOLD} ${i}`])
+      assert(!ran.bad, `${name} is found`, ran.text)
+    }
+    same(own.got().length, 4, "each arrived")
+  },
+  "with a slip nothing goes and the closest is said"(own) {
+    nothing(own, own.tell("gulestudio"), "slip", "The closest: GullStudio (GLS)", "without asking")
+    nothing(own, own.tell("lighthouse"), "unknown", "nor anything like it", "GullStudio (GLS)")
+    nothing(own, own.tell("Harbour"), "itself", "the project you coordinate")
+  },
+  "two called the same are told apart by their prefix"(own) {
+    own.project("tide-one", "Tide", "TD", "chat:tide")
+    const twice = own.chat(null, ["init", "--name", "tide"], "", (() => { const cwd = join(own.root, "tide-two"); mkdirSync(cwd); execFileSync("git", ["init", "-q"], { cwd }); return cwd })())
+    assert(twice.bad && twice.text.includes("a project named 'Tide' already exists"), "a name that only changes in capitals is refused", twice.text)
+    own.write(`INSERT INTO projects (id, machine_id, name, prefix, root_path, created_at) VALUES ('old', 'm', 'tide', 'TDB', '${join(own.root, "tide-two").replaceAll("\\", "/")}', '${now()}')`)
+    own.did(GULL, ["coordinate", "--take-over"], "", join(own.root, "tide-two"))
+    nothing(own, own.tell("tide"), "two", "2 projects are called 'tide'", "Tide (TD)", "tide-one", "Tide works", "tide (TDB)", "tide-two", "last worked 2026-01-02 03:04 UTC", "--prefix TD or TDB")
+    nothing(own, own.tell("tide", "--prefix", "GLS"), "other prefix", "GLS is the prefix of GullStudio")
+    assert(!own.tell("tide", "--prefix", "td").bad, "name and prefix together send it")
+    same(own.got().map((it) => it.chat), ["chat:tide"], "to that one")
+  },
+  "only who coordinates writes, and without a coordinator nothing waits"(own) {
+    const args = ["coordinator", "tell", "GullStudio", "--text", TOLD]
+    nothing(own, own.chat(WORKER, args), "worker", "only the chat that coordinates Harbour (HB)")
+    nothing(own, own.chat(null, args), "nobody", "only the chat that coordinates Harbour (HB)")
+    own.project("reef", "Reef", "RF")
+    nothing(own, own.tell("Reef"), "none", "no chat coordinates Reef (RF)", "nothing waits")
+    own.t3(`UPDATE orchestration_v2_projection_threads SET archived_at = 'x' WHERE thread_id = '${GULL}'`)
+    nothing(own, own.tell("GullStudio"), "archived", "archived or deleted")
+  },
+  "coordinate names the others and what to do with a wrong name"(own) {
+    const text = own.did(BOSS, ["coordinate"])
+    has(text, "Other projects here: GullStudio (GLS).", "vstack coordinator tell <its name", "without asking", "Two called the same")
+  },
+  async "taken without an answer, it is not sent twice"(own) {
+    own.is("lost", true)
+    has(own.tell("GullStudio").text, "not delivered yet", "may have arrived already", "coordinator withdraw HB-M1")
+    own.is("lost", false)
+    has(own.chat(BOSS, ["coordinator", "withdraw", "HB-M1"]).text, "had already arrived")
+    has(own.did(BOSS, ["coordinator", "told"]), "HB-M1", "arrived")
+    same([own.got().length, own.asked()], [1, 1], "once")
+  },
+  async "with T3 Code closed it waits, goes once when it opens, and one taken back never goes"(own) {
+    own.is("closed", true)
+    has(own.tell("GullStudio").text, "T3 Code is not open", "do not send it again")
+    has(own.chat(BOSS, ["coordinator", "tell", "GullStudio", "--text", "Never mind"]).text, "HB-M2")
+    has(own.did(BOSS, ["coordinator", "withdraw", "hb-m2"]), "taken back")
+    await own.serve()
+    own.is("closed", false)
+    await until("it to arrive", () => own.rows("SELECT state FROM coordinator_messages")[0].state === "sent", 75_000)
+    same([own.got().length, own.got()[0].text.includes(TOLD)], [1, true], "only the one that was not taken back")
+    has(own.did(BOSS, ["task", "show", "HB-001"]), "arrived")
+  },
+}
+const failures = []
+await Promise.all(Object.entries(cases).filter(([name]) => !only || name.includes(only)).map(async ([name, story]) => {
+  try { await story(site()); console.log(`ok  ${name}`) } catch (error) { failures.push(name); console.log(`BAD ${name}\n    ${error.stack}`) }
+}))
+await stopAll()
+rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+console.log(failures.length ? `${failures.length} failed` : "all well")
+process.exit(failures.length ? 1 : 0)

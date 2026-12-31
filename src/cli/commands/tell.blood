@@ -1,0 +1,78 @@
+/// `vstack coordinator tell|told|withdraw`: what the coordinator of this project writes to that of another.
+namespace vstack
+
+@derive(std.Json)
+priv struct TellView {
+    @std.Json(flatten: true) tell: vstack.contracts.Tell,
+    /// It was already written, so nothing went now.
+    repeated: bool,
+    link: Option<str>,
+}
+
+priv fn not_sent(code: str, message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: code.clone(), message: message.clone() } }
+
+/// The one project that `said` points at, or why nothing is sent.
+priv fn recipient(own: vstack.contracts.Project, said: str, prefix: Option<str>) -> vstack.contracts.Project needs { Work } fails { vstack.contracts.VstackError } {
+    match vstack.work.find_recipient(own.id, said, prefix)? {
+        .Found { project } => project.clone(),
+        .Alike { projects } => fail not_sent("ambiguous", alike_text(said, alike(projects)?)),
+        .OtherPrefix { named, owner } => fail not_sent("ambiguous", other_prefix_text(said, prefix ?? "", named, owner)),
+        .OnlyPrefix { project } => fail not_sent("ambiguous", only_prefix_text(said, project)),
+        .Itself => fail not_sent("conflict", "not sent: '$said' is ${called(own)}, the project you coordinate"),
+        .Unknown { closest } => fail not_sent("not_found", unknown_text(said, closest, vstack.store.list_projects()?.filter({ one => one.id != own.id }))),
+    }
+}
+
+priv fn alike(projects: Vec<vstack.contracts.Project>) -> Vec<AlikeProject> needs { Work } fails { vstack.contracts.VstackError } {
+    let threads: Map<str, str> = Map.new()
+    for project in projects { if vstack.store.project_coordinator(project.id)? is .Some(thread) { threads.insert(project.id.clone(), thread.clone()) } }
+    let read: Option<Map<str, vstack.sources.T3ChatNow>> = try vstack.sources.read_chats_now(vstack.sources.t3_state_path(), [thread.clone() for thread in threads.values_view()])
+    let chats = read ?? Map.new()
+    let out: Vec<AlikeProject> = []
+    for project in projects {
+        let thread = threads.lookup(project.id)
+        let now: Option<vstack.sources.T3ChatNow> = if thread is .Some(own) { chats.lookup(own) } else { .None }
+        let chat: Option<str> = if thread is .Some(own) { .Some(chat_name(own, t3_chat(own))) } else { .None }
+        out.push(AlikeProject { project: project.clone(), chat, worked: if now is .Some(own) { own.last_at.clone() } else { .None } })
+    }
+    out
+}
+
+priv fn tell_words(a: Args) -> str needs { std.sys.Stdio } fails { UsageError } {
+    let given = a.need("text")?
+    if given != "-" { return given }
+    read_stdin() ?? fail UsageError { message: "--text - reads the message from stdin; pipe it, or give it in input" }
+}
+
+priv fn coordinator_tell(cli: Cli, a: Args) needs { Work, vstack.work.T3Sender } fails { UsageError, vstack.contracts.VstackError } {
+    let said = a.pos(0, "project")?
+    let words = tell_words(a)?
+    let project = current_project(cli)?
+    refuse_relieved(project, "")?
+    vstack.work.assert_speaks_for(project, own_thread())?
+    let to = recipient(project, said, filled(a.text("prefix")))?
+    let t3_state = vstack.sources.t3_state_path()
+    let told = vstack.work.tell_project(t3_state, vstack.work.TellInput { from: project, by: own_thread(), to: to.clone(), task: filled(a.text("task")), text: words, cleans: serves_itself(cli) })?
+    let link = vstack.boarddata.chat_link(to, told.tell.thread, cli.home, t3_state)?
+    let text = how_it_went(told, chat_name(told.tell.thread, t3_chat(told.tell.thread)), link, !(starts_alone(cli.home) is .Some(false)))
+    emit(cli, TellView { tell: told.tell.clone(), repeated: told.before, link }, text)
+}
+
+/// How many are listed. The rest are on their tasks.
+priv const TOLD_LISTED: i64 = 20
+
+priv fn coordinator_told(cli: Cli) needs { Work } fails { vstack.contracts.VstackError } {
+    let project = current_project(cli)?
+    let all = vstack.store.last_tells(project.id, TOLD_LISTED)?
+    emit(cli, all, if all.is_empty() { "${called(project)} has told other projects nothing." } else { std.text.join(tell_lines(all, ""), "\n") })
+}
+
+priv fn coordinator_withdraw(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let key = a.pos(0, "message")?
+    let project = current_project(cli)?
+    refuse_relieved(project, "")?
+    // The person may too, from a terminal.
+    if own_thread() is .Some(_) { vstack.work.assert_speaks_for(project, own_thread())? }
+    let own = vstack.work.withdraw_tell(vstack.sources.t3_state_path(), project, key)?
+    emit(cli, own, "${own.key} to ${own.to} (${own.to_prefix}): ${tell_state(own)}. Nothing of it is left to send.")
+}
