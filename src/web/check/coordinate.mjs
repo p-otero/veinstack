@@ -27,7 +27,10 @@ const env = { ...process.env, VSTACK_HOME: home, NF_HOME: join(dir, "nf"), LOCAL
 const git = (...args) => execFileSync("git", ["-c", "user.name=Somebody", "-c", "user.email=somebody@example.test", "-c", "core.autocrlf=false", ...args], { cwd: app, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 git("init", "-q", "-b", "main"); git("add", "."); git("commit", "-qm", "low tide")
 
-const chat = (thread, args, input = "") => spawnSync(exe, args, { cwd: app, encoding: "utf8", input, env: { ...env, T3CODE_THREAD_ID: thread } })
+// What the person writes in Ideas is in nothing that a chat reads, whatever it runs.
+const IDEA = "A lighthouse nobody has asked for"
+const unread = (text) => { assert(!text.includes(IDEA) && !text.includes("lighthouse-tag"), "no chat reads an idea", text); return text }
+const chat = (thread, args, input = "") => { const ran = spawnSync(exe, args, { cwd: app, encoding: "utf8", input, env: { ...env, T3CODE_THREAD_ID: thread } }); unread(ran.stdout + ran.stderr); return ran }
 const did = (thread, args, input) => { const ran = chat(thread, args, input); assert(ran.status === 0, `vstack ${args.join(" ")}`, ran.stderr); return ran.stdout }
 const refused = (thread, args, why) => { const ran = chat(thread, args); assert(ran.status !== 0 && ran.stderr.includes(why), `vstack ${args.join(" ")} says ${why}`, ran.stderr + ran.stdout) }
 const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), `it says ${part}`, text) }
@@ -88,7 +91,7 @@ const byMcp = (thread) => {
     waiting.set(own, (said) => { clearTimeout(late); done(said.result) })
     server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: own, method, params })}\n`)
   })
-  const use = async (commands, more = {}) => { const said = await ask("tools/call", { name: "run", arguments: { commands, ...more } }); return { bad: said.isError === true, text: said.content[0].text } }
+  const use = async (commands, more = {}) => { const said = await ask("tools/call", { name: "run", arguments: { commands, ...more } }); return { bad: said.isError === true, text: unread(said.content[0].text) } }
   return { server, ask, use, broken }
 }
 
@@ -107,6 +110,14 @@ const stories = {
     same(JSON.parse(did(MAIN, ["coordinate", "--json"])).thread, MAIN, "the chat that runs it coordinates")
     has(did("chat:other", ["coordinate", "recovery"]), "vstack attempt reconcile")
     refused(MAIN, ["coordinate", "weather"], "unknown topic 'weather'")
+  },
+  "the person writes an idea for it"() {
+    const db = new DatabaseSync(join(home, "veinstack.db"))
+    try {
+      db.exec(`INSERT INTO ideas (id, machine_id, project_id, text, created_at, updated_at) SELECT 'i1', machine_id, id, '${IDEA}', '${now()}', '${now()}' FROM projects WHERE prefix = 'TD'`)
+      db.exec("INSERT INTO idea_tags VALUES ('i1', 'lighthouse-tag')")
+      same(db.prepare("SELECT count(*) AS many FROM ideas WHERE project_id IS NOT NULL").get().many, 1, "it is of the project that is coordinated")
+    } finally { db.close() }
   },
   "the models are the ones that are on in T3 Code"() {
     const text = did(MAIN, ["models"])
