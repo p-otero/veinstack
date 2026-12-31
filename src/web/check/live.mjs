@@ -315,7 +315,7 @@ const CASES = {
   "a review with the keyboard, in a window too low for it": async (open, server, shot) => {
     const page = await open({ height: 420 })
     await shows(page, "Harbour map")
-    await press(page, "Harbour map")
+    await press(page, "TDW-005")
     await until("the keyboard in the task", async () => VIEWS.review.test(await holder(page)), 1000)
     const passed = await tabTo(page, "What there is to see")
     assert(passed.some((name) => name.startsWith("Approve")) && passed.some((name) => name.startsWith("Reject")), "it goes by both decisions", passed)
@@ -1626,12 +1626,12 @@ const CASES = {
     same(asked(), away, "nothing from another tab")
   },
   "says the time as it passes, in the person's zone": async (open, server) => {
-    const page = await open({ query: "?project=TDW&view=inbox", before: "const start = Date.now(); window.__ahead = 0; const real = Date.now; Date.now = () => real() + window.__ahead" })
+    const page = await open({ query: "?project=TDW&view=inbox", before: `window.__ahead = Date.parse('2026-12-24T12:00:00Z') - Date.now(); const real = Date.now; Date.now = () => real() + window.__ahead` })
     await shows(page, "Asked ")
     const asked = () => page.evaluate("wordsOf().map(node => node.textContent).filter(text => text.startsWith('Asked '))")
     const first = await asked()
     server.rules["/api/board"] = () => [500, { error: "away" }]
-    await page.evaluate("window.__ahead = 2 * 86_400_000")
+    await page.evaluate("window.__ahead += 2 * 86_400_000")
     await until("the texts to move on", async () => JSON.stringify(await asked()) !== JSON.stringify(first), 6500)
   },
   "the address follows the page, with Back and Forward": async (open, server) => {
