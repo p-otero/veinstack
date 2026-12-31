@@ -29,17 +29,27 @@ pub fn t3_cli() -> T3Cli needs { std.sys.Env } {
     T3Cli { path: std.path.normalize_in(flavor, path), shell }
 }
 
+/// How opening a chat went. `error_kind` is a [[vstack.contracts.NoticeErrorKind]].
+@derive(Eq, Show)
+pub enum Opened {
+    Started { thread: str },
+    Refused { error_kind: vstack.contracts.NoticeErrorKind, reason: str },
+}
+
 /// Puts a text into a T3 thread and says how it went.
 pub shareable service T3Sender {
     fn send(thread: str, text: str) -> vstack.store.NoticeResult
     /// The same, as the first message of a context that starts empty.
     fn start_clean(thread: str, text: str) -> vstack.store.NoticeResult
+    /// A new chat in the project that has `folder`, which works right there. Its title is the first line of the text.
+    fn open(folder: str, text: str) -> Opened
 }
 
-/// One `t3 thread send --json <thread> -` per text, with the text on stdin.
+/// One `t3 thread send --json <thread> -` per text, with the text on stdin, and `t3 thread start` for a new chat.
 pub layer T3Sender.Cli(cli: T3Cli): T3Sender needs { std.sys.Fs, std.sys.Process } {
     fn send(thread: str, text: str) -> vstack.store.NoticeResult { send_with(cli, thread, text, false) }
     fn start_clean(thread: str, text: str) -> vstack.store.NoticeResult { send_with(cli, thread, text, true) }
+    fn open(folder: str, text: str) -> Opened { open_with(cli, folder, text) }
 }
 
 priv fn failed(kind: vstack.contracts.NoticeErrorKind, reason: str) -> vstack.store.NoticeResult {
@@ -59,6 +69,10 @@ priv fn invocation_of(cli: T3Cli, thread: str, fresh: bool) -> std.sys.Command {
     // `cmd` reads what is between two `%` as the name of a variable, unless a caret follows the first.
     args.push(if is_batch(cli.path) { thread.replace("%", "%^") } else { thread.clone() })
     args.push("-")
+    command_of(cli, move args)
+}
+
+priv fn command_of(cli: T3Cli, move args: Vec<str>) -> std.sys.Command {
     if is_batch(cli.path) { return std.sys.Command.win_shell(cli.shell, "\"${cli.path}\" ${std.text.join(args, " ")}") }
     let command = std.sys.command(cli.path)
     command.args = args
@@ -82,6 +96,33 @@ priv fn send_with(cli: T3Cli, thread: str, text: str, fresh: bool) -> vstack.sto
         .Ok(output) => result_of(output),
         .Err(e) => if e.kind is .TimedOut { failed(.Unreachable, "t3 did not answer within ${cli.timeout_ms} ms") } else { not_found_cli(if is_batch(cli.path) { cli.shell } else { cli.path }) },
     }
+}
+
+/// The folder goes as the one the command runs in, so nothing of its name is read by the shell.
+priv fn open_with(cli: T3Cli, folder: str, text: str) -> Opened needs { std.sys.Fs, std.sys.Process } {
+    if !vstack.sources.path_exists(cli.path) { return .Refused { error_kind: .T3Missing, reason: "${cli.path} was not found" } }
+    if !vstack.sources.path_exists(folder) { return .Refused { error_kind: .Rejected, reason: "$folder is not there" } }
+    let command = command_of(cli, ["thread", "start", "--json", "--local", ".", "-"])
+    command.cwd = folder.clone()
+    command.timeout_ns = cli.timeout_ms.to_u64() * 1_000_000
+    let ran: Result<std.sys.Output, std.sys.IoError> = try run_with_input(command, text)
+    match ran {
+        .Ok(output) => opened_of(output),
+        .Err(e) => if e.kind is .TimedOut { .Refused { error_kind: .Unreachable, reason: "t3 did not answer within ${cli.timeout_ms} ms" } } else { .Refused { error_kind: .T3Missing, reason: "${cli.path} could not be run" } },
+    }
+}
+
+priv fn opened_of(output: std.sys.Output) -> Opened {
+    let stdout = capped(output.stdout)
+    if output.status is .Code(0) {
+        let answer = vstack.domain.parse_json_object(.Some(vstack.domain.js_trim(stdout)))
+        if answer is .Some(fields) && vstack.domain.text_field(fields, "threadId") is .Some(thread) { return .Started { thread } }
+        // It says that it opened one, and not which.
+        return .Refused { error_kind: .Unreachable, reason: "t3 did not say which chat it opened" }
+    }
+    let stderr = capped(output.stderr)
+    let detail = first_line(stderr)
+    .Refused { error_kind: failure_kind(stderr), reason: if detail.len() == 0 { "t3 exited without saying why" } else { detail } }
 }
 
 priv struct SendAnswer {

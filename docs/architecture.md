@@ -621,7 +621,8 @@ Cada diez minutos, y al acabar un intento, se leen los turnos de T3 Code y las s
 ## Dónde está el espacio del disco
 
 `vstack disk`, `disk map` y `disk moved` contestan con lo que ya sabe un motor (`vstack.disk`) que lleva `vstack serve`,
-y nunca leen el disco para contestar. Está apagado hasta que la persona lo enciende con `vstack disk watch on`. No borra nada.
+y nunca leen el disco para contestar. Está apagado hasta que la persona lo enciende con `vstack disk watch on`. El motor
+no borra nada: eso es de «Liberar lo seguro», más abajo.
 
 1. **Una pasada completa**, con dos tareas y la prioridad más baja: cualquier otro programa va antes. Lista cada carpeta
    por su número de NTFS, sin abrir ficheros, y cuenta lo que ocupan de verdad en el disco.
@@ -672,6 +673,10 @@ motor; quien vigila es siempre `vstack serve`.
 llevan un triángulo en «Disk», y en el móvil también en el botón del menú. La página pregunta a `/api/disk/low` cada
 30 segundos y al volver a verse. Se dice en voz alta una vez, y otra solo después de haber recuperado 10 GB.
 
+**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora (`--warn-drop <GB>`, 0 para nunca) aunque quede de sobra; entonces
+no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
+dice que queda poco, y se vuelve a decir en voz alta.
+
 - Lo libre se pregunta a Windows, así que avisa aunque nadie vigile el disco. Entonces no sabe qué carpeta creció. Un
   disco más pequeño que el límite no avisa nunca.
 - El tiempo que explica es el más corto, de una hora, un día o una semana, en el que se empezó con espacio de sobra.
@@ -679,7 +684,18 @@ llevan un triángulo en «Disk», y en el móvil también en el botón del menú
 - De quién es lo dice `vstack.boarddata`: el intento o el chat de T3 Code cuyo worktree la contiene, el más interior; entre
   varios chats en la misma carpeta, el que trabaja y después el último que habló. Un chat sin worktree propio no se
   puede reconocer por la carpeta. El motor no sabe nada de tareas.
-- `vstack disk` y `vstack status` dicen lo mismo en una línea.
+- `vstack disk` y `vstack status` dicen lo mismo en una línea, y `vstack disk --json` en `low`; por MCP, con las mismas órdenes.
+
+**Qué más se hace** lo elige la persona con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
+escribe al chat que coordina el proyecto dueño de la carpeta; `thread` abre un chat de T3 Code que lo mira. A los dos se les
+pide que no borren, muevan ni paren nada.
+
+- Lo hace `vstack serve`, que mira cada minuto. Una vez por aviso, y otra si pasa de bajar deprisa a quedar poco. Vuelve a ser
+  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido.
+- Lo hecho está en `~/.veinstack/disk/reacted.json`, escrito antes de enviar: ni un reinicio ni un corte repiten un mensaje.
+  Con T3 Code cerrado prueba cada 5 minutos mientras dure el aviso. Un chat que quizá se abrió no se abre otra vez.
+- La dueña es la del intento que trabaja en la carpeta, o la que la tiene en su repositorio o en un worktree. Si no es de ninguna,
+  no hay coordinador al que avisar, y `vstack disk watch` lo dice; el chat se abre en el proyecto cuyo coordinador trabajó el último.
 
 Medido el 2026-12-30 con el servidor de verdad y un disco inventado de 1,3 millones de carpetas: 43 ms el primer informe y
 4 ms los siguientes, 20 KB cada uno; entre 31 y 62 ms una carpeta con miles dentro. En Chrome, de pulsar «Disk» a ver el
@@ -694,6 +710,44 @@ Lo que no sabe:
 - NTFS solo apunta el tamaño de un fichero cuando se cierra: uno que crece abierto se ve al cerrarlo.
 - El diario de un disco con mucho movimiento guarda pocos minutos. Si `vstack serve` está parado más que eso, hay otra pasada.
 - Las carpetas sin permiso, y lo que el disco guarda para sí, salen aparte en `vstack disk`, no se esconden.
+
+### Liberar lo seguro
+
+«Free up space» en la pantalla «Disk», `vstack disk free` y `vstack disk delete` ofrecen lo que se puede borrar sin perder
+nada: copias que dejaron los agentes, compilaciones y paquetes de una copia o de un proyecto, cachés de paquetes y Temp.
+Lo mira `vstack.boarddata` (`free/`) con lo que sabe de carpetas `vstack.disk` (`free/`) y lo que git dice de una copia
+(`vstack.git`, `losses`), leído de sus ficheros, sin `git.exe`.
+
+**Nada va marcado y nada se borra sin que la persona lo marque y lo confirme.** El servidor recibe identificadores de lo
+que él mismo encontró, nunca una ruta. `vstack disk delete` pregunta en un terminal y no tiene opción para saltárselo. A
+un agente, por MCP o por la consola, le deja la petición en la pantalla y no borra: la persona la marca allí.
+
+Una carpeta no sale nunca si:
+
+- tiene commits que no están en su remoto, algo en `git stash` o cambios sin guardar;
+- git ignora en ella algo que no se rehace. Solo se rehacen las carpetas de una lista corta, y los paquetes si al lado
+  está el fichero que dice cuáles son. `out`, `dist` y `build` no están en la lista, y `.env`, vídeos, voces, partidas y
+  claves no se dan nunca por rehacibles, estén donde estén;
+- la usa un chat de T3 Code sin archivar, una tarea abierta, una app en prueba o un programa que se ejecuta desde ella;
+- algo de ella se creó o cambió en los últimos 2 días. Para las cachés de paquetes, que se rehacen solas, basta 1 hora;
+- git no contesta. Si no contestan T3 Code o Windows no se ofrece nada de nada.
+
+**Orden al borrar cada cosa:** volver a preguntarlo todo, cambiarle el nombre a `.vstack-going-…` en su misma carpeta,
+volver a preguntar con el nombre nuevo y, solo entonces, borrar. Un enlace o una unión se quita sin entrar en él. Si algo
+se opone después del cambio de nombre, recupera el suyo y se dice por qué. Si el PC se apaga a medias, el diario
+`going.jsonl` sabe qué era y la próxima vez sale como «a medio borrar».
+
+En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos; `free-asked.json`, lo que pide un agente;
+`freed.jsonl`, lo borrado con lo que lo devuelve (para una copia, su `git worktree add` completo), que se ve en
+«What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
+vez.
+
+Lo que no sabe:
+
+- Un programa que tiene abierto un fichero de una carpeta sin ejecutarse desde ella solo se nota al cambiarle el nombre o
+  al borrar: entonces Windows se niega y la carpeta se queda.
+- pnpm enlaza el mismo fichero en varios sitios. Borrar uno de ellos libera menos de lo que dice la pantalla.
+- Lo que ocupa una copia que se queda solo se sabe con el disco vigilado.
 
 ## Cambios grandes
 

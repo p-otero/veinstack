@@ -74,8 +74,9 @@ You approve it or send it back with your notes.
 - **Ideas**: what comes to your mind, in Markdown, for a project or for none, with tags. No agent reads them.
 - **Git**: the branches, commits and worktrees of every repository of the project.
 - **Environments**: each worktree runs its app with its own address and its own `.env`, so several run at once.
-- **Disk**: with under 50 GB free every screen says so. Turn on its watching, which only reads, and it shows what fills the
-  PC by folder and by project, what grew in the last hour, day or week, and the chat at work in the folder that grew.
+- **Disk**: with under 50 GB free, or 20 GB gone in an hour, every screen says so, and the coordinator too if you want.
+  Turn on its watching, which only reads, and it shows what fills the PC by folder and by project, what grew in the last
+  hour, day or week, and the chat at work in the folder that grew.
 - **Phone**: the same board, through your own [Tailscale](https://tailscale.com) and only for your account.
 - **Local**: your data stays in SQLite on your PC. VeinStack reads T3 Code and Pi, and never writes to their files.
 

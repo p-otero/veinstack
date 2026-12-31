@@ -37,6 +37,11 @@ priv const REPARSE_CHANGED: u32 = 0x10_0000
 /// Only what can change a size or a place, so that Windows does not even hand over the rest.
 priv const MATTERS: u32 = 0x13_3306
 
+priv const READ_ONLY: u32 = 0x1
+priv const NORMAL: u32 = 0x80
+/// From 1601, in tenths of a microsecond, to 1970.
+priv const EPOCH_TICKS: i64 = 116_444_736_000_000_000
+
 priv const FIXED_DRIVE: u32 = 3
 priv const PRIORITY_IDLE: i32 = -15
 priv const PRIORITY_NORMAL: i32 = 0
@@ -59,6 +64,10 @@ pub shareable extern service WindowsDisk {
     priv fn processes(@ptr mut into: [u32], bytes: u32, @ptr mut written: [u32]) -> i32 = "K32EnumProcesses";
     priv fn process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
     priv fn program(process: u64, flags: u32, @ptr mut into: [u16], @ptr mut len: [u32]) -> i32 = "QueryFullProcessImageNameW";
+    priv fn attributes(@ptr name: [u16]) -> u32 = "GetFileAttributesW";
+    priv fn set_attributes(@ptr name: [u16], attributes: u32) -> i32 = "SetFileAttributesW";
+    priv fn delete_file(@ptr name: [u16]) -> i32 = "DeleteFileW";
+    priv fn remove_folder(@ptr name: [u16]) -> i32 = "RemoveDirectoryW";
 }
 
 priv fn wide(text: str) -> Vec<u16> {
@@ -282,18 +291,83 @@ priv fn opens(folder: str, share: u32) -> bool needs { WindowsDisk } {
     true
 }
 
-priv fn windows_in_use(folder: str) -> InUse needs { WindowsDisk } {
+priv fn windows_programs() -> Vec<str> needs { WindowsDisk } {
     let pids: Vec<u32> = Vec.filled(8192, 0u32)
     let written: [u32; 1] = [0]
     let _ = WindowsDisk.processes(mut pids[..], 32_768, mut written)
-    let inside = std.text.ascii_lower_str(folder.replace("/", "\\"))
-    if !inside.ends_with("\\") { inside.push("\\") }
-    let programs: Vec<str> = []
+    let out: Vec<str> = []
     for at in 0u64..written[0].to_u64() / 4 {
         let program = program_of(pids[at])
-        if std.text.ascii_lower_str(program).starts_with(inside) && !programs.contains(program) { programs.push(program) }
+        if !program.is_empty() && !out.contains(program) { out.push(program) }
     }
-    InUse { programs, held: opens(folder, SHARE_ALL) && !opens(folder, 0) }
+    out
+}
+
+priv fn windows_in_use(folder: str) -> InUse needs { WindowsDisk } {
+    InUse { programs: [program.clone() for program in windows_programs() if is_within(folder, program)], held: opens(folder, SHARE_ALL) && !opens(folder, 0) }
+}
+
+/// A path that Windows takes as it is, however long.
+priv fn exact(path: str) -> Vec<u16> {
+    let own = path.replace("/", "\\")
+    wide(if own.starts_with("\\\\") { own } else { "\\\\?\\$own" })
+}
+
+priv fn read_things(raw: [u8], mut into: Vec<Thing>) {
+    let at = 0u64
+    loop {
+        let next = std.bytes.load_u32_le(raw, at).to_u64()
+        let kind = std.bytes.load_u32_le(raw, at + 56)
+        let name_bytes = std.bytes.load_u32_le(raw, at + 60).to_u64()
+        let is_folder = kind & IS_FOLDER != 0
+        if !is_folder || !is_dots(raw, at + ENTRY_HEAD, name_bytes) {
+            let is_link = kind & IS_REPARSE != 0 && std.bytes.load_u32_le(raw, at + 64) & STANDS_FOR_ANOTHER != 0
+            let made = std.bytes.load_u64_le(raw, at + 8).to_i64()
+            let changed = std.bytes.load_u64_le(raw, at + 24).to_i64()
+            into.push(Thing {
+                name: std.utf16.utf16_to_utf8_lossy(units_of(raw, at + ENTRY_HEAD, name_bytes).view_of())
+                is: if is_link { if is_folder { .LinkToFolder } else { .LinkToFile } } else if is_folder { .Folder } else { .File }
+                bytes: if is_folder { 0 } else { std.bytes.load_u64_le(raw, at + 48) }
+                newest: (std.num.max(made, changed) - EPOCH_TICKS) / 10_000
+            })
+        }
+        if next == 0 { return }
+        at += next
+    }
+}
+
+priv fn units_of(raw: [u8], from: u64, bytes: u64) -> Vec<u16> { [std.bytes.load_u16_le(raw, from + 2 * at) for at in 0u64..bytes / 2] }
+
+priv fn windows_things(folder: str) -> Vec<Thing> needs { WindowsDisk } fails { DiskError } {
+    let name = exact(folder)
+    let kind = WindowsDisk.attributes(name.view_of())
+    // Every bit is set when there is nothing.
+    if kind == 0xffff_ffff || kind & IS_FOLDER == 0 { fail DiskError { message: "$folder is not a folder that can be read" } }
+    let handle = WindowsDisk.create(name.view_of(), LIST_FOLDER, SHARE_ALL, 0, OPEN_EXISTING, AS_FOLDER, 0)
+    if handle == NO_HANDLE { fail DiskError { message: "$folder cannot be opened" } }
+    let out: Vec<Thing> = []
+    let raw: Vec<u8> = Vec.filled(LISTING_BYTES, 0u8)
+    let status: [u64; 2] = [0, 0]
+    let first = 1i32
+    let answer = 0i32
+    loop {
+        answer = WindowsDisk.entries(handle, 0, 0, 0, mut status, mut raw[..], LISTING_BYTES.to_u32(), ENTRIES_WITH_ID, 0, 0, first)
+        if answer < 0 { break }
+        first = 0
+        read_things(raw.view_of(), mut out)
+    }
+    let _ = WindowsDisk.close(handle)
+    if answer != STATUS_NO_MORE_FILES { fail DiskError { message: "$folder cannot be read" } }
+    out
+}
+
+priv fn windows_erase(path: str, is: ThingIs) needs { WindowsDisk } fails { DiskError } {
+    let name = exact(path)
+    let kind = WindowsDisk.attributes(name.view_of())
+    // What was a folder may be a link by now, and the other way round: each call only takes what it says.
+    if kind != 0xffff_ffff && kind & READ_ONLY != 0 { let _ = WindowsDisk.set_attributes(name.view_of(), NORMAL) }
+    let done = match is { .File | .LinkToFile => WindowsDisk.delete_file(name.view_of()), .Folder | .LinkToFolder => WindowsDisk.remove_folder(name.view_of()) }
+    if done == 0 { fail DiskError { message: if is_refusal(WindowsDisk.last_error()) { "$path is in use" } else { "$path cannot be deleted" } } }
 }
 
 pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
@@ -307,5 +381,8 @@ pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
     fn journal_end(place: Place) -> Option<JournalAt> { windows_journal_end(place) }
     fn changes(place: Place, since: JournalAt, mut into: Changes) -> JournalAt fails { JournalLost } { windows_changes(place, since, mut into)? }
     fn in_use(folder: str) -> InUse { windows_in_use(folder) }
+    fn programs() -> Vec<str> { windows_programs() }
+    fn things(folder: str) -> Vec<Thing> fails { DiskError } { windows_things(folder)? }
+    fn erase(path: str, is: ThingIs) fails { DiskError } { windows_erase(path, is)? }
     fn step_aside(aside: bool) { let _ = WindowsDisk.priority(WindowsDisk.this_thread(), if aside { PRIORITY_IDLE } else { PRIORITY_NORMAL }) }
 }

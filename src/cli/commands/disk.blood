@@ -9,6 +9,20 @@ priv fn disk_failed(e: vstack.disk.DiskError) -> vstack.contracts.VstackError { 
 /// The home as every process names it: the engine keeps its files there.
 priv fn disk_home(cli: Cli) -> str needs { std.sys.Fs } { vstack.board.absolute_from(vstack.sources.resolve_path("."), cli.home) }
 
+/// The warning with who works in the folder that grew, when there is a store that says it.
+priv fn with_worker(home: str, low: Option<vstack.contracts.DiskLow>) -> Option<vstack.contracts.DiskLow> needs { System } {
+    let file = vstack.store.db_path(home)
+    let .Some(own) = low else { return .None }
+    if !vstack.sources.path_exists(file) { return .Some(own.clone()) }
+    let told: Result<vstack.contracts.DiskLow, sql.Error> = try { provide { vstack.sqlite.Open(file, vstack.store.connection()) } { vstack.boarddata.with_chat(own, home, vstack.sources.t3_state_path()) } }
+    .Some(match move told { .Ok(full) => move full, .Err(_) => own.clone() })
+}
+
+priv fn reaction_named(word: str) -> vstack.contracts.DiskReaction fails { UsageError } {
+    for one in vstack.contracts.DiskReaction.all() { if one.text() == word { return one } }
+    fail UsageError { message: "--when-low takes notice, coordinator or thread, not '$word'" }
+}
+
 /// `vstack disk`.
 priv fn disk(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError } {
     let _ = parse(argv, "disk", 0)?
@@ -20,7 +34,7 @@ priv fn disk(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError } {
             let biggest: Option<vstack.disk.DiskMap> = if one.head is .Some(_) { try vstack.disk.map_of(home, one.disk.root, BIGGEST) } else { .None }
             views.push(disk_view(one, biggest))
         }
-        let low = vstack.disk.warning_of(home, now).low
+        let low = with_worker(home, vstack.disk.warning_of(home, now).low)
         emit(cli, DisksJson { disks: views.clone(), low: low.clone() }, disks_text(views, now, low))
     }
 }
@@ -61,17 +75,71 @@ priv fn disk_moved(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError
 priv fn disk_watch(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError, vstack.contracts.VstackError } {
     let a = parse(argv, "disk watch", 1)?
     let home = disk_home(cli)
-    if a.positionals.len() > 0 {
-        let word = a.positionals[0].clone()
-        if word != "on" && word != "off" { fail UsageError { message: "disk watch takes on or off, not '$word'" } }
-        try { vstack.disk.turn(home, word == "on")? } catch { e => fail vstack.contracts.VstackError { code: "disk_unknown", message: "$e" } }
-    }
-    if a.has("warn-under") {
-        let under = at_least(a, "warn-under", 0, 0)?
-        try { vstack.disk.set_limit(home, under.to_u64() * GB_BYTES)? } catch { e => fail vstack.contracts.VstackError { code: "disk_unknown", message: "$e" } }
-    }
+    let word = if a.positionals.len() > 0 { a.positionals[0].clone() } else { "" }
+    if word != "" && word != "on" && word != "off" { fail UsageError { message: "disk watch takes on or off, not '$word'" } }
+    let under: Option<i64> = if a.has("warn-under") { .Some(at_least(a, "warn-under", 0, 0)?) } else { .None }
+    let drop: Option<i64> = if a.has("warn-drop") { .Some(at_least(a, "warn-drop", 0, 0)?) } else { .None }
+    let when_low: Option<vstack.contracts.DiskReaction> = if a.text("when-low") is .Some(named) { .Some(reaction_named(named)?) } else { .None }
+    try {
+        if word != "" { vstack.disk.turn(home, word == "on")? }
+        if under is .Some(gb) { vstack.disk.set_limit(home, gb.to_u64() * GB_BYTES)? }
+        if drop is .Some(gb) { vstack.disk.set_fast(home, gb.to_u64() * GB_BYTES)? }
+        if when_low is .Some(to) { vstack.disk.set_reaction(home, to)? }
+    } catch { e => fail vstack.contracts.VstackError { code: "disk_unknown", message: "$e" } }
     let on = vstack.disk.is_on(home)
-    let running = on && vstack.disk.is_watched(home)
-    let limit = vstack.disk.limit_of(home).to_i64()
-    emit(cli, WatchJson { on, running, limitBytes: limit }, "${watch_text(on, running)}\n${limit_text(limit)}")
+    let view = WatchJson {
+        on, running: on && vstack.disk.is_watched(home), limitBytes: vstack.disk.limit_of(home).to_i64(), dropBytes: vstack.disk.fast_of(home).to_i64()
+        whenLow: vstack.disk.reaction_of(home), lastReaction: reaction_view(vstack.disk.read_reacted(home).last)
+    }
+    emit(cli, view, watch_lines(view, vstack.board.now_ms()))
+}
+
+priv fn free_place(cli: Cli) -> vstack.boarddata.FreePlace needs { std.sys.Env, std.sys.Fs } {
+    vstack.boarddata.FreePlace { home: disk_home(cli), t3_state: vstack.sources.t3_state_path(), homes: vstack.boarddata.homes_here() }
+}
+
+/// `vstack disk free`.
+priv fn disk_free(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+    let progress = vstack.boarddata.Progress.new()
+    defer vstack.boarddata.Progress.release(move progress)
+    let stopping = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move stopping)
+    provide { vstack.disk.DiskSystem.Windows } {
+        let place = free_place(cli)
+        let own = vstack.boarddata.free_or_look(place, a.flag("again"), progress, stopping)?
+        if a.flag("copies") { own.copies = vstack.boarddata.free_copies(place.home) }
+        emit(cli, free_view(own, a.flag("copies")), free_text(own, a.flag("copies"), vstack.board.now_ms()))
+    }
+}
+
+/// `vstack disk delete`. Only a person at a terminal deletes; anybody else leaves it asked on the board.
+priv fn disk_delete(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let ids: Vec<str> = []
+    for id in a.positionals { if !ids.any({ one => one == id }) { ids.push(id.clone()) } }
+    if ids.is_empty() { fail UsageError { message: "say which ones, with the ids of 'vstack disk free'" } }
+    let place = free_place(cli)
+    let chosen = vstack.boarddata.free_things(place.home, ids)?
+    let person = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) && vstack.board.agent_name(vstack.board.read_env()) is .None
+    if !person {
+        vstack.boarddata.ask_for_free(place.home, ids)?
+        emit(cli, DeleteJson { asked: ids.clone(), deleted: [] }, asked_free_text(chosen))
+        return
+    }
+    if !person_accepts(confirm_text(chosen)) { fail vstack.contracts.VstackError { code: "not_confirmed", message: "nothing was deleted" } }
+    let progress = vstack.boarddata.Progress.new()
+    defer vstack.boarddata.Progress.release(move progress)
+    let stopping = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move stopping)
+    provide { vstack.disk.DiskSystem.Windows } {
+        let gone = vstack.boarddata.delete_free(place, ids, progress, stopping)?
+        emit(cli, DeleteJson { asked: [], deleted: gone.clone() }, deleted_text(gone, vstack.board.now_ms()))
+    }
+}
+
+/// `vstack disk deleted`.
+priv fn disk_deleted(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError } {
+    let top = at_least(parse(argv, "disk deleted", 0)?, "top", MAP_TOP, 1)?
+    let all = vstack.boarddata.free_record(disk_home(cli))
+    let gone: Vec<vstack.contracts.FreeGone> = [all[i].clone() for i in 0..std.num.min(all.len(), top.to_u64())]
+    emit(cli, DeletedJson { deleted: gone.clone(), total: all.len().to_i64() }, if gone.is_empty() { "vstack has deleted nothing from this disk" } else { deleted_text(gone, vstack.board.now_ms()) })
 }

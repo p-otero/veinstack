@@ -1,0 +1,118 @@
+namespace vstack.git
+
+priv fn git_in(folder: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    command.args = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = folder.clone()
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path[..path.rfind("/") ?? 0].clone())?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+/// A repository with everything in its remote, and the linked copies asked for, each in its branch.
+priv fn copies(base: str, names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$base/remote.git")?
+    git_in("$base/remote.git", ["init", "-q", "--bare", "-b", "main"])?
+    let own = "$base/lumen"
+    put("$own/.gitignore", "node_modules/\nout/\n.env\n")?
+    put("$own/src/app.txt", "one\n")?
+    git_in(own, ["init", "-q", "-b", "main"])?
+    git_in(own, ["add", "-A"])?
+    git_in(own, ["commit", "-q", "-m", "First"])?
+    git_in(own, ["remote", "add", "origin", "$base/remote.git"])?
+    git_in(own, ["push", "-q", "-u", "origin", "main"])?
+    for name in names { git_in(own, ["worktree", "add", "-q", "-b", name.clone(), "$base/$name"])? }
+    own
+}
+
+priv fn asked(folder: str) -> str needs { std.sys.Fs } {
+    let known = Repositories.new()
+    try {
+        let own = losses(mut known, folder)?
+        "${own.branch ?? "none"} commits ${own.commits} unsaved ${own.unsaved} stashed ${own.stashed} ignored ${std.text.join(own.ignored, " ")}"
+    } catch { Unanswered { why } => why.clone() }
+}
+
+test "a copy with everything in the remote loses nothing, and each thing that is only here is told" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("vsloss")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.join("w")?.replace("\\", "/")
+        let own = copies(base, ["clean", "ahead", "changed", "fresh", "staged", "ignores", "loose", "hidden", "busy", "kept"])?
+        assert asked("$base/clean") == "clean commits 0 unsaved 0 stashed false ignored "
+
+        put("$base/ahead/src/more.txt", "two\n")?
+        git_in("$base/ahead", ["add", "-A"])?
+        git_in("$base/ahead", ["commit", "-q", "-m", "Second"])?
+        assert asked("$base/ahead") == "ahead commits 1 unsaved 0 stashed false ignored "
+
+        put("$base/changed/src/app.txt", "one and more\n")?
+        assert asked("$base/changed") == "changed commits 0 unsaved 1 stashed false ignored "
+        put("$base/fresh/notes/new.txt", "new\n")?
+        assert asked("$base/fresh") == "fresh commits 0 unsaved 1 stashed false ignored "
+        put("$base/staged/src/app.txt", "staged\n")?
+        git_in("$base/staged", ["add", "-A"])?
+        assert asked("$base/staged") == "staged commits 0 unsaved 1 stashed false ignored "
+
+        put("$base/ignores/node_modules/a/index.js", "x")?
+        put("$base/ignores/web/node_modules/b.js", "x")?
+        put("$base/ignores/out/film.mp4", "x")?
+        put("$base/ignores/.env", "KEY=1")?
+        assert asked("$base/ignores") == "ignores commits 0 unsaved 0 stashed false ignored .env node_modules/ out/ web/"
+
+        // At a commit of nobody's branch.
+        git_in("$base/loose", ["checkout", "-q", "--detach"])?
+        assert asked("$base/loose") == "none commits 0 unsaved 0 stashed false ignored "
+        git_in("$base/loose", ["commit", "-q", "--allow-empty", "-m", "Alone"])?
+        assert asked("$base/loose") == "none commits 1 unsaved 0 stashed false ignored "
+
+        // Git itself says that nothing changed here.
+        git_in("$base/hidden", ["update-index", "--skip-worktree", "src/app.txt"])?
+        put("$base/hidden/src/app.txt", "changed in secret\n")?
+        assert asked("$base/hidden") == "hidden commits 0 unsaved 1 stashed false ignored "
+
+        put("$own/.git/worktrees/busy/index.lock", "")?
+        assert asked("$base/busy") == "git is in the middle of something (index.lock)"
+        git_in(own, ["worktree", "lock", "$base/kept"])?
+        assert asked("$base/kept") == "it is locked in git"
+    }
+}
+
+test "a whole repository answers for all its branches and for what was put aside" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("vsloss")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.join("w")?.replace("\\", "/")
+        let own = copies(base, [])?
+        assert asked(own) == "main commits 0 unsaved 0 stashed false ignored "
+        git_in(own, ["checkout", "-q", "-b", "side"])?
+        git_in(own, ["commit", "-q", "--allow-empty", "-m", "Alone"])?
+        git_in(own, ["checkout", "-q", "main"])?
+        assert asked(own) == "main commits 1 unsaved 0 stashed false ignored "
+        put("$own/src/app.txt", "aside\n")?
+        git_in(own, ["stash", "-q"])?
+        assert asked(own) == "main commits 1 unsaved 0 stashed true ignored "
+    }
+}
+
+test "a copy that git cannot answer for is not told as safe" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("vsloss")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.join("w")?.replace("\\", "/")
+        let own = copies(base, ["cut", "broken"])?
+        // Half deleted: its files are here and what git kept of it is not.
+        std.sys.Fs.remove_tree("$own/.git/worktrees/cut")?
+        assert asked("$base/cut").starts_with("git does not answer")
+        std.sys.Fs.remove("$own/.git/worktrees/broken/index")?
+        put("$own/.git/worktrees/broken/index", "nothing")?
+        assert asked("$base/broken").starts_with("git does not answer")
+        // A folder that is only inside one.
+        assert asked("$own/src") == "git does not know it as a copy"
+        assert asked("$base/nowhere").starts_with("git does not answer")
+    }
+}

@@ -1,0 +1,298 @@
+/// What is safe to delete without asking git: old temporary files, packages that are also on the internet and build
+/// caches of folders that are gone.
+namespace vstack.disk
+
+/// What has to be this still, by when it was made and when it changed.
+pub const STILL_MS: i64 = 2 * DAY_MS
+
+/// Where each thing is in this computer.
+@derive(Eq, Show)
+pub struct Homes {
+    pub user: str,
+    /// `AppData\Local`.
+    pub local: str,
+    pub temp: str,
+}
+
+/// A folder that somebody has, and who in words.
+@derive(Eq, Show)
+pub struct Used {
+    pub folder: str,
+    pub by: str,
+}
+
+/// Who has something: chats, tasks and apps that are being tried, by their folder, and the programs that run.
+@derive(Eq, Show)
+pub struct Users {
+    pub folders: Vec<Used>,
+    pub programs: Vec<str>,
+}
+
+/// Who has that folder, or something inside it, or the one it is in.
+pub fn Users.of(users: Users, path: str) -> Option<str> {
+    for one in users.folders { if is_within(path, one.folder) || is_within(one.folder, path) { return .Some(one.by.clone()) } }
+    for program in users.programs { if is_within(path, program) { return .Some("${split_path(plain(program)).1} runs from it") } }
+    .None
+}
+
+priv fn Users.has(users: Users, path: str) -> bool { users.of(path) is .Some(_) }
+
+/// Something that can go, with every path it is made of.
+@derive(std.Json, Eq, Show)
+pub struct Found {
+    pub thing: vstack.contracts.FreeThing,
+    pub paths: Vec<str>,
+    /// The whole command that brings it back, empty when what is told of it is enough.
+    pub restore: str = "",
+    /// The copy of a repository that it is part of, when it is not the copy itself.
+    pub within: str = "",
+    /// Somebody stopped it when it was already going.
+    pub half: bool = false,
+}
+
+/// What is offered and what is not, while it is being looked at.
+pub struct Looked {
+    pub found: Vec<Found>,
+    pub kept: Vec<vstack.contracts.FreeKept>,
+}
+
+pub fn Looked.new() -> Looked { Looked { found: [], kept: [] } }
+
+pub fn Looked.keep(mut looked: Looked, group: vstack.contracts.FreeGroup, why: vstack.contracts.FreeStays, bytes: Option<i64>) {
+    for one in mut looked.kept {
+        if one.group != group || one.why != why { continue }
+        one.count += 1
+        if bytes is .Some(more) { one.bytes = .Some((one.bytes ?? 0) + more) }
+        return
+    }
+    looked.kept.push(vstack.contracts.FreeKept { group, why, count: 1, bytes })
+}
+
+/// A short name for a path, the same every time.
+pub fn id_of(path: str) -> str {
+    let sum = 0xcbf2_9ce4_8422_2325u64
+    for c in std.bytes.of_str(std.text.ascii_lower_str(plain(path))) { sum = (sum ^ c.to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64) }
+    std.text.to_hex([(sum >> (8 * at) & 0xff).to_u8() for at in 0u64..5])
+}
+
+pub fn days_text(from: i64, now: i64) -> str {
+    let days = (now - from) / DAY_MS
+    if days == 1 { "1 day" } else { "$days days" }
+}
+
+@derive(Copy, Eq)
+priv enum TempPart { Tests, Installers, Crashes, Rest }
+
+priv fn TempPart.id(own: TempPart) -> str { match own { .Tests => "temp-tests", .Installers => "temp-installers", .Crashes => "temp-crashes", .Rest => "temp-rest" } }
+
+priv fn TempPart.name(own: TempPart) -> str {
+    match own { .Tests => "Folders of finished tests", .Installers => "Installers already used", .Crashes => "Crash reports", .Rest => "Everything else that is old" }
+}
+
+priv fn has_ending(name: str, endings: str) -> bool {
+    let dot = name.rfind(".") ?? return false
+    is_listed(endings, name[dot + 1..])
+}
+
+priv fn temp_part(thing: Thing) -> TempPart {
+    let own = std.text.ascii_lower_str(thing.name)
+    if has_ending(own, "|dmp|mdmp|wer|hdmp|") || own.contains("crash") { return .Crashes }
+    if thing.is is .File { return if has_ending(own, "|msi|msix|msp|exe|cab|appx|") { .Installers } else { .Rest } }
+    for word in ["test", "spec", "playwright", "puppeteer", "scoped_dir", "chrome_", "fixture", "vitest", "jest"] { if own.contains(word) { return .Tests } }
+    .Rest
+}
+
+/// Why something of Temp stays, or what it takes when it can go.
+pub fn temp_verdict(temp: str, thing: Thing, users: Users, now: i64) -> Result<Weighed, (vstack.contracts.FreeStays, Option<i64>)> needs { DiskSystem } {
+    let path = part(temp, thing.name)
+    if thing.is is .LinkToFile | .LinkToFolder { return .Err((.Unknown, .None)) }
+    let own = Weighed {}
+    own.add(thing)
+    let only_one: Option<str> = if is_only_one(thing.name) { .Some(thing.name.clone()) } else { .None }
+    if thing.is is .Folder {
+        let inside: Option<Weighed> = try weigh(path, mut only_one)
+        let .Some(all) = inside else { return .Err((.Unknown, .None)) }
+        own = Weighed { bytes: all.bytes, files: all.files, newest: std.num.max(own.newest, all.newest) }
+    }
+    let bytes = Option<i64>.Some(own.bytes.to_i64())
+    if users.has(path) { return .Err((.Used, bytes)) }
+    if now - own.newest < STILL_MS { return .Err((.Recent, bytes)) }
+    if only_one is .Some(_) { return .Err((.Alone, bytes)) }
+    .Ok(own)
+}
+
+/// Adds what is old in Temp, in up to four things.
+pub fn look_at_temp(homes: Homes, users: Users, now: i64, mut looked: Looked, stopping: std.sync.Channel<bool>) needs { DiskSystem } fails { DiskError } {
+    let parts: Vec<(TempPart, Weighed, Vec<str>)> = [(.Tests, Weighed {}, []), (.Installers, Weighed {}, []), (.Crashes, Weighed {}, []), (.Rest, Weighed {}, [])]
+    for thing in DiskSystem.things(homes.temp)? {
+        if stopping.is_closed() { return }
+        if thing.name.starts_with(GOING) { continue }
+        match temp_verdict(homes.temp, thing, users, now) {
+            .Err((why, bytes)) => looked.keep(.Temp, why, bytes),
+            .Ok(own) => {
+                let place = temp_part(thing)
+                for one in mut parts {
+                    if one.0 != place { continue }
+                    one.1 = Weighed { bytes: one.1.bytes + own.bytes, files: one.1.files + own.files, newest: std.num.max(one.1.newest, own.newest) }
+                    one.2.push(part(homes.temp, thing.name))
+                }
+            }
+        }
+    }
+    for (place, own, paths) in parts {
+        if paths.is_empty() { continue }
+        looked.found.push(Found {
+            thing: vstack.contracts.FreeThing {
+                id: place.id(), group: .Temp, name: place.name(), place: if paths.len() == 1 { "1 thing in Temp" } else { "${paths.len()} things in Temp" }, path: plain(homes.temp)
+                why: "Still for ${days_text(own.newest, now)} or more, and no program runs from it", back: "", bytes: own.bytes.to_i64(), count: paths.len().to_i64()
+            }
+            paths: paths.clone()
+        })
+    }
+}
+
+/// Where a program keeps packages that it brings again when they are missing.
+priv struct Store { name: str, path: str, back: str }
+
+priv fn stores(homes: Homes) -> Vec<Store> {
+    let (local, user) = (plain(homes.local), plain(homes.user))
+    [
+        Store { name: "npm", path: "$local\\npm-cache", back: "npm install" }
+        Store { name: "pnpm store", path: "$local\\pnpm\\store", back: "pnpm install" }
+        Store { name: "pnpm metadata", path: "$local\\pnpm-cache", back: "pnpm install" }
+        Store { name: "Yarn", path: "$local\\Yarn\\Cache", back: "yarn install" }
+        Store { name: "Bun", path: "$user\\.bun\\install\\cache", back: "bun install" }
+        Store { name: "pip", path: "$local\\pip\\cache", back: "pip install" }
+        Store { name: "uv", path: "$local\\uv\\cache", back: "uv sync" }
+        Store { name: "Cargo packages", path: "$user\\.cargo\\registry\\cache", back: "cargo build" }
+        Store { name: "Cargo sources", path: "$user\\.cargo\\registry\\src", back: "cargo build" }
+        Store { name: "NuGet packages", path: "$user\\.nuget\\packages", back: "dotnet restore" }
+        Store { name: "NuGet downloads", path: "$local\\NuGet\\v3-cache", back: "dotnet restore" }
+        Store { name: "Go builds", path: "$local\\go-build", back: "go build" }
+        Store { name: "Gradle", path: "$user\\.gradle\\caches", back: "the next Gradle build" }
+        Store { name: "Blood packages", path: "$local\\blood\\cache\\v1\\pkgs", back: "blood pkg fetch" }
+    ]
+}
+
+/// How long packages have to be still: whoever is installing now would be left without them.
+priv const INSTALLED_MS: i64 = HOUR_MS
+
+/// Why the packages of a program stay, or what they take. Being used every day does not make them the only ones.
+priv fn store_verdict(path: str, users: Users, now: i64) -> Result<Weighed, (vstack.contracts.FreeStays, Option<i64>)> needs { DiskSystem } {
+    let nothing: Option<str> = .Some("")
+    let own: Option<Weighed> = try weigh(path, mut nothing)
+    let .Some(all) = own else { return .Err((.Unknown, .None)) }
+    if users.has(path) { return .Err((.Used, .Some(all.bytes.to_i64()))) }
+    if now - all.newest < INSTALLED_MS { return .Err((.Recent, .Some(all.bytes.to_i64()))) }
+    .Ok(all)
+}
+
+priv fn is_a_folder(path: str) -> bool needs { DiskSystem } {
+    let read: Option<Option<Thing>> = try thing_at(path)
+    let .Some(found) = read else { return false }
+    let .Some(thing) = found else { return false }
+    thing.is is .Folder
+}
+
+pub fn look_at_packages(homes: Homes, users: Users, now: i64, mut looked: Looked, stopping: std.sync.Channel<bool>) needs { DiskSystem } {
+    for store in stores(homes) {
+        if stopping.is_closed() { return }
+        if !is_a_folder(store.path) { continue }
+        match store_verdict(store.path, users, now) {
+            .Err((why, bytes)) => looked.keep(.Packages, why, bytes),
+            .Ok(own) => {
+                if own.bytes == 0 { continue }
+                looked.found.push(Found {
+                    thing: vstack.contracts.FreeThing {
+                        id: id_of(store.path), group: .Packages, name: store.name.clone(), place: short_place(homes, store.path), path: store.path.clone()
+                        why: "Copies of what is on the internet, and nobody is installing now", back: store.back.clone(), bytes: own.bytes.to_i64(), count: 1
+                    }
+                    paths: [store.path.clone()]
+                })
+            }
+        }
+    }
+}
+
+/// A path as short as it is still clear.
+pub fn short_place(homes: Homes, path: str) -> str {
+    let (own, user) = (plain(path), plain(homes.user))
+    if is_within(user, own) && own.len() > user.len() + 1 { own[user.len() + 1..].clone() } else { own }
+}
+
+@derive(std.Json)
+priv struct Origin { physical_path: str }
+
+/// The folder that a build cache of Blood is of, none when it does not say it.
+priv fn cached_for(cache: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(part(cache, "origin"))
+    let .Ok(bytes) = read else { return .None }
+    let origin: Option<Origin> = try std.json.decode<Origin>(std.text.from_utf8_lossy(bytes.view_of()))
+    let .Some(own) = origin else { return .None }
+    if own.physical_path.len() < 4 || own.physical_path.byte(1) != ':' { return .None }
+    .Some(plain(own.physical_path))
+}
+
+/// Why the build cache of a folder stays. A disk that is not plugged in is not a folder that is gone.
+priv fn cache_verdict(cache: str, owner: str, users: Users, now: i64) -> Result<Weighed, (vstack.contracts.FreeStays, Option<i64>)> needs { DiskSystem, std.sys.Fs } {
+    if !(std.sys.Fs.exists(owner[..3].clone()) ?? false) || (std.sys.Fs.exists(owner) ?? true) { return .Err((.Used, .None)) }
+    let nothing: Option<str> = .Some("")
+    let own: Option<Weighed> = try weigh(cache, mut nothing)
+    let .Some(all) = own else { return .Err((.Unknown, .None)) }
+    if users.has(cache) || users.has(owner) { return .Err((.Used, .Some(all.bytes.to_i64()))) }
+    if now - all.newest < STILL_MS { return .Err((.Recent, .Some(all.bytes.to_i64()))) }
+    .Ok(all)
+}
+
+/// The build caches of the worktrees that are gone.
+pub fn look_at_orphans(homes: Homes, users: Users, now: i64, mut looked: Looked, stopping: std.sync.Channel<bool>) needs { DiskSystem, std.sys.Fs } {
+    let folder = "${plain(homes.local)}\\blood\\cache\\v1\\ws"
+    if !is_a_folder(folder) { return }
+    let listed: Option<Vec<Thing>> = try DiskSystem.things(folder)
+    let .Some(caches) = listed else { return }
+    for one in caches {
+        if stopping.is_closed() { return }
+        if !(one.is is .Folder) { continue }
+        let path = part(folder, one.name)
+        let .Some(owner) = cached_for(path) else { continue }
+        if cache_verdict(path, owner, users, now) is .Ok(own) {
+            if own.bytes == 0 { continue }
+            looked.found.push(Found {
+                thing: vstack.contracts.FreeThing {
+                    id: id_of(path), group: .Agents, name: split_path(owner).1, place: "Build cache in AppData", path: path.clone()
+                    why: "Its folder is gone, still for ${days_text(own.newest, now)}", back: "", bytes: own.bytes.to_i64(), count: 1
+                }
+                paths: [path.clone()]
+            })
+        }
+    }
+}
+
+/// Whether something of these groups can still go, just before it does. `now` with its new name when it already has it.
+pub fn loose_objection(homes: Homes, path: str, now_at: str, group: vstack.contracts.FreeGroup, users: Users, now: i64) -> Option<str> needs { DiskSystem, std.sys.Fs } {
+    if users.has(path) { return .Some(stays_text(.Used)) }
+    let said: Result<Weighed, (vstack.contracts.FreeStays, Option<i64>)> = match group {
+        .Packages => if stores(homes).any({ store => same_name(store.path, plain(path)) }) { store_verdict(now_at, users, now) } else { .Err((.Unknown, .None)) },
+        .Agents => match cached_for(now_at) { .Some(owner) => cache_verdict(now_at, owner, users, now), .None => .Err((.Unknown, .None)) },
+        .Temp => {
+            let read: Option<Option<Thing>> = try thing_at(now_at)
+            let .Some(found) = read else { return .Some(stays_text(.Unknown)) }
+            let .Some(thing) = found else { return .Some("it is no longer there") }
+            if !same_name(split_path(plain(path)).0, plain(homes.temp)) { return .Some(stays_text(.Unknown)) }
+            temp_verdict(homes.temp, thing, users, now)
+        }
+    }
+    if said is .Err((why, _)) { .Some(stays_text(why)) } else { .None }
+}
+
+/// Why something stayed, in the middle of a sentence.
+pub fn stays_text(why: vstack.contracts.FreeStays) -> str {
+    match why {
+        .Used => "somebody is using it now",
+        .Commits => "it has commits that are only on this PC",
+        .Unsaved => "it has unsaved changes",
+        .Alone => "it has things that are nowhere else",
+        .Recent => "it has changed in the last 2 days",
+        .Unknown => "nobody can say whether it is safe",
+    }
+}

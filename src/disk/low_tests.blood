@@ -34,7 +34,7 @@ priv fn warned(home: str, total: u64, free: u64, now: i64) -> str needs { DiskSy
         let .Some(low) = warning.low else { return "${(warning.spare ?? return "nothing to say") / GIB.to_i64()} to spare" }
         let then = if low.then is .Some(point) { "${point.free / GIB.to_i64()}" } else { "?" }
         let grew = if low.grew is .Some(own) { "${own.path} ${own.bytes / GIB.to_i64()}" } else { "?" }
-        "${low.disk} ${low.free / GIB.to_i64()} of ${low.limit / GIB.to_i64()}, $then in ${low.lately.text()}, $grew"
+        "${if low.fast { "fast " } else { "" }}${low.disk} ${low.free / GIB.to_i64()} of ${low.limit / GIB.to_i64()}, $then in ${low.lately.text()}, $grew"
     }
 }
 
@@ -50,6 +50,8 @@ test "little space is said with the folder that took it, and no longer once it i
         remembered(home, [(now - 3_000_000, 62), (now, 24)], [(now - 1_800_000, [("T:\\", 38), ("T:\\work", 36), ("T:\\work\\a", 30)])], now)?
         assert warned(home, 1_000, 24, now) == "T 24 of 50, 62 in hour, T:\\work\\a 30"
         assert warned(home, 1_000, 50, now) == "0 to spare" && warned(home, 1_000, 90, now) == "40 to spare"
+        // From here on only the limit counts: what this history lost in an hour is fast too.
+        set_fast(home, 0)?
         // A disk no bigger than the limit always has less.
         assert warned(home, 40, 24, now) == "nothing to say"
         set_limit(home, 20 * GIB)?
@@ -70,6 +72,85 @@ test "space that went slowly is told from when there was enough" {
         remembered(home, [(now - 20 * HOUR_MS, 90), (now - 3_000_000, 31), (now, 30)], [(now - 1_800_000, [("T:\\", 1), ("T:\\small", 1)]), (now - 15 * HOUR_MS - 1_800_000, [("T:\\", 55), ("T:\\films", 55)])], now)?
         assert warned(home, 1_000, 30, now) == "T 30 of 50, 90 in day, T:\\films 55"
     } }
+}
+
+test "space that goes fast is said while there is enough, with the folder, and not for less nor from longer ago" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsfast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let now = 480_000 * HOUR_MS + 1_800_000
+        let home = temp.join("home")?
+        remembered(home, [(now - 5 * HOUR_MS, 400), (now - 3_000_000, 300), (now, 280)], [(now - 1_800_000, [("T:\\", 20), ("T:\\work", 19), ("T:\\work\\a", 18)])], now)?
+        assert warned(home, 1_000, 280, now) == "fast T 280 of 50, 300 in hour, T:\\work\\a 18"
+        // A little less than what the person said, though much more went since this morning.
+        assert warned(home, 1_000, 281, now) == "231 to spare"
+        // Little space is said before how fast it goes.
+        assert warned(home, 1_000, 40, now) == "T 40 of 50, 300 in hour, T:\\work\\a 18"
+        set_fast(home, 10 * GIB)?
+        assert warned(home, 1_000, 285, now).starts_with("fast T 285")
+        set_fast(home, 0)?
+        assert warned(home, 1_000, 60, now) == "10 to spare"
+        // Without a history nobody knows how fast it goes.
+        let blind = temp.join("blind")?
+        assert warned(blind, 1_000, 60, now) == "10 to spare"
+        // It is warned of also with no limit, and in a disk smaller than the limit.
+        set_fast(home, 20 * GIB)?
+        set_limit(home, 0)?
+        assert warned(home, 1_000, 60, now).starts_with("fast T 60 of 0")
+        set_limit(home, 2_000 * GIB)?
+        assert warned(home, 1_000, 60, now).starts_with("fast T 60 of 2000")
+        provide { Invented(Space { total: 1_000 * GIB, free: 280 * GIB }) } {
+            assert warning_of(home, now).fell == .Some(20 * GIB.to_i64()) && warning_of(blind, now).fell is .None
+            set_limit(home, 50 * GIB)?
+            let report = report_of(home, DiskAsk {}, now)?
+            assert report.lately is .Hour && (report.low ?? return).fast
+        }
+    } }
+}
+
+priv fn warning(low: Option<bool>, spare: Option<i64>, fell: Option<i64>) -> vstack.contracts.DiskWarning {
+    let own: Option<vstack.contracts.DiskLow> = if low is .Some(fast) { .Some(vstack.contracts.DiskLow { disk: "T", at: 1, free: 1, limit: 2, fast, lately: .Hour }) } else { .None }
+    let gib = GIB.to_i64()
+    vstack.contracts.DiskWarning { low: own, spare: if spare is .Some(n) { .Some(n * gib) } else { .None }, fell: if fell is .Some(n) { .Some(n * gib) } else { .None } }
+}
+
+/// Whether this look would do something, which it then has done.
+priv fn acts(mut own: DiskReacted, now: vstack.contracts.DiskWarning) -> bool {
+    own.settle(now, 20 * GIB)
+    let .Some(low) = now.low else { return false }
+    let news = own.is_news(low)
+    if news { own.mark(low) }
+    news
+}
+
+test "a warning is acted upon once, again when it is worse, and again after things were well" {
+    let own = DiskReacted {}
+    assert acts(mut own, warning(.Some(true), .Some(70), .Some(25)))
+    assert !acts(mut own, warning(.Some(true), .Some(60), .Some(30)))
+    // It comes and goes around what is fast.
+    assert !acts(mut own, warning(.None, .Some(60), .Some(15))) && !acts(mut own, warning(.Some(true), .Some(60), .Some(21)))
+    // Then little is left.
+    assert acts(mut own, warning(.Some(false), .None, .Some(40)))
+    assert !acts(mut own, warning(.None, .Some(3), .Some(12))) && !acts(mut own, warning(.Some(false), .None, .Some(5)))
+    assert !acts(mut own, warning(.None, .Some(12), .Some(2)))
+    assert acts(mut own, warning(.Some(true), .Some(40), .Some(22)))
+}
+
+test "what to do with a warning is only to show it until the person says more, and saying it makes it news" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("vsreact")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.join("home")?
+        assert reaction_of(home) is .Notice && read_reacted(home) == DiskReacted {}
+        for to in [vstack.contracts.DiskReaction.Coordinator, .Thread, .Notice] {
+            keep_reacted(home, DiskReacted { little: true })?
+            set_reaction(home, to)?
+            assert reaction_of(home) == to && !read_reacted(home).little
+            keep_reacted(home, DiskReacted { little: true })?
+            set_reaction(home, to)?
+            assert read_reacted(home).little
+        }
+    }
 }
 
 /// [[OnlyFolder]] whose free space is what a file says, in GB.

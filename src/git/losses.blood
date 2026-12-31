@@ -1,0 +1,116 @@
+/// What would be lost with a folder that git keeps, so nobody deletes it by mistake. A question that cannot be
+/// answered fails: whoever asks leaves the folder where it is.
+namespace vstack.git
+
+/// What a copy has that is nowhere else.
+@derive(Eq, Show)
+pub struct Losses {
+    /// The folder that git keeps for this copy inside the repository, empty for a repository of its own.
+    pub linked: str,
+    pub repository: str,
+    /// None when it is at a commit and not in a branch.
+    pub branch: Option<str>,
+    pub commit: str,
+    /// Where `origin` is, empty without one.
+    pub remote: str,
+    /// Commits that no remote has.
+    pub commits: u64,
+    /// What was put aside with `git stash`, which a linked copy does not take with it.
+    pub stashed: bool,
+    /// Files changed, new or waiting to be committed.
+    pub unsaved: u64,
+    /// What git does not look at, from the top of the copy. A folder ends in `/`.
+    pub ignored: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct Unanswered { pub why: str }
+
+/// Files that say that git is in the middle of something in a copy.
+priv const HALF_DONE: [str; 8] = ["index.lock", "HEAD.lock", "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"]
+
+pub fn losses(mut known: Repositories, folder: str) -> Losses needs { std.sys.Fs } fails { Unanswered } {
+    try {
+        let repo = git.open(folder)?
+        if repo.bare || !is_same_folder(repo.root, folder) { fail Unanswered { why: "git does not know it as a copy" } }
+        for name in HALF_DONE { if is_there(inside(repo.git_dir, name)) { fail Unanswered { why: "git is in the middle of something ($name)" } } }
+        if is_there(inside(repo.git_dir, "locked")) { fail Unanswered { why: "it is locked in git" } }
+        let opened = known.take(repo)?
+        let told = told_or_not(repo, mut opened)
+        if known.known.len() >= MOST_OPEN { known.known.truncate(MOST_OPEN - 1) }
+        known.known.push(Opened.rest(move opened))
+        let last = known.known.len() - 1
+        known.known.swap(0, last)
+        match told { .Ok(own) => own.clone(), .Err(no) => fail no.clone() }
+    } catch {
+        Unanswered { why } => fail Unanswered { why },
+        std.sys.IoError { kind, .. } => fail unanswered(kind.message()),
+        _ => fail unanswered("it is not a repository that can be read"),
+    }
+}
+
+priv fn told_or_not(repo: git.Repo, mut opened: Opened) -> Result<Losses, Unanswered> needs { std.sys.Fs } {
+    try { .Ok(told_by(repo, mut opened)?) } catch {
+        Unanswered { why } => .Err(Unanswered { why }),
+        std.sys.IoError { kind, .. } => .Err(unanswered(kind.message())),
+        _ => .Err(unanswered("something in it cannot be read")),
+    }
+}
+
+priv fn unanswered(why: str) -> Unanswered { Unanswered { why: "git does not answer: $why" } }
+
+priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } { place_of(vstack.paths.long_path(forward(a))) == place_of(vstack.paths.long_path(forward(b))) }
+
+/// The name of a branch without what git writes before it.
+priv fn branch_of(full: Option<str>) -> Option<str> {
+    let .Some(name) = full else { return .None }
+    .Some(if name.starts_with(HEADS) { name[HEADS.len()..].clone() } else { name.clone() })
+}
+
+priv fn told_by(repo: git.Repo, mut opened: Opened) -> Losses needs { std.sys.Fs } fails { Unanswered, git.Error, git.index.Error, std.sys.IoError } {
+    let fmt = opened.store.format
+    let .Some(head) = resolved(repo, fmt, "HEAD")? else { fail Unanswered { why: "it has no commit" } }
+    let is_linked = !is_same_folder(repo.git_dir, repo.common_dir)
+    let refs = all_refs(repo, fmt)?
+    let include: Vec<u32> = [opened.graph.read(mut opened.store, head)?]
+    let exclude: Vec<u32> = []
+    let stashed = false
+    for one in refs {
+        let is_remote = one.name.starts_with(REMOTES)
+        if one.name == "refs/stash" { stashed = !is_linked; continue }
+        // The branches of a repository stay in it when one of its linked copies goes.
+        if is_linked && !is_remote { continue }
+        let (id, kind) = opened.store.peel(one.id)?
+        if !(kind is .Commit) { continue }
+        let commit = opened.graph.read(mut opened.store, id)?
+        if is_remote { exclude.push(commit) } else { include.push(commit) }
+    }
+    let commits = opened.graph.by_date(include, exclude).len()
+    let hidden = hidden_changes(repo)?
+    let (unsaved, ignored) = (hidden, Vec<str>.new())
+    for entry in git.status.status(repo, git.status.Options { include_ignored: true, recurse_untracked_dirs: false })? {
+        if entry.worktree is .Ignored { ignored.push(entry.path.clone()) } else { unsaved += 1 }
+    }
+    Losses {
+        linked: if is_linked { repo.git_dir.clone() } else { "" }, repository: repo.common_dir.clone()
+        branch: branch_of(symbolic_target(repo, fmt, "HEAD")?)
+        commit: head.to_hex(), remote: last_setting(read_config(repo)?, "remote.origin.url") ?? "", commits, stashed, unsaved, ignored
+    }
+}
+
+/// Files that git was told not to look at and are here all the same. A repository inside this one keeps its own
+/// account, so this one cannot answer for it.
+priv fn hidden_changes(repo: git.Repo) -> u64 needs { std.sys.Fs } fails { Unanswered, git.index.Error, std.sys.IoError } {
+    let listed = git.index.read_with(repo.git_dir, git.index.Options.all())?
+    let count = 0u64
+    for at in 0u64..listed.len() {
+        let .Some(entry) = listed.entry(at) else { continue }
+        let is_inner = entry.mode & 0xF000 == git.index.MODE_GITLINK
+        if !is_inner && !entry.skip_worktree() { continue }
+        let path = inside(repo.root, std.text.from_utf8_lossy(entry.path(listed)))
+        if !is_inner { if is_there(path) { count += 1 }; continue }
+        let held: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+        if held is .Ok(files) && files.len() > 0 { fail Unanswered { why: "it has another repository inside" } }
+    }
+    count
+}
