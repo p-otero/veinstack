@@ -1331,6 +1331,30 @@ const CASES = {
       same(sent.length, 1, "and nothing went")
     }
   },
+  "space that goes fast is said on a screen and on a phone while there is enough, and leads to the folder": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now(), path = "C:\\Harbour\\maps"
+    const low = {
+      disk: "C", at: now, free: 120 * GB, limit: 50 * GB, fast: true, lately: "hour", then: { at: now - 3.6e6, free: 146 * GB },
+      grew: { path, bytes: 24 * GB, chat: { task: "TDW-006", title: "Draw the quays", href: "t3code://threads/here/quays", working: true } },
+    }
+    server.rules["/api/disk/low"] = () => [200, { low, spare: 70 * GB, fell: 26 * GB }]
+    server.rules["/api/disk"] = (_request, url) => [200, {
+      disks: [{ name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 500 * GB, free: 120 * GB, limit: 50 * GB, on: true, running: true, reading: null, failed: null, as_of: now, kinds: [380 * GB, 0, 0, 0, 0, 0, 0, 0, 0],
+      folder: { path: url.searchParams.get("folder") ?? "C:\\", from: 0, bytes: 380 * GB, tiles: [{ is: "folder", path: "C:\\Harbour", from: 0, name: "Harbour", bytes: 380 * GB, kinds: [380 * GB, 0, 0, 0, 0, 0, 0, 0, 0], count: 0, inside: [] }] },
+      lately: "hour", then: low.then, curve: [low.then, { at: now, free: 120 * GB }], moved_since: now - 3.6e6, moved: [{ path, bytes: 24 * GB }], low,
+    }]
+    for (const [view, mark] of [[{}, "Disk, space goes fast"], [PHONE, "Open navigation, space goes fast"]]) {
+      const page = await open({ query: "?project=TDW", ...view })
+      await until("the mark over the tasks", () => control(page, mark), 9000)
+      if (view.touch) await hit(page, mark)
+      await hit(page, "Disk, space goes fast")
+      await shows(page, "C:\\Harbour\\maps grew 24 GB in that time. TDW-006 is working there, in the chat “Draw the quays”.")
+      assert(!(await seen(page, "Warns under")), "it does not speak of the limit")
+      await shot(page, view.touch ? "disk-fast-phone" : "disk-fast")
+      await hit(page, "Show the folder")
+      await reaches(page, "?project=TDW&view=disk&folder=C%3A%5CHarbour%5Cmaps")
+    }
+  },
   "the environments of a project have their tabs in the address, and a port changes hands": async (open, server, shot) => {
     const project = inventProject(server)
     const page = await open()

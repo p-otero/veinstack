@@ -3,8 +3,33 @@ namespace vstack
 @derive(std.Json)
 priv struct DisksJson { disks: Vec<DiskView>, low: Option<vstack.contracts.DiskLow> = .None }
 
-@derive(std.Json, Copy)
-priv struct WatchJson { on: bool, running: bool, limitBytes: i64 }
+@derive(std.Json)
+priv struct WatchJson {
+    on: bool,
+    running: bool,
+    limitBytes: i64,
+    /// Losing this much in an hour is warned of too.
+    dropBytes: i64,
+    whenLow: vstack.contracts.DiskReaction,
+    /// None while nothing has been done about any warning.
+    lastReaction: Option<ReactionView>,
+}
+
+@derive(std.Json)
+priv struct ReactionView {
+    at: str,
+    to: vstack.contracts.DiskReaction,
+    disk: str,
+    project: Option<str>,
+    thread: Option<str>,
+    /// Why nobody was told.
+    why: Option<str>,
+}
+
+priv fn reaction_view(last: Option<vstack.disk.DiskTold>) -> Option<ReactionView> {
+    let .Some(own) = last else { return .None }
+    .Some(ReactionView { at: vstack.domain.iso_text(own.at), to: own.to, disk: own.disk.clone(), project: own.project.clone(), thread: own.thread.clone(), why: own.why.clone() })
+}
 
 /// A disk in the JSON of `vstack disk`. What is not known is `null`.
 @derive(std.Json)
@@ -141,24 +166,10 @@ priv fn disk_lines(view: DiskView, now: i64) -> Vec<str> {
     lines
 }
 
-/// That little is free, since when and what took it.
-priv fn low_line(low: vstack.contracts.DiskLow) -> str {
-    let out = "little space: ${size_text(low.free)} free in ${low.disk}, and vstack warns under ${size_text(low.limit)}"
-    if low.then is .Some(then) { out = "$out; it was ${size_text(then.free)} ${age_line(.Some(vstack.domain.iso_text(then.at)), low.at)}" }
-    let .Some(grew) = low.grew else { return out }
-    out = "$out; ${grew.path} grew ${size_text(grew.bytes)} in the last ${low.lately.text()}"
-    let .Some(chat) = grew.chat else { return out }
-    let who: Vec<str> = []
-    if chat.task is .Some(task) { who.push("$task") }
-    if chat.title is .Some(title) { who.push("chat “$title”") }
-    if chat.href is .Some(href) { who.push("$href") }
-    "$out; ${if chat.working { "at work there" } else { "it belongs to" }}: ${std.text.join(who, ", ")}"
-}
-
 priv fn disks_text(views: Vec<DiskView>, now: i64, low: Option<vstack.contracts.DiskLow> = .None) -> str {
     if views.is_empty() { return "no disk of this computer can be watched" }
     let lines: Vec<str> = []
-    if low is .Some(own) { lines.push(low_line(own)) }
+    if low is .Some(own) { lines.push(vstack.boarddata.low_line(own)) }
     for view in views { append(mut lines, disk_lines(view, now)) }
     lines.push("more: vstack disk map <folder>   vstack disk moved --hour|--day|--week")
     std.text.join(lines, "\n")
@@ -220,6 +231,31 @@ priv fn moved_text(all: Vec<vstack.disk.DiskMoved>, now: i64) -> str {
 }
 
 priv fn limit_text(limit: i64) -> str { if limit == 0 { "vstack never warns of little space; 'vstack disk watch --warn-under <GB>' turns it on" } else { "vstack warns under ${size_text(limit)} free; 'vstack disk watch --warn-under <GB>' changes it" } }
+
+priv fn drop_text(drop: i64, on: bool) -> str {
+    if drop == 0 { return "it never warns of space that goes fast; 'vstack disk watch --warn-drop <GB>' turns it on" }
+    "it warns when ${size_text(drop)} go in an hour${if on { "" } else { ", which it only knows while the disk is watched" }}; '--warn-drop <GB>' changes it"
+}
+
+priv fn reaction_text(to: vstack.contracts.DiskReaction) -> str {
+    match to {
+        .Notice => "then it only shows the warning; '--when-low coordinator' also tells the chat that coordinates the project of the folder, and '--when-low thread' opens a chat that looks into it",
+        .Coordinator => "then vstack serve tells the chat that coordinates the project of the folder that grew; '--when-low notice' leaves only the warning",
+        .Thread => "then vstack serve opens a chat of T3 Code that looks into it; '--when-low notice' leaves only the warning",
+    }
+}
+
+priv fn last_text(own: ReactionView, now: i64) -> str {
+    let place = own.project.clone() ?? "no project"
+    let ended = if own.why is .Some(why) { "nobody was told: $why" } else if own.to is .Thread { "a chat was opened in $place" } else { "the coordinator of $place was told" }
+    "last time, ${age_line(.Some(own.at.clone()), now)}, for ${own.disk}: $ended"
+}
+
+priv fn watch_lines(view: WatchJson, now: i64) -> str {
+    let lines: Vec<str> = [watch_text(view.on, view.running), limit_text(view.limitBytes), drop_text(view.dropBytes, view.on), reaction_text(view.whenLow)]
+    if view.lastReaction is .Some(own) { lines.push(last_text(own, now)) }
+    std.text.join(lines, "\n")
+}
 
 priv fn watch_text(on: bool, running: bool) -> str {
     if !on { return "the disk is not watched; 'vstack disk watch on' turns it on" }

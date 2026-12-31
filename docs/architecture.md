@@ -611,6 +611,10 @@ motor; quien vigila es siempre `vstack serve`.
 llevan un triángulo en «Disk», y en el móvil también en el botón del menú. La página pregunta a `/api/disk/low` cada
 30 segundos y al volver a verse. Se dice en voz alta una vez, y otra solo después de haber recuperado 10 GB.
 
+**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora (`--warn-drop <GB>`, 0 para nunca) aunque quede de sobra; entonces
+no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
+dice que queda poco, y se vuelve a decir en voz alta.
+
 - Lo libre se pregunta a Windows, así que avisa aunque nadie vigile el disco. Entonces no sabe qué carpeta creció. Un
   disco más pequeño que el límite no avisa nunca.
 - El tiempo que explica es el más corto, de una hora, un día o una semana, en el que se empezó con espacio de sobra.
@@ -618,7 +622,18 @@ llevan un triángulo en «Disk», y en el móvil también en el botón del menú
 - De quién es lo dice `vstack.boarddata`: el intento o el chat de T3 Code cuyo worktree la contiene, el más interior; entre
   varios chats en la misma carpeta, el que trabaja y después el último que habló. Un chat sin worktree propio no se
   puede reconocer por la carpeta. El motor no sabe nada de tareas.
-- `vstack disk` y `vstack status` dicen lo mismo en una línea.
+- `vstack disk` y `vstack status` dicen lo mismo en una línea, y `vstack disk --json` en `low`; por MCP, con las mismas órdenes.
+
+**Qué más se hace** lo elige la persona con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
+escribe al chat que coordina el proyecto dueño de la carpeta; `thread` abre un chat de T3 Code que lo mira. A los dos se les
+pide que no borren, muevan ni paren nada.
+
+- Lo hace `vstack serve`, que mira cada minuto. Una vez por aviso, y otra si pasa de bajar deprisa a quedar poco. Vuelve a ser
+  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido.
+- Lo hecho está en `~/.veinstack/disk/reacted.json`, escrito antes de enviar: ni un reinicio ni un corte repiten un mensaje.
+  Con T3 Code cerrado prueba cada 5 minutos mientras dure el aviso. Un chat que quizá se abrió no se abre otra vez.
+- La dueña es la del intento que trabaja en la carpeta, o la que la tiene en su repositorio o en un worktree. Si no es de ninguna,
+  no hay coordinador al que avisar, y `vstack disk watch` lo dice; el chat se abre en el proyecto cuyo coordinador trabajó el último.
 
 Medido el 2026-12-30 con el servidor de verdad y un disco inventado de 1,3 millones de carpetas: 43 ms el primer informe y
 4 ms los siguientes, 20 KB cada uno; entre 31 y 62 ms una carpeta con miles dentro. En Chrome, de pulsar «Disk» a ver el
