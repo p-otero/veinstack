@@ -414,6 +414,29 @@ contesta una línea por tarea. Nunca sube nada.
   Si T3 Code no contesta, el mensaje queda en la cola de `vstack serve`.
 - Solo conoce el repositorio principal del proyecto, como `vstack check`.
 
+### Aprobada no es DONE
+
+Una tarea pasa a DONE cuando su trabajo está en la rama de integración de su repositorio. Hasta entonces, aprobarla la deja en
+Review con `tasks.approved_at`, y no hace falta nada más: se cierra sola.
+
+- **La rama la elige cada proyecto**: `vstack project set --branch dev`, o `none` para volver a la principal. Escribe
+  `defaultBranch` en `projects/<PREFIJO>.yaml`; con `--repo`, `defaultBranches` con el nombre de ese repositorio. Si la rama
+  configurada no existe, se dice y ninguna tarea se cierra: no se busca otra.
+- **`git_landed.blood` decide si un commit está en una rama**, de lo más barato a lo más caro: es su antepasado; `git cherry` da
+  cada commit por aplicado; juntarlo no añade nada; alguien lo copió con el mismo autor, fecha y título, en los mismos archivos y con todas las líneas que añade; o todo lo de la rama
+  junto es un solo commit. Un squash en el que hubo que resolver un conflicto no se reconoce.
+- **Las subtareas que la persona da por hechas dentro** (al aprobar en el tablero) se cierran con el padre, cuando este llega a la
+  rama: hasta entonces siguen abiertas.
+- **Con varios repositorios tiene que estar en todos.** Una tarea sin código, o cuya carpeta no tiene git, se cierra al aprobarla.
+- **Si nadie anotó la rama**, `found_branch.blood` la busca por la clave de la tarea, por su título o por su worktree, y la escribe en
+  el intento. Por el título no vale la que ya es de otra tarea ni la que podría serlo; entre varias gana la que dice la clave y,
+  si empatan, la más reciente.
+- Lo que dijo git queda en `task_landings` con la marca de lo que se miró (`mark`): mientras ninguna rama se mueva, no se vuelve a
+  preguntar. Mira `vstack coordinate`, y `vstack serve` cada 30 segundos.
+- **Lo que no coincide se dice y no se cambia**: DONE sin fusionar y fusionada sin DONE salen en `vstack coordinate`, en su columna y
+  en Review. Una DONE de la que git no sabe decir dónde está su trabajo no sale.
+- `vstack task accept <TAREA> --no-merge --reason "…"` cierra lo que no se va a fusionar, y quita el aviso de una DONE.
+
 ### Los topes de lo que llega al chat
 
 - Por MCP, una respuesta de más de 4 KB se corta en una línea y dice en qué archivo está entera (`~/.veinstack/answers`, las 40
