@@ -314,9 +314,10 @@ un turno para buscarla.
 
 ### El hilo que coordina arranca ligero
 
-T3 Code deja elegir qué programa arranca cada proveedor («Command»). `vstack launcher` deja en `%LOCALAPPDATA%\VeinStack\launcher` los de
-Claude, Codex y pi y dice sus rutas; en T3 Code las pone la persona. Son el mismo programa (`src/launcher`), que sabe a quién arranca por
-su nombre: `vstack-claude.exe`, `vstack-codex.exe` o `vstack-pi.exe`.
+T3 Code deja elegir qué programa arranca cada proveedor («Command»). VeinStack deja en `%LOCALAPPDATA%\VeinStack\launcher` los de
+Claude, Codex y pi y pone sus rutas en los ajustes de T3 Code. Lo hacen el instalador, `vstack setup`, `vstack update`, la ventana y el
+servidor, y a mano `vstack launcher`. Son el mismo programa (`src/launcher`), que sabe a quién arranca por su nombre:
+`vstack-claude.exe`, `vstack-codex.exe` o `vstack-pi.exe`.
 
 - **Mira qué hilo es** y si coordina ahora un proyecto, en `coordinators`, solo leyendo. Si coordina, arranca con VeinStack y T3 Code, sin
   consola ni skills. Lo demás que puso T3 Code se conserva.
@@ -336,7 +337,22 @@ su nombre: `vstack-claude.exe`, `vstack-codex.exe` o `vstack-pi.exe`.
 - Es un `.exe` aparte, de medio mega, porque va delante de todos los chats. `vstack serve` pone al día los que haya tras una actualización.
 - Busca el programa en el PATH. Claude, también en lo que deja npm y en `~/.local/bin`. De Codex y pi, npm deja un `.cmd`: arranca con Node
   el script que nombra, sin pasar por `cmd.exe`; un `.cmd` de otra clase lo arranca tal cual.
-- Desinstalar VeinStack los deja en su sitio: sin ellos, T3 Code no podría arrancar esos agentes hasta vaciar «Command».
+
+Cómo entra y sale de los ajustes de T3 Code (`t3_command.blood` y `launcher.blood`):
+
+- **Nunca mientras alguien trabaja.** T3 Code lee `settings.json` en cuanto se guarda y cierra los chats del proveedor que cambia. Antes de
+  escribir se mira su base, solo leyendo, dos veces en dos segundos: ningún turno abierto, de ningún proveedor, ni nada en segundo plano.
+  Si la base no se entiende, no se escribe. Con T3 Code cerrado se escribe sin más.
+- **Si hay alguien, espera y lo dice**: en la orden, en el registro del servidor y, una vez, al chat que coordina (`LAUNCHER`). La ventana
+  y el servidor vuelven a mirar cada 15 segundos.
+- **Se hace una vez.** `~/.veinstack/launcher.json` guarda lo que quiere la persona y si ya está. Un «Command» que ella escribió no se
+  toca, y uno que vacía después se queda vacío.
+- **Antes de ponerlo se prueba** que el arrancador encuentra al agente. El que no está en el PC se queda como estaba; si llega después,
+  lo pone `vstack launcher`. Mientras espera, solo se prueba una vez, porque hay que arrancarlos.
+- **Claude y Codex tienen cuenta en T3 Code aunque nadie la escriba; pi no**, así que a pi solo se le pone si ya la tiene.
+- **Al quitarlo, primero se vacía «Command» y luego se borran los programas.** El desinstalador espera a que nadie trabaje; en silencio, no
+  puede preguntar y los deja donde T3 Code los busca.
+- **Unos datos aparte no tocan el T3 Code de la persona**: con otro `VSTACK_HOME` hace falta también `VSTACK_T3_STATE`.
 
 ### Las pruebas fuera del chat
 
