@@ -10,6 +10,9 @@ pub const TABS: [(Tab, str); 4] = [(.Review, "review"), (.Try, "try"), (.Changes
 
 pub const ZOOM_MIN: f32 = 0.5
 pub const ZOOM_MAX: f32 = 4.0
+/// The smallest a person can make the viewer by its edges, where the window allows it.
+pub const VIEWER_MIN_W: f32 = 520.0
+pub const VIEWER_MIN_H: f32 = 360.0
 pub const ZOOM_STEPS: [f32; 9] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0]
 pub const SPEED_STEPS: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0]
 pub const DEFAULT_SPEED_IDX: u64 = 2u64
@@ -31,6 +34,20 @@ pub fn clamp_pan(x: f32, y: f32, max_x: f32, max_y: f32) -> (f32, f32) {
     let mx = max_x.max(0.0)
     let my = max_y.max(0.0)
     (x.max(-mx).min(mx), y.max(-my).min(my))
+}
+
+/// The box `from` once the edges on the sides `sx` and `sy` (-1 left or top, 1 right or bottom, 0 neither)
+/// moved by `dx` and `dy`, inside a window of `w` by `h` whose first `top` it leaves alone.
+pub fn resized(from: (f32, f32, f32, f32), sx: i64, sy: i64, dx: f32, dy: f32, w: f32, h: f32, top: f32) -> (f32, f32, f32, f32) {
+    let (x, y, wide, tall) = from
+    let (least_w, least_h) = (VIEWER_MIN_W.min(w), VIEWER_MIN_H.min(h - top))
+    let (left, right) = (x, x + wide)
+    let (up, down) = (y, y + tall)
+    if sx < 0 { left = (x + dx).min(right - least_w).max(0.0) }
+    if sx > 0 { right = (right + dx).max(left + least_w).min(w) }
+    if sy < 0 { up = (y + dy).min(down - least_h).max(top) }
+    if sy > 0 { down = (down + dy).max(up + least_h).min(h) }
+    (left.round(), up.round(), (right - left).round(), (down - up).round())
 }
 
 priv fn two_digits(n: i64) -> str {
@@ -130,6 +147,12 @@ pub struct Viewer {
     pub pan_y: f32 = 0.0
     /// Clamped pan offset when the current drag began.
     pub drag_from: Option<(f32, f32)> = .None
+    /// Whether the fitted video fills the stage, also past its own size.
+    pub fill: bool = false
+    /// Where the person left the box as `(x, y, w, h)`, or None where the viewer puts it.
+    pub frame: Option<(f32, f32, f32, f32)> = .None
+    /// The box when the drag of one of its edges began.
+    pub held: Option<(f32, f32, f32, f32)> = .None
     pub video: VideoState = VideoState {}
 }
 
@@ -228,8 +251,17 @@ pub enum Msg {
     CopyText
     Step(i64)
     ZoomSet(f32)
-    ZoomStep(i64, f32)
+    /// One step in or out from the scale in view; the last one out is the fitted view, of the given scale.
+    ZoomStep(i64, f32, f32)
     ZoomFit
+    /// The video fills the window, or goes back to at most its own size.
+    Fill
+    /// The box takes the size that fits what it shows.
+    Snug(f32, f32, f32, f32)
+    ResizeStart(f32, f32, f32, f32)
+    /// Sides, distance, window size and the height it leaves alone, as [[resized]] takes them.
+    ResizeMove(i64, i64, f32, f32, f32, f32, f32)
+    ResizeEnd
     PanStart(f32, f32)
     PanMove(f32, f32, f32, f32)
     PanEnd
@@ -682,7 +714,7 @@ priv fn init_viewer_video(s: vstack.page.State, move own: Viewer) -> Viewer {
     let list = viewed(s, out)
     if out.at < list.len() && list[out.at].kind is .Video {
         let src = "${list[out.at].href ?? list[out.at].src}"
-        out.video = VideoState { source: move src }
+        out.video = VideoState { source: move src, playing: true }
     } else {
         out.video = VideoState {}
     }
@@ -705,7 +737,7 @@ priv fn step(mut s: vstack.page.State, by: i64) {
     if to < 0 || to >= viewed(s, viewer).len().to_i64() { return }
     vstack.page.notes.dropped(mut s)
     if viewer.question != "" {
-        let next = Viewer { question: "${viewer.question}", at: to.to_u64() }
+        let next = Viewer { question: "${viewer.question}", at: to.to_u64(), frame: viewer.frame }
         s.detail.viewer = .Some(init_viewer_video(s, move next))
         s.pieces.scroll(VIEWER, vstack.kit.scroller.Offset {})
         return
@@ -714,7 +746,7 @@ priv fn step(mut s: vstack.page.State, by: i64) {
     let .Some(board) = s.board else { return }
     let x = vstack.page.detail_files.strip_at(to.to_u64(), s.theme().space)
     if s.detail.tab is .Review && !s.detail.is_open(vstack.page.detail_stage.MORE) && to.to_u64() >= vstack.page.detail_stage.MOST_SCREENS { s.detail.open.push(vstack.page.detail_stage.MORE.clone()) }
-    let next = Viewer { attempt: "${viewer.attempt}", at: to.to_u64() }
+    let next = Viewer { attempt: "${viewer.attempt}", at: to.to_u64(), frame: viewer.frame }
     s.detail.viewer = .Some(init_viewer_video(s, move next))
     s.pieces.scroll(VIEWER, vstack.kit.scroller.Offset {})
     s.pieces.scroll(vstack.page.detail_files.strip_name(viewer.attempt), vstack.kit.scroller.Offset { x, y: 0.0 })
@@ -765,17 +797,61 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             viewer.drag_from = .None
             s.detail.viewer = .Some(move viewer)
         },
-        .ZoomStep(by, from) => if s.detail.viewer.clone() is .Some(viewer) {
-            let next = if by > 0 { next_zoom(from) } else if by < 0 { prev_zoom(from) } else { clamp_zoom(from) }
-            viewer.zoom = .Some(next)
+        .ZoomStep(by, from, fit) => if s.detail.viewer.clone() is .Some(viewer) {
+            if by > 0 {
+                let next = next_zoom(from)
+                if next > from { viewer.zoom = .Some(next) }
+            } else {
+                let next = prev_zoom(from)
+                if next > fit + 0.001 && next < from - 0.001 {
+                    viewer.zoom = .Some(next)
+                } else {
+                    viewer.zoom = .None
+                    viewer.pan_x = 0.0
+                    viewer.pan_y = 0.0
+                }
+            }
             viewer.drag_from = .None
             s.detail.viewer = .Some(move viewer)
         },
         .ZoomFit => if s.detail.viewer.clone() is .Some(viewer) {
             viewer.zoom = .None
+            viewer.fill = false
             viewer.pan_x = 0.0
             viewer.pan_y = 0.0
             viewer.drag_from = .None
+            s.detail.viewer = .Some(move viewer)
+        },
+        .Fill => if s.detail.viewer.clone() is .Some(viewer) {
+            viewer.fill = !viewer.fill
+            viewer.zoom = .None
+            viewer.pan_x = 0.0
+            viewer.pan_y = 0.0
+            viewer.drag_from = .None
+            s.detail.viewer = .Some(move viewer)
+        },
+        .Snug(x, y, w, h) => if s.detail.viewer.clone() is .Some(viewer) {
+            s.dialog_maximized = false
+            viewer.frame = .Some((x, y, w, h))
+            viewer.fill = false
+            viewer.zoom = .None
+            viewer.pan_x = 0.0
+            viewer.pan_y = 0.0
+            viewer.drag_from = .None
+            s.detail.viewer = .Some(move viewer)
+        },
+        .ResizeStart(x, y, w, h) => if s.detail.viewer.clone() is .Some(viewer) {
+            s.dialog_maximized = false
+            viewer.frame = .Some((x, y, w, h))
+            viewer.held = .Some((x, y, w, h))
+            s.detail.viewer = .Some(move viewer)
+        },
+        .ResizeMove(sx, sy, dx, dy, w, h, top) => if s.detail.viewer.clone() is .Some(viewer) && viewer.held is .Some(from) {
+            viewer.frame = .Some(resized(from, sx, sy, dx, dy, w, h, top))
+            s.detail.viewer = .Some(move viewer)
+        },
+        .ResizeEnd => if s.detail.viewer.clone() is .Some(viewer) {
+            viewer.held = .None
             s.detail.viewer = .Some(move viewer)
         },
         .PanStart(x, y) => if s.detail.viewer.clone() is .Some(viewer) {

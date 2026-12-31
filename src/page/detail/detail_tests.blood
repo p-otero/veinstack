@@ -595,8 +595,11 @@ test "the viewer zooms in, out and back to fit with clamped bounds, wheel and dr
     let .Some(v_up) = d.s.detail.viewer.clone() else { assert false; return }
     assert v_up.zoom == .Some(0.75)
     d.act(.Wheel { x: cx, y: cy, dy: 120.0, dx: 0.0 })
+    // The step that would end smaller than the fitted picture ends at the fitted one.
     let .Some(v_dn) = d.s.detail.viewer.clone() else { assert false; return }
-    assert v_dn.zoom == .Some(0.5)
+    assert v_dn.zoom is .None
+    let .Some(back) = d.w.rect_of(shown) else { assert false; return }
+    assert back == fitted
     // Zoom to 150% and drag-to-pan moves the picture within bounds.
     d.send(.Detail(.ZoomSet(1.5)))
     let .Some(before_pan) = d.w.rect_of(shown) else { assert false; return }
@@ -621,6 +624,102 @@ test "the viewer zooms in, out and back to fit with clamped bounds, wheel and dr
     d.send(.Detail(.PanMove(50.0, 40.0, 500.0, 500.0)))
     d.send(.Detail(.Step(1)))
     assert d.s.detail.viewer == .Some(vstack.page.detail.Viewer { attempt: "TDW-005-A2", at: 1u64 })
+}
+
+test "zooming out ends at the whole picture, also one that fits under half its size, with Annotate and without" {
+    for annotate in [false, true] {
+        let d = Desk.reading_of(1440.0, 900.0)
+        d.send(.Detail(.Picture(vstack.page.detail_files.Size { source: "/api/attachments/wide.png", w: 3840.0, h: 2160.0 })))
+        if annotate { d.send(.Detail(.Note(.Turn))) }
+        d.send(.Detail(.View("TDW-005-A2", 0u64)))
+        assert (d.s.detail.notes.tool is .Some(_)) == annotate
+        let stage = vstack.page.detail.viewer_id().child("stage")
+        let shown = stage.child("down").child("across").child("place").child("picture")
+        let .Some(whole) = d.w.rect_of(shown) else { assert false; return }
+        assert whole.w < 1920.0
+        let .Some(sr) = d.w.rect_of(stage) else { assert false; return }
+        let (cx, cy) = (sr.x + sr.w / 2.0, sr.y + sr.h / 2.0)
+        for _ in 0u64..3u64 { d.act(.Wheel { x: cx, y: cy, dy: -120.0, dx: 0.0 }) }
+        let .Some(near) = d.w.rect_of(shown) else { assert false; return }
+        assert near.w > whole.w
+        for _ in 0u64..12u64 { d.act(.Wheel { x: cx, y: cy, dy: 120.0, dx: 0.0 }) }
+        assert d.w.rect_of(shown) == .Some(whole)
+        let .Some(v) = d.s.detail.viewer.clone() else { assert false; return }
+        assert v.zoom is .None
+    }
+}
+
+/// Presses at `(fx, fy)` and lets go at `(tx, ty)`.
+priv fn drag_in(mut d: Desk, fx: f32, fy: f32, tx: f32, ty: f32) {
+    d.act(.Move { x: fx, y: fy })
+    d.act(.Down { x: fx, y: fy })
+    d.act(.Move { x: (fx + tx) / 2.0, y: (fy + ty) / 2.0 })
+    d.act(.Move { x: tx, y: ty })
+    d.act(.Up { x: tx, y: ty })
+}
+
+test "the viewer is resized by its edges and corners, stays in the window and keeps its size from one item to the next" {
+    let d = Desk.reading_of(1440.0, 900.0)
+    d.send(.Detail(.View("TDW-005-A2", 0u64)))
+    let box = vstack.page.detail.viewer_id()
+    let .Some(before) = d.w.rect_of(box) else { assert false; return }
+    // The pointer says which way an edge goes.
+    let (middle, half) = (before.x + before.w / 2.0, before.y + before.h / 2.0)
+    assert vstack.page.detail_viewer.pointer(d.s, 1440.0, 900.0, before.x + 2.0, half) == .Some(ui.PointerCursor.ResizeEW)
+    assert vstack.page.detail_viewer.pointer(d.s, 1440.0, 900.0, middle, before.y + before.h - 2.0) == .Some(ui.PointerCursor.ResizeNS)
+    assert vstack.page.detail_viewer.pointer(d.s, 1440.0, 900.0, middle, half) is .None
+    // The bottom right corner moves alone.
+    drag_in(mut d, before.x + before.w - 4.0, before.y + before.h - 4.0, before.x + before.w - 204.0, before.y + before.h - 104.0)
+    let .Some(small) = d.w.rect_of(box) else { assert false; return }
+    assert small.x == before.x && small.y == before.y
+    assert (small.w - (before.w - 200.0)).abs() < 1.5 && (small.h - (before.h - 100.0)).abs() < 1.5
+    // The left edge leaves the right one where it was, and no further than the window.
+    drag_in(mut d, small.x + 2.0, small.y + small.h / 2.0, -500.0, small.y + small.h / 2.0)
+    let .Some(left) = d.w.rect_of(box) else { assert false; return }
+    assert left.x == 0.0 && (left.x + left.w - (small.x + small.w)).abs() < 1.5
+    // No smaller than its controls need.
+    drag_in(mut d, left.x + left.w - 2.0, left.y + left.h / 2.0, 0.0, left.y + left.h / 2.0)
+    let .Some(least) = d.w.rect_of(box) else { assert false; return }
+    assert least.w == vstack.page.detail.VIEWER_MIN_W
+    // Maximize goes over it and Restore brings it back.
+    d.key(.Char { ch: 'm' }, ui.Mods {})
+    let .Some(large) = d.w.rect_of(box) else { assert false; return }
+    assert large.w > 1300.0
+    d.key(.Char { ch: 'm' }, ui.Mods {})
+    assert d.w.rect_of(box) == .Some(least)
+    d.key(.Right, ui.Mods {})
+    assert d.w.rect_of(box) == .Some(least)
+    d.key(.Escape, ui.Mods {})
+    d.send(.Detail(.View("TDW-005-A2", 0u64)))
+    assert d.w.rect_of(box) == .Some(before)
+}
+
+test "a video fills the window, or the window takes the size of the video" {
+    let att = attempt("TDW-030-A1", "succeeded", "")
+    let items = video_attachment("TDW-030-A1", "clip1")
+    let task_json = "{\"id\":\"TDW-030\",\"title\":\"Video review\",\"project\":\"Tidewater\",\"status\":\"review\",\"analysisMode\":\"autonomous\",\"dependsOn\":[],\"acceptance\":[],\"attempts\":[$att],\"attachments\":[$items],\"updatedAt\":\"$AT\"}"
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Load(board_of([task_json])))
+    d.send(.Task("TDW-030"))
+    d.send(.Detail(.View("TDW-030-A1", 0u64)))
+    d.send(.Detail(.VideoMeta { source: "/artifacts/clip1", width: 640u32, height: 360u32, duration_ms: 10000, fps: 30.0 }))
+    let box = vstack.page.detail.viewer_id()
+    let film = box.child("stage").child("down").child("across").child("place").child("video-frame")
+    let .Some(own) = d.w.rect_of(film) else { assert false; return }
+    assert own.w == 640.0 && own.h == 360.0
+    assert d.name(viewer_button("fill")) == "Fit video to window (F)"
+    assert d.click(viewer_button("fill"))
+    let .Some(filled) = d.w.rect_of(film) else { assert false; return }
+    assert filled.w > 900.0
+    assert d.click(viewer_button("fill"))
+    assert d.w.rect_of(film) == .Some(own)
+    assert d.name(viewer_button("snug")) == "Fit window to video (W)"
+    assert d.click(viewer_button("snug"))
+    let .Some(snug) = d.w.rect_of(box) else { assert false; return }
+    let .Some(stage) = d.w.rect_of(box.child("stage")) else { assert false; return }
+    assert snug.w < 800.0 && d.w.rect_of(film) is .Some(shown) && shown.w == 640.0
+    let pad = d.s.theme().space.group
+    assert (stage.h - (360.0 + 2.0 * pad)).abs() < 2.0 && (stage.w - (640.0 + 2.0 * pad)).abs() < 2.0
 }
 
 test "the viewer maximizes and restores on desktop with M hotkey and safe corner padding, and hides maximize on mobile" {
@@ -860,7 +959,7 @@ test "video viewer supports Play/Pause, -1f/+1f step, speed 0.25x-2x, A-B loop, 
     d.send(.Detail(.View("TDW-030-A1", 0u64)))
     assert d.s.overlay is .Viewer
     let .Some(v0) = vstack.page.detail.active_video(d.s) else { assert false; return }
-    assert v0.source == "/artifacts/clip1" && !v0.playing
+    assert v0.source == "/artifacts/clip1" && v0.playing
 
     // Host reports metadata
     d.send(.Detail(.VideoMeta { source: "/artifacts/clip1", width: 1280u32, height: 720u32, duration_ms: 10000, fps: 30.0 }))
@@ -869,15 +968,15 @@ test "video viewer supports Play/Pause, -1f/+1f step, speed 0.25x-2x, A-B loop, 
 
     // A keyboard's Space, with the keyboard on Play and on another control
     d.key(.Space, ui.Mods {})
-    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
-    d.key(.Space, ui.Mods {})
     assert !(vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
+    d.key(.Space, ui.Mods {})
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
 
     // Play/Pause via Space
     d.key(.Char { ch: ' ' }, ui.Mods {})
-    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
-    d.key(.Char { ch: ' ' }, ui.Mods {})
     assert !(vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
+    d.key(.Char { ch: ' ' }, ui.Mods {})
+    assert (vstack.page.detail.active_video(d.s) ?? vstack.page.detail.VideoState {}).playing
 
     // Step +1f / -1f via '.' and ','
     d.key(.Char { ch: '.' }, ui.Mods {})
