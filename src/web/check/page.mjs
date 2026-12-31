@@ -322,6 +322,16 @@ const CASES = {
       if (name === "phone") await hit(page, "Open navigation")
       await hit(page, "Settings")
       assert((await page.evaluate("location.search")).includes("view=settings"), "the address names it")
+      if (name === "phone") {
+        assert(!(await seen(page, "Colours")), "first the list of the parts")
+        await shot(page, "settings-list")
+        await hit(page, "Appearance")
+        assert((await page.evaluate("location.search")).includes("tab=appearance"), "the address names the part")
+        await page.evaluate("history.back()")
+        await until("the list again", async () => !(await seen(page, "Colours")))
+        await page.evaluate("history.forward()")
+        await until("the part again", () => seen(page, "Colours"))
+      }
       for (const choice of ["Dark", "Compact", "Full"]) await hit(page, choice)
       same(await page.evaluate("['color-scheme', 'density', 'radius'].map(key => localStorage.getItem('vstack-board.' + key))"), ["dark", "compact", "full"], "what is kept")
       await page.evaluate("location.reload()").catch(() => {})
