@@ -16,15 +16,21 @@ const BOSS = "chat:harbour", GULL = "chat:gull", WORKER = "chat:worker", TOLD = 
 const now = () => new Date().toISOString()
 
 const T3 = `import { appendFileSync, existsSync, readFileSync } from "node:fs"
+import { basename } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 const at = (name) => new URL(name, import.meta.url)
 if (existsSync(at("closed"))) { console.error("No running T3 Code server uses C:/harbour/t3."); process.exit(1) }
-const words = process.argv.slice(2), chat = words.at(-2), text = readFileSync(0, "utf8"), db = new DatabaseSync(at("statev2.sqlite"), { timeout: 5000 }), id = "m" + Date.now()
+const words = process.argv.slice(2), opens = words[1] === "start", text = readFileSync(0, "utf8"), id = "m" + process.pid + "-" + Date.now(), chat = opens ? "chat:new-" + id : words.at(-2)
+appendFileSync(at("asked"), words.join(" ") + (opens ? " in " + process.cwd() : "") + "\\n")
+if (opens && existsSync(at("unknown")) && readFileSync(at("unknown"), "utf8").split("\\n").includes(basename(process.cwd()))) { console.error("No T3 Code project matches '.'. Pass a project id or a path inside a project."); process.exit(1) }
+if (existsSync(at("nothing"))) { console.error("fetch failed"); process.exit(1) }
+if (opens && existsSync(at("slow"))) await new Promise((done) => setTimeout(done, 3000))
+const db = new DatabaseSync(at("statev2.sqlite"), { timeout: 5000 })
+if (opens) db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'x', NULL, NULL, '{}')").run(chat, text.split("\\n")[0])
 db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'r1', 'user', ?, ?, ?)").run(id, chat, new Date().toISOString(), new Date().toISOString(), JSON.stringify({ createdBy: "agent", text }))
 db.close()
-appendFileSync(at("asked"), words.join(" ") + "\\n")
 if (existsSync(at("lost"))) { console.error("fetch failed"); process.exit(1) }
-console.log(JSON.stringify({ threadId: chat, messageId: id, delivery: "started", runId: "r1" }))
+console.log(JSON.stringify(opens ? { threadId: chat, projectId: "p", runId: "r1" } : { threadId: chat, messageId: id, delivery: "started", runId: "r1" }))
 `
 let made = 0
 const site = () => {
@@ -58,12 +64,26 @@ const site = () => {
   project("gull-app", "GullStudio", "GLS", GULL, "https://example.test/birds/gull-works.git")
   did(BOSS, ["task", "add", "--title", "New port", "--goal", "The port is new", "--acceptance", "It answers"])
   const store = join(home, "veinstack.db")
+  const rows = (sql) => read(store, sql)
   const own = {
     root, chat, did, project, as,
-    write: (sql) => write(store, sql), rows: (sql) => read(store, sql), t3: (sql) => write(state, sql),
+    write: (sql) => write(store, sql), rows, t3: (sql) => write(state, sql),
+    /** T3 Code opens the chat of `words` when nobody waits for it any more. */
+    late: (words) => write(state, `INSERT INTO orchestration_v2_projection_threads VALUES ('chat:late', 'Late', 'x', NULL, NULL, '{}');
+      INSERT INTO orchestration_v2_projection_messages VALUES ('late', 'chat:late', 'r9', 'user', '${now()}', '${now()}', '${JSON.stringify({ createdBy: "agent", text: `Coordinator of Reef\n\n${words}` }).replaceAll("'", "''")}')`),
     got: () => read(state, "SELECT thread_id, payload_json FROM orchestration_v2_projection_messages ORDER BY created_at").map((row) => ({ chat: row.thread_id, text: JSON.parse(row.payload_json).text })),
     asked: () => (existsSync(join(t3, "asked")) ? readFileSync(join(t3, "asked"), "utf8").trim().split("\n").length : 0),
+    opened: () => (existsSync(join(t3, "asked")) ? readFileSync(join(t3, "asked"), "utf8").split("\n").filter((line) => line.startsWith("thread start")).map((line) => line.split(" in ")[1]) : []),
+    unknown: (...folders) => writeFileSync(join(t3, "unknown"), folders.join("\n")),
+    seat: (name) => rows("SELECT thread_id FROM coordinators c JOIN projects p ON p.id = c.project_id WHERE p.name = '" + name + "'")[0]?.thread_id ?? null,
     is: (name, on) => (on ? writeFileSync(join(t3, name), "") : rmSync(join(t3, name), { force: true })),
+    /** Without waiting for it, so that two go at once. */
+    telling: (who, args, cwd) => new Promise((done) => {
+      const ran = spawn(exe, args, { cwd: join(root, cwd), env: as(who) })
+      let text = ""
+      for (const from of [ran.stdout, ran.stderr]) from.on("data", (bytes) => { text += bytes })
+      ran.on("close", (code) => done({ bad: code !== 0, text }))
+    }),
     tell: (to, ...more) => chat(BOSS, ["coordinator", "tell", to, "--task", "HB-001", "--text", TOLD, ...more]),
     kept: () => ["coordinator_tells", "coordinator_messages"].map((table) => read(store, `SELECT count(*) AS n FROM ${table}`)[0].n),
     serve: async () => { const port = await freePort(); await start(exe, ["serve", "--port", String(port)], { cwd: join(root, "harbour"), env }) },
@@ -133,14 +153,110 @@ const cases = {
     assert(!own.tell("tide", "--prefix", "td").bad, "name and prefix together send it")
     same(own.got().map((it) => it.chat), ["chat:tide"], "to that one")
   },
-  "only who coordinates writes, and without a coordinator nothing waits"(own) {
+  "only who coordinates writes"(own) {
     const args = ["coordinator", "tell", "GullStudio", "--text", TOLD]
     nothing(own, own.chat(WORKER, args), "worker", "only the chat that coordinates Harbour (HB)")
     nothing(own, own.chat(null, args), "nobody", "only the chat that coordinates Harbour (HB)")
+    same(own.opened(), [], "and no chat is opened")
+  },
+  "without a coordinator one is opened, with the message in it"(own) {
     own.project("reef", "Reef", "RF")
-    nothing(own, own.tell("Reef"), "none", "no chat coordinates Reef (RF)", "nothing waits")
-    own.t3(`UPDATE orchestration_v2_projection_threads SET archived_at = 'x' WHERE thread_id = '${GULL}'`)
-    nothing(own, own.tell("GullStudio"), "archived", "archived or deleted")
+    const ran = own.tell("Reef")
+    assert(!ran.bad, "it goes", ran.text)
+    has(ran.text, "HB-M1 is in a new chat, “Coordinator of Reef”", "Nobody coordinated Reef (RF)", "uses quota", "link: t3code://threads/", "kept on HB-001")
+    const [one, ...more] = own.got()
+    same([more.length, one.chat, own.opened().length], [0, own.seat("Reef"), 1], "one chat, which coordinates and has it once")
+    has(one.text, '[["coordinate","--project","RF"],["models"]]', "For the coordinator of Reef (RF)", TOLD)
+    // What the message asks for works in that chat, wherever it is.
+    has(own.did(one.chat, ["coordinate", "--project", "RF"], "", own.root), "Reef")
+    same(JSON.parse(own.did(BOSS, ["task", "show", "HB-001", "--json"]).split("\n")[0]).told.map((it) => [it.thread, it.state]), [[one.chat, "sent"]], "the task keeps where")
+    has(own.tell("reef").text, "You already told it this, as HB-M1")
+    const next = own.chat(BOSS, ["coordinator", "tell", "Reef", "--text", "And more"])
+    has(next.text, "HB-M2 is in the chat that coordinates Reef")
+    same([own.got().map((it) => it.chat), own.opened().length], [[one.chat, one.chat], 1], "the next one goes to the same chat")
+  },
+  "with its chat archived or deleted a new one is opened"(own) {
+    for (const [i, how] of ["archived_at", "deleted_at"].entries()) {
+      const before = own.seat("GullStudio")
+      own.t3(`UPDATE orchestration_v2_projection_threads SET ${how} = 'x' WHERE thread_id = '${before}'`)
+      has(own.chat(BOSS, ["coordinator", "tell", "GullStudio", "--text", `${TOLD} ${i}`]).text, "is in a new chat")
+      const now = own.seat("GullStudio")
+      same([now === before, own.got().filter((it) => it.chat === now).length, own.got().length, own.opened().length], [false, 1, i + 1, i + 1], `after ${how}, in the new one and once`)
+    }
+  },
+  "a doubtful name opens nothing"(own) {
+    own.project("reef", "Reef", "RF")
+    own.write(`INSERT INTO projects (id, machine_id, name, prefix, root_path, created_at) VALUES ('old', 'm', 'reef', 'RFB', '${join(own.root, "reef-two").replaceAll("\\", "/")}', '${now()}')`)
+    nothing(own, own.tell("reeff"), "slip", "The closest")
+    nothing(own, own.tell("RF"), "prefix", "only the prefix")
+    nothing(own, own.tell("reef"), "two", "2 projects are called")
+    same(own.opened(), [], "no chat is opened")
+  },
+  async "two at once open one chat, and each arrives once"(own) {
+    own.project("reef", "Reef", "RF")
+    own.is("slow", true)
+    const all = await Promise.all([[BOSS, "harbour"], [GULL, "gull-app"], [BOSS, "harbour"], [GULL, "gull-app"]].map(([who, cwd], i) => own.telling(who, ["coordinator", "tell", "Reef", "--text", `Word ${i}`], cwd)))
+    for (const ran of all) assert(!ran.bad, "it is taken", ran.text)
+    same(all.filter((ran) => ran.text.includes("is in a new chat")).length, 1, "one of them says that it opened it")
+    has(all.find((ran) => !ran.text.includes("is in a new chat")).text, "another message is opening the chat")
+    same(own.opened().length, 1, "one chat")
+    same([...new Set(own.got().map((it) => it.chat))], [own.seat("Reef")], "all in the one that coordinates")
+    same([0, 1, 2, 3].map((i) => own.got().filter((it) => it.text.includes(`\nWord ${i}\n`)).length), [1, 1, 1, 1], "each once")
+    same(own.rows("SELECT state FROM coordinator_messages").map((it) => it.state), ["sent", "sent", "sent", "sent"], "and nothing is left waiting")
+  },
+  async "opened without an answer, it is found and not opened again"(own) {
+    own.project("reef", "Reef", "RF")
+    own.is("lost", true)
+    has(own.tell("Reef").text, "is in a new chat")
+    same([own.got().length, own.opened().length, own.got()[0].chat], [1, 1, own.seat("Reef")], "found in that same turn")
+  },
+  async "one that T3 Code got later is found before trying again"(own) {
+    own.project("reef", "Reef", "RF")
+    own.is("nothing", true)
+    has(own.tell("Reef").text, "T3 Code did not answer", "a new chat, because nobody coordinates it", "do not send it again")
+    // It says so of the second one too, which does not open another while the first may have.
+    has(own.chat(BOSS, ["coordinator", "tell", "Reef", "--text", "More"]).text, "HB-M2 is kept for Reef")
+    same([own.opened().length, own.seat("Reef")], [1, null], "asked once")
+    own.is("nothing", false)
+    own.late(own.rows("SELECT text FROM coordinator_messages ORDER BY created_at")[0].text)
+    await own.serve()
+    await until("both to arrive", () => own.rows("SELECT state FROM coordinator_messages").every((it) => it.state === "sent"), 100_000)
+    same([own.opened().length, own.seat("Reef"), own.got().map((it) => it.chat)], [1, "chat:late", ["chat:late", "chat:late"]], "no other chat, and what waited is there too")
+  },
+  "one that may have opened it is not taken back when it did"(own) {
+    own.project("reef", "Reef", "RF")
+    own.is("nothing", true)
+    own.tell("Reef")
+    has(own.did(BOSS, ["coordinator", "withdraw", "HB-M1"]), "taken back")
+    same([own.kept()[1], own.seat("Reef")], [0, null], "it is gone")
+    own.chat(BOSS, ["coordinator", "tell", "Reef", "--text", "Another"])
+    own.late(own.rows("SELECT text FROM coordinator_messages")[0].text)
+    has(own.chat(BOSS, ["coordinator", "withdraw", "HB-M2"]).text, "had already arrived")
+    same(own.seat("Reef"), "chat:late", "and its chat coordinates")
+  },
+  async "with T3 Code closed the chat is opened when it opens"(own) {
+    own.project("reef", "Reef", "RF")
+    own.is("closed", true)
+    has(own.tell("Reef").text, "T3 Code is not open", "a new chat, because nobody coordinates it")
+    await own.serve()
+    own.is("closed", false)
+    await until("it to arrive", () => own.rows("SELECT state FROM coordinator_messages")[0].state === "sent", 75_000)
+    same([own.got().length, own.opened().length, own.got()[0].chat], [1, 1, own.seat("Reef")], "one chat, once")
+  },
+  "a folder that T3 Code does not know gives way to the other repositories, and none is tried again"(own) {
+    own.project("reef", "Reef", "RF")
+    const api = join(own.root, "reef-api")
+    mkdirSync(api)
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: api })
+    own.did(null, ["project", "repo", "add", api], "", join(own.root, "reef"))
+    own.unknown("reef", "reef-api")
+    const ran = own.tell("Reef")
+    has(ran.text, "HB-M1 did not arrive to Reef (RF)", "T3 Code has no project with", "reef-api", "Nothing waits", "solve that in T3 Code")
+    same([own.kept(), own.got(), own.opened().length, own.seat("Reef")], [[1, 0], [], 2, null], "each folder once, and nothing is left to send")
+    own.unknown("reef")
+    has(own.tell("Reef").text, "HB-M2 is in a new chat")
+    same(own.opened().slice(2).map((it) => it.split(/[\\/]/).at(-1)), ["reef", "reef-api"], "in the repository that it knows")
+    same([own.got().length, own.got()[0].chat], [1, own.seat("Reef")], "once")
   },
   "coordinate names the others and what to do with a wrong name"(own) {
     const text = own.did(BOSS, ["coordinate"])

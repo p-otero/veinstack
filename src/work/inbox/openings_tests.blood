@@ -1,0 +1,109 @@
+namespace vstack.work
+
+/// Opens a chat for whoever asks, or refuses to, and keeps what it was asked.
+priv struct Doorman { opens: bool, seen: Vec<str> }
+
+priv layer Door(fake: std.sync.Shared<std.sync.Mutex<Doorman>>): T3Sender {
+    fn send(thread: str, text: str) -> vstack.store.NoticeResult {
+        let _ = knock(fake, "$thread < $text")
+        .Sent { delivery: "started", message_id: "m", run_id: .None }
+    }
+    fn start_clean(thread: str, text: str) -> vstack.store.NoticeResult { .Failed { error_kind: "rejected", reason: .None } }
+    fn open(folder: str, text: str) -> Opened { if knock(fake, "open $folder") { .Started { thread: "fresh" } } else { .Refused { error_kind: .Rejected, reason: "no" } } }
+}
+
+/// Whether it opens.
+priv fn knock(fake: std.sync.Shared<std.sync.Mutex<Doorman>>, line: str) -> bool {
+    std.sync.Shared.with_mutex(fake, |mut own: Doorman| -> bool {
+        own.seen.push(line.clone())
+        own.opens
+    })
+}
+
+priv fn doorman(opens: bool) -> std.sync.Shared<std.sync.Mutex<Doorman>> { std.sync.Shared.new_mutex(Doorman { opens, seen: [] }) }
+
+priv fn seen_at_door(fake: std.sync.Shared<std.sync.Mutex<Doorman>>) -> Vec<str> { std.sync.Shared.with_mutex(fake, |mut own: Doorman| -> Vec<str> { own.seen.clone() }) }
+
+priv fn queued(project: str, text: str) -> vstack.contracts.CoordinatorMessage needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.insert_message(vstack.store.InsertMessageInput { project_id: project.clone(), machine_id: "m", thread_id: vstack.store.TO_OPEN, text: text.clone() })?
+}
+
+test "only the oldest message opens the chat, and nobody else while it is at it" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-opening-turn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), [])?
+        let door = doorman(true)
+        defer std.sync.Shared.release_mutex(move door)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/none/demo")?
+                provide { Door(door) } {
+                    let (first, second) = (queued(project, "One")?, queued(project, "Two")?)
+                    assert !vstack.store.claim_opening(second)? && vstack.store.claim_opening(first)?
+                    assert !vstack.store.claim_opening(first)? && !vstack.store.claim_opening(second)?
+                    assert deliver_message(state, second)? is .None && seen_at_door(door).is_empty()
+                    // Its sender ended half way: after a while another look goes on with it, and the rest follow.
+                    provide { Later(STALE_SENDING_MS + 1000) } { drain_coordinator_messages("", state, DrainLimits {})? }
+                    assert seen_at_door(door) == ["open C:/none/demo", "fresh < Two"]
+                    assert vstack.store.seat(project)?.thread_id == .Some("fresh")
+                    assert vstack.store.messages_to_open(project)?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "a chat that begins to coordinate meanwhile keeps the project" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-opening-seat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), [])?
+        let door = doorman(true)
+        defer std.sync.Shared.release_mutex(move door)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/none/demo")?
+                provide { Door(door) } {
+                    let first = queued(project, "One")?
+                    assert vstack.store.claim_opening(first)?
+                    let _ = vstack.store.take_seat(project, "theirs")?
+                    let done = settle_opening(state, first, "fresh")?
+                    assert done.thread_id == "fresh" && done.state is .Sent && opened_a_chat(done)
+                    assert vstack.store.seat(project)?.thread_id == .Some("theirs")
+                    // From then on it goes there, and no chat is opened.
+                    assert deliver_message(state, queued(project, "Two")?)? is .Some(own) && own.thread_id == "theirs" && !opened_a_chat(own)
+                    assert seen_at_door(door) == ["theirs < Two"]
+                }
+            }
+        }
+    }
+}
+
+test "a refusal is not tried again, and does not stop who comes after" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-opening-refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), [])?
+        let refuses = doorman(false)
+        defer std.sync.Shared.release_mutex(move refuses)
+        let opens = doorman(true)
+        defer std.sync.Shared.release_mutex(move opens)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let project = new_project("C:/none/demo")?
+                let first = queued(project, "One")?
+                provide { Door(refuses) } {
+                    assert deliver_message(state, first)? is .Some(own) && own.error_kind is .Some(.Rejected)
+                    provide { Later(3_600_000) } { drain_coordinator_messages("", state, DrainLimits {})? }
+                    assert seen_at_door(refuses).len() == 1
+                }
+                provide { Door(opens) } {
+                    assert deliver_message(state, queued(project, "Two")?)? is .Some(own) && own.state is .Sent
+                    // The refused one is over: it does not follow.
+                    assert seen_at_door(opens) == ["open C:/none/demo"]
+                }
+            }
+        }
+    }
+}
