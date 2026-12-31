@@ -1,0 +1,140 @@
+/// The program that T3 Code starts for Claude, «Command» in its settings. T3 Code reads its settings again as soon as they
+/// are saved and then ends every chat of a provider that changed, so whoever writes here looks first at who works.
+namespace vstack.sources
+
+priv const CLAUDE: str = "claudeAgent"
+/// What T3 Code starts when nobody wrote a Command.
+priv const PLAIN_CLAUDE: str = "claude"
+/// Pull requests that T3 Code itself looks after: no process of the chat does it.
+priv const WATCHED_PULL_REQUEST: str = "pull-request-watch:"
+
+/// The settings of T3 Code with another Command for Claude.
+pub struct CommandChange {
+    pub settings: std.json.Value,
+    pub changed: bool = false,
+    /// The accounts of Claude that keep a Command the person wrote.
+    pub kept: Vec<str> = [],
+}
+
+pub fn t3_settings_path(state: str) -> str { child(parent_of(state), "settings.json") }
+
+priv fn without(record: std.json.Value, name: str) -> std.json.Value {
+    let out = std.json.object()
+    if record is .Object { keys, values } {
+        for i in 0u64..keys.len() { if keys[i] != name { out.push(keys[i], values[i]) } }
+    }
+    out.finish()
+}
+
+priv fn field_of(record: std.json.Value, name: str) -> std.json.Value { vstack.domain.object_field(record, name) ?? std.json.object().finish() }
+
+priv fn same_path(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a.replace("/", "\\"), b.replace("/", "\\")) }
+
+/// One account of Claude, with `program` or without it; none when it stays as it is.
+priv fn account_with(account: std.json.Value, program: str, on: bool, mut kept: bool) -> Option<std.json.Value> {
+    let config = field_of(account, "config")
+    let command = (vstack.domain.text_field(config, "binaryPath") ?? "").trim()
+    let ours = same_path(command, program)
+    if !on {
+        if !ours { return .None }
+        let rest = without(config, "binaryPath")
+        return .Some(if rest.len() == 0 { without(account, "config") } else { with_field(account, "config", rest) })
+    }
+    if ours { return .None }
+    if !command.is_empty() && command != PLAIN_CLAUDE { kept = true; return .None }
+    .Some(with_field(account, "config", with_field(config, "binaryPath", .Str(program.clone()))))
+}
+
+/// Puts `program` as the Command of every account of Claude that has none, or takes it away from those that have it.
+pub fn change_command(settings: std.json.Value, program: str, on: bool) -> CommandChange {
+    let out = CommandChange { settings: settings.clone() }
+    let accounts = field_of(settings, "providerInstances")
+    // T3 Code has that account although nobody wrote it down.
+    if on && accounts.get_view(CLAUDE) is .None { accounts = with_field(accounts, CLAUDE, with_field(std.json.object().finish(), "driver", .Str(CLAUDE))) }
+    let .Object { keys, values } = accounts else { return out }
+    let changed = accounts.clone()
+    for i in 0u64..keys.len() {
+        if vstack.domain.text_field(values[i], "driver") != .Some(CLAUDE) { continue }
+        let own = false
+        if account_with(values[i], program, on, mut own) is .Some(account) {
+            changed = with_field(changed, keys[i], account)
+            out.changed = true
+        }
+        if own { out.kept.push(vstack.domain.text_field(values[i], "displayName") ?? keys[i].clone()) }
+    }
+    if out.changed { out.settings = with_field(settings, "providerInstances", changed) }
+    out
+}
+
+/// The settings of T3 Code, which writes only what is not its default. Why, when they are not ours to change.
+pub fn read_t3_settings(state: str) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let path = t3_settings_path(state)
+    if !path_exists(path) { return std.json.object().finish() }
+    let settings = json_file(path) ?? fail Failed { message: "the settings of T3 Code in $path cannot be read" }
+    if field_of(settings, "providers").len() > 0 { fail Failed { message: "T3 Code has not been opened since a version whose settings were others" } }
+    settings
+}
+
+/// In one go: T3 Code reads the file while it is written.
+pub fn write_t3_settings(state: str, settings: std.json.Value) needs { std.sys.Fs } fails { Failed } {
+    let path = t3_settings_path(state)
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? path
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(real, "${std.json.encode_pretty(settings)}\n")
+    if written is .Err(e) { fail Failed { message: "the settings of T3 Code cannot be written: $e" } }
+}
+
+/// Whether the T3 Code that wrote `state` has ended. False also when it cannot be told.
+priv fn t3_ended(state: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(server) = json_file(child(parent_of(state), "server-runtime.json")) else { return false }
+    let .Some(pid) = vstack.domain.token_count(server, "pid") else { return false }
+    if pid <= 0 { return false }
+    let asked: Result<(), std.os.Errno> = try std.sys.Process.kill(pid.to_u64(), 0)
+    match asked { .Ok(_) => false, .Err(e) => e.code != std.os.EPERM }
+}
+
+@derive(sql.Row)
+priv struct WorkingRow {
+    priv thread_id: Cell,
+    priv payload_json: Cell,
+}
+
+/// Every chat that T3 Code would cut: those with a turn that goes on or about to, and those that left something running.
+priv fn chats_at_work() -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Vec<str> = []
+    // A state that a later T3 Code adds counts as work.
+    for row in source_rows<WorkingRow>(sql"SELECT thread_id, payload_json FROM orchestration_v2_projection_runs WHERE completed_at IS NULL AND status NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'rolled_back')")? {
+        // A message that the person keeps for later.
+        if object_of(row.payload_json) is .Some(run) && flag_field(run, "queueHeld") { continue }
+        add_new(mut out, id_of(row.thread_id) ?? "")
+    }
+    if !has_table("orchestration_v2_projection_provider_sessions")? || !has_table("orchestration_v2_projection_provider_threads")? { return out }
+    for row in source_rows<WorkingRow>(sql"SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads
+        WHERE provider_session_id IN (SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error'))")? {
+        let .Some(whole) = object_of(row.payload_json) else { continue }
+        for task in list_field(whole, "pendingBackgroundTasks") {
+            if !(vstack.domain.text_field(task, "taskId") ?? "").starts_with(WATCHED_PULL_REQUEST) { add_new(mut out, id_of(row.thread_id) ?? "") }
+        }
+    }
+    if !has_table("orchestration_v2_projection_turn_items")? { return out }
+    for row in source_rows<WorkingRow>(sql"SELECT DISTINCT thread_id, NULL AS payload_json FROM orchestration_v2_projection_turn_items
+        WHERE type = 'command_execution' AND status IN ('pending', 'running', 'waiting') AND thread_id IN
+            (SELECT thread_id FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error'))")? {
+        add_new(mut out, id_of(row.thread_id) ?? "")
+    }
+    out
+}
+
+priv fn add_new(mut list: Vec<str>, id: str) { if !list.contains(id) { list.push(id.clone()) } }
+
+/// How many chats of T3 Code work now, none of them if it is closed. Read-only.
+pub fn working_chats(state: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, vstack.sqlite.Sys } fails { vstack.contracts.VstackError } {
+    if t3_ended(state) { return 0 }
+    read_source(state) {
+        try {
+            provide { vstack.sqlite.Open(state, open_source()), Snapshot } { .Ok(chats_at_work()?.len()) }
+        } catch {
+            vstack.contracts.VstackError { code, message } => .Err(vstack_error(code, message)),
+            e => .Err(open_error(e)),
+        }
+    }?
+}

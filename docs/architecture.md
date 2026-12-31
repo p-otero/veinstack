@@ -314,8 +314,9 @@ un turno para buscarla.
 
 ### El hilo que coordina arranca ligero
 
-T3 Code deja elegir qué programa arranca cada proveedor («Command»). `vstack launcher` deja en
-`%LOCALAPPDATA%\VeinStack\launcher\vstack-claude.exe` el de Claude (`src/launcher`) y dice su ruta; en T3 Code la pone la persona.
+T3 Code deja elegir qué programa arranca cada proveedor («Command»). VeinStack deja en
+`%LOCALAPPDATA%\VeinStack\launcher\vstack-claude.exe` el de Claude (`src/launcher`) y pone su ruta en los ajustes de T3 Code. Lo hacen
+el instalador, `vstack setup`, `vstack update`, la ventana y el servidor, y a mano `vstack launcher`.
 
 - **Mira qué hilo es** (`T3CODE_THREAD_ID`) y si coordina ahora un proyecto, en `coordinators`, solo leyendo. Si coordina, Claude arranca
   con el buscador de herramientas, VeinStack y T3 Code: sin consola, ficheros, skills ni conectores. Lo que T3 Code puso en `--settings` se
@@ -329,7 +330,20 @@ T3 Code deja elegir qué programa arranca cada proveedor («Command»). `vstack 
   Claude dentro hace que tampoco Claude quede vivo si T3 Code mata al arrancador. Lo que Claude arranca queda fuera de ese trabajo.
 - Es un `.exe` aparte, de medio mega, porque va delante de todos los chats. `vstack serve` lo pone al día tras una actualización.
 - Busca `claude.exe` en el PATH, también el que deja npm, y luego en `~/.local/bin`.
-- Desinstalar VeinStack lo deja en su sitio: sin él, T3 Code no podría arrancar Claude hasta vaciar «Command».
+
+Cómo entra y sale de los ajustes de T3 Code (`t3_command.blood` y `launcher.blood`):
+
+- **Nunca mientras alguien trabaja.** T3 Code lee `settings.json` en cuanto se guarda y cierra los chats del proveedor que cambia. Antes de
+  escribir se mira su base, solo leyendo, dos veces en dos segundos: ningún turno abierto, de ningún proveedor, ni nada en segundo plano.
+  Si la base no se entiende, no se escribe. Con T3 Code cerrado se escribe sin más.
+- **Si hay alguien, espera y lo dice**: en la orden, en el registro del servidor y, una vez, al chat que coordina (`LAUNCHER`). La ventana
+  y el servidor vuelven a mirar cada 15 segundos.
+- **Se hace una vez.** `~/.veinstack/launcher.json` guarda lo que quiere la persona y si ya está. Un «Command» que ella escribió no se
+  toca, y uno que vacía después se queda vacío.
+- **Antes de ponerlo se prueba** que el arrancador encuentra Claude. Si no, T3 Code se queda como estaba.
+- **Al quitarlo, primero se vacía «Command» y luego se borra el programa.** El desinstalador espera a que nadie trabaje; en silencio, no
+  puede preguntar y deja el arrancador donde T3 Code lo busca.
+- **Unos datos aparte no tocan el T3 Code de la persona**: con otro `VSTACK_HOME` hace falta también `VSTACK_T3_STATE`.
 
 ### Las pruebas fuera del chat
 

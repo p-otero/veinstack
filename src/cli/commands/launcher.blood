@@ -1,16 +1,61 @@
-/// The program that T3 Code starts instead of Claude, which this one carries. T3 Code keeps its path, so it never moves.
+/// The program that T3 Code starts instead of Claude, which this one carries, and the Command of T3 Code that names it.
+/// T3 Code keeps its path, so it never moves.
 namespace vstack
 
 priv const CARRIED_LAUNCHER: str = "launcher/vstack-claude.exe"
+priv const LOOK_NS: u64 = 15_000_000_000
+/// A chat that has just ended a turn may be about to start another.
+priv const QUIET_MS: i64 = 2_000
+/// T3 Code reads its settings a tenth of a second after they are saved, and may have been saving its own.
+priv const TAKEN_MS: i64 = 1_500
+priv const CLAUDE_MS: u64 = 20_000
+/// What `vstack launcher off --now` ends with when chats work.
+priv const STILL_WORKING: u8 = 3
+
+/// What the person wants of the launcher and whether T3 Code already has it. Once it has, nobody writes there again:
+/// a Command that the person empties stays empty.
+@derive(std.Json)
+priv struct LauncherNote {
+    on: bool = true,
+    done: bool = false,
+    /// Uninstalling took it away, so installing puts it back.
+    removed: bool = false,
+    /// The chat that coordinates has been told that it waits.
+    told: bool = false,
+    @std.Json(omit_empty: true) say: Option<str> = .None,
+}
 
 @derive(std.Json)
-priv struct LauncherJson { command: str }
+priv struct LauncherJson { command: str, on: bool, state: str, working: u64, kept: Vec<str> }
+
+priv enum LauncherEnd {
+    Done { changed: bool, kept: Vec<str> },
+    /// Changing it now would end the chats that work.
+    Waits { working: u64 },
+    /// T3 Code has never been opened here.
+    WithoutT3,
+    /// Data of its own, as in a test, never changes the T3 Code of the person.
+    Apart,
+}
 
 priv fn launcher_folder() -> str needs { std.sys.Env } { child_path(child_path(std.sys.Env.var("LOCALAPPDATA") ?? child_path(user_home(), "AppData/Local"), "VeinStack"), "launcher") }
 
 priv fn launcher_file() -> str needs { std.sys.Env } { child_path(launcher_folder(), "vstack-claude.exe") }
 
 priv fn launcher_failed(message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "launcher_failed", message: message.clone() } }
+
+priv fn launcher_note_file(home: str) -> str { child_path(home, "launcher.json") }
+
+priv fn read_launcher_note(home: str) -> Option<LauncherNote> needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(launcher_note_file(home))
+    let .Some(bytes) = read else { return .None }
+    (try std.json.decode<LauncherNote>(std.text.from_utf8_lossy(bytes))).ok()
+}
+
+priv fn write_launcher_note(home: str, note: LauncherNote) needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(home)) is .Err(_) { return }
+    let _ = (try std.sys.Fs.write_atomic(launcher_note_file(home), std.json.encode(note))).is_ok()
+}
 
 /// Leaves there the launcher of this version. Chats that run through the one before go on with it.
 priv fn place_launcher() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError } {
@@ -36,10 +81,175 @@ priv fn refresh_launcher() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.s
     if vstack.sources.path_exists(launcher_file()) { let _ = (try place_launcher()).is_ok() }
 }
 
-/// `vstack launcher`.
-priv fn launcher(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError, vstack.contracts.VstackError } {
-    let _ = parse(argv, "launcher", 0)?
-    place_launcher()?
-    let file = launcher_file()
-    emit(cli, LauncherJson { command: file.clone() }, "$file\n  In T3 Code, Settings > Providers > Claude, write that path in Command. From then on the chat that coordinates starts with VeinStack and T3 Code's tools only, the next time it starts clean; every other chat starts as before. To undo it, empty Command.")
+/// Only once no Command names it. A chat that has just been ended may hold it a little longer.
+priv fn remove_launcher() needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let place = launcher_file()
+    for _try in 0u64..20 {
+        if !vstack.sources.path_exists(place) || (try std.sys.Fs.remove(place)) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    vstack.update.sweep(place)
+    if (try std.sys.Fs.list(launcher_folder())) is .Ok(left) && left.is_empty() { let _ = (try std.sys.Fs.remove_tree(launcher_folder())).is_ok() }
+}
+
+/// T3 Code would be left without Claude if the launcher did not find it.
+priv fn launcher_starts_claude() -> bool needs { std.sys.Env, std.sys.Process } {
+    let command = std.sys.command(launcher_file())
+    command.args = ["--version"]
+    command.timeout_ns = CLAUDE_MS * 1_000_000
+    let ran: Option<std.sys.BytesOutput> = try std.sys.run_bytes(command, 65_536)
+    if ran is .Some(output) { output.status is .Code(0) } else { false }
+}
+
+priv bundle Settling = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vstack.sqlite.Sys }
+
+priv fn follows_t3(home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Env.var("VSTACK_T3_STATE") ?? "").is_empty() { return true }
+    std.text.lower(vstack.sources.resolve_path(home)) == std.text.lower(vstack.sources.resolve_path(child_path(user_home(), ".veinstack")))
+}
+
+priv fn command_change(state: str, on: bool) -> vstack.sources.CommandChange needs { std.sys.Env, std.sys.Fs } fails { vstack.sources.Failed } {
+    vstack.sources.change_command(vstack.sources.read_t3_settings(state)?, launcher_file(), on)
+}
+
+/// Leaves the Command of T3 Code as the person wants it, unless some chat works.
+priv fn settle_launcher(home: str, on: bool) -> LauncherEnd needs { Settling } fails { vstack.contracts.VstackError } {
+    if !follows_t3(home) { return .Apart }
+    let state = vstack.sources.t3_state_path()
+    if !vstack.sources.path_exists(state) {
+        if !on { remove_launcher() }
+        return .WithoutT3
+    }
+    try {
+        let change = command_change(state, on)?
+        if on && !change.changed && change.kept.is_empty() && !vstack.sources.path_exists(launcher_file()) { place_launcher()? }
+        if change.changed {
+            let working = vstack.sources.working_chats(state)?
+            if working > 0 { return .Waits { working } }
+            if on {
+                place_launcher()?
+                if !launcher_starts_claude() { fail launcher_failed("the launcher does not find Claude on this computer, so T3 Code keeps starting it by itself") }
+            }
+            std.sys.Clock.sleep(std.time.millis(QUIET_MS))
+            let last = command_change(state, on)?
+            working = vstack.sources.working_chats(state)?
+            if working > 0 { return .Waits { working } }
+            vstack.sources.write_t3_settings(state, last.settings)?
+            std.sys.Clock.sleep(std.time.millis(TAKEN_MS))
+            if command_change(state, on)?.changed { return .Waits { working: 0 } }
+        }
+        if !on { remove_launcher() }
+        .Done { changed: change.changed, kept: change.kept.clone() }
+    } catch {
+        vstack.sources.Failed { message } => fail launcher_failed(message)
+        vstack.contracts.VstackError { code, message } => fail vstack.contracts.VstackError { code, message }
+    }
+}
+
+priv fn waits_text(on: bool, working: u64) -> str {
+    let who = if working == 0 { "T3 Code was saving its settings" } else if working == 1 { "1 chat works in T3 Code" } else { "$working chats work in T3 Code" }
+    let what = if on { "start through VeinStack" } else { "start by itself again" }
+    "$who, and the change would end what it does. Claude will $what as soon as nobody works: VeinStack does it alone while its board or its window is open."
+}
+
+priv fn settled_text(on: bool, settled: LauncherEnd) -> str {
+    match settled {
+        .Waits { working } => waits_text(on, working),
+        .WithoutT3 => "T3 Code has not been opened on this computer, so there is nothing to change",
+        .Apart => "this VSTACK_HOME is not the usual one, so no T3 Code is changed; name one with VSTACK_T3_STATE",
+        .Done { kept, .. } => {
+            let own = if kept.is_empty() { "" } else { "\n  ${std.text.join(kept, ", ")} keeps the Command that you wrote in T3 Code" }
+            if !on { "T3 Code starts Claude by itself again" }
+            else if !kept.is_empty() { "T3 Code has a Command of yours for Claude, and VeinStack leaves it$own" }
+            else { "T3 Code starts Claude through VeinStack: the chat that coordinates has fewer tools from its next start, and any other starts as before\n  undo it  vstack launcher off" }
+        },
+    }
+}
+
+priv fn settled_name(settled: LauncherEnd) -> str { match settled { .Done { .. } => "done", .Waits { .. } => "waits", .WithoutT3 => "no_t3", .Apart => "apart" } }
+
+/// Leaves it so and keeps in mind what is left to do.
+priv fn ask_launcher(home: str, on: bool) -> LauncherEnd needs { Settling } fails { vstack.contracts.VstackError } {
+    if follows_t3(home) { write_launcher_note(home, LauncherNote { on }) }
+    let settled = settle_launcher(home, on)?
+    if settled is .Done { .. } { write_launcher_note(home, LauncherNote { on, done: true }) }
+    settled
+}
+
+/// What installing and updating do, unless the person has already said something about it. None when there is nothing to do.
+priv fn offer_launcher(home: str) -> Option<LauncherEnd> needs { Settling } fails { vstack.contracts.VstackError } {
+    if read_launcher_note(home) is .Some(note) && !note.removed && (note.done || !note.on) { return .None }
+    .Some(ask_launcher(home, true)?)
+}
+
+/// Before the program goes away. While chats work nothing changes, and the launcher stays, because T3 Code needs it.
+priv fn take_launcher_away(home: str) -> LauncherEnd needs { Settling } fails { vstack.contracts.VstackError } {
+    let settled = settle_launcher(home, false)?
+    if settled is .Done { .. } { write_launcher_note(home, LauncherNote { on: false, done: true, removed: true }) }
+    settled
+}
+
+/// Beside the board and the window: does what is left to do once no chat works.
+priv fn keep_launcher(home: str, stopping: std.sync.Channel<bool>) needs { Settling } {
+    if !follows_t3(home) { return }
+    let trouble = ""
+    loop {
+        let note = read_launcher_note(home) ?? LauncherNote {}
+        if !note.done {
+            let settled: Result<LauncherEnd, vstack.contracts.VstackError> = try settle_launcher(home, note.on)
+            match settled {
+                .Ok(.Done { changed, kept }) => {
+                    let text = settled_text(note.on, .Done { changed, kept: kept.clone() })
+                    note.done = true
+                    if changed {
+                        note.say = .Some(text.lines()[0].clone())
+                        vstack.board.log_line(home, "launcher: ${text.lines()[0]}")
+                    }
+                    write_launcher_note(home, note)
+                },
+                .Ok(.Waits { working }) => if !note.told {
+                    note.told = true
+                    note.say = .Some(waits_text(note.on, working))
+                    vstack.board.log_line(home, "launcher: ${waits_text(note.on, working)}")
+                    write_launcher_note(home, note)
+                },
+                .Ok(_) => (),
+                .Err(e) => {
+                    if e.message != trouble { vstack.board.log_line(home, "launcher: ${e.message}") }
+                    trouble = e.message.clone()
+                },
+            }
+        }
+        if stopping.recv_timeout(LOOK_NS) is .Err(.Closed) { return }
+    }
+}
+
+/// What the chat that coordinates has to tell the person of it, said once.
+priv fn take_launcher_news(home: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(note) = read_launcher_note(home) else { return .None }
+    let say = note.say.clone() ?? return .None
+    note.say = .None
+    write_launcher_note(home, note)
+    .Some("LAUNCHER: $say Tell the person in one line.")
+}
+
+/// `vstack launcher [off]`.
+priv fn launcher(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError, ExitStatus, vstack.contracts.VstackError } {
+    let a = parse(argv, "launcher", 1)?
+    let on = a.positionals.is_empty()
+    if !on && a.positionals[0] != "off" { fail UsageError { message: "vstack launcher takes only 'off'" } }
+    if a.flag("auto") {
+        if offer_launcher(cli.home)? is .Some(settled) { tell_settled(cli, on, settled) }
+        return
+    }
+    if on { place_launcher()? }
+    let settled = if !on && a.flag("now") { take_launcher_away(cli.home)? } else { ask_launcher(cli.home, on)? }
+    tell_settled(cli, on, settled)
+    if a.flag("now") && settled is .Waits { .. } { fail ExitStatus { code: STILL_WORKING } }
+}
+
+priv fn tell_settled(cli: Cli, on: bool, settled: LauncherEnd) needs { System } {
+    let kept: Vec<str> = if settled is .Done { kept, .. } { kept.clone() } else { [] }
+    let working: u64 = if settled is .Waits { working } { working } else { 0 }
+    emit(cli, LauncherJson { command: launcher_file(), on, state: settled_name(settled), working, kept }, settled_text(on, settled))
 }

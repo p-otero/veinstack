@@ -1,0 +1,88 @@
+namespace vstack.sources
+
+priv const OURS: str = r"C:\Users\ada\AppData\Local\VeinStack\launcher\vstack-claude.exe"
+
+/// What the settings say once changed, whether anything changed, and who keeps their own Command.
+priv fn changed(text: str, on: bool) -> (str, bool, Vec<str>) {
+    let out = change_command(vstack.domain.parse_json_object(.Some(text.clone())) ?? .Null, OURS, on)
+    (std.json.encode(out.settings), out.changed, out.kept)
+}
+
+priv const QUOTED: str = r#""C:\\Users\\ada\\AppData\\Local\\VeinStack\\launcher\\vstack-claude.exe""#
+
+test "the Command is put in every account of Claude that has none, and nothing else changes" {
+    let bare = changed("{}", true)
+    assert bare.0 == "{\"providerInstances\":{\"claudeAgent\":{\"driver\":\"claudeAgent\",\"config\":{\"binaryPath\":$QUOTED}}}}" && bare.1
+    let many = changed(r#"{"zeta":1.50,"providerInstances":{"codex":{"driver":"codex"},"claudeAgent":{"driver":"claudeAgent","enabled":true,"config":{"launchArgs":"","binaryPath":"claude"}},"work":{"driver":"claudeAgent"}},"alfa":[1]}"#, true)
+    assert many.0 == "{\"zeta\":1.50,\"providerInstances\":{\"codex\":{\"driver\":\"codex\"},\"claudeAgent\":{\"driver\":\"claudeAgent\",\"enabled\":true,\"config\":{\"launchArgs\":\"\",\"binaryPath\":$QUOTED}},\"work\":{\"driver\":\"claudeAgent\",\"config\":{\"binaryPath\":$QUOTED}}},\"alfa\":[1]}"
+    assert many.2 == [] && !changed(many.0, true).1
+}
+
+test "a Command of the person stays, on and off" {
+    let own = r#"{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","displayName":"Claude","config":{"binaryPath":"D:\\own\\claude.exe"}}}}"#
+    assert changed(own, true) == (own.clone(), false, ["Claude"])
+    assert changed(own, false) == (own.clone(), false, [])
+}
+
+test "taking it away leaves what was there" {
+    let before = r#"{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","enabled":true},"work":{"driver":"claudeAgent","config":{"launchArgs":"--x"}}}}"#
+    assert changed(changed(before, true).0, false) == (before.clone(), true, [])
+    assert !changed("{}", false).1
+}
+
+test "settings that cannot be read or are of an old version are left alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-command")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = child(dir.path(), "statev2.sqlite")
+        assert std.json.encode(read_t3_settings(state)?) == "{}"
+        for text in ["{", r#"{"providers":{"claudeAgent":{"binaryPath":"x"}}}"#] {
+            write_file(t3_settings_path(state), text)?
+            assert (try read_t3_settings(state)) is .Err(_)
+        }
+        write_t3_settings(state, change_command(std.json.object().finish(), OURS, true).settings)?
+        assert !change_command(read_t3_settings(state)?, OURS, true).changed
+    }
+}
+
+priv fn count_with(statements: Vec<str>, server: str = "") -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, vstack.sqlite.Sys } fails { std.sys.IoError, sql.Error, vstack.contracts.VstackError } {
+    let dir = std.r#test.TempDir.with_prefix("vstack-working")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = child(dir.path(), "statev2.sqlite")
+    provide { vstack.sqlite.Open(file, vstack.sqlite.Options {}) } {
+        sql.exec_script("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, completed_at TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT, thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_session_id TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT);
+            INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('live', 'a', 'ready'), ('gone', 'b', 'stopped');")?
+        for statement in statements { let _ = sql.exec(statement, [])? }
+    }
+    if !server.is_empty() { write_file(child(dir.path(), "server-runtime.json"), server)? }
+    working_chats(file)?
+}
+
+test "a chat works while its turn goes on or something it left still runs" {
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let runs = "INSERT INTO orchestration_v2_projection_runs VALUES"
+        let threads = "INSERT INTO orchestration_v2_projection_provider_threads VALUES"
+        let items = "INSERT INTO orchestration_v2_projection_turn_items VALUES"
+        assert count_with(["$runs ('a', 'completed', '2026-01-01', '{}'), ('b', 'failed', NULL, '{}'), ('c', 'queued', NULL, '{\"queueHeld\":true}')"])? == 0
+        assert count_with(["$runs ('a', 'running', NULL, '{}'), ('a', 'queued', NULL, '{}'), ('b', 'waiting', NULL, '{}'), ('c', 'dreaming', NULL, '{}')"])? == 3
+        assert count_with(["$threads ('a', 'live', '{\"pendingBackgroundTasks\":[{\"taskId\":\"t\",\"kind\":\"command\"}]}'), ('b', 'gone', '{\"pendingBackgroundTasks\":[{\"taskId\":\"t\"}]}')"])? == 1
+        assert count_with(["$threads ('a', 'live', '{\"pendingBackgroundTasks\":[{\"taskId\":\"pull-request-watch:1\"}]}')"])? == 0
+        assert count_with(["$items ('a', 'command_execution', 'running'), ('b', 'command_execution', 'running'), ('a', 'todo_list', 'running')"])? == 1
+        let open: Vec<str> = ["$runs ('a', 'running', NULL, '{}')"]
+        assert count_with(open, "{\"pid\":${std.sys.Process.pid()}}")? == 1
+        assert count_with(open, "{\"pid\":4294967294}")? == 0
+    }
+}
+
+test "a T3 Code whose data are others is never taken for one where nobody works" {
+    provide { std.sys.Host, vstack.sqlite.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-foreign")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = child(dir.path(), "statev2.sqlite")
+        provide { vstack.sqlite.Open(file, vstack.sqlite.Options {}) } { sql.exec_script("CREATE TABLE other (x TEXT)")? }
+        assert (try working_chats(file)) is .Err(_)
+    }
+}
