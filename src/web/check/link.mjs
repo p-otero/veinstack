@@ -1,7 +1,7 @@
 // node src/web/check/link.mjs VSTACK_EXE [--shots FOLDER] : the link of a task with the real program, in an invented project with a home of
-// its own. It is what `vstack task show` and the MCP server give, followed in a browser: with no window it opens the web board on the task
-// and tab, and with one it is the window that shows them. The window is this process, which does what a window does. `--window` opens the real
-// one for a few seconds instead and leaves its picture with the others.
+// its own. It is what `vstack task show` and the MCP server give, followed in a browser: the window shows the task and the tab closes itself,
+// and with a window that does not answer the browser says so and leads to the web board. The window is this process, which does what a window
+// does. `--window` lets the link start the real one instead, for a few seconds, and leaves its picture with the others.
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -56,44 +56,69 @@ try {
   const tabIs = (page, tab) => until(`TD-001 on ${tab}`, () => page.evaluate(`new URLSearchParams(location.search).get('task') === 'TD-001' && (new URLSearchParams(location.search).get('tab') ?? 'review') === '${tab}' && document.querySelector('button[aria-label^="Back to"]') !== null`), 9000)
 
   const phone = { width: 390, height: 844, scale: 2, touch: true }
-  for (const tab of ["review", "try", "changes", "details"]) {
-    const page = await follow(link.replace("review", tab), tab === "review" ? {} : phone)
-    await tabIs(page, tab)
-    if (tab === "review") await picture(page, "board-desktop-dark")
-    same(page.errors, [], "errors")
-    await page.close()
-  }
-  const small = await follow(link, phone)
-  await tabIs(small, "review")
-  await picture(small, "board-phone-dark")
-  await small.close()
-  say("without a window it opens the web board on the task, at each tab")
-
-  if (process.argv.includes("--window")) {
-    const child = spawn(exe, ["app", "--window"], { cwd: app, env, stdio: "ignore" })
-    windowPid = child.pid
-    await until("the window to say that it is open", () => existsSync(join(home, "window", `${child.pid}.json`)), 20_000)
-    await sleep(2500)
-    same(minimize(windowPid), "True", "the window minimized")
-    cover = spawn("powershell", ["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.WindowState = 'Maximized'; $f.Add_Shown({ [Console]::WriteLine('shown') }); [void]$f.ShowDialog()"], { stdio: ["ignore", "pipe", "ignore"] })
-    await new Promise((shown) => cover.stdout.once("data", shown))
-  } else {
-    const born = Number(execFileSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).StartTime.ToFileTimeUtc()`], { encoding: "utf8" })) / 10_000
-    mkdirSync(join(home, "window"), { recursive: true })
-    writeFileSync(join(home, "window", `${process.pid}.json`), JSON.stringify({ who: { pid: process.pid, at: Math.floor(born) }, window: 0 }))
-  }
+  // Keeps the page that would close itself, to look at it.
+  const STAYS = "window.close = () => { window.closes = true };"
+  const real = process.argv.includes("--window")
   const asked = []
+  let answers = false
   const listener = setInterval(() => {
     const file = join(home, "window", `${process.pid}.ask`)
-    if (windowPid || !existsSync(file)) return
+    if (!answers || !existsSync(file)) return
     asked.push(JSON.parse(readFileSync(file, "utf8")))
     rmSync(file)
   }, 20)
+  const heading = (page) => page.evaluate("document.querySelector('h1')?.textContent")
+
+  if (!real) {
+    const born = Number(execFileSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).StartTime.ToFileTimeUtc()`], { encoding: "utf8" })) / 10_000
+    mkdirSync(join(home, "window"), { recursive: true })
+    writeFileSync(join(home, "window", `${process.pid}.json`), JSON.stringify({ who: { pid: process.pid, at: Math.floor(born) }, window: 0 }))
+    for (const tab of ["review", "try", "changes", "details"]) {
+      const page = await follow(link.replace("review", tab), { before: `${helpers};${STAYS}`, ...(tab === "review" ? {} : phone) })
+      same(await heading(page), "The VeinStack window did not open", "what the browser says of a window that does not answer")
+      same(await page.evaluate("window.closes === true"), false, "the page closes itself")
+      if (tab === "review" || tab === "try") {
+        await picture(page, `failed-${tab === "review" ? "desktop" : "phone"}-dark`)
+        await page.media({ "prefers-color-scheme": "light" })
+        await picture(page, `failed-${tab === "review" ? "desktop" : "phone"}-light`)
+      }
+      await page.evaluate("document.querySelector('a').click()")
+      await tabIs(page, tab)
+      same(page.errors, [], "errors")
+      await page.close()
+    }
+    say("a window that does not answer: the browser says so and leads to the web board, at each tab")
+    const other = await fetch(link, { redirect: "manual" })
+    same([other.status, other.headers.get("location")], [302, "/?project=TD&task=TD-001"], "what somebody who is not at this browser gets")
+    say("a phone or an agent goes to the web board and moves no window")
+  }
+
+  answers = true
+  if (real) {
+    // Two presses at once: the second one finds the window of the first.
+    const began = Date.now()
+    const pages = await Promise.all([follow(link, { before: `${helpers};${STAYS}` }), follow(link.replace("review", "changes"), { before: `${helpers};${STAYS}` })])
+    for (const page of pages) {
+      same(await heading(page), "TD-001 is open in the VeinStack window", "what the browser says")
+      await page.close()
+    }
+    const open = readdirSync(join(home, "window")).filter((name) => name.endsWith(".json"))
+    same(open.length, 1, "how many windows two presses open")
+    windowPid = parseInt(open[0])
+    say(`the link starts the window, once, in ${Date.now() - began} ms`)
+    await sleep(1500)
+    same(minimize(windowPid), "True", "the window minimized")
+    cover = spawn("powershell", ["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.WindowState = 'Maximized'; $f.Add_Shown({ [Console]::WriteLine('shown') }); [void]$f.ShowDialog()"], { stdio: ["ignore", "pipe", "ignore"] })
+    await new Promise((shown) => cover.stdout.once("data", shown))
+  }
   for (const [name, options] of [["desktop", {}], ["phone", phone]]) {
-    const began = Date.now(), page = await follow(link.replace("review", "changes"), options)
-    same(await page.evaluate("document.querySelector('h1')?.textContent"), "TD-001 is open in the VeinStack window", "what the browser says")
+    const began = Date.now(), page = await follow(link.replace("review", "changes"), { before: `${helpers};${STAYS}`, ...options })
+    same(await heading(page), "TD-001 is open in the VeinStack window", "what the browser says")
     console.log(`     answered in ${Date.now() - began} ms`)
+    same(await page.evaluate("window.closes === true"), true, "the page closes itself")
     await picture(page, `window-${name}-dark`)
+    await page.media({ "prefers-color-scheme": "light" })
+    await picture(page, `window-${name}-light`)
     same(page.errors, [], "errors")
     if (name === "phone") {
       await page.evaluate("document.querySelector('a').click()")
@@ -101,10 +126,12 @@ try {
     }
     await page.close()
   }
+  const { targetId } = await browser.send("Target.createTarget", { url: link.replace("review", "changes") })
+  await until("the tab to close itself", async () => !(await browser.send("Target.getTargets")).targetInfos.some((own) => own.targetId === targetId), 8000)
   clearInterval(listener)
-  if (!windowPid) same(asked, [{ task: "TD-001", tab: "changes" }, { task: "TD-001", tab: "changes" }], "what the window was asked")
-  say(windowPid ? "the real window took the link" : "with a window it is the window that shows it, and the browser offers to open it there")
-  if (windowPid) {
+  if (!real) same(asked, Array(3).fill({ task: "TD-001", tab: "changes" }), "what the window was asked")
+  say(real ? "the real window took the link" : "the window shows the task and the tab closes itself")
+  if (real) {
     await sleep(1500)
     same(pictureOfWindow(windowPid, resolve(shots ?? dir, "real-window.png")), "over the others", "where the window is, which was minimized")
     spawnSync("taskkill", ["/PID", String(windowPid)], { stdio: "ignore" })
