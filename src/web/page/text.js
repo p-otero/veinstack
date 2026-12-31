@@ -220,6 +220,12 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
           node.ariaLevel = '2'
         } else node.removeAttribute('role')
       }
+      // Its lines are not broken where the painted ones are: loose, they would make the page longer than it is.
+      const whole = item.flags & UNSEEN
+      if (whole || old?.flags & UNSEEN) {
+        if (whole || !item.align) style.width = whole ? `${item.w}px` : ''
+        style.height = whole ? `${item.h}px` : ''
+      }
       return
     }
     if (!old || old.w !== item.w) style.width = `${item.w}px`
@@ -367,7 +373,7 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
   }
 
   let waiting = 0, since = 0, latest = null, wanted = false
-  let scrollRaf = 0, scrollTimer = 0, scrolling = false, deferredText = false
+  let scrollRaf = 0, scrollTimer = 0, scrolling = false, deferredText = false, held = false
   const pendingScroll = new Set()
   const readNow = () => {
     clearTimeout(waiting)
@@ -449,9 +455,26 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     }
   }
 
-  const markScrolling = () => {
+  /** A finger that stops on its way still holds the page: putting it anywhere else would take it from under the finger. */
+  const rest = () => {
     clearTimeout(scrollTimer)
-    scrollTimer = setTimeout(finishScroll, SCROLL_QUIET)
+    if (!held) scrollTimer = setTimeout(finishScroll, SCROLL_QUIET)
+  }
+
+  surface.addEventListener('touchstart', ({ target }) => {
+    held = true
+    const leave = ({ type, touches }) => {
+      if (touches.length) return
+      held = false
+      for (const end of ['touchend', 'touchcancel']) target.removeEventListener(end, leave)
+      if (scrolling) rest()
+    }
+    // They reach the node where the finger landed even if it is no longer in the page.
+    for (const end of ['touchend', 'touchcancel']) target.addEventListener(end, leave, { passive: true })
+  }, { capture: true, passive: true })
+
+  const markScrolling = () => {
+    rest()
     if (!scrolling) {
       scrolling = true
       onScrollState(true)
