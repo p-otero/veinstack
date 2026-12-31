@@ -1,21 +1,60 @@
-/// Where the Claude that T3 Code would have started is.
+/// Where the program that T3 Code would have started is.
 namespace vstack.launcher
 
 /// What npm leaves beside its `claude.cmd`, which is not a program that can be started in place.
-priv const FROM_NPM: str = "node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"
+priv const CLAUDE_OF_NPM: str = "node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"
 
-priv fn find_claude() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let own = (try std.sys.Process.self_path()).ok() ?? ""
+/// The program, and the script of it that `program` runs when it is Node.
+priv struct Found { priv program: str, priv script: Option<str> }
+
+priv fn find_program(agent: Agent) -> Option<Found> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let own = ((try std.sys.Process.self_path()).ok() ?? "").replace("/", "\\")
+    let folders: Vec<str> = []
     for entry in std.text.split(std.sys.Env.var("PATH") ?? "", ";") {
         let folder = entry.trim().replace("\"", "")
-        if !is_absolute(folder) { continue }
-        for name in ["claude.exe", FROM_NPM] {
-            let path = under(folder, name)
-            if is_program(path) && !std.text.eq_ignore_ascii_case(path, own.replace("/", "\\")) { return .Some(path) }
+        if is_absolute(folder) { folders.push(folder) }
+    }
+    let name = program_of(agent)
+    for folder in folders {
+        let path = under(folder, "$name.exe")
+        if is_program(path) && !std.text.eq_ignore_ascii_case(path, own) { return .Some(Found { program: path, script: .None }) }
+        if agent is .Claude {
+            let npm = under(folder, CLAUDE_OF_NPM)
+            if is_program(npm) { return .Some(Found { program: npm, script: .None }) }
+        } else {
+            let command = under(folder, "$name.cmd")
+            if is_program(command) { return .Some(behind_command(folder, command, folders)) }
         }
     }
+    if !(agent is .Claude) { return .None }
     let usual = under(std.sys.home_dir() ?? return .None, ".local\\bin\\claude.exe")
-    if is_program(usual) { .Some(usual) } else { .None }
+    if is_program(usual) { .Some(Found { program: usual, script: .None }) } else { .None }
+}
+
+/// What the `.cmd` that npm or pnpm writes would run: Node with a script. Any other `.cmd` is run as it is.
+priv fn behind_command(folder: str, command: str, folders: Vec<str>) -> Found needs { std.sys.Fs } {
+    let as_it_is = Found { program: command.clone(), script: .None }
+    let .Ok(bytes) = try std.sys.Fs.read(command) else { return as_it_is }
+    let .Some(inside) = script_named(std.text.from_utf8_lossy(bytes)) else { return as_it_is }
+    let script = under(folder, inside)
+    if !is_program(script) { return as_it_is }
+    let beside = under(folder, "node.exe")
+    if is_program(beside) { return Found { program: beside, script: .Some(script) } }
+    for other in folders {
+        let node = under(other, "node.exe")
+        if is_program(node) { return Found { program: node, script: .Some(script) } }
+    }
+    as_it_is
+}
+
+/// The script that a `.cmd` of npm or pnpm names from its own folder.
+priv fn script_named(text: str) -> Option<str> {
+    for part in text.split("\"") {
+        for own in ["%dp0%\\", "%~dp0\\"] {
+            if part.starts_with(own) && (part.ends_with(".js") || part.ends_with(".mjs") || part.ends_with(".cjs")) { return .Some("${part[own.len()..part.len()]}") }
+        }
+    }
+    .None
 }
 
 /// A folder relative to wherever the chat is could hold any program.

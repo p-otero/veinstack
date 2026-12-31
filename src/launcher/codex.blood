@@ -1,0 +1,67 @@
+/// One Codex serves every chat, so what makes a chat light goes in the request that opens it and not in how Codex starts.
+namespace vstack.launcher
+
+/// Where T3 Code says which chat a request is for.
+priv const THREAD_KEY: str = "shell_environment_policy.set.T3CODE_THREAD_ID"
+priv const SERVERS: str = "mcp_servers."
+/// The tools of Codex itself. One that a version does not have is ignored by it.
+priv const CODEX_FEATURES: [str; 12] = [
+    "shell_tool", "unified_exec", "view_image", "image_generation", "apps", "plugins", "memories", "goals", "browser_use", "computer_use",
+    "tool_suggest", "sleep_tool",
+]
+
+/// Whether Codex is started to serve chats.
+priv fn serves_codex(args: Vec<str>) -> bool { args.contains("app-server") }
+
+/// A request that opens a chat, with the chat it is for.
+priv struct Opening { priv thread: str, priv request: std.json.Value }
+
+/// None for any other line, which goes to Codex as it came. Most are told apart without reading their JSON.
+priv fn opening_of(line: str) -> Option<Opening> {
+    if !line.contains(THREAD_KEY) || !(line.contains("\"thread/start\"") || line.contains("\"thread/resume\"") || line.contains("\"thread/fork\"")) { return .None }
+    let .Some(request) = (try std.json.decode<std.json.Value>(line)).ok() else { return .None }
+    let .Some(.Str { value: method }) = member(request, "method") else { return .None }
+    if method != "thread/start" && method != "thread/resume" && method != "thread/fork" { return .None }
+    let config = member(member(request, "params") ?? return .None, "config") ?? return .None
+    let .Some(.Str { value: thread }) = member(config, THREAD_KEY) else { return .None }
+    .Some(Opening { thread, request })
+}
+
+/// The same request for a chat that coordinates. None when VeinStack is not among its servers, because without a shell it
+/// could do nothing.
+priv fn light_opening(request: std.json.Value) -> Option<str> {
+    let config = member(member(request, "params") ?? return .None, "config") ?? return .None
+    let .Object { keys, values } = config else { return .None }
+    let others: Vec<str> = []
+    let has_veinstack = false
+    let off = false
+    for i in 0u64..keys.len() {
+        if !keys[i].starts_with(SERVERS) { continue }
+        let name = "${keys[i][SERVERS.len()..keys[i].len()]}"
+        if values[i] is .Object { .. } {
+            // The servers of T3 Code come whole, and stay: the person chose them there for this chat.
+            if is_veinstack(name, values[i]) && !is_off(values[i]) { has_veinstack = true }
+            continue
+        }
+        // Of the ones in Codex's own settings only a setting comes, after the name.
+        let end = (try name.find(".")).ok() ?? continue
+        let own = "${name[0..end]}"
+        if own != "vstack" {
+            if !others.contains(own) { others.push(own) }
+        } else if keys[i] == "${SERVERS}vstack.enabled" && values[i] is .Bool { value: false } {
+            off = true
+        } else {
+            has_veinstack = true
+        }
+    }
+    if !has_veinstack || off { return .None }
+    let light: Vec<(str, std.json.Value)> = [("web_search", .Str("disabled")), ("agents.enabled", .Bool(false))]
+    for name in CODEX_FEATURES { light.push(("features.$name", .Bool(false))) }
+    for name in others { light.push(("$SERVERS$name.enabled", .Bool(false))) }
+    let skills = with_member(member(config, "skills") ?? .Null, "include_instructions", .Bool(false))
+    light.push(("skills", skills))
+    let changed = config
+    for (key, value) in light { changed = with_member(changed, key, value.clone()) }
+    let params = with_member(member(request, "params") ?? return .None, "config", changed)
+    .Some(std.json.encode(with_member(request, "params", params)))
+}
