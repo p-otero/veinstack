@@ -575,7 +575,14 @@ nombre completo y el enlace, en una sola orden (`src/work/inbox/tells.blood` y `
 - **Va con los demás mensajes del tablero** (`coordinator_messages`): espera con T3 Code cerrado, entra en el primer mensaje si el otro chat
   va a empezar limpio y se busca en el chat antes de cada intento. Las mismas palabras al mismo proyecto en una hora son el mismo mensaje.
 - **Sin coordinador, o con su chat archivado o borrado, lo dice** y no deja nada pendiente. Tampoco si T3 Code lo rechaza.
-- `vstack coordinator withdraw <APP-M3>` retira el que espera, y `vstack coordinator told` enseña los últimos.
+- `vstack coordinator withdraw <APP-M3>` retira el que espera, y `vstack coordinator told` enseña los últimos, de ida y de vuelta.
+- **Se contesta sin escribir ningún nombre**: `vstack coordinator answer <APP-M3> --text "…"`, la orden que trae el propio mensaje. Va a quien
+  coordine en ese momento el proyecto que preguntó, por la misma cola. Cada mensaje tiene una respuesta, y **a una respuesta no se contesta**,
+  para que dos coordinadores no se queden hablando solos.
+- **Con `--answer` se recuerda hasta que se conteste**: `vstack coordinate` dice a uno qué debe y al otro qué espera, también en el primer
+  mensaje de un chat que empieza limpio. `withdraw` de uno que ya llegó deja de esperar su respuesta.
+- **El tablero solo enseña lo importante que pide la persona** (P), con `--important`: en «Inbox», bajo sus preguntas y en los dos proyectos,
+  hasta que se conteste y un día más (`src/page/inbox/inbox_tells.blood`). No suma en lo que espera por ella. Lo demás ya lo ve en el chat.
 
 La tabla `coordinator_tells` guarda a quién, qué, de qué tarea y cómo acabó, y `vstack task show` lo enseña. Quitar el otro proyecto no lo borra.
 

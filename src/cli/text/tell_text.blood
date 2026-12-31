@@ -18,7 +18,8 @@ priv fn other_projects_lines(others: Vec<vstack.contracts.Project>) -> Vec<str> 
     [
         ""
         "Other projects here: ${named_projects(others)}."
-        "The person wants one of them told something: vstack coordinator tell <its name, copied from here> --text \"…\" [--task <the KEY here it is about>]. It finds its coordinator and delivers: never ask the person where it is. Tell them the name and the link it answers."
+        "The person wants one of them told something: vstack coordinator tell <its name, copied from here> --text \"…\" [--answer] [--task <the KEY here it is about>]. It finds its coordinator and delivers: never ask the person where it is. Tell them the name and the link it answers."
+        "   --answer when you need one: it comes to this chat, and you are reminded until then. --important instead, only if the person asked for this and said that it matters: the board shows it to them until it is answered. The rest never shows there."
         "   Refused, nothing was sent. A name written wrong: the answer has the closest one; if it is the one they mean, send it again with that name in this same turn, without asking. Two called the same: again with --prefix, if their words or your notes say which; if not, one question ask, and note what they answer."
     ]
 }
@@ -79,9 +80,39 @@ priv fn tell_state(own: vstack.contracts.Tell) -> str {
     }
 }
 
-/// Each with who, how it went and the words.
-priv fn tell_lines(all: Vec<vstack.contracts.Tell>, before: str) -> Vec<str> {
-    [ "$before${own.key}  to ${own.to} (${own.to_prefix})${if own.task is .Some(key) { ", about $key" } else { "" }}, ${minute_of(own.written_at)} UTC: ${tell_state(own)}\n$before  ${beneath(own.text, "$before  ")}" for own in all ]
+/// Each with who, how it went and the words, as the project with the prefix `here` tells it.
+priv fn tell_lines(all: Vec<vstack.contracts.Tell>, here: str, before: str) -> Vec<str> {
+    [ "$before${own.key}  ${if own.from_prefix == here { "to ${own.to} (${own.to_prefix})" } else { "from ${own.from} (${own.from_prefix})" }}${if own.answers is .Some(key) { ", answers $key" } else { "" }}${if own.task is .Some(key) { ", about $key" } else { "" }}, ${minute_of(own.written_at)} UTC: ${tell_state(own)}${if own.awaits() { ", waits for an answer" } else { "" }}\n$before  ${beneath(own.text, "$before  ")}${answer_line(own, before)}" for own in all ]
+}
+
+priv fn answer_line(own: vstack.contracts.Tell, before: str) -> str {
+    let .Some(answer) = own.answer else { return "" }
+    "\n$before  ${answer.key} answered, ${minute_of(answer.written_at)} UTC: ${beneath(answer.text, "$before    ")}"
+}
+
+/// How much of each one that waits for its answer is said, and what each list may take.
+priv const AWAITED_START: u64 = 400
+priv const AWAITED_MOST: u64 = 1600
+
+/// The answers that this project owes others, and those that others owe it.
+priv fn awaited_lines(own: vstack.contracts.Project, all: Vec<vstack.contracts.Tell>) -> Vec<str> {
+    let out: Vec<str> = []
+    let owed = all.filter({ one => one.to_prefix == own.prefix })
+    let asked = all.filter({ one => one.to_prefix != own.prefix })
+    if owed.len() > 0 {
+        out.push("Other projects wait for your answer. Give each as soon as you know it: vstack coordinator answer <MESSAGE> --text \"…\"")
+        append(mut out, fitting([awaited_line(one, "from ${one.from} (${one.from_prefix})") for one in owed], AWAITED_MOST, "vstack coordinator told"))
+    }
+    if asked.len() > 0 {
+        out.push("You wait for the answer of other projects, which comes here by itself. No longer needed: vstack coordinator withdraw <MESSAGE>")
+        append(mut out, fitting([awaited_line(one, "to ${one.to} (${one.to_prefix})") for one in asked], AWAITED_MOST, "vstack coordinator told"))
+    }
+    out
+}
+
+priv fn awaited_line(own: vstack.contracts.Tell, who: str) -> str {
+    let about = if own.task is .Some(key) { ", about $key" } else { "" }
+    "  ${own.key} $who$about, ${minute_of(own.written_at)} UTC${if own.important { ", important for the person" } else { "" }}: ${shortened(one_line(own.text), AWAITED_START)}"
 }
 
 priv fn how_it_went(told: vstack.work.Told, chat: str, link: Option<str>, alone: bool) -> str {
@@ -90,9 +121,11 @@ priv fn how_it_went(told: vstack.work.Told, chat: str, link: Option<str>, alone:
     let place = if link is .Some(href) { "\nlink: $href" } else { "\nthread: ${own.thread}" }
     let kept = if own.task is .Some(key) { "It is kept on $key." } else { "vstack coordinator told keeps it." }
     let again = if told.before { "You already told it this, as ${own.key} at ${minute_of(own.written_at)} UTC, and nothing went again. " } else { "" }
+    let name = if own.answers is .Some(asked) { "${own.key}, your answer to $asked," } else { own.key.clone() }
+    let next = if own.awaits() { " Its answer comes to this chat by itself, and vstack coordinate reminds you of it until then: do not wait for it or ask again.${if own.important { " The board shows it to the person meanwhile." } else { "" }}" } else { "" }
     match own.state {
-        .Sent => "${again}${own.key} is in the chat that coordinates $who: $chat.${if own.delivery is .Some(.Queued) { " It is busy, and reads it when its turn ends." } else { "" }} $kept$place\nTell the person in one line, with the full name and the link.",
-        .Waiting => "${again}${own.key} is kept for $who, not delivered yet: ${waits_because(own.error)}. VeinStack takes it to $chat by itself${if alone { "" } else { " while its board is open (vstack serve or its window)" }}, once: do not send it again. $kept$place\nTo take it back before it arrives: vstack coordinator withdraw ${own.key}",
+        .Sent => "${again}$name is in the chat that coordinates $who: $chat.${if own.delivery is .Some(.Queued) { " It is busy, and reads it when its turn ends." } else { "" }} $kept$place\nTell the person in one line, with the full name and the link.$next",
+        .Waiting => "${again}$name is kept for $who, not delivered yet: ${waits_because(own.error)}. VeinStack takes it to $chat by itself${if alone { "" } else { " while its board is open (vstack serve or its window)" }}, once: do not send it again. $kept$place\nTo take it back before it arrives: vstack coordinator withdraw ${own.key}$next",
         _ => "${again}${own.key} did not arrive to $who: ${own.reason ?? "T3 Code refused it"}. Nothing waits. $kept Tell the person.",
     }
 }

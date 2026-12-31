@@ -146,6 +146,44 @@ const cases = {
     const text = own.did(BOSS, ["coordinate"])
     has(text, "Other projects here: GullStudio (GLS).", "vstack coordinator tell <its name", "without asking", "Two called the same")
   },
+  async "it is answered with one command and no name, to who coordinates then, and until then both are reminded"(own) {
+    has(own.tell("GullStudio", "--answer").text, "Its answer comes to this chat by itself")
+    has(own.got()[0].text, "no name is needed: vstack coordinator answer HB-M1 --text")
+    has(own.did(BOSS, ["coordinate"]), "You wait for the answer of other projects", `HB-M1 to GullStudio (GLS), about HB-001`, TOLD)
+    const gull = (...args) => own.chat(GULL, args, "", join(own.root, "gull-app"))
+    // Another chat goes on with GullStudio: it knows nothing but what this says.
+    own.did("chat:tide", ["coordinate", "--take-over"], "", join(own.root, "gull-app"))
+    const late = (...args) => own.chat("chat:tide", args, "", join(own.root, "gull-app"))
+    has(late("coordinate").text, "Other projects wait for your answer", "vstack coordinator answer <MESSAGE>", "HB-M1 from Harbour (HB), about HB-001", TOLD)
+    assert(gull("coordinator", "answer", "HB-M1", "--text", "Yes").bad, "who no longer coordinates does not answer")
+    // And another one goes on with Harbour.
+    own.did(WORKER, ["coordinate", "--take-over"])
+    const said = late("coordinator", "answer", "hb-m1", "--text", "We use the new port")
+    assert(!said.bad, "it goes", said.text)
+    has(said.text, "GLS-M1, your answer to HB-M1, is in the chat that coordinates Harbour (HB)", "link: t3code://threads/")
+    const last = own.got().at(-1)
+    same([last.chat, own.got().length], [WORKER, 2], "to who coordinates now")
+    has(last.text, "answers through VeinStack what you told it in HB-M1", "\n\nWe use the new port\n\n", "An answer is not answered")
+    for (const text of [own.did(WORKER, ["coordinate"]), late("coordinate").text]) assert(!text.includes("HB-M1 "), "nobody is reminded any more", text)
+    has(own.did(WORKER, ["task", "show", "HB-001"]), "GLS-M1 answered", "We use the new port")
+    const back = own.chat(WORKER, ["coordinator", "answer", "GLS-M1", "--text", "Thanks"])
+    assert(back.bad, "an answer is not answered", back.text)
+    has(back.text, "GLS-M1 is itself the answer to HB-M1")
+    has(late("coordinator", "answer", "HB-M1", "--text", "We use the new port").text, "nothing went again")
+    has(late("coordinator", "answer", "HB-M1", "--text", "No").text, "already has its answer")
+    same(own.got().length, 2, "nothing else went")
+  },
+  async "with only the tool of VeinStack it answers too, and with T3 Code closed the answer waits and goes once"(own) {
+    own.did(GULL, ["coordinator", "tell", "Harbour", "--text", "Which port?", "--answer"], "", join(own.root, "gull-app"))
+    own.is("closed", true)
+    const ran = await byMcp(own, [["coordinator", "answer", "GLS-M1", "--text", "-"]], TOLD)
+    assert(!ran.bad, "it is kept", ran.text)
+    has(ran.text, "HB-M1, your answer to GLS-M1, is kept for GullStudio (GLS)", "T3 Code is not open")
+    await own.serve()
+    own.is("closed", false)
+    await until("the answer to arrive", () => own.rows("SELECT count(*) AS n FROM coordinator_messages WHERE state = 'sent'")[0].n === 2, 75_000)
+    same(own.got().map((it) => it.chat), [BOSS, GULL], "each once")
+  },
   async "taken without an answer, it is not sent twice"(own) {
     own.is("lost", true)
     has(own.tell("GullStudio").text, "not delivered yet", "may have arrived already", "coordinator withdraw HB-M1")

@@ -92,6 +92,90 @@ test "a message goes once, only from who coordinates, and its task keeps it" {
     }
 }
 
+test "an answer goes without a name to who coordinates then, once, and nobody answers it" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-answer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), chat_of(THREAD, "completed", minutes_ago(9), .Some(minutes_ago(8))))?
+        let fake = sender(.Sent { delivery: "queued", message_id: "m", run_id: .None })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), FakeSender(fake), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let asks = vstack.store.get_project(new_project("C:/none/demo")?)?
+                let gull = a_project("Gull", "GL", "C:/none/gull")?
+                // A project called as the prefix of the one that asks gets nothing.
+                let _ = a_project("T", "TX", "C:/none/other")?
+                let _ = vstack.store.take_seat(asks.id, "boss")?
+                let _ = vstack.store.take_seat(gull.id, THREAD)?
+                let input = TellInput { from: asks.clone(), by: .Some("boss"), to: gull.clone(), task: .None, text: "Which port?", cleans: true, wants_answer: true }
+                let first = tell_project(state, input)?.tell
+                assert first.awaits() && sent_so_far(fake)[0].contains("no name is needed: vstack coordinator answer T-M1 --text")
+                for own in [asks.id.clone(), gull.id.clone()] { assert [one.key.clone() for one in vstack.store.awaited_tells(own)?] == ["T-M1"] }
+                assert vstack.store.important_tells(.None, "")?.is_empty()
+                // Said again as important, it does not go again: the board shows it.
+                assert tell_project(state, TellInput { important: true, ..input.clone() })?.before && sent_so_far(fake).len() == 1
+                for own in [asks.id.clone(), gull.id.clone()] { assert vstack.store.important_tells(.Some(own.clone()), "")?.len() == 1 }
+                let reply = AnswerInput { own: gull.clone(), by: .Some(THREAD), key: "t-m1", text: "4100", cleans: true }
+                assert said(try answer_tell(state, AnswerInput { by: .Some("worker"), ..reply.clone() })).starts_with("not_coordinator: ")
+                assert said(try answer_tell(state, AnswerInput { key: "T-M9", ..reply.clone() })).starts_with("not_found: ")
+                assert said(try answer_tell(state, AnswerInput { own: asks.clone(), by: .Some("boss"), ..reply.clone() })).starts_with("conflict: T-M1 is what this project told another")
+                // Another chat coordinates by then.
+                let _ = vstack.store.take_seat(asks.id, "boss-2")?
+                let told = answer_tell(state, reply)?
+                assert !told.before && told.tell.key == "GL-M1" && told.tell.answers == .Some("T-M1") && told.tell.thread == "boss-2"
+                assert sent_so_far(fake)[1].starts_with("boss-2: For the coordinator of demo (T). The coordinator of Gull (GL) answers through VeinStack what you told it in T-M1 (“Which port?”). Word for word:\n\n4100\n\n")
+                let kept = vstack.store.find_tell(asks, "M1")?
+                assert !kept.awaits() && kept.answer is .Some(answer) && answer.text == "4100" && answer.key == "GL-M1"
+                for own in [asks.id.clone(), gull.id.clone()] { assert vstack.store.awaited_tells(own)?.is_empty() }
+                // It stays on the board for a while after its answer.
+                assert vstack.store.important_tells(.None, "2000")?.len() == 1 && vstack.store.important_tells(.None, "9999")?.is_empty()
+                assert answer_tell(state, reply)?.before && sent_so_far(fake).len() == 2
+                assert said(try answer_tell(state, AnswerInput { text: "4200", ..reply.clone() })).starts_with("conflict: T-M1 already has its answer, GL-M1")
+                assert said(try answer_tell(state, AnswerInput { own: asks.clone(), by: .Some("boss-2"), key: "GL-M1", text: "Thanks", cleans: true })).starts_with("conflict: GL-M1 is itself the answer to T-M1")
+                // The same words to another message are another answer.
+                let _ = tell_project(state, TellInput { by: .Some("boss-2"), text: "And the old one?", ..input.clone() })?
+                assert !answer_tell(state, AnswerInput { key: "T-M2", ..reply.clone() })?.before
+                // One that arrived can stop waiting, though it is not taken back.
+                let _ = tell_project(state, TellInput { by: .Some("boss-2"), text: "Any news?", ..input.clone() })?
+                assert withdraw_tell(state, asks, "M3")?.state is .Sent && vstack.store.awaited_tells(gull.id)?.is_empty()
+                assert said(try withdraw_tell(state, asks, "M3")).starts_with("conflict: ")
+            }
+        }
+    }
+}
+
+test "an answer that T3 Code refuses leaves the message waiting for another, and a project that goes stops what it owed" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-answer-refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = t3_state(dir.path(), chat_of(THREAD, "completed", minutes_ago(9), .Some(minutes_ago(8))))?
+        let good = sender(.Sent { delivery: "queued", message_id: "m", run_id: .None })
+        defer std.sync.Shared.release_mutex(move good)
+        let refuses = sender(.Failed { error_kind: "rejected", reason: .Some("it waits on a question") })
+        defer std.sync.Shared.release_mutex(move refuses)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), Brief() } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let asks = vstack.store.get_project(new_project("C:/none/demo")?)?
+                let gull = a_project("Gull", "GL", "C:/none/gull")?
+                let _ = vstack.store.take_seat(asks.id, "boss")?
+                let _ = vstack.store.take_seat(gull.id, THREAD)?
+                let input = TellInput { from: asks.clone(), by: .Some("boss"), to: gull.clone(), task: .None, text: "Which port?", cleans: true, wants_answer: true, important: true }
+                let reply = AnswerInput { own: gull.clone(), by: .Some(THREAD), key: "T-M1", text: "4100", cleans: true }
+                provide { FakeSender(good) } { let _ = tell_project(state, input)? }
+                provide { FakeSender(refuses) } { assert answer_tell(state, reply)?.tell.state is .Refused }
+                assert vstack.store.awaited_tells(gull.id)?.len() == 1
+                provide { FakeSender(good) } {
+                    assert !answer_tell(state, reply)?.before && vstack.store.awaited_tells(gull.id)?.is_empty()
+                    let _ = tell_project(state, TellInput { text: "And now?", ..input.clone() })?
+                }
+                assert vstack.store.awaited_tells(asks.id)?.len() == 1
+                let _ = vstack.store.remove_project(gull.id)?
+                assert vstack.store.awaited_tells(asks.id)?.is_empty() && vstack.store.last_tells(asks.id, 9)?.len() == 2
+            }
+        }
+    }
+}
+
 test "one that T3 Code did not answer is looked for, waits once and can be taken back; one it refuses is over" {
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-tell-waits")?
