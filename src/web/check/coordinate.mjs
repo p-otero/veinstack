@@ -321,7 +321,7 @@ const stories = {
     t3((db) => db.exec(`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
       CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
       INSERT INTO orchestration_v2_projection_threads VALUES ('chat:main', 'Tide talk', 'x', NULL, NULL, '{"modelSelection":{"model":"gull-5"}}'), ('chat:next', 'Second talk', 'x', NULL, NULL, NULL)`))
-    has(did(MAIN, ["coordinate"]), "Memory: this chat may start clean", "Starting clean: vstack coordinate clean, when a whole work ends")
+    has(did(MAIN, ["coordinate"]), "Memory: this chat may start clean", "Starting clean: by itself past 150k tokens; vstack coordinate clean, when a whole work ends")
     refused(MAIN, ["note", "add", "--kind", "limit", "--text", "Never publish"], "a limit needs --why")
     has(did(MAIN, ["note", "add", "--kind", "limit", "--text", "Never publish", "--why", "it is not reviewed", "--said", "no publiques nada"]), "N1 is on the notes of TD", "Tell the person now, in one line")
     lacks(did(MAIN, ["note", "add", "--kind", "goal", "--text", "A tide people can read"]), "Tell the person")
