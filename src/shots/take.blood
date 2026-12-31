@@ -2,9 +2,14 @@
 namespace vstack.shots
 
 priv const LOAD_NS: u64 = 30_000_000_000
-priv const BETWEEN_NS: u64 = 120_000_000
+/// Between two pictures that have to be the same, of the page's own time.
+priv const PROOF_MS: u64 = 700
+priv const SOON_NS: u64 = 10_000_000
 /// Looks until two pictures in a row are the same; something that never stops is taken as it is.
 priv const MOST_LOOKS: u64 = 20
+/// The same where the time between them has to be waited for.
+priv const MOST_PLAIN_LOOKS: u64 = 4
+priv const LEFT_BY_PAGES: str = "indexeddb,local_storage,service_workers,cache_storage,file_systems"
 
 /// A picture, or why there is none.
 @derive(Eq)
@@ -21,27 +26,79 @@ pub struct Version {
     pub date_ms: i64,
 }
 
-pub fn Talk.open_page(mut talk: Talk, address: str, size: Size, theme: Theme, before: str) needs { Wire } fails { Trouble } {
-    let context = text_at(talk.ask("Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId")
-    let target = text_at(talk.ask("Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(context)},\"width\":${size.width},\"height\":${size.height}}")?, "targetId")
+/// A tab for all the screens: with a new one for each, the browser starts from nothing every time.
+priv fn Talk.take_tab(mut talk: Talk) needs { Wire } fails { Trouble } {
+    talk.context = text_at(talk.ask("Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId")
+    let target = text_at(talk.ask("Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(talk.context)}}")?, "targetId")
     talk.session = text_at(talk.ask("Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}")?, "sessionId")
     let _ = talk.ask("Page.enable", "{}")?
     let _ = talk.ask("Network.enable", "{}")?
     let _ = talk.ask("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")?
-    let _ = talk.ask("Emulation.setDeviceMetricsOverride", "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":1,\"mobile\":${size.touch}}")?
-    if size.touch { let _ = talk.ask("Emulation.setTouchEmulationEnabled", "{\"enabled\":true,\"maxTouchPoints\":2}")? }
-    let _ = talk.ask("Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${vstack.contracts.Literal.text(theme)}\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}")?
-    if !before.is_empty() { let _ = talk.ask("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(before)}}")? }
-    let went = talk.ask("Page.navigate", "{\"url\":${quoted(address)}}")?
-    let error = text_at(went, "errorText")
+    if !talk.plain { let _ = talk.ask("Emulation.setVirtualTimePolicy", "{\"policy\":\"pause\"}")? }
+}
+
+/// Leaves its tab for a new one, with one clock or the other: a page cannot change halfway.
+priv fn Talk.start_again(mut talk: Talk, plain: bool) needs { Wire } {
+    talk.session = ""
+    talk.script = ""
+    talk.origins = []
+    talk.pending = []
+    talk.plain = plain
+    talk.stalled = false
+    let _: Result<std.json.Value, Trouble> = try talk.ask("Target.disposeBrowserContext", "{\"browserContextId\":${quoted(talk.context)}}")
+}
+
+priv fn Talk.go(mut talk: Talk, address: str) needs { Wire } fails { Trouble } {
+    let error = text_at(talk.ask("Page.navigate", "{\"url\":${quoted(address)}}")?, "errorText")
     if !error.is_empty() { fail trouble("the page did not open: $error") }
+}
+
+/// Nothing of a screen is there for the next one. Its page has to be gone first, for it may write something as it goes;
+/// and with the blank one before, every page finds the same history, that of a new tab too.
+priv fn Talk.forget(mut talk: Talk) needs { Wire } fails { Trouble } {
+    talk.go("about:blank")?
+    let _ = talk.ask("Network.clearBrowserCookies", "{}")?
+    for origin in talk.origins.clone() {
+        // A file has nothing to forget, and says so with an error.
+        let _: Result<std.json.Value, Trouble> = try talk.ask("Storage.clearDataForOrigin", "{\"origin\":${quoted(origin)},\"storageTypes\":\"$LEFT_BY_PAGES\"}")
+    }
+    talk.origins = []
+    // The blank page may take its place a moment after the browser says that it is there.
+    let until = after(STUCK_NS)
+    loop {
+        let reset: Result<std.json.Value, Trouble> = try talk.ask("Page.resetNavigationHistory", "{}")
+        if reset is .Err(e) && std.sys.Clock.now() >= until { fail e.clone() }
+        if reset is .Ok(_) { return }
+        if talk.next(after(SOON_NS))? is .Some(message) { talk.hear(message) }
+    }
+}
+
+priv fn Talk.add_script(mut talk: Talk, source: str) -> str needs { Wire } fails { Trouble } { text_at(talk.ask("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(source)}}")?, "identifier") }
+
+priv fn Talk.drop_script(mut talk: Talk, id: str) needs { Wire } fails { Trouble } { let _ = talk.ask("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${quoted(id)}}")? }
+
+pub fn Talk.open_page(mut talk: Talk, address: str, size: Size, theme: Theme, before: str) needs { Wire } fails { Trouble } {
+    if talk.session.is_empty() { talk.take_tab()? }
+    talk.forget()?
+    talk.calm = false
+    talk.status = 200
+    talk.pending = []
+    let _ = talk.ask("Emulation.setDeviceMetricsOverride", "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":1,\"mobile\":${size.touch}}")?
+    let _ = talk.ask("Emulation.setTouchEmulationEnabled", "{\"enabled\":${size.touch},\"maxTouchPoints\":2}")?
+    let _ = talk.ask("Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${vstack.contracts.Literal.text(theme)}\"},{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}")?
+    if !talk.script.is_empty() { talk.drop_script(talk.script)? }
+    let forgets = talk.add_script(FORGET)?
+    talk.script = talk.add_script(before)?
+    talk.go(address)?
+    talk.drop_script(forgets)?
     let until = after(LOAD_NS)
     loop {
+        talk.await_quiet()?
         // While one page gives way to another there is nobody to answer.
         let state: Result<std.json.Value, Trouble> = try talk.evaluate("document.readyState")
         if state is .Ok(said) && said.as_str() == .Some("complete") { break }
         if std.sys.Clock.now() >= until { fail trouble("the page was still loading after 30 seconds") }
-        if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) }
+        talk.calm = false
     }
     if talk.status >= 400 { fail trouble("the server answered ${talk.status}") }
 }
@@ -52,39 +109,63 @@ pub fn Talk.look(mut talk: Talk) -> str needs { Wire } fails { Trouble } {
     text_at(talk.ask("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?, "data")
 }
 
-/// The picture of a page that has stopped moving.
-pub fn Talk.still_picture(mut talk: Talk) -> Vec<u8> needs { Wire } fails { Trouble } {
+priv fn Talk.seen_png(talk: Talk) -> Vec<u8> fails { Trouble } { try { std.enc.base64_decode_vec_with(talk.seen, .Standard, .Strict)? } catch { _ => fail trouble("the browser gave a picture that cannot be read") } }
+
+/// The picture of a page that has nothing left to do. When the other version gives the same one, that is proof enough.
+pub fn Talk.first_picture(mut talk: Talk) -> Vec<u8> needs { Wire } fails { Trouble } {
     talk.await_quiet()?
-    let last = talk.look()?
-    for _ in 0..MOST_LOOKS {
-        let until = after(BETWEEN_NS)
-        while std.sys.Clock.now() < until { if talk.next(until)? is .Some(message) { talk.hear(message) } }
+    let _ = talk.live(PROOF_MS)?
+    talk.seen = talk.look()?
+    talk.seen_png()?
+}
+
+/// The picture of a page that has stopped moving: it lives on until it gives the same one twice, and a third time if it
+/// was still asking for something, as many do for as long as they are open.
+pub fn Talk.still_picture(mut talk: Talk) -> Vec<u8> needs { Wire } fails { Trouble } {
+    let alike: u64 = 0
+    for _ in 0..(if talk.plain { MOST_PLAIN_LOOKS } else { MOST_LOOKS }) {
+        let more = talk.live(PROOF_MS)?
         let next = talk.look()?
-        let same = next == last
-        last = next
-        if same && talk.is_quiet() { break }
+        alike = if next == talk.seen { alike + 1 } else { 0 }
+        talk.seen = next
+        if alike > 1 || alike == 1 && !more { break }
     }
-    try { std.enc.base64_decode_vec_with(last, .Standard, .Strict)? } catch { _ => fail trouble("the browser gave a picture that cannot be read") }
+    talk.seen_png()?
 }
 
 pub fn Talk.walk(mut talk: Talk, version: Version, shot: Shot) -> Vec<u8> needs { Wire } fails { Trouble } {
-    talk.open_page("${version.address}${shot.open}", shot.size, shot.theme, still_date(version.date_ms))?
+    talk.open_page("${version.address}${shot.open}", shot.size, shot.theme, ready_script(version.date_ms))?
     for step in shot.steps {
         talk.await_quiet()?
+        talk.calm = false
         talk.do_step(step, shot.size)?
     }
-    talk.still_picture()?
+    talk.first_picture()?
 }
 
-/// `browser` is the address of its DevTools.
-priv fn take(browser: str, version: Version, shot: Shot) -> Taken needs { Wire } {
-    let dialed: Result<Talk, Trouble> = try dial(browser)
-    match move dialed {
-        .Err(trouble) => .Missing { trouble },
-        .Ok(talk) => {
-            let taken: Result<Vec<u8>, Trouble> = try talk.walk(version, shot)
-            talk.hang_up()
-            match move taken { .Ok(png) => .Picture { png }, .Err(trouble) => .Missing { trouble } }
-        }
+priv fn taken_from(move got: Result<Vec<u8>, Trouble>) -> Taken { match move got { .Ok(png) => .Picture { png }, .Err(trouble) => .Missing { trouble } } }
+
+/// Leaves the page as it is in the picture, for `take_still`.
+priv fn take(mut talk: Talk, version: Version, shot: Shot) -> Taken needs { Wire } {
+    if talk.plain && talk.misses < MISSES { talk.start_again(false) }
+    let got: Result<Vec<u8>, Trouble> = try talk.walk(version, shot)
+    if talk.stalled { return take_plain(mut talk, version, shot) }
+    taken_from(move got)
+}
+
+priv fn take_plain(mut talk: Talk, version: Version, shot: Shot) -> Taken needs { Wire } {
+    talk.start_again(true)
+    let got: Result<Vec<u8>, Trouble> = try talk.walk(version, shot)
+    taken_from(move got)
+}
+
+/// The page of `first`, which `take` has just left, once it has stopped moving.
+priv fn take_still(mut talk: Talk, first: Taken, version: Version, shot: Shot) -> Taken needs { Wire } {
+    if first is .Missing { .. } { return first.clone() }
+    let got: Result<Vec<u8>, Trouble> = try talk.still_picture()
+    if talk.stalled {
+        let again = take_plain(mut talk, version, shot)
+        return take_still(mut talk, again, version, shot)
     }
+    taken_from(move got)
 }

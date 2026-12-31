@@ -13,11 +13,26 @@ priv struct Trouble {
 
 priv const ANSWER_NS: u64 = 30_000_000_000
 priv const LOOK_NS: u64 = 50_000_000
-/// A page with no news of the network for this long is not loading.
+/// By the clock of the computer, a page with no news of the network for this long is not loading.
 priv const QUIET_NS: u64 = 350_000_000
 /// A request open for longer is a channel that never ends, not an answer on its way.
 priv const CHANNEL_NS: u64 = 5_000_000_000
 priv const QUIET_LIMIT_NS: u64 = 9_000_000_000
+/// The clock of a page does not move while an answer is on its way: one that takes this long needs the other clock.
+priv const LATE_NS: u64 = 2_000_000_000
+/// A page that has done nothing in this long with its own clock never will.
+priv const STUCK_NS: u64 = 3_000_000_000
+/// A question without an answer for this long finds the page asleep.
+priv const WAKE_NS: u64 = 500_000_000
+/// After this many screens that needed the clock of the computer, a tab stays with it.
+priv const MISSES: u64 = 2
+/// How much a page lives at a time by its own clock, and how many times at most while it has something to do.
+priv const CHUNK_MS: u64 = 500
+priv const MOST_CHUNKS: u64 = 20
+/// The same by the clock of the computer, where it has to be waited for.
+priv const PLAIN_CHUNK_MS: u64 = 100
+/// Between two things that a hand does.
+priv const HAND_MS: u64 = 50
 priv const DRAWN: str = "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))"
 /// A picture of a big screen in one message.
 priv const BIGGEST: u64 = 96 * 1024 * 1024
@@ -28,6 +43,7 @@ priv struct Pending {
     since: u64,
 }
 
+/// A tab that takes one screen after another.
 pub struct Talk {
     line: http.WsConn,
     last: u64 = 0,
@@ -38,6 +54,25 @@ pub struct Talk {
     heard: u64 = 0,
     /// What the server answered for the page.
     status: i64 = 200,
+    /// How many requests the page has made.
+    asks: u64 = 0,
+    /// The time that the page was given has gone by.
+    expired: bool = false,
+    /// Nothing has been done since the page was last quiet.
+    calm: bool = false,
+    /// The page goes by the clock of the computer, as any other does.
+    plain: bool = false,
+    /// The page does not work with a clock of its own.
+    stalled: bool = false,
+    misses: u64 = 0,
+    /// Where its tab lives.
+    context: str = "",
+    /// What is put in every page before it loads.
+    script: str = "",
+    /// Of whom the pages of the screen were, for what they left behind.
+    origins: Vec<str> = [],
+    /// The last picture of this page, as the browser sent it.
+    seen: str = "",
 }
 
 priv fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
@@ -62,16 +97,41 @@ pub fn Talk.hang_up(move talk: Talk) needs { std.sys.Net, std.sys.Poll, std.sys.
     line.abort()
 }
 
+/// `http://localhost:4311` of a whole address.
+priv fn origin_of(address: str) -> str {
+    let parts = address.split("/")
+    if parts.len() < 3 { address.clone() } else { "${parts[0]}//${parts[2]}" }
+}
+
+/// This screen is for the clock of the computer; the next ones of the tab too when it is `for_good`.
+priv fn Talk.stall(mut talk: Talk, for_good: bool) {
+    if talk.plain || talk.stalled { return }
+    talk.stalled = true
+    talk.misses += if for_good { MISSES } else { 1 }
+}
+
+priv fn stalled() -> Trouble { trouble("the page does not work with a clock of its own") }
+
 /// Notes what the network of the page is doing.
 pub fn Talk.hear(mut talk: Talk, message: std.json.Value) needs { std.sys.Clock } {
     let method = text_at(message, "method")
+    if method == "Emulation.virtualTimeBudgetExpired" { talk.expired = true }
     if !method.starts_with("Network.") { return }
+    if method == "Network.webSocketCreated" { talk.stall(true) }
     let given = part_at(message, "params")
     let id = text_at(given, "requestId")
     let kind = text_at(given, "type")
     match method {
         "Network.requestWillBeSent" => {
-            if kind == "EventSource" || kind == "WebSocket" { return }
+            if kind == "EventSource" || kind == "WebSocket" {
+                talk.stall(true)
+                return
+            }
+            if kind == "Document" {
+                let origin = origin_of(text_at(part_at(given, "request"), "url"))
+                if !talk.origins.contains(origin) { talk.origins.push(origin) }
+            }
+            talk.asks += 1
             talk.pending.retain({ one => one.id != id })
             talk.pending.push(Pending { id, since: std.sys.Clock.now() })
         },
@@ -92,24 +152,48 @@ pub fn Talk.next(mut talk: Talk, until: u64) -> Option<std.json.Value> needs { W
             e => fail trouble("the browser went away: $e"),
         }
         match move event {
-            .Some(.Message(.Text(text))) => return .Some((try { std.json.Value.parse(text)? } catch { _ => fail trouble("the browser said something that is not JSON") })),
+            .Some(.Message(.Text(text))) => {
+                let said = try { std.json.Value.parse(text)? } catch { _ => fail trouble("the browser said something that is not JSON") }
+                if text_at(said, "method") != "Page.javascriptDialogOpening" { return .Some(said) }
+                // Nobody is there to answer, and until someone does the page goes nowhere.
+                talk.say("Page.handleJavaScriptDialog", "{\"accept\":true}")?
+            },
             .Some(.Closed(_)) | .None => fail trouble("the browser closed"),
             _ => (),
         }
     }
 }
 
-/// Asks the browser for something and waits for its answer. `given` is JSON.
-pub fn Talk.ask(mut talk: Talk, method: str, given: str) -> std.json.Value needs { Wire } fails { Trouble } {
+/// Sends something to the browser. `given` is JSON.
+pub fn Talk.say(mut talk: Talk, method: str, given: str) needs { Wire } fails { Trouble } {
     talk.last += 1
-    let id = talk.last
     let session = if talk.session.is_empty() { "" } else { ",\"sessionId\":${quoted(talk.session)}" }
-    try { talk.line.send_text("{\"id\":$id,\"method\":\"$method\",\"params\":$given$session}", after(ANSWER_NS))? } catch { e => fail trouble("the browser went away: $e") }
-    let until = after(ANSWER_NS)
+    try { talk.line.send_text("{\"id\":${talk.last},\"method\":\"$method\",\"params\":$given$session}", after(ANSWER_NS))? } catch { e => fail trouble("the browser went away: $e") }
+}
+
+/// Asks the browser for something and waits for its answer.
+pub fn Talk.ask(mut talk: Talk, method: str, given: str) -> std.json.Value needs { Wire } fails { Trouble } {
+    talk.say(method, given)?
+    let id = talk.last
+    let own_clock = !talk.plain && !talk.session.is_empty()
+    let began = std.sys.Clock.now()
+    let until = began + ANSWER_NS
     loop {
-        let .Some(message) = talk.next(until)? else { fail trouble("the browser did not answer $method") }
+        let .Some(message) = talk.next(if own_clock { std.num.min(until, after(WAKE_NS)) } else { until })? else {
+            if std.sys.Clock.now() >= until { fail trouble("the browser did not answer $method") }
+            if own_clock {
+                if std.sys.Clock.now() - began > STUCK_NS {
+                    talk.stall(false)
+                    fail stalled()
+                }
+                // With its clock stopped a page may leave a question unanswered; a little more time wakes it.
+                talk.say("Emulation.setVirtualTimePolicy", "{\"policy\":\"advance\",\"budget\":$HAND_MS}")?
+            }
+            continue
+        }
         if part_at(message, "id").as_u64() != .Some(id) {
             talk.hear(message)
+            if own_clock && talk.stalled { fail stalled() }
             continue
         }
         let error = part_at(message, "error")
@@ -126,17 +210,58 @@ pub fn Talk.evaluate(mut talk: Talk, expression: str) -> std.json.Value needs { 
     part_at(part_at(answer, "result"), "value")
 }
 
+/// Lets the page live that long. By its own clock, which goes as fast as its work allows and stops while an answer is on
+/// its way, unless it is one of those that need the clock of the computer. Says whether something was done that may bring
+/// more.
+pub fn Talk.live(mut talk: Talk, ms: u64) -> bool needs { Wire } fails { Trouble } {
+    let asked = talk.asks
+    if talk.plain {
+        let end = after(ms * 1_000_000)
+        while std.sys.Clock.now() < end { if talk.next(end)? is .Some(message) { talk.hear(message) } }
+        return talk.asks != asked
+    }
+    talk.expired = false
+    let _ = talk.ask("Emulation.setVirtualTimePolicy", "{\"policy\":\"pauseIfNetworkFetchesPending\",\"budget\":$ms,\"maxVirtualTimeTaskStarvationCount\":100000}")?
+    let limit = after(STUCK_NS)
+    while !talk.expired && !talk.stalled {
+        if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) }
+        let now = std.sys.Clock.now()
+        if now > limit || talk.pending.any({ one => now - one.since > LATE_NS }) { talk.stall(false) }
+    }
+    if talk.stalled { fail stalled() }
+    // The page may be giving way to another.
+    let worked: Result<std.json.Value, Trouble> = try talk.evaluate(WORKED)
+    if talk.stalled { fail stalled() }
+    let .Ok(said) = worked else { return true }
+    if said.as_str() == .Some("worker") {
+        talk.stall(true)
+        fail stalled()
+    }
+    said.as_bool() == .Some(true) || talk.asks != asked
+}
+
+/// Between two looks for something that may be about to come.
+pub fn Talk.pass(mut talk: Talk) -> u64 needs { Wire } fails { Trouble } {
+    let ms = if talk.plain { PLAIN_CHUNK_MS } else { CHUNK_MS }
+    let _ = talk.live(ms)?
+    ms
+}
+
 pub fn Talk.is_quiet(talk: Talk) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     for one in talk.pending { if now - one.since < CHANNEL_NS { return false } }
     now - talk.heard > QUIET_NS
 }
 
-/// Waits until the page is not loading anything and has drawn what it had.
+/// Waits until the page is not doing anything and has drawn what it had.
 pub fn Talk.await_quiet(mut talk: Talk) needs { Wire } fails { Trouble } {
-    let limit = after(QUIET_LIMIT_NS)
-    while !talk.is_quiet() && std.sys.Clock.now() < limit { if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) } }
-    let _ = talk.evaluate(DRAWN)?
+    if talk.calm { return }
+    if talk.plain {
+        let limit = after(QUIET_LIMIT_NS)
+        while !talk.is_quiet() && std.sys.Clock.now() < limit { if talk.next(after(LOOK_NS))? is .Some(message) { talk.hear(message) } }
+        let _ = talk.evaluate(DRAWN)?
+    } else { for _ in 0..MOST_CHUNKS { if !talk.live(CHUNK_MS)? { break } } }
+    talk.calm = true
 }
 
 /// Lets the page draw between two things that a hand does one after the other. Together in one frame, a page may take the
@@ -144,4 +269,6 @@ pub fn Talk.await_quiet(mut talk: Talk) needs { Wire } fails { Trouble } {
 pub fn Talk.let_draw(mut talk: Talk) needs { Wire } {
     // The page may have left with the press.
     let _: Result<std.json.Value, Trouble> = try talk.evaluate(DRAWN)
+    // Its clock stands still meanwhile, and a press that takes no time at all is one of the keyboard for some.
+    if !talk.plain { let _: Result<bool, Trouble> = try talk.live(HAND_MS) }
 }

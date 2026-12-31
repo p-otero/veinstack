@@ -1,0 +1,188 @@
+/// Pages that do what breaks a clock of their own or a tab that is used again, from a server that takes its time.
+namespace vstack.shots
+
+/// In every page `say` writes what the picture has to show.
+priv const PAGE_HEAD: str = r##"<!doctype html><meta charset="utf-8"><title>Harbour</title>
+<style>body{font:20px sans-serif;margin:20px}@keyframes sail{to{transform:translateX(200px)}}#boat{width:40px;height:40px;background:teal;animation:sail 1s linear infinite}</style>
+<h1>Harbour</h1><pre id="said">Waiting</pre><script>const say = text => { said.textContent = text }</script>"##
+
+/// What a page finds of the one before, and what it leaves itself, also as it goes.
+priv const LEAVES: str = r##"<script type="module">
+const found = ['local ' + localStorage.length, 'session ' + sessionStorage.length, 'cookie ' + (document.cookie || 'none'), 'name ' + (window.name || 'none'), 'history ' + history.length, 'state ' + JSON.stringify(history.state)]
+found.push('databases ' + (await indexedDB.databases()).length, 'caches ' + (await caches.keys()).length, 'workers ' + (await navigator.serviceWorker.getRegistrations()).length)
+localStorage.a = sessionStorage.b = 1; document.cookie = 'c=3'; window.name = 'left'; history.pushState({ x: 1 }, '', '#here')
+addEventListener('pagehide', () => { localStorage.z = sessionStorage.z = 1; document.cookie = 'z=1' })
+indexedDB.open('mine', 1).onupgradeneeded = event => event.target.result.createObjectStore('boats')
+await caches.open('mine'); await navigator.serviceWorker.register('/worker.js')
+say(found.join('\n'))
+</script>"##
+
+priv const NOTHING_LEFT: str = "local 0\nsession 0\ncookie none\nname none\nhistory 2\nstate null\ndatabases 0\ncaches 0\nworkers 0"
+
+/// The path of each page, what it does and what it says at the end.
+priv const HARD: [(str, str, str); 11] = [
+    ("/asks", "<script>addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = 'x' }); say('Asks before leaving')</script>", "Asks before leaving"),
+    ("/events-page", "<script>new EventSource('/events').onmessage = () => say('First event')</script>", "First event"),
+    ("/asks-always", "<script>setInterval(() => fetch('/quick').then(answer => answer.text()).then(say), 200)</script>", "Quick answer"),
+    ("/no-answer", "<script>fetch('/never'); setTimeout(() => say('Late text'), 400)</script>", "Late text"),
+    ("/slow-answer", "<script>fetch('/slow').then(answer => answer.text()).then(text => { say('Loading more'); setTimeout(() => say(text), 300) })</script>", "Slow answer"),
+    ("/turns", "<div id='boat'></div><script>say('Turns for ever')</script>", "Turns for ever"),
+    ("/draws", "<canvas id='sea' width='300' height='60'></canvas><script>const pen = sea.getContext('2d'); let x = 0; (function draw() { x++; pen.clearRect(0, 0, 300, 60); pen.fillText('drawing ' + x, 10, 40); requestAnimationFrame(draw) })(); say('Draws for ever')</script>", "Draws for ever"),
+    ("/works-apart", "<script>const own = new Worker(URL.createObjectURL(new Blob(['const start = performance.now(); while (performance.now() - start < 900); postMessage(1)']))); own.onmessage = () => say('Computed')</script>", "Computed"),
+    ("/late-image", "<img id='boat-image'><script>setTimeout(() => { const image = document.images[0]; image.onload = () => say('Image shown'); image.src = '/boat.svg' }, 250)</script>", "Image shown"),
+    ("/channel-page", "<script>new WebSocket('ws://' + location.host + '/channel').onopen = () => say('Connected')</script>", "Connected"),
+    ("/database", "<script>const asked = indexedDB.open('boats', 1); asked.onupgradeneeded = () => asked.result.createObjectStore('names'); asked.onsuccess = () => { const names = asked.result.transaction('names', 'readwrite').objectStore('names'); names.put('Kept', 1); names.get(1).onsuccess = event => say(event.target.result) }</script>", "Kept"),
+]
+
+/// Someone connected: what they have asked for and what is still to be said to them, each thing at its time.
+priv struct Caller {
+    fd: std.os.Fd,
+    asked: std.bytes.Bytes,
+    answers: Vec<(u64, str)> = [],
+    heard: bool = false,
+    /// After the last answer the line is closed.
+    ends: bool = true,
+}
+
+priv fn page_of(path: str) -> Option<str> {
+    if path == "/leaves" { return .Some("$PAGE_HEAD$LEAVES") }
+    for (own, body, _) in HARD { if own == path { return .Some("$PAGE_HEAD$body") } }
+    .None
+}
+
+priv fn answered(kind: str, body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n$body" }
+
+priv fn Caller.answer(mut caller: Caller, now: u64) {
+    let text = std.text.from_utf8_lossy(caller.asked.view_of())
+    let words = text.split(" ")
+    let path = if words.len() > 1 { words[1].split("?")[0].clone() } else { "" }
+    let ms: u64 = 1_000_000
+    match path {
+        "/worker.js" => caller.answers.push((now, answered("text/javascript", "addEventListener('fetch', () => {})"))),
+        "/quick" => caller.answers.push((now, answered("text/plain", "Quick answer"))),
+        "/slow" => caller.answers.push((now + 1800 * ms, answered("text/plain", "Slow answer"))),
+        "/boat.svg" => caller.answers.push((now + 500 * ms, answered("image/svg+xml", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"80\"><circle cx=\"40\" cy=\"40\" r=\"38\" fill=\"purple\"/></svg>"))),
+        "/never" => { caller.ends = false },
+        "/events" => {
+            caller.ends = false
+            caller.answers.push((now, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"))
+            for at in 1u64..60 { caller.answers.push((now + at * 400 * ms, "data: x\n\n")) }
+        },
+        "/channel" => {
+            caller.ends = false
+            let key = ""
+            for line in text.split("\r\n") { if std.text.ascii_lower_str(line).starts_with("sec-websocket-key:") { key = line[18..].trim().clone() } }
+            caller.answers.push((now, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"))
+        },
+        _ => caller.answers.push((now, if page_of(path) is .Some(html) { answered("text/html", html) } else { "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" })),
+    }
+}
+
+/// Whether it is still there. Never waits.
+priv fn Caller.attend(mut caller: Caller) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !caller.heard {
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(caller.fd, mut caller.asked, 16 * 1024)
+        match read {
+            .Err(e) => return e.kind is .WouldBlock,
+            .Ok(0) => return false,
+            .Ok(_) => (),
+        }
+        if !std.text.from_utf8_lossy(caller.asked.view_of()).contains("\r\n\r\n") { return true }
+        caller.heard = true
+        caller.answer(now)
+    }
+    while !caller.answers.is_empty() && caller.answers[0].0 <= now {
+        let (_, text) = caller.answers.remove(0) ?? { return false }
+        let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(caller.fd, text)
+        if sent is .Err(_) { return false }
+    }
+    !(caller.ends && caller.answers.is_empty())
+}
+
+priv fn Caller.leave(move caller: Caller) needs { std.sys.Net } {
+    let Caller { fd, .. } = move caller
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_hard_pages(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let callers: Vec<Caller> = []
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while !stop.load(.Acquire) {
+        loop {
+            let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+            match move accepted {
+                .Ok(fd) => {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    callers.push(Caller { fd: move fd, asked: std.bytes.Bytes.new() })
+                },
+                .Err(_) => break,
+            }
+        }
+        let at: u64 = 0
+        while at < callers.len() {
+            if callers[at].attend() { at += 1 } else {
+                let gone: Result<Caller, std.NotFound> = try callers.swap_remove(at)
+                if move gone is .Ok(caller) { caller.leave() }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    for caller in move callers { caller.leave() }
+}
+
+priv fn page_shot(path: str, says: str) -> Shot { shots_of([Screen { name: path.clone(), source: .Page { open: path.clone(), steps: [.Wait { text: says.clone() }], phone: .None }, sizes: [Size { name: "small", width: 480, height: 360, touch: false }], themes: [.Dark] }])[0].clone() }
+
+/// What `work` finds wrong with a browser and the server of the pages; nothing when there is no browser.
+priv fn wrong_with_hard_pages(work: |Browser, Version, str| -> str) -> str needs { Wire, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, vstack.contracts.VstackError } {
+    if installed_browser() is .None { return "" }
+    let dir = std.r#test.TempDir.with_prefix("vstack-shots")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let browser = Browser.open("${dir.path()}/browser")?
+    defer browser.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), 0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let stop = std.sync.Atomic.new(false)
+    let wrong = ""
+    scope {
+        let served = fork { serve_hard_pages(listener, stop) }
+        wrong = work(browser, Version { address: "http://localhost:$port", date_ms: 1_900_000_000_000 }, dir.path())
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join(move served)
+    }
+    std.sys.Net.close_quiet(move listener)
+    wrong
+}
+
+priv fn compared_with_itself(browser: Browser, version: Version, folder: str) -> str needs { Wire, std.sys.Fs, std.tasks.Tasks } {
+    let shots = [page_shot(path, says) for (path, _, says) in HARD]
+    let taken: Result<Album, vstack.contracts.VstackError> = try photograph(browser, "$folder/out", shots, .Some(version.clone()), version, .None)
+    let .Ok(album) = taken else { return "no pictures" }
+    // What never stops is told as a change, but it is taken.
+    let wrong = if album.outcomes.len() == HARD.len { "" } else { "some are missing; " }
+    for one in album.outcomes { if one.state != State.Same && !(one.screen == "/draws" && one.state == State.Changed) { wrong.push("${one.screen}: ${one.state} ${one.why ?? ""} ${one.there ?? ""}; ") } }
+    wrong
+}
+
+/// In one tab, with its own clock and with that of the computer.
+priv fn left_behind(browser: Browser, version: Version) -> str needs { Wire } {
+    let wrong = ""
+    for plain in [false, true] {
+        let dialed: Result<Talk, Trouble> = try dial(browser.address)
+        let .Ok(talk) = dialed else { return "no browser" }
+        if plain {
+            talk.plain = true
+            talk.misses = MISSES
+        }
+        let taken = [take(mut talk, version, page_shot(path, says)) for (path, says) in [("/leaves", NOTHING_LEFT), ("/asks", "Asks before leaving"), ("/leaves?again", NOTHING_LEFT)]]
+        if talk.plain != plain { wrong.push("the clock was changed; ") }
+        talk.hang_up()
+        for one in taken { if one is .Missing { trouble } { wrong.push("${trouble.why}, ${trouble.there}; ") } }
+        if taken[0] != taken[2] { wrong.push("the third is not as the first; ") }
+    }
+    wrong
+}
+
+test "a page against itself is the same whatever it does, and its picture waits for what it says at the end" { provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } { assert wrong_with_hard_pages({ browser, version, folder => compared_with_itself(browser, version, folder) })? == "" } }
+
+test "nothing that a screen leaves in a tab reaches the next one" { provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } { assert wrong_with_hard_pages({ browser, version, _ => left_behind(browser, version) })? == "" } }

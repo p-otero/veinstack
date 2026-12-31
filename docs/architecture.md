@@ -120,8 +120,15 @@ se escribe la lista.
 - **`vstack.shots` no sabe de tareas ni de git.** Recibe dos direcciones y una lista, y devuelve capturas y hojas. Maneja un
   Chrome o Edge propio y sin ventana por su protocolo (DevTools) sobre `http.WsConn`: Blood no trae un cliente. Tampoco sabe
   escribir texto en una imagen, así que la hoja es una página que captura el mismo navegador.
-- **Que dos capturas de lo mismo sean iguales:** el navegador para animaciones, cursor y reloj; captura hasta ver dos veces
-  lo mismo; y repite las parejas que salen distintas. La app recibe la fecha en `SOURCE_DATE_EPOCH`.
+- **Que dos capturas de lo mismo sean iguales:** el navegador para animaciones, cursor y fecha. Si «antes» y «ahora» coinciden a
+  la primera, basta; si no, captura cada una hasta verla dos veces igual y luego repite la pareja. La app recibe la fecha en
+  `SOURCE_DATE_EPOCH`.
+- **Las esperas de la página no se esperan.** Su reloj va tan deprisa como su trabajo deja y se para mientras falta una
+  respuesta. No sirve si mantiene un canal abierto (avisos en directo, WebSocket, como los servidores de desarrollo), si calcula
+  en un Worker o si tarda más de dos segundos en contestar: esa pantalla se repite con el reloj del ordenador, y a la segunda
+  vez, o a la primera si es un canal o un Worker, la pestaña se queda con él. Esas apps van a la velocidad de siempre.
+- **Seis pantallas a la vez, cada una con sus dos pestañas**, que se usan para todas las de la lista. Entre una y otra se borra lo
+  que la página dejó, también al salir. `hard_pages_tests` tiene las páginas que rompían algo de esto.
 - **Lo que sale como cambio sin serlo:** datos de prueba con la hora real, y una página que enseña su puerto o su carpeta. Los
   submódulos no se traen.
 - **Con varios repositorios** compara el que cambia la tarea; los demás salen de su checkout principal o de la rama habitual de
