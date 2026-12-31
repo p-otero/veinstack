@@ -1240,6 +1240,97 @@ const CASES = {
       await reaches(page, "?project=TDW&view=disk&folder=C%3A%5CHarbour%5Cmaps")
     }
   },
+  "what can go is marked, asked and deleted, and says how it comes back, on a PC and on a phone": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now()
+    const thing = (id, group, name, place, why, back, gb) => ({ id, group, name, place, path: `C:\\Harbour\\${name}`, why, back, bytes: Math.round(gb * GB), count: 1 })
+    const old = "Pushed, nothing unsaved, no open chat or task, still for 6 days"
+    const things = () => [
+      thing("a1", "agents", "tidewater-old", "Copy in .t3\\worktrees", old, "git worktree add", 13.3),
+      thing("a2", "agents", "tidewater\\target", "Build output in Harbour", "Git ignores it, no program runs from it, still for 4 days", "the next build", 11.4),
+      thing("a3", "agents", "berths-2f61", "Build cache in AppData", "Its folder is gone, still for 4 days", "", 9.8),
+      thing("a4", "agents", "berths\\node_modules", "Packages in Harbour", "Its lock file stays, no program runs from it, still for 9 days", "pnpm install", 2.6),
+      thing("t1", "temp", "Folders of finished tests", "214 things in Temp", "Still for 3 days or more, and no program runs from it", "", 18.4),
+      thing("t2", "temp", "Crash reports", "112 things in Temp", "Still for 5 days or more, and no program runs from it", "", 3.1),
+      thing("p1", "packages", "pnpm store", "AppData\\Local\\pnpm", "Copies of what is on the internet, and nobody is installing now", "pnpm install", 7.2),
+      thing("p2", "packages", "NuGet packages", ".nuget\\packages", "Copies of what is on the internet, and nobody is installing now", "dotnet restore", 3.4),
+    ]
+    const film = { name: "tidewater-film", path: "C:\\copies\\tidewater-film", why: "alone", said: "3 things in it are nowhere else", bytes: Math.round(5.4 * GB), lones: 3, lone: [{ path: "out\\quay-final.mp4", is_folder: false, bytes: Math.round(1.2 * GB) }, { path: "drawings", is_folder: true, bytes: Math.round(0.6 * GB) }, { path: ".env", is_folder: false, bytes: 90 }] }
+    const report = () => ({
+      free: 312 * GB, looked_at: now, doing: null, failed: null, things: things(), asked: [], gone: [], latest: 0,
+      kept: [{ group: "agents", why: "used", count: 23, bytes: 90 * GB }, { group: "agents", why: "commits", count: 52, bytes: 120 * GB }, { group: "agents", why: "unsaved", count: 88, bytes: 80 * GB }, { group: "agents", why: "alone", count: 1, bytes: 5 * GB }, { group: "temp", why: "recent", count: 310, bytes: 40 * GB }],
+      copies: [film, { name: "tidewater-login", path: "C:\\copies\\tidewater-login", why: "used", said: "task TDW-006 is open", bytes: 9 * GB, lone: [], lones: 0 }],
+    })
+    const tile = (name, gb, kind) => ({ is: "folder", path: `C:\\${name}`, from: 0, name, bytes: gb * GB, kinds: Array.from({ length: 9 }, (_, i) => (i === kind ? gb * GB : 0)), count: 0, inside: [] })
+    server.rules["/api/disk"] = () => [200, {
+      disks: [{ name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 1900 * GB, free: 312 * GB, limit: 50 * GB, on: true, running: true, reading: null, failed: null, as_of: Date.now() - 4000,
+      kinds: [231, 88, 139, 74, 48, 420, 222, 94, 279].map((own) => own * GB), folder: { path: "C:\\", from: 0, bytes: 1595 * GB, tiles: [tile("Harbour", 900, 0), tile("Ropes", 400, 5), tile("Sails", 295, 8)] },
+      lately: "day", then: { at: now - 8.64e7, free: 330 * GB }, curve: [{ at: now - 8.64e7, free: 330 * GB }, { at: now, free: 312 * GB }], moved_since: now - 8.64e7, moved: [{ path: "C:\\Harbour", bytes: 11 * GB }], low: null, safe: 69 * GB,
+    }]
+    const command = 'git --git-dir="C:\\Harbour\\.git" worktree add "C:\\copies\\tidewater-old" copy/tide'
+    for (const view of [{}, PHONE]) for (const scheme of ["dark", "light"]) {
+      const name = (what) => `${what}-${view.touch ? "phone" : "pc"}-${scheme}`
+      const own = { now: report() }
+      const sent = []
+      server.rules["/api/disk/free"] = () => [200, own.now]
+      server.rules["/api/disk/free/delete"] = async (request) => {
+        sent.push(JSON.parse(Buffer.concat(await request.toArray())).ids)
+        return [200, (own.now = { ...own.now, doing: { deleting: true, done: 1, total: 2, name: "berths-2f61" } })]
+      }
+      const page = await open({ query: "?project=TDW&view=disk", ...view, before: `localStorage.setItem('vstack-board.color-scheme', '${scheme}')` })
+      const way = view.touch ? "Free up space, 69 GB is safe to delete" : "Free up space"
+      await until("the way in", () => control(page, way), 9000)
+      await shot(page, name("disk"))
+      await hit(page, way)
+      await reaches(page, "?project=TDW&view=disk&tab=free")
+      await shows(page, "Safe to delete")
+      if (view.touch) { await fitsFingers(page); await shot(page, name("groups")); await hit(page, "Left by agents") } else await hit(page, "Left by agents")
+      await reaches(page, "?project=TDW&view=disk&tab=free-agents")
+      await shows(page, "tidewater-film, 5.4 GB: 3 things in it are nowhere else")
+      assert(!(await seen(page, "marked")), "nothing comes marked")
+      await shot(page, name("agents"))
+      await hit(page, "Mark tidewater-old, 13.3 GB")
+      await hit(page, "Mark berths-2f61, 9.8 GB")
+      await shows(page, "2 marked", 1000)
+      await shot(page, name("marked"))
+      await hit(page, "Delete 23.1 GB…")
+      await shows(page, "Delete 2 folders?", 1000)
+      same(await holder(page), "Cancel", "the keyboard is on the one that deletes nothing")
+      await page.settle(400)
+      await shot(page, name("confirm"))
+      await hit(page, "Cancel")
+      await sleep(200)
+      same(sent, [], "nothing goes without a yes")
+      await hit(page, "Delete 23.1 GB…")
+      await until("the question", () => control(page, "Delete 23.1 GB"), 1000)
+      await page.settle(300)
+      const { x, y } = await page.evaluate("(() => { const own = document.querySelector('[aria-label=\"Delete 23.1 GB\"]').getBoundingClientRect(); return { x: own.left + own.width / 2, y: own.top + own.height / 2 } })()")
+      await page.click(x, y)
+      await shows(page, "Deleting 2 of 2: berths-2f61", 3000)
+      same(sent, [["a1", "a3"]], "what was sent")
+      await shot(page, name("deleting"))
+      const gone = (thing, more) => ({ at: Date.now(), group: "agents", name: thing.name, path: thing.path, bytes: thing.bytes, count: 1, back: "", stayed: "", ...more })
+      const [first, stays, second] = things()
+      own.now = { ...own.now, doing: null, things: [stays, things()[3], ...things().slice(4)], latest: 2, gone: [gone(second, { bytes: 0, count: 0, stayed: "somebody is using it now" }), gone(first, { back: command })] }
+      await shows(page, "1 deleted, 13.3 GB freed, 1 stayed", 4000)
+      await shot(page, name("result"))
+      await hit(page, "See what was deleted")
+      await reaches(page, "?project=TDW&view=disk&tab=free-deleted")
+      await shows(page, "It stayed: somebody is using it now", 1000)
+      assert(await control(page, "Copy what brings tidewater-old back"), "its command can be copied")
+      await shot(page, name("deleted"))
+      await page.evaluate("history.back()")
+      await reaches(page, "?project=TDW&view=disk&tab=free-agents")
+      own.now = { ...own.now, asked: ["t1", "p1"] }
+      await hide(page, true)
+      await hide(page, false)
+      await shows(page, "An agent asks to delete 2 things, 25.6 GB", 3000)
+      await shot(page, name("asked"))
+      assert(!(await seen(page, "marked")), "what an agent asks for is not marked")
+      await hit(page, "Mark them")
+      await shows(page, "2 marked", 1000)
+      same(sent.length, 1, "and nothing went")
+    }
+  },
   "the environments of a project have their tabs in the address, and a port changes hands": async (open, server, shot) => {
     const project = inventProject(server)
     const page = await open()
