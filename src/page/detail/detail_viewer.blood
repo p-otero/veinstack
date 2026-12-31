@@ -11,6 +11,7 @@ priv const VIDEO_SHAPE: f32 = 0.5625
 priv const VIDEO_ROUND: f32 = 8.0
 priv const PCT_W: f32 = 48.0
 priv const PCT_H: f32 = 26.0
+priv const TITLE_MIN: f32 = 40.0
 priv const SPEED_W: f32 = 48.0
 priv const SCRUB_H: f32 = 22.0
 priv const THUMB: f32 = 12.0
@@ -60,6 +61,7 @@ priv struct Stage {
     pan_y: f32
     max_x: f32
     max_y: f32
+    fit: f32
     known: bool
     stand_in: bool
 }
@@ -97,7 +99,8 @@ priv fn plan(s: vstack.page.State, own: vstack.contracts.AttachmentView, w: f32,
     let tools = if notes && !beside { TRANSPORT_PAD + side + over_strip + 1.0 } else { 0.0 }
     let strip = if listed { vstack.page.notes_marks.strip_height(TRANSPORT_PAD, low) + 1.0 } else { 0.0 }
     let transport_total = if is_video { transport + 1.0 } else { 0.0 }
-    let show_fit = !(compact && sp.touch > 0.0)
+    // The narrowest windows have no room for it beside the other four buttons and some of the name.
+    let show_fit = !compact || 5.0 * side + 6.0 * gap + DIV_W + TITLE_MIN <= words
     Plan { x, y, w: wide, h: tall, inner, head, transport, scrub, foot, stage: (tall - 2.0 - head - transport_total - tools - strip - foot).max(1.0), words, round, pad_x, side, compact, maximizable, maximized, show_fit, is_video, tools, strip, low }
 }
 
@@ -124,13 +127,13 @@ priv fn measure_stage(s: vstack.page.State, own: vstack.contracts.AttachmentView
     let (own_w, own_h) = known_size ?? stand_in_size ?? (room_w, room_w * default_shape)
     let fit_raw = (room_w / own_w).min(room_h / own_h)
     let fit_scale = if stand_in_size is .Some(_) { fit_raw } else { fit_raw.min(1.0) }
-    let scale = if stand_in_size is .Some(_) { fit_raw } else if viewer.zoom is .Some(z) { vstack.page.detail.clamp_zoom(z) } else { fit_scale }
+    let scale = if stand_in_size is .Some(_) { fit_raw } else if viewer.zoom is .Some(z) { z.max(vstack.page.detail.ZOOM_MIN.min(fit_scale)).min(vstack.page.detail.ZOOM_MAX) } else { fit_scale }
     let img_w = (own_w * scale).round().max(1.0)
     let img_h = (own_h * scale).round().max(1.0)
     let max_x = ((img_w + 2.0 * pad - p.inner) / 2.0).max(0.0)
     let max_y = ((img_h + 2.0 * pad - p.stage) / 2.0).max(0.0)
     let (pan_x, pan_y) = vstack.page.detail.clamp_pan(viewer.pan_x, viewer.pan_y, max_x, max_y)
-    Stage { scale, img_w, img_h, own_w, own_h, pan_x, pan_y, max_x, max_y, known: known_size is .Some(_), stand_in: stand_in_size is .Some(_) }
+    Stage { scale, img_w, img_h, own_w, own_h, pan_x, pan_y, max_x, max_y, fit: fit_scale, known: known_size is .Some(_), stand_in: stand_in_size is .Some(_) }
 }
 
 /// The viewer and the media items among which the one in the viewer is.
@@ -201,9 +204,9 @@ priv fn keys(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Plan, st:
     if s.pieces.typing() { return }
     v.key(.Left, ui.Mods {}, .Detail(.Step(-1)))
     v.key(.Right, ui.Mods {}, .Detail(.Step(1)))
-    v.key(.Char { ch: '+' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
-    v.key(.Char { ch: '=' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale)))
-    v.key(.Char { ch: '-' }, ui.Mods {}, .Detail(.ZoomStep(-1, st.scale)))
+    v.key(.Char { ch: '+' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale, st.fit)))
+    v.key(.Char { ch: '=' }, ui.Mods {}, .Detail(.ZoomStep(1, st.scale, st.fit)))
+    v.key(.Char { ch: '-' }, ui.Mods {}, .Detail(.ZoomStep(-1, st.scale, st.fit)))
     v.key(.Char { ch: '0' }, ui.Mods {}, .Detail(.ZoomFit))
     if p.maximizable { v.key(.Char { ch: 'm' }, ui.Mods {}, .MaximizeDialog) }
     if p.is_video {
@@ -293,7 +296,9 @@ priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.
     let actions_w = if p.maximizable { 3.0 * side + 2.0 * gap } else { 2.0 * side + gap }
     let icon_w = if p.compact && sp.touch > 0.0 { 0.0 } else { 15.0 + gap }
     let right_w = zoom_w + 2.0 * gap + DIV_W + actions_w
-    let title_w = (p.inner - 2.0 * p.pad_x - icon_w - meta_w - right_w - 2.0 * gap).max(40.0)
+    let left = p.inner - 2.0 * p.pad_x - icon_w - meta_w - right_w - 2.0 * gap
+    let show_pct = !p.compact || left >= TITLE_MIN
+    let title_w = (if show_pct { left } else { left + PCT_W + gap }).max(TITLE_MIN)
     v.row("head", ui.Box { w: .Fixed(p.inner), h: .Fixed(p.head - 1.0), gap, align: .Center, pad: ui.Insets { left: p.pad_x, right: p.pad_x, top: 0.0, bottom: 0.0 } }) { mut v =>
         if icon_w > 0.0 {
             let (kind_icon, kind_ink) = if p.is_video { (vstack.kit.icon.VIDEO, info.ink) } else { (vstack.kit.icon.FILE_IMAGE, t.quiet) }
@@ -311,17 +316,19 @@ priv fn head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.
             }
         }
         if score != "" { vstack.kit.controls.line(mut v, "counter", score, SMALL.size, REGULAR, t.quiet, SMALL.line) }
-        let at_min = viewer.zoom is .Some(z) && z <= vstack.page.detail.ZOOM_MIN + 0.001
+        let at_min = viewer.zoom is .None
         let at_max = viewer.zoom is .Some(z) && z >= vstack.page.detail.ZOOM_MAX - 0.001
-        vstack.kit.controls.icon_button(mut v, "zoom-out", "Zoom out (-)", vstack.kit.icon.CIRCLE_MINUS, side, if at_min { t.quiet } else { t.ink }, plain, .Detail(.ZoomStep(-1, st.scale)), 0u8, 15.0)
+        vstack.kit.controls.icon_button(mut v, "zoom-out", "Zoom out (-)", vstack.kit.icon.CIRCLE_MINUS, side, if at_min { t.quiet } else { t.ink }, plain, .Detail(.ZoomStep(-1, st.scale, st.fit)), 0u8, 15.0)
         let pct_style = v.style(ui.Style { bg: .Some(t.card_on(base)), border_w: 1.0, border: .Some(edge), radius: round })
-        v.row("zoom-pct", ui.Box { w: .Fixed(PCT_W), h: .Fixed(PCT_H), align: .Center, justify: .Center, style: pct_style }) { mut v =>
-            vstack.kit.controls.line(mut v, "pct-text", pct_text, 11.5, MONO, t.ink, 16.0)
+        if show_pct {
+            v.row("zoom-pct", ui.Box { w: .Fixed(PCT_W), h: .Fixed(PCT_H), align: .Center, justify: .Center, style: pct_style }) { mut v =>
+                vstack.kit.controls.line(mut v, "pct-text", pct_text, 11.5, MONO, t.ink, 16.0)
+            }
         }
-        vstack.kit.controls.icon_button(mut v, "zoom-in", "Zoom in (+)", vstack.kit.icon.ZOOM_IN, side, if at_max { t.quiet } else { t.ink }, plain, .Detail(.ZoomStep(1, st.scale)), 0u8, 15.0)
+        vstack.kit.controls.icon_button(mut v, "zoom-in", "Zoom in (+)", vstack.kit.icon.ZOOM_IN, side, if at_max { t.quiet } else { t.ink }, plain, .Detail(.ZoomStep(1, st.scale, st.fit)), 0u8, 15.0)
         if p.show_fit {
             let fit_flags = ui.SELECTABLE | (if viewer.zoom is .None { ui.SELECTED } else { 0u8 })
-            vstack.kit.controls.icon_button(mut v, "zoom-fit", "Fit to view (0)", vstack.kit.icon.ROWS, side, t.ink, plain, .Detail(.ZoomFit), fit_flags, 14.0)
+            vstack.kit.controls.icon_button(mut v, "zoom-fit", "Fit to view (0)", if p.compact { vstack.kit.icon.MINIMIZE } else { vstack.kit.icon.ROWS }, side, t.ink, plain, .Detail(.ZoomFit), fit_flags, 14.0)
         }
         v.rect("div", ui.Box { w: .Fixed(DIV_W), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(edge) }) })
         v.decorative()
@@ -347,10 +354,10 @@ priv fn pan_drag(st: Stage, is_video: bool, event: ui.DragEvent) -> Option<vstac
     }
 }
 
-priv fn stage_wheel(scale: f32, event: ui.InputEvent) -> ui.Reply<vstack.page.Msg> {
+priv fn stage_wheel(scale: f32, fit: f32, event: ui.InputEvent) -> ui.Reply<vstack.page.Msg> {
     let .Wheel { dy, .. } = event.kind else { return .Pass }
-    if dy < 0.0 { return .Send(.Detail(.ZoomStep(1, scale))) }
-    if dy > 0.0 { return .Send(.Detail(.ZoomStep(-1, scale))) }
+    if dy < 0.0 { return .Send(.Detail(.ZoomStep(1, scale, fit))) }
+    if dy > 0.0 { return .Send(.Detail(.ZoomStep(-1, scale, fit))) }
     .Pass
 }
 
@@ -391,7 +398,7 @@ priv fn stage(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack
         v.rect("pan-surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.decorative()
         v.on_drag { event => stage_drag(st, p.is_video, tool, frame, event) }
-        v.on_input { move event => stage_wheel(st.scale, event) }
+        v.on_input { move event => stage_wheel(st.scale, st.fit, event) }
         vstack.page.notes_marks.numbers(mut v, marks, frame, p.inner, p.stage)
         if p.is_video && viewer.video.error != "" { error_pill(mut v, p, viewer.video.error, t) }
         if tool is .Some(held) { hint_pill(mut v, p, vstack.page.notes_marks.hint(held, s.touch), t) }
@@ -513,8 +520,7 @@ priv fn play_button(mut v: ui.View<vstack.page.Msg>, playing: bool, side: f32, s
 
 priv fn speed_button(mut v: ui.View<vstack.page.Msg>, label: str, side: f32, round: f32, t: vstack.kit.theme.Theme) {
     let base = t.dialog
-    let edge = t.edge_on(base)
-    let skin = vstack.kit.controls.Skin { fill: t.card_on(base), hover: t.hover(t.card_on(base)), edge: .Some(edge), radius: round, place: t.place }
+    let skin = vstack.kit.controls.Skin.filled(t, base, round)
     let tip = "Speed $label ([ and ])"
     vstack.kit.controls.hinted(mut v, "speed", tip, SPEED_W, side, skin, .Detail(.VideoSpeedCycle), 0u8, tip) { mut v =>
         v.row("sp-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -565,14 +571,37 @@ priv fn hint_pill(mut v: ui.View<vstack.page.Msg>, p: Plan, text: str, t: vstack
     }
 }
 
-/// A round button over the media. At the last item it goes away, and the other one takes the keyboard.
+/// A button over the media. At the last item it goes away, and the other one takes the keyboard.
 priv fn arrow(mut v: ui.View<vstack.page.Msg>, key: str, x: f32, by: i64, last: bool, p: Plan, t: vstack.kit.theme.Theme) {
     let side = t.space.pressed(t.space.control)
     let (name, mark, other): (str, str, str) = if by < 0 { ("Previous item", vstack.kit.icon.CHEVRON_LEFT, "next") } else { ("Next item", vstack.kit.icon.CHEVRON_RIGHT, "previous") }
     let steps: Vec<vstack.page.Msg> = [.Detail(.Step(by))]
     if last { steps.push(.Focus(arrow_id(other))) }
     v.col("$key-place", ui.Box { w: .Fixed(x + side), h: .Fixed((p.stage + side) / 2.0), pad: ui.Insets { left: x, right: 0.0, top: (p.stage - side) / 2.0, bottom: 0.0 } }) { mut v =>
-        let skin = vstack.kit.controls.Skin.outline(t, t.popover, vstack.kit.theme.circle(side))
+        let skin = vstack.kit.controls.Skin.filled(t, t.popover, t.shape.control_at(side))
         vstack.kit.controls.icon_button(mut v, key, name, mark, side, t.ink, skin, .All(move steps))
     }
+}
+
+/// What the viewer in a window of `w` by `h` shows once two fingers whose middle was at `from` have it at `to`, `by`
+/// times as far from each other: what was between them stays there.
+pub fn pinched(s: vstack.page.State, w: f32, h: f32, from: (f32, f32), to: (f32, f32), by: f32) -> Option<vstack.page.Msg> {
+    let .Some((viewer, list)) = shown(s) else { return .None }
+    let own = list[viewer.at].clone()
+    let t = s.theme()
+    let p = plan(s, own, w, h - t.strip, t)
+    let st = measure_stage(s, own, viewer, p, t)
+    if st.stand_in { return .None }
+    let scale = (st.scale * by).min(vstack.page.detail.ZOOM_MAX)
+    if !(scale > st.fit) { return .Some(.Detail(.Pinched(.None, 0.0, 0.0))) }
+    let (mid_x, mid_y) = (p.x + 1.0 + p.inner / 2.0, p.y + 1.0 + p.head + p.stage / 2.0)
+    let grown = scale / st.scale
+    let next = vstack.page.detail.Viewer {
+        zoom: .Some(scale)
+        pan_x: to.0 - mid_x - (from.0 - mid_x - st.pan_x) * grown
+        pan_y: to.1 - mid_y - (from.1 - mid_y - st.pan_y) * grown
+        ..viewer
+    }
+    let there = measure_stage(s, own, next, p, t)
+    .Some(.Detail(.Pinched(.Some(scale), there.pan_x, there.pan_y)))
 }

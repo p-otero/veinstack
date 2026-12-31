@@ -1,0 +1,228 @@
+namespace vstack.work
+
+priv fn lamp_task(project: str, title: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.add_task(project, vstack.store.AddTaskInput { title: title.clone(), goal: "Something observable", acceptance: ["one"] })?.key.clone()
+}
+
+priv fn settings(branch: Option<str>, others: Vec<(str, str)>) -> vstack.sources.ResolvedProjectConfig {
+    let out = vstack.sources.default_project_config()
+    out.default_branch = branch.clone()
+    for (name, own) in others { out.default_branches.insert(name.clone(), own.clone()) }
+    out
+}
+
+/// An attempt that ended well with what it says of its work, and its point checked.
+priv fn delivered(project: str, task: str, base: Option<str>, patch: vstack.store.AttemptPatch) -> vstack.contracts.Attempt needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let attempt = started(project, task, base)?
+    let _ = vstack.store.update_attempt(project, attempt.key, patch)?
+    let _ = vstack.store.check_item(project, task, 1, "pass", .Some("seen"), .Coordinator)?
+    vstack.store.finish_attempt(project, attempt.key, vstack.store.FinishAttemptInput { status: "succeeded" })?.attempt
+}
+
+priv fn told(all: Repositories, config: vstack.sources.ResolvedProjectConfig, key: str) -> Whereabouts needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let looked = trunks_of(all, config)
+    whereabouts(mut looked, vstack.store.get_task(all.project.id, key)?, vstack.store.list_attempts(all.project.id, key)?, true)?
+}
+
+/// Accepts a task as every way of accepting does, and says its state after it and whether it waits for its merge.
+priv fn accepted_as(all: Repositories, config: vstack.sources.ResolvedProjectConfig, key: str) -> str needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let place = told(all, config, key)?
+    let task = vstack.store.accept_task(all.project.id, key, vstack.store.AcceptOptions { awaits_merge: !closes(place.verdict) })?.task
+    "${task.status.text()}${if task.approved_at is .Some(_) { " approved" } else { "" }}"
+}
+
+priv fn state_of(project: str, key: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let task = vstack.store.get_task(project, key)?
+    "${task.status.text()}${if task.approved_at is .Some(_) { " approved" } else { "" }}"
+}
+
+priv fn gaps_of(project: str) -> Vec<str> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    ["${own.key} ${own.status.text()} ${own.approved} ${if own.seen is .Some(seen) { seen.state.text() } else { "-" }}" for own in vstack.store.merge_gaps(project)?]
+}
+
+test "an approved task is done only once its work is in the branch of the project, also squashed" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-approved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = new_checkout(dir.path())?
+                let _ = git(own.root, ["branch", "dev"])?
+                let project = new_project(own.root)?
+                let all = repositories_of(vstack.store.get_project(project)?)?
+                let dev = settings(.Some("dev"), [])
+                let task = lamp_task(project, "Light the lamp")?
+                let first = commit(own.work, "wick.txt")?
+                let last = commit(own.work, "oil.txt")?
+                let _ = delivered(project, task, .Some(own.base.clone()), vstack.store.AttemptPatch { worktree: .Some(.Some(own.work.clone())), branch: .Some(.Some("feat/lamp")), add_commits: [first, last.clone()] })?
+                assert state_of(project, task)? == "review"
+                assert accepted_as(all, dev, task)? == "review approved"
+                assert vstack.store.list_events(project, task)?.any({ event => event.kind == "accept" && event.to_status == .Some("review") })
+                assert look_at_landings(all, dev, 10, false)? == [] && gaps_of(project)? == ["$task review true waiting"]
+
+                // In main is not in dev, and nobody asked for main.
+                let _ = git(own.root, ["merge", "-q", "feat/lamp"])?
+                assert look_at_landings(all, dev, 10, false)? == []
+                assert told(all, dev, task)?.verdict.detail == "${last[..7]} on feat/lamp is not in dev"
+                assert told(all, settings(.Some("release"), []), task)?.verdict.state is .Unknown
+
+                let _ = git(own.root, ["checkout", "-q", "dev"])?
+                let _ = git(own.root, ["merge", "-q", "--squash", "feat/lamp"])?
+                let _ = git(own.root, ["commit", "-q", "-m", "The lamp"])?
+                assert look_at_landings(all, dev, 10, false)? == [task.clone()]
+                assert state_of(project, task)? == "done" && gaps_of(project)? == []
+                let after = vstack.store.get_task(project, task)?
+                assert after.accepted_first_pass == .Some(true)
+                assert look_at_landings(all, dev, 10, false)? == []
+            }
+        }
+    }
+}
+
+test "a task that is done and not merged, or merged and not done, is told until it is settled" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-gaps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = new_checkout(dir.path())?
+                let project = new_project(own.root)?
+                let all = repositories_of(vstack.store.get_project(project)?)?
+                let config = settings(.None, [])
+                let work = vstack.store.AttemptPatch { worktree: .Some(.Some(own.work.clone())), branch: .Some(.Some("feat/lamp")), add_commits: [commit(own.work, "wick.txt")?] }
+                // One that was closed before anybody looked at where its work was.
+                let old = lamp_task(project, "Closed long ago")?
+                let _ = delivered(project, old, .Some(own.base.clone()), work)?
+                let _ = vstack.store.accept_task(project, old, vstack.store.AcceptOptions {})?
+                let open = lamp_task(project, "Nobody accepted it")?
+                let _ = delivered(project, open, .Some(own.base.clone()), work)?
+                let idle = lamp_task(project, "Nobody started it")?
+                let _ = look_at_landings(all, config, 10, false)?
+                assert gaps_of(project)? == ["$old done false waiting"]
+                let rev = vstack.store.coord_rev(project)?
+                let _ = git(own.root, ["merge", "-q", "--no-ff", "-m", "Join", "feat/lamp"])?
+                let _ = look_at_landings(all, config, 10, false)?
+                assert gaps_of(project)? == ["$open review false landed"] && vstack.store.coord_rev(project)? > rev
+                assert accepted_as(all, config, open)? == "done" && gaps_of(project)? == []
+                assert state_of(project, idle)? == "todo"
+
+                // It goes back to work: what git said was of what it had.
+                let _ = vstack.store.set_status(project, open, "todo", vstack.store.TransitionOptions { reopen: true })?
+                assert vstack.store.landing_of_task(project, open)? is .None
+            }
+        }
+    }
+}
+
+test "a task without a merge is closed by whoever says why, and a repair takes the approval away" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-waived")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = new_checkout(dir.path())?
+                let project = new_project(own.root)?
+                let all = repositories_of(vstack.store.get_project(project)?)?
+                let config = settings(.None, [])
+                let head = commit(own.work, "wick.txt")?
+                let task = lamp_task(project, "Light the lamp")?
+                let _ = delivered(project, task, .Some(own.base.clone()), vstack.store.AttemptPatch { branch: .Some(.Some("feat/lamp")), add_commits: [head.clone()] })?
+                assert said(try vstack.store.waive_merge(project, task, "it was a trial", .Coordinator)).starts_with("illegal_transition")
+                assert said(try vstack.store.land_task(project, task, "x")).starts_with("illegal_transition")
+                assert accepted_as(all, config, task)? == "review approved"
+                let repair = started(project, task, .Some(head))?
+                assert state_of(project, task)? == "working"
+                let _ = vstack.store.check_item(project, task, 1, "pass", .Some("seen"), .Coordinator)?
+                let _ = vstack.store.finish_attempt(project, repair.key, vstack.store.FinishAttemptInput { status: "succeeded" })?
+                assert accepted_as(all, config, task)? == "review approved"
+                assert said(try vstack.store.waive_merge(project, task, " ", .Coordinator)).starts_with("invalid_value")
+                assert vstack.store.waive_merge(project, task, "it was a trial", .Coordinator)?.status is .Done
+                assert look_at_landings(all, config, 10, false)? == [] && gaps_of(project)? == []
+
+                // Nothing was written, so there is nothing to wait for; nor for a design.
+                let quiet = lamp_task(project, "Look at it")?
+                let _ = git(own.root, ["branch", "feat/quiet"])?
+                let _ = delivered(project, quiet, .Some(own.base.clone()), vstack.store.AttemptPatch { branch: .Some(.Some("feat/quiet")) })?
+                assert told(all, config, quiet)?.verdict.state is .Nothing && accepted_as(all, config, quiet)? == "done"
+            }
+        }
+    }
+}
+
+test "the branch of an agent that recorded nothing is found by the key or the title of its task" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-found")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = new_checkout(dir.path())?
+                let project = new_project(own.root)?
+                let all = repositories_of(vstack.store.get_project(project)?)?
+                let config = settings(.None, [])
+                let by_key = lamp_task(project, "Light the lamp")?
+                let by_title = lamp_task(project, "El farol del muelle avisa cuando llega un barco")?
+                let twin = lamp_task(project, "La boya roja del puerto se enciende sola")?
+                let _ = lamp_task(project, "La boya roja del puerto se apaga sola")?
+                let by_folder = lamp_task(project, "Paint the door")?
+                let none = lamp_task(project, "Nobody knows where it is")?
+                for key in [by_key.clone(), by_title.clone(), twin.clone(), by_folder.clone(), none.clone()] { let _ = delivered(project, key, .None, vstack.store.AttemptPatch {})? }
+
+                let _ = git(own.root, ["checkout", "-q", "-b", "fix/${vstack.domain.js_lower(by_key)}-lamp"])?
+                let first = commit(own.root, "wick.txt")?
+                let last = commit(own.root, "oil.txt")?
+                let _ = git(own.root, ["checkout", "-q", "-b", "feat/el-farol-del-muelle-avisa", "main"])?
+                let title = commit(own.root, "farol.txt")?
+                let _ = git(own.root, ["checkout", "-q", "-b", "feat/la-boya-roja-del-puerto", "main"])?
+                let _ = commit(own.root, "boya.txt")?
+                let _ = git(own.root, ["checkout", "-q", "main"])?
+                let folder = at(dir.path(), "$by_folder-door")
+                let _ = git(own.root, ["worktree", "add", "-q", "--detach", folder.clone()])?
+                let door = commit(folder, "door.txt")?
+
+                let seen = told(all, config, by_key)?
+                assert seen.verdict.state is .Waiting && seen.found.len() == 1 && seen.found[0].commits == [first.clone(), last.clone()] && seen.found[0].base == .Some(own.base.clone())
+                assert told(all, config, by_title)?.found[0].commits == [title]
+                assert told(all, config, by_folder)?.found[0].commits == [door]
+                // Two tasks may have made it, so nobody says whose it is.
+                assert told(all, config, twin)?.found == [] && told(all, config, none)?.verdict.state is .Unknown
+
+                assert accepted_as(all, config, by_key)? == "review approved" && accepted_as(all, config, none)? == "review approved"
+                assert vstack.store.list_attempts(project, by_key)?[0].commits == []
+                assert look_at_landings(all, config, 10, false)? == []
+                let kept = vstack.store.list_attempts(project, by_key)?[0].clone()
+                assert kept.commits == [first, last] && kept.branch == .Some("fix/${vstack.domain.js_lower(by_key)}-lamp") && kept.base_commit == .Some(own.base.clone())
+                let _ = git(own.root, ["merge", "-q", "--no-ff", "-m", "Join", kept.branch ?? ""])?
+                assert look_at_landings(all, config, 10, false)? == [by_key]
+                assert state_of(project, none)? == "review approved"
+            }
+        }
+    }
+}
+
+test "a task of several repositories is done when each has it in its own branch" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-each")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = shop(dir.path())?
+                let project = shop_project(own)?
+                let all = all_of(project)?
+                let config = settings(.None, [("site", "dev")])
+                let _ = git(own.site, ["branch", "dev"])?
+                let task = lamp_task(project, "Sell lamps")?
+                let _ = git(own.app, ["checkout", "-q", "-b", "feat/app"])?
+                let _ = git(own.site, ["checkout", "-q", "-b", "feat/site"])?
+                let (here, there) = (commit(own.app, "one.txt")?, commit(own.site, "two.txt")?)
+                let _ = delivered(project, task, .None, vstack.store.AttemptPatch { branch: .Some(.Some("feat/app")), add_commits: [here], repositories: [vstack.store.RepositoryPatch { repository: own.site.clone(), branch: .Some("feat/site"), add_commits: [there] }] })?
+                assert accepted_as(all, config, task)? == "review approved"
+                let _ = git(own.app, ["branch", "-f", "main", "feat/app"])?
+                let _ = git(own.site, ["branch", "-f", "main", "feat/site"])?
+                assert look_at_landings(all, config, 10, false)? == []
+                assert told(all, config, task)?.verdict.detail.starts_with("site: ")
+                let _ = git(own.site, ["branch", "-f", "dev", "feat/site"])?
+                assert look_at_landings(all, config, 10, false)? == [task]
+            }
+        }
+    }
+}

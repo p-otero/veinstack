@@ -192,7 +192,13 @@ priv fn accept_with_config(home: str, ref_: vstack.board.TaskRef, reason: Option
     if vstack.store.get_task(ref_.project_id, ref_.key)?.ui {
         ui_change = vstack.work.project_ui_change(vstack.work.repositories_of(project)?, vstack.store.list_attempts(ref_.project_id, ref_.key)?, config.ui_review, vstack.store.list_events(ref_.project_id, ref_.key)?)
     }
-    accept_task_on_board(ref_.project_id, ref_.key, BoardAccept { reason: reason.clone(), approved_by_user: true, themes: .Some(config.themes.clone()), ui_change, close_subtasks: close_subtasks.clone() }, .Some(shown.clone()), notes)?
+    let looked = vstack.work.trunks_of(vstack.work.repositories_of(project)?, config)
+    let place = vstack.work.whereabouts(mut looked, vstack.store.get_task(ref_.project_id, ref_.key)?, vstack.store.list_attempts(ref_.project_id, ref_.key)?, true)?.verdict
+    let outside: Option<str> = if vstack.work.closes(place) { .None } else { .Some(place.detail.clone()) }
+    let done = accept_task_on_board(ref_.project_id, ref_.key, BoardAccept { reason: reason.clone(), approved_by_user: true, themes: .Some(config.themes.clone()), ui_change, outside, close_subtasks: close_subtasks.clone() }, .Some(shown.clone()), notes)?
+    // The page says at once where it is; if it cannot, the next round does.
+    let _ = try vstack.work.settle_landing(mut looked, ref_.key, true)
+    done
 }
 
 /// The notes of a decision with their marks drawn. It takes as long as decoding the pictures does, so nothing is locked.
@@ -494,6 +500,30 @@ priv fn LiveBoard.run_outbox(board: LiveBoard, stopping: std.sync.Channel<bool>)
     }
 }
 
+/// How many tasks that were done before anybody looked at where their work is are looked at in each round.
+priv const DONE_LOOKED_AT: i64 = 20
+
+/// Asks git where the work of every project is, and closes what was approved and is merged. One project that cannot be read
+/// stops none of the others.
+priv fn look_at_every_landing(home: str) needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for project in vstack.store.list_projects()? {
+        let config: Option<vstack.sources.ResolvedProjectConfig> = try vstack.sources.load_project_config(home, project.prefix)
+        let .Some(settings) = config else { continue }
+        let _ = try vstack.work.look_at_landings(vstack.work.repositories_of(project)?, settings, DONE_LOOKED_AT, false)
+    }
+}
+
+/// The same every so often, until `stopping` closes, apart from the messages: git may take its time.
+priv fn LiveBoard.run_landings(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git } {
+    loop {
+        let _: Result<(), vstack.contracts.VstackError> = try {
+            board.open()?
+            provide { vstack.sqlite.Through } { look_at_every_landing(board.options.store.home)? }
+        }
+        if stopping.recv_timeout(vstack.work.OUTBOX_INTERVAL_MS.to_u64() * 1_000_000) is .Err(.Closed) { break }
+    }
+}
+
 /// The syncs have connections of their own, so the store is migrated here first: two that find a new
 /// home at once would both create it.
 /// What the person asks to delete, and looking at what could be.
@@ -509,10 +539,12 @@ priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool
     scope {
         let outbox = fork { board.run_outbox(stopping) }
         let freeing = fork { board.run_freeing(stopping) }
+        let landings = fork { board.run_landings(stopping) }
         board.scheduler.run(board.options.sync_interval_ms, vstack.usage.ATTEMPT_WATCH_INTERVAL_MS, stopping)
         board.freeing.jobs.close()
         let _ = std.tasks.Task.join(move outbox)
         let _ = std.tasks.Task.join(move freeing)
+        let _ = std.tasks.Task.join(move landings)
     }
 }
 
