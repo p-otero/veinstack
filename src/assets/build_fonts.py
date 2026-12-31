@@ -65,7 +65,7 @@ LUCIDE_LATER = {
     "UNPLUG": "unplug", "SCROLL_TEXT": "scroll-text", "VIDEO": "video", "MORE": "ellipsis-vertical",
     "LOG_IN": "log-in", "FILTER": "list-filter", "CIRCLE_X": "circle-x", "POWER": "power", "DOWNLOAD": "download",
     "ARCHIVE": "archive", "IMAGE": "image", "MUSIC": "music", "TABLE": "table-2", "DATABASE": "database",
-    "TERMINAL": "square-terminal",
+    "TERMINAL": "square-terminal", "LIGHTBULB": "lightbulb",
 }
 
 RING = ("circle", 8, 8, 6)

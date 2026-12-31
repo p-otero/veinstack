@@ -127,8 +127,9 @@ se escribe la lista.
   respuesta. No sirve si mantiene un canal abierto (avisos en directo, WebSocket, como los servidores de desarrollo), si calcula
   en un Worker o si tarda más de dos segundos en contestar: esa pantalla se repite con el reloj del ordenador, y a la segunda
   vez, o a la primera si es un canal o un Worker, la pestaña se queda con él. Esas apps van a la velocidad de siempre.
-- **Seis pantallas a la vez, cada una con sus dos pestañas**, que se usan para todas las de la lista. Entre una y otra se borra lo
-  que la página dejó, también al salir. `hard_pages_tests` tiene las páginas que rompían algo de esto.
+- **Hasta seis pantallas a la vez, una por cada dos procesadores, y cada una con sus dos pestañas**, que se usan para todas
+  las de la lista. Entre una y otra se borra lo que la página dejó, también al salir. `hard_pages_tests` tiene las páginas que
+  rompían algo de esto.
 - **Lo que sale como cambio sin serlo:** datos de prueba con la hora real, y una página que enseña su puerto o su carpeta. Los
   submódulos no se traen.
 - **Con varios repositorios** compara el que cambia la tarea; los demás salen de su checkout principal o de la rama habitual de
@@ -431,29 +432,42 @@ persona).
   escrito mientras tanto. Tampoco si acaba de preguntar algo en el chat, ni sin saber en qué idioma habla la persona.
 - **Una tarea que alguien está haciendo no necesita nota para limpiar**: su encargo ya está en el tablero. Se nombra, por si se habló
   de ella después de repartirla.
-- **Sin notas de todo el proyecto no se limpia**: pide las normas de la persona o `--no-rules`, si nunca dijo ninguna.
+- **Sin notas de todo el proyecto, `vstack coordinate clean` no limpia**: pide las normas de la persona o `--no-rules`, si nunca dijo ninguna.
 - **Un mensaje escrito mientras se limpia también se lee**: se enseña hasta ahora, no hasta la limpieza.
-- **Todo cabe en 16 KB** (`handover_text.blood`): primero el traspaso y el tablero, luego las notas y lo último que se habló. Lo que se
+- **Todo cabe en 16 KB**, o en 24 sin traspaso (`handover_text.blood`): primero el traspaso y el tablero, luego las notas y lo último que se habló. Lo que se
   deja fuera se cuenta. De una cita se guarda el principio y el final, porque lo que importa es lo que la persona dijo de ella.
 - **Una hoja que nadie enlazó no se pierde en silencio.** Al repartir se dice qué hojas van y cuáles no, y el encargo nombra los
   otros temas hablados para que se puedan leer.
 - **Un proyecto, un coordinador.** Si otro chat ejecuta `vstack coordinate`, se le dice quién lo lleva y pregunta a la persona;
   con `--take-over` lo recibe todo, y el anterior ya no puede repartir, entregar, aceptar ni anotar.
 
-**Quién lo vacía.** El chat no puede hacerlo solo: T3 Code cierra lo que el chat haya arrancado. `--checked` lo deja pedido
-(`chat_clears`) y `vstack serve` (`src/work/inbox/chat_clear.blood`) lo hace cuando acaba el turno, con `t3 thread send --fresh`. Es el
-mismo chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen despertando.
+**Quién lo vacía.** El chat no puede hacerlo solo: T3 Code cierra lo que el chat haya arrancado. Lo hace `vstack serve`
+(`src/work/inbox/chat_clear.blood`) cuando acaba el turno, con `t3 thread send --fresh`, que vale para cualquier proveedor. Es el mismo
+chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen despertando.
 
-- **Cuándo.** Con 150.000 tokens o más, cada respuesta de `vstack` a ese chat lo dice en una línea `CONTEXT` (por stderr, para no
-  romper un `--json`). Con 80.000 o más y 50 minutos sin que nadie escriba, `vstack serve` se lo pide, una vez, antes de que su
-  proveedor olvide lo leído, que es a la hora. Si T3 Code no sabe cuánto ocupa el chat, no hay ni aviso ni petición.
+- **Con 150.000 tokens o más lo vacía él, sin que el modelo escriba nada.** Mira cada cinco segundos lo que ocupa cada chat que coordina.
+  Hasta entonces, cada respuesta de `vstack` a ese chat lo dice en una línea `CONTEXT` (por stderr, para no romper un `--json`).
+- **Lo que VeinStack tenía para el chat va en ese mismo mensaje** (`src/work/inbox/with_clean.blood`): respuestas del Inbox, decisiones del
+  tablero y el resultado de un `vstack check`. Mientras un chat largo acaba su turno, esperan; así no gastan un turno del contexto largo.
+  Si nadie lo vacía en 30 segundos, como cuando solo está abierta la ventana, salen solas.
+- **Si no había nada, el mensaje pide una línea**: quién trabaja y qué se espera. T3 Code no deja pegar nada al próximo mensaje de la
+  persona: el borrador y «Add to chat» viven en cada navegador, y el contexto de las MCP Apps solo lo leen Claude y Codex.
+- **En lugar del traspaso va cómo acabaron sus últimos turnos**, hasta 6 KB leídos de la base de T3 Code, y el mensaje llega a 24 KB. Un
+  traspaso anterior se repite una vez más y luego se quita.
+- **Lo que antes no dejaba limpiar se dice en ese mensaje**: los temas que nadie anotó, lo que la persona dijo desde la última vez que se
+  comprobó y que no hay normas. Se sigue diciendo hasta que se anota.
+- **Las promesas y los recordatorios son notas** (`--kind open`, sin tarea), que el coordinador escribe al decirlas. Salen siempre enteras.
+- **`vstack coordinate clean` sigue para cuando acaba un trabajo entero o lo pide la persona.** Con `--checked` lo deja pedido
+  (`chat_clears`) y el primer mensaje lleva el traspaso. Con 80.000 o más y 50 minutos sin que nadie escriba, `vstack serve` se lo pide, una
+  vez, antes de que su proveedor olvide lo leído, que es a la hora.
 - **Espera** mientras siga el turno, haya un mensaje en cola, una pregunta abierta en el chat (T3 Code tomaría el envío como la
   respuesta), una del tablero hecha después de lo último que escribió la persona, o algo que el chat dejó en marcha. Si la persona
-  escribe antes u otro chat coordina, no lo hace, y el siguiente `CONTEXT` dice por qué.
-- **El primer mensaje lo lleva todo**: el idioma de la persona, las normas, el traspaso, el tablero y las notas, en 16 KB como mucho. Se
-  escribe al enviarlo, no al pedirlo. No depende del proveedor ni de ganchos suyos.
-- Si T3 Code está cerrado, espera. Si no se sabe si un envío llegó, lo busca en el chat antes de repetirlo.
-- Sin un `vstack serve` que lo haga (`serve.autoStart: false`), `--checked` imprime la llamada de T3 Code, como antes.
+  escribe antes u otro chat coordina, no lo hace, y el siguiente `CONTEXT` dice por qué. Si T3 Code no sabe cuánto ocupa el chat, no hace nada.
+- **El primer mensaje lo lleva todo**: el idioma de la persona, las normas, el tablero y las notas. Se escribe al enviarlo, no al pedirlo. No
+  depende del proveedor ni de ganchos suyos.
+- Si T3 Code está cerrado, espera. Si no se sabe si un envío llegó, lo busca en el chat antes de repetirlo, también lo que iba dentro.
+- Sin un `vstack serve` que lo haga (`serve.autoStart: false`), `CONTEXT` pide `vstack coordinate clean`, y `--checked` imprime la llamada de
+  T3 Code.
 
 **La pregunta de un subagente de Claude es también una tarjeta** en el hilo que le dio el encargo, y ese hilo no gasta nada.
 
@@ -482,6 +496,25 @@ mismo chat: la persona lo sigue viendo entero y los agentes que trabajan lo sigu
 «Memory» (`src/page/memory`) lo enseña y no deja editarlo: se cambia hablando con el coordinador. Las rutas están en
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
 `asked`.
+
+## Las ideas
+
+«Ideas» (`src/page/ideas`) guarda lo que la persona apunta para luego, de un proyecto o de ninguno. No es la bandeja «Inbox», que son
+preguntas de los agentes.
+
+- **Ningún agente las lee** (P). No hay orden de `vstack` ni herramienta de MCP que las dé, y ni los encargos ni un chat que empieza limpio
+  las nombran. `coordinate.mjs` deja una escrita y mira que no salga en nada de lo que leen.
+- **El Markdown se nota solo.** Una nota corta se cambia donde se lee. Si el texto lleva marcas (`vstack.view.note_face`), se lee compuesto y
+  «Edit» enseña lo escrito.
+- **Se guarda sola**: al dejar de escribir un momento y al salir. Cada cambio de texto lleva el que había (`was`): si otro lo cambió
+  entretanto, el servidor lo rechaza y la persona elige con cuál se queda.
+- **Quitar un proyecto no quita sus ideas**: se quedan sin proyecto. Las etiquetas van en minúsculas y con guiones (`vstack.domain.idea_tag`),
+  y una deja de existir cuando no la lleva ninguna idea.
+- En el móvil se entra por el menú lateral: la barra de abajo no la lleva (P).
+- Se leen al entrar en la pantalla y al volver a la ventana. Una que sigue a la vista no se entera por sí misma de lo escrito en el móvil.
+
+Están en las tablas `ideas` e `idea_tags`. Las rutas, en `src/board/server/idea_routes.blood`: `GET /api/ideas` y `POST /api/ideas/add`,
+`change` y `remove`. Todas responden con la lista entera.
 
 ## Un proyecto con varios repositorios
 
