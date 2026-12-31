@@ -718,6 +718,13 @@ const stories = {
     has(ran(yard, ["project", "repo", "add", again]), "is now at")
     same(JSON.parse(ran(yard, ["project", "repo", "list", "--json"])).filter((one) => one.place === "outside").map((one) => [one.name, one.missing]), [["moved-site", undefined]], "it is the same one")
   },
+  async "a task that was only researched is delivered and closed like any other"() {
+    const added = did(MAIN, ["task", "add", "--title", "Which tide", "--goal", "Say which tide", "--acceptance", "it is said", "--work-kind", "lookup"])
+    const key = added.match(/TD-\d+/)[0]
+    did(MAIN, ["delegate", key, "--kind", "research", "--to", "harbour:gull-5", "--why", "x"])
+    did(MAIN, ["attempt", "report", `${key}-A1`, "--kind", "result", "--check", "1=read"], "RESULT: READY - the high one\n")
+    has(did(MAIN, ["task", "deliver", key, "--pass", "all", "--accept"]), `${key}  done`)
+  },
 }
 
 // The checks of an invented project run by the real program, with an invented T3 Code that keeps what it is sent.
