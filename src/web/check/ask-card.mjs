@@ -1,6 +1,7 @@
-// node --no-warnings src/web/check/ask-card.mjs VSTACK_EXE : a question of an agent as a card of T3 Code, with the real program, `vstack
-// serve` and this check as the client of `vstack mcp`: who gets a card, what each button does, the board as the other place to answer, and
-// what is left of a question whose agent was stopped or whose T3 Code closed. The T3 Code that sends messages is a script that notes them.
+// node --no-warnings src/web/check/ask-card.mjs VSTACK_EXE [--long] : a question of an agent as a card of T3 Code, with the real program,
+// `vstack serve` and this check as the client of `vstack mcp`: who gets a card, who waits without one, what each button does, the board as
+// the other place to answer, and what is left of a question whose agent was stopped or whose T3 Code closed. The T3 Code that sends messages
+// is a script that notes them. --long adds the four minutes after which Codex is answered.
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -9,7 +10,7 @@ import { sleep, until } from "./browser.mjs"
 import { freePort } from "./harbour.mjs"
 import { assert, same } from "./person.mjs"
 
-const exe = resolve(process.argv[2])
+const exe = resolve(process.argv[2]), long = process.argv.includes("--long")
 const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-card-"))), app = join(dir, "tide"), notes = join(dir, "sent.txt")
 const put = (name, text) => { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text) }
 const env = { ...process.env, VSTACK_HOME: join(dir, "home"), NF_HOME: join(dir, "nf"), LOCALAPPDATA: join(dir, "local"), VSTACK_T3_STATE: join(dir, "t3/userdata/statev2.sqlite"), VSTACK_T3_CLI: join(dir, "bin/t3.cmd"), NF_T3_STATE: join(dir, "none"), VSTACK_PI_SESSIONS: join(dir, "pi"), NF_PI_SESSIONS: join(dir, "pi"), VSTACK_OFFLINE: "1" }
@@ -125,13 +126,50 @@ const stories = {
     assert((await one.answer(call)).endsWith("answer: The thick one"), "and the board answers")
   },
   async "only Claude, with forms and in a chat that was handed a task, gets a card"() {
-    const all = [["codex", chat(child("codex"), "codex-mcp-client")], ["plain", chat(child("plain"), "claude-code", {})], ["links", chat(child("links"), "claude-code", { elicitation: { url: {} } })], ["other", chat(child("other"), "somebody")], ["main", chat("mcp:main")]]
+    const all = [["plain", chat(child("plain"), "claude-code", {})], ["links", chat(child("links"), "claude-code", { elicitation: { url: {} } })], ["other", chat(child("other"), "somebody")], ["main", chat("mcp:main")], ["codex main", chat("mcp:codex", "codex-mcp-client")]]
     await Promise.all(all.map(async ([name, one]) => {
       const said = await one.answer(one.run(ask(`Delete it, ${name}?`)))
-      assert(said.includes("asked TD-Q"), "it is told that it waits in the inbox", said)
+      assert(said.startsWith("asked TD-Q") && said.includes(name.endsWith("main") ? "Put it whole in the chat" : "\nBLOCKED, waiting for TD-Q"), "it is told that it waits in the inbox", said)
       same([one.cards().length, question(`Delete it, ${name}?`).state], [0, "waiting"], `${name} has no card and nobody says yes for the person`)
     }))
   },
+  async "Codex and pi wait without a card, and only the board answers them, in their call"() {
+    await Promise.all([["codex", "codex-mcp-client"], ["pi", "pi"]].map(async ([name, client]) => {
+      const one = chat(child(name), client), call = one.run(ask(`Sell it, ${name}?`, "--option", "Yes", "--option", "No", "--recommend", "1"), ["question", "list", "--all", "--search", `it, ${name}`])
+      await until("the question", () => question(`Sell it, ${name}?`))
+      await sleep(1500)
+      assert(one.waits(call) && one.cards().length === 0, `${name} waits, and T3 Code is asked nothing that it could accept by itself`)
+      await answerOnBoard({ question: question(`Sell it, ${name}?`).id, option: "o2" })
+      assert(/answer: No\n\[2\] TD-Q/.test(await one.answer(call)), "what the person said, and the next command")
+    }))
+  },
+  async "a client that nobody has measured goes on, and the answer goes to its chat"() {
+    const one = chat(child("unknown"), "somebody"), said = await one.answer(one.run(ask("Which wharf?")))
+    assert(!said.includes("Which wharf?") && said.includes("nothing is decided"), "what it repeats does not wake anybody with the question", said)
+    await answerOnBoard({ question: question("Which wharf?").id, text: "The old one" })
+    await until("the message to its chat", () => sent().some((own) => own.thread === child("unknown") && own.text.includes("The old one")), 40_000)
+  },
+  async "a client that got tired of waiting leaves its question, and one that was stopped does not"() {
+    const one = chat(child("tired"), "pi"), call = one.run(ask("Which mast?")), other = one.run(ask("Which sail?"))
+    await until("both questions", () => question("Which mast?") && question("Which sail?"))
+    await sleep(500)
+    one.say({ method: "notifications/cancelled", params: { requestId: call, reason: "Request timed out" } })
+    one.say({ method: "notifications/cancelled", params: { requestId: other, reason: "Request aborted" } })
+    await until("the stopped one withdrawn", () => question("Which sail?").state === "withdrawn", 10_000)
+    same(question("Which mast?").state, "waiting", "the person can still answer")
+    await answerOnBoard({ question: question("Which mast?").id, text: "The tall one" })
+    await until("the message to its chat", () => sent().some((own) => own.thread === child("tired") && own.text.includes("The tall one")), 40_000)
+  },
+  ...(long && {
+    async "Codex is answered before it gives up, and then the answer goes to its chat"() {
+      const one = chat(child("late"), "codex-mcp-client"), began = Date.now(), call = one.run(ask("Which tide?"))
+      await until("the end of the wait", () => !one.waits(call), 280_000)
+      const said = await one.answer(call), took = (Date.now() - began) / 1000
+      assert(took > 235 && took < 270 && said.includes("\nBLOCKED, waiting for TD-Q"), `before its 300 seconds, at ${took}`, said)
+      await answerOnBoard({ question: question("Which tide?").id, text: "The low one" })
+      await until("the message to its chat", () => sent().some((own) => own.thread === child("late") && own.text.includes("The low one")), 40_000)
+    },
+  }),
   async "two agents, and two questions of one agent, each hear their own"() {
     const one = chat(child("left")), two = chat(child("right"))
     const [a, b, c] = [one.run(ask("Left?")), two.run(ask("Right?")), one.run(ask("Left too?"))]
@@ -186,7 +224,7 @@ try {
   const over = await Promise.allSettled(Object.entries(stories).map(async ([name, story]) => { await story(); console.log(`ok  ${name}`) }))
   const wrong = over.flatMap((own, at) => (own.status === "rejected" ? [`NO  ${Object.keys(stories)[at]}\n    ${own.reason.stack}`] : []))
   console.log(wrong.join("\n"))
-  same(sent().map((own) => own.thread), [child("closed")], "only the chat whose agent was gone got a message")
+  same(sent().map((own) => own.thread).sort(), ["closed", ...(long ? ["late"] : []), "tired", "unknown"].map(child), "only the chats whose agent did not wait got a message")
   if (wrong.length) process.exitCode = 1
 } finally {
   for (const server of servers) server.kill()
