@@ -97,19 +97,41 @@ priv fn spoken(own: Served, words: Vec<str>, input: str, folder: str) -> (bool, 
     }
 }
 
-/// One command after another, up to the first that fails; each answer has its number when there are several.
-priv fn said_by(own: Served, commands: Vec<Vec<str>>, input: str, folder: str) -> mcp.Tool.Result needs { System } {
-    let said: Vec<str> = []
-    for at in 0u64..commands.len() {
-        let (good, whole) = spoken(own, commands[at], input, folder)
-        let text = short_answer(vstack.sources.vstack_home(), commands[at], whole)
-        said.push(if commands.len() == 1 { text } else { "[${at + 1u64}] $text" })
-        if good { continue }
-        let left = commands.len() - at - 1u64
-        if left > 0u64 { said.push("That failed, so the $left after it did not run.") }
-        return with_note(mcp.Tool.Result.error(std.text.join(said, "\n")), commands)
-    }
-    with_note(mcp.Tool.Result.text(std.text.join(said, "\n")), commands)
+/// A call on its way: its commands go one after another, up to the first that fails, and stop where one waits for a person.
+priv struct Going {
+    id: mcp.CallId,
+    commands: Vec<Vec<str>>,
+    input: str,
+    folder: str,
+    at: u64 = 0,
+    said: Vec<str> = [],
+    asked: Option<Asked> = .None,
+    /// Questions whose answer goes back in this call.
+    answered: Vec<str> = [],
+}
+
+/// A question whose agent waits, and the card that is up for it.
+priv struct Asked {
+    question: CardQuestion,
+    step: u64 = 0,
+    card: Option<str> = .None,
+}
+
+/// Held while an agent waits for the answer to this question.
+priv linear struct Held {
+    question: str,
+    lock: std.sys.Fs.Lock,
+}
+
+/// Notes what a command said; each answer has its number when there are several. `true` when the call goes on.
+priv fn Going.note(mut going: Going, good: bool, whole: str) -> bool needs { System } {
+    let text = short_answer(vstack.sources.vstack_home(), going.commands[going.at], whole)
+    going.said.push(if going.commands.len() == 1 { text } else { "[${going.at + 1u64}] $text" })
+    going.at += 1
+    if good { return going.at < going.commands.len() }
+    let left = going.commands.len() - going.at
+    if left > 0u64 { going.said.push("That failed, so the $left after it did not run.") }
+    false
 }
 
 /// The answer and, once for all its commands, what the coordinator has to know of its own chat. That goes in a text of its
@@ -120,12 +142,25 @@ priv fn with_note(move result: mcp.Tool.Result, commands: Vec<Vec<str>>) -> mcp.
     result
 }
 
-priv fn answer_call(own: Served, call: mcp.Tool.Call) -> mcp.Tool.Result needs { System } {
-    try {
-        let asked = call.decode<RunCall>()?
-        let .Some(commands) = asked_commands(asked.commands) else { return mcp.Tool.Result.error("commands is a list of commands, each one a list of its words, such as [[\"task\",\"show\",\"APP-001\"]]") }
-        said_by(own, commands, asked.input, asked.folder)
-    } catch { bad => mcp.Tool.Result.error(bad.format()) }
+/// What came in: a line, one too long to read, the end, or why nothing more can be read.
+priv enum Incoming {
+    Line { bytes: Vec<u8> },
+    TooLong,
+    End,
+    Broken { message: str },
+}
+
+/// Hands on each line as it comes, so that whoever waits for a person still hears the client.
+priv fn listen(most: u64, heard: std.sync.Channel<Incoming>) needs { std.sys.Stdio } {
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(most))
+    loop {
+        let next: Incoming = try { match lines.next_line_bytes()? { .Some(bytes) => .Line { bytes }, .None => .End } } catch {
+            std.io.TooLong { .. } => .TooLong,
+            std.sys.IoError { kind, .. } => .Broken { message: kind.message() },
+        }
+        let last = next is .End || next is .Broken { .. }
+        if heard.send(move next) is .Err(_) || last { return }
+    }
 }
 
 /// Everything the session has to say, a line for each message; `false` when nobody listens any more.
@@ -140,30 +175,252 @@ priv fn say_all(mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
 
 priv fn mcp_failed(message: str) -> vstack.contracts.VstackError { vstack.contracts.VstackError { code: "mcp_failed", message: message.clone() } }
 
+/// How often a question that waits is looked at, for an answer given on the board.
+priv const ANSWER_LOOK_NS: u64 = 1_000_000_000
+/// Claude gives up on a tool that says nothing for long.
+priv const BEAT_EVERY: u64 = 10
+priv const IDLE_NS: u64 = 3_600_000_000_000
+
+/// The server of one chat: the calls on their way and what they wait for.
+priv linear struct Desk {
+    own: Served,
+    thread: str,
+    /// The client, once it says its name, and whether it shows forms.
+    knows: str = "",
+    has_forms: bool = false,
+    going: Vec<Going> = [],
+    held: Vec<Held> = [],
+    cards: u64 = 0,
+    looks: u64 = 0,
+    /// What goes out beside what the session says.
+    out: Vec<str> = [],
+}
+
+/// Whether the person sees this question as a card: an agent that somebody else handed a task asks it from its own chat.
+priv fn Desk.waits_for(desk: Desk, words: Vec<str>) -> bool {
+    desk.has_forms && desk.knows == CARD_CLIENT && vstack.sources.is_delegated_thread(desk.thread) && words.len() > 2 && words[0] == "question" && words[1] == "ask" && !asks_for_help(words[0], words[1..].to_vec())
+}
+
+/// The same command for a program to read.
+priv fn as_json(words: Vec<str>) -> Vec<str> {
+    let out = words.clone()
+    if !out.contains("--json") { out.insert(2, "--json") ?? () }
+    out
+}
+
+/// A command about the question that a call waits for, in the same project.
+priv fn about(going: Going, words: Vec<str>) -> Vec<str> {
+    let out = words.clone()
+    if scan_globals(going.commands[going.at]).project is .Some(project) { out.push("--project"); out.push(project) }
+    out
+}
+
+/// Runs what is left of a call; `true` when it ended, and not when it waits for a person.
+priv fn Desk.run_on(mut desk: Desk, mut going: Going) -> Option<bool> needs { System } {
+    loop {
+        let words = going.commands[going.at].clone()
+        let waits = desk.waits_for(words)
+        let (good, whole) = spoken(desk.own, if waits { as_json(words) } else { words }, going.input, going.folder)
+        if good && waits {
+            let read: Option<CardQuestion> = try std.json.decode<CardQuestion>(whole)
+            if read is .Some(question) && question.thread_id == desk.thread {
+                if vstack.work.hold_question(vstack.sources.vstack_home(), question.id) is .Some(lock) { desk.held.push(Held { question: question.id.clone(), lock: move lock }) }
+                going.asked = .Some(Asked { question: question.clone() })
+                desk.show_card(mut going)
+                return .None
+            }
+        }
+        if !going.note(good, whole) { return .Some(good) }
+    }
+}
+
+priv fn Desk.show_card(mut desk: Desk, mut going: Going) {
+    let .Some(asked) = going.asked.clone() else { return }
+    desk.cards += 1
+    let id = "$CARD_ID${desk.cards}"
+    desk.out.push(card_frame(id, asked.question, asked.step))
+    asked.card = .Some(id)
+    going.asked = .Some(asked)
+}
+
+/// Nobody waits for this question any more.
+priv fn Desk.let_go(mut desk: Desk, question: str) needs { System } {
+    let .Some(at) = desk.held.find_index({ own => own.question == question }) else { return }
+    let taken: Result<Held, std.NotFound> = try desk.held.swap_remove(at)
+    match move taken {
+        .Ok(own) => { let Held { question: name, lock } = move own; vstack.work.let_go(vstack.sources.vstack_home(), name, move lock) },
+        .Err(_) => (),
+    }
+}
+/// Sends the answer of a call and, once it is out, takes it off what the board has to send.
+priv fn Desk.end(mut desk: Desk, mut session: mcp.Session, going: Going, good: bool) -> bool needs { System } {
+    let text = std.text.join(going.said, "\n")
+    let _ = session.reply_tool(going.id, with_note(if good { mcp.Tool.Result.text(text) } else { mcp.Tool.Result.error(text) }, going.commands))
+    let out = desk.say(mut session)
+    for id in going.answered {
+        if out { let _ = spoken(desk.own, ["question", "show", id.clone(), "--took"], "", going.folder) }
+        desk.let_go(id)
+    }
+    out
+}
+
+priv fn Desk.start(mut desk: Desk, mut session: mcp.Session, call: mcp.Tool.Call) -> bool needs { System } {
+    let read: Result<RunCall, std.json.Bad> = try call.decode<RunCall>()
+    let asked = match read {
+        .Ok(asked) => asked.clone(),
+        .Err(bad) => { let _ = session.reply_tool(call.id, mcp.Tool.Result.error(bad.format())); return desk.say(mut session) },
+    }
+    let .Some(commands) = asked_commands(asked.commands) else {
+        let _ = session.reply_tool(call.id, mcp.Tool.Result.error("commands is a list of commands, each one a list of its words, such as [[\"task\",\"show\",\"APP-001\"]]"))
+        return desk.say(mut session)
+    }
+    desk.go_on(mut session, Going { id: call.id, commands, input: asked.input.clone(), folder: asked.folder.clone() })
+}
+
+/// Runs a call until it ends or waits; `false` when nobody listens any more.
+priv fn Desk.go_on(mut desk: Desk, mut session: mcp.Session, given: Going) -> bool needs { System } {
+    let going = given.clone()
+    if desk.run_on(mut going) is .Some(good) { return desk.end(mut session, going, good) }
+    desk.going.push(going)
+    desk.say(mut session)
+}
+
+/// What the person did with a card. The board may have been first: then this changes nothing, and the next look finds that answer.
+priv fn Desk.hear_card(mut desk: Desk, id: str, action: str) needs { System } {
+    for i in 0..desk.going.len() {
+        let going = desk.going[i].clone()
+        let .Some(asked) = going.asked.clone() else { continue }
+        if asked.card != .Some(id.clone()) { continue }
+        asked.card = .None
+        let order = card_order(asked.question)
+        going.asked = .Some(asked.clone())
+        let answer: Vec<str> = []
+        if action == "accept" {
+            answer = if order.is_empty() { ["--text", "Yes"] } else { ["--option", order[asked.step].id.clone()] }
+        } else if action == "decline" {
+            if order.is_empty() { answer = ["--text", "No"] } else if asked.step + 1 < order.len() {
+                asked.step += 1
+                going.asked = .Some(asked.clone())
+                desk.show_card(mut going)
+            }
+        }
+        if !answer.is_empty() {
+            let words: Vec<str> = ["question", "answered", asked.question.id.clone(), "--actor", "user"]
+            for word in answer { words.push(word.clone()) }
+            let _ = spoken(desk.own, about(going, words), "", going.folder)
+        }
+        desk.going[i] = going
+        return
+    }
+}
+
+/// Goes over the questions that wait: one that was answered lets its call go on.
+priv fn Desk.look(mut desk: Desk, mut session: mcp.Session) -> bool needs { System } {
+    desk.looks += 1
+    let all = desk.going.clone()
+    desk.going = []
+    for one in all {
+        let going = one.clone()
+        let .Some(asked) = going.asked.clone() else { continue }
+        if desk.looks % BEAT_EVERY == 0 { let _ = session.notify_progress(going.id, mcp.Progress { progress: desk.looks.to_f64() }) }
+        let (good, whole) = spoken(desk.own, ["question", "show", asked.question.id.clone(), "--json"], "", going.folder)
+        let read: Option<CardQuestion> = if good { try std.json.decode<CardQuestion>(whole) } else { .None }
+        let still = if read is .Some(now) { now.state == "waiting" } else { true }
+        if still { desk.going.push(going); continue }
+        if asked.card is .Some(card) { desk.out.push(card_gone(card)) }
+        going.asked = .None
+        going.answered.push(asked.question.id.clone())
+        let words: Vec<str> = ["question", "show", asked.question.id.clone()]
+        if going.commands[going.at].contains("--json") { words.push("--json") }
+        let (fine, text) = spoken(desk.own, words, "", going.folder)
+        let out = if going.note(fine, text) { desk.go_on(mut session, going) } else { desk.end(mut session, going, fine) }
+        if !out { return false }
+    }
+    desk.say(mut session)
+}
+
+/// Everything there is to say, by this desk and by the session.
+priv fn Desk.say(mut desk: Desk, mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
+    let lines = desk.out.clone()
+    desk.out = []
+    for line in lines {
+        let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out_no_sigpipe("$line\n")
+        if written is .Err(_) { return false }
+    }
+    say_all(mut session)
+}
+
+/// One line of the client; `false` when nobody listens any more.
+priv fn Desk.hear(mut desk: Desk, mut session: mcp.Session, line: Vec<u8>) -> bool needs { System } {
+    let text = std.text.from_utf8_lossy(line.view_of())
+    if card_reply(text) is .Some((id, action)) {
+        desk.hear_card(id, action)
+        return desk.look(mut session)
+    }
+    if vstack.sources.is_delegated_thread(desk.thread) && older_version(text) is .Some(answer) {
+        desk.out.push(answer)
+        return desk.say(mut session)
+    }
+    let forms = session.phase() is .Uninitialized && shows_forms(text)
+    if session.feed(line) is .Some(event) {
+        match move event {
+            .CallTool(call) => return desk.start(mut session, call),
+            .Initialized { client, .. } => desk.knows = client.name.clone(),
+            .Cancelled { call: .Some(id), .. } => desk.leave(id),
+            _ => (),
+        }
+    }
+    if forms { desk.has_forms = true }
+    desk.say(mut session)
+}
+
+/// The client gave a call up, which T3 Code only does to an agent that is stopped, and ends this program at once. When T3
+/// Code closes it gives nothing up, and the question stays for the person.
+priv fn Desk.leave(mut desk: Desk, id: mcp.CallId) needs { System } {
+    let .Some(at) = desk.going.find_index({ own => own.id == id }) else { return }
+    let going = desk.going[at].clone()
+    let _: Result<Going, std.NotFound> = try desk.going.remove(at)
+    let .Some(asked) = going.asked.clone() else { return }
+    let _ = spoken(desk.own, about(going, ["question", "withdraw", asked.question.id.clone(), "--reason", "its agent was stopped while it waited"]), "", going.folder)
+    desk.let_go(asked.question.id)
+}
+
+priv fn Desk.serve(mut desk: Desk, mut session: mcp.Session, heard: std.sync.Channel<Incoming>) needs { System } fails { vstack.contracts.VstackError } {
+    loop {
+        let waits = !desk.going.is_empty()
+        let next: Result<Incoming, std.sync.RecvTimeoutError> = heard.recv_timeout(if waits { ANSWER_LOOK_NS } else { IDLE_NS })
+        let listened = match move next {
+            .Ok(.Line { bytes }) => desk.hear(mut session, bytes),
+            .Ok(.TooLong) => { session.reject_oversized(); desk.say(mut session) },
+            .Ok(.End) => return,
+            .Ok(.Broken { message }) => fail mcp_failed(message),
+            .Err(.Closed) => return,
+            .Err(.Timeout) => if waits { desk.look(mut session) } else { true },
+        }
+        if !listened { return }
+    }
+}
+
 priv fn mcp_server(argv: Vec<str>) needs { System } fails { UsageError, vstack.contracts.VstackError } {
     let _ = parse(argv, "mcp", 0)?
     let config = mcp.Session.Config.new("vstack", VERSION.clone())
     config.instructions = .Some(MCP_ABOUT)
     let session = try { mcp.Session.new(move config, mcp_catalog()?)? } catch { mcp.Error { message, .. } => fail mcp_failed(message) }
     let program = own_program()
-    let own = Served { program, mark: vstack.update.mark_of(program) }
-    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(session.max_message_bytes()))
-    loop {
-        let next: Option<Vec<u8>> = try { lines.next_line_bytes()? } catch {
-            std.io.TooLong { .. } => {
-                session.reject_oversized()
-                if !say_all(mut session) { return }
-                continue
-            },
-            std.sys.IoError { kind, .. } => fail mcp_failed(kind.message()),
-        }
-        let .Some(line) = next else { return }
-        if session.feed(line) is .Some(event) {
-            match move event {
-                .CallTool(call) => { let _ = session.reply_tool(call.id, answer_call(own, call)) },
-                _ => (),
-            }
-        }
-        if !say_all(mut session) { return }
+    let desk = Desk { own: Served { program, mark: vstack.update.mark_of(program) }, thread: own_thread() ?? "" }
+    let heard: std.sync.Channel<Incoming> = std.sync.Channel.new(64)
+    let served: Result<(), vstack.contracts.VstackError> = .Ok(())
+    let most = session.max_message_bytes()
+    scope {
+        let listening = fork { listen(most, heard) }
+        served = try desk.serve(mut session, heard)
+        // Who reads the client only wakes up with its next line, which may never come.
+        if served is .Ok(_) { std.sys.Process.exit(0u8) }
+        heard.close()
+        let _ = std.tasks.Task.join(move listening)
     }
+    std.sync.Channel.release(move heard)
+    let Desk { held, .. } = move desk
+    for own in move held { let Held { question: _, lock } = move own; std.sys.Fs.Lock.release(move lock) }
+    served?
 }
