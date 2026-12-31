@@ -1,0 +1,93 @@
+/// What an agent said and a document, laid out and drawn: what is seen, what is cut and what a screen reader gets.
+namespace vstack.page.tests
+
+priv const SHEET_W: f32 = 600.0
+
+struct Sheets { s: vstack.page.State, own: vstack.page.paper.Sheet }
+
+priv fn draw_sheet(own: Sheets, mut v: ui.View<vstack.page.Msg>) {
+    let t = own.s.theme()
+    v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v => vstack.page.paper.show(mut v, own.s, "said", own.own, t, t.page) }
+}
+
+priv fn sheet_scene(own: Sheets) -> ui.Scene<vstack.page.Msg> {
+    let scene = ui.Scene.open<vstack.page.Msg>(4096u64, 800.0, 2000.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(own, mut sh, ui.OutlineText {}, draw_sheet)
+    move scene
+}
+
+priv fn sheet_of(s: vstack.page.State, text: str, w: f32 = SHEET_W) -> vstack.page.paper.Sheet { vstack.page.paper.said(s, text, w, vstack.page.paper.Voice {}, s.theme().space) }
+
+/// What assistive tools get, one node after the other: its role, unless it is only text, and its name.
+priv fn heard_of(text: str) -> str {
+    let s = vstack.page.State.open(.None)
+    let own = sheet_of(s, text)
+    names_in(sheet_scene(Sheets { s: move s, own: move own }))
+}
+
+priv fn names_in(scene: ui.Scene<vstack.page.Msg>) -> str {
+    let bytes = scene.a11y.curr.name_bytes()
+    let out: Vec<str> = []
+    for one in shown_nodes(scene.a11y) {
+        if one.label_len == 0u32 { continue }
+        let name = std.text.from_utf8_lossy(bytes[one.label_at.to_u64()..(one.label_at + one.label_len).to_u64()])
+        out.push(if one.role is .Label { move name } else { "${one.role}: $name" })
+    }
+    std.text.join(out, "\n")
+}
+
+test "a screen reader gets each paragraph, heading and cell as one" {
+    let long = "The **height** of the tide is read from `reef.ts` ${"and again ".repeat(30)}until it ends"
+    let plain = "The height of the tide is read from reef.ts ${"and again ".repeat(30)}until it ends"
+    let wanted: Vec<str> = ["Role.Heading: Tide log", move plain, "1. First of them", "Role.Button: them, https://example.com/a", "2. Second", "Done", "Done thing", "To do", "Other thing"]
+    assert heard_of("## Tide *log*\n\n$long\n\n1. First of [them](https://example.com/a)\n2. Second\n\n- [x] Done thing\n- [ ] Other thing") == std.text.join(wanted, "\n")
+    assert heard_of("| Reef | Tide |\n|---|---|\n| the **far** one | 2 |") == "Reef\nTide\nthe far one\n2"
+}
+
+test "what is said is cut at a line, and says that it goes on" {
+    let s = vstack.page.State.open(.None)
+    let own = sheet_of(s, "**${"word ".repeat(100)}end**\n\n- one\n- two")
+    let long = own.long()
+    assert long > 5u64
+    let tall = own.height()
+    own.cut(long)
+    assert own.long() == long && own.height() == tall
+    own.cut(2u64)
+    assert own.long() == 2u64 && own.height() == 44.0
+    let scene = sheet_scene(Sheets { s: move s, own: move own })
+    let bytes = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert bytes.contains("…") && !bytes.contains("**")
+}
+
+test "code that is cut keeps the end of its box" {
+    let s = vstack.page.State.open(.None)
+    let own = sheet_of(s, "Look:\n\n```ts\na\nb\nc\n```")
+    let (tall, code) = (own.height(), s.theme().space.dense().line)
+    own.cut(3u64)
+    assert own.long() == 3u64 && own.height() == tall - code
+}
+
+test "a table fits however narrow its place is" {
+    let s = vstack.page.State.open(.None)
+    let table = "| Part | What changes in it | Hours |\n|---|---|--:|\n| Engine | It reads the berths once and keeps them | 3 |\n"
+    for w in [600.0f32, 300.0, 120.0] {
+        let own = Sheets { s: vstack.page.State.open(.None), own: sheet_of(s, table, w) }
+        for band in own.own.lines { assert band.x + band.w <= w }
+    }
+    // Where every word fits, none is cut.
+    assert sheet_of(s, table, 300.0).long() < sheet_of(s, table, 120.0).long()
+}
+
+test "the file that a text names opens, and one that is not there is only text" {
+    let s = vstack.page.State { live: true, now_ms: 1, ..vstack.page.State.open(.None) }
+    let there = "C:\\Invented\\.harbour\\plan.md"
+    vstack.page.places.look(mut s, ["$there"])
+    let _ = s.take_asks()
+    let text = "Read **$there** or C:\\Invented\\gone.md"
+    assert sheet_of(s, text).goals.is_empty()
+    let cmds = ui.Cmds.new<vstack.page.Msg>()
+    vstack.page.places.on(mut s, .Answered("look", 200, "{\"places\":[{\"path\":\"C:\\\\Invented\\\\.harbour\\\\plan.md\",\"kind\":\"file\"}]}"), mut cmds)
+    let own = sheet_of(s, text)
+    assert names_in(sheet_scene(Sheets { s: move s, own: move own })) == "Read $there or C:\\Invented\\gone.md\nRole.Button: Show in folder: $there"
+}
