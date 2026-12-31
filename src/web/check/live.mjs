@@ -103,6 +103,79 @@ const tap = async (page, name) => {
 const inTask = (page, id) => until(id ? `the page of ${id}` : "no task", async () => ((await control(page, "Back to")) !== null) === (id !== "") && (!id || (await control(page, `${id} `)) !== null), 2500)
 const PHONE = { width: 390, height: 844, scale: 2, touch: true }
 
+/** A task with a video and a picture, on a phone. */
+const onThePhone = async (open, server, before) => {
+  filmed(server)
+  server.files["/artifacts/P1"] = bands(1500, 900)
+  server.task("TDW-005").attachments.push({ id: "P1", attempt: "TDW-005-A2", name: "bands.png", kind: "image", src: "/artifacts/P1", href: "/artifacts/P1", alt: "The bands of the tide" })
+  const page = await fromPhone(open, server, ANDROID, { query: "?project=TDW&task=TDW-005", before })
+  await until("the video", () => control(page, "Play The greys"), 9000)
+  return page
+}
+const openFilm = async (page) => {
+  await page.evaluate("document.querySelector('[aria-label^=\"Play The greys\"]').click()")
+  await until("the viewer", () => control(page, "Close (Esc)"), 3000)
+}
+const pageScale = (page) => page.evaluate("visualViewport.scale")
+const enlarge = async (page) => {
+  await page.call("Input.synthesizePinchGesture", { x: 200, y: 400, scaleFactor: 2.5, relativeSpeed: 800 })
+  await until("a larger page", async () => (await pageScale(page)) > 2, 2000)
+  await page.settle(200)
+}
+/** Two fingers, one over the other, whose middle goes from `from` to `to` while they go from `near` to `far` pixels apart. */
+const pinch = async (page, from, to, near, far, steps = 12) => {
+  const at = (i) => {
+    const [x, y, half] = [from[0] + ((to[0] - from[0]) * i) / steps, from[1] + ((to[1] - from[1]) * i) / steps, (near + ((far - near) * i) / steps) / 2]
+    return [[x, y - half], [x, y + half]]
+  }
+  await page.touch("touchStart", at(0).slice(0, 1))
+  await page.touch("touchStart", at(0))
+  for (let i = 1; i <= steps; i++) { await page.touch("touchMove", at(i)); await sleep(16) }
+  await page.touch("touchEnd", at(steps).slice(0, 1))
+  await page.touch("touchEnd", [])
+}
+/** Red, green and blue of the page at a point, each 1 or 0. */
+const colour = async (page, x, y) => {
+  const png = (await page.shot()).toString("base64")
+  return page.evaluate(`(async () => {
+    const image = await createImageBitmap(await (await fetch('data:image/png;base64,${png}')).blob()), ink = new OffscreenCanvas(1, 1).getContext('2d')
+    ink.drawImage(image, ${-x} * image.width / innerWidth, ${-y} * image.width / innerWidth)
+    return [...ink.getImageData(0, 0, 1, 1).data].slice(0, 3).map(own => own > 200 ? 1 : 0).join('')
+  })()`)
+}
+/** Makes what the viewer shows larger, moves it and brings it back whole ten times with two fingers, and then with the buttons. */
+const tenTimes = async (page, what, shot) => {
+  const said = () => page.evaluate("Number(wordsOf().map(own => /^(\\d+)%$/.exec(own.textContent)?.[1]).find(Boolean))")
+  const reach = (wanted, how) => until(how, async () => wanted(await said()), 2000).catch(async (error) => { throw Error(`${error.message}, it is ${await said()}%`) })
+  await reach((own) => own > 0, "its size")
+  await page.settle(200)
+  await page.evaluate("window.slow = 0; { let last = performance.now(); const beat = now => { slow = Math.max(slow, now - last); last = now; requestAnimationFrame(beat) }; requestAnimationFrame(beat) }")
+  const whole = await said()
+  await shot(page, `fingers-${what}-whole`)
+  for (let i = 0; i < 10; i++) {
+    await pinch(page, [150, 420], [150, 420], 80, 320)
+    await reach((own) => own > whole * 3, `${what} ${i} nearer`)
+    const near = await said()
+    if (i === 0) await shot(page, `fingers-${what}-near`)
+    await pinch(page, [150, 420], [230, 460], 200, 200)
+    same(await said(), near, "two fingers that go together only move it")
+    await pinch(page, [200, 420], [200, 420], 340, 60)
+    await reach((own) => own === whole, `${what} ${i} whole again`)
+    assert((await pageScale(page)) < 1.01, "the page keeps its size")
+  }
+  const slow = await page.evaluate("slow")
+  console.log(`     longest frame of ${what}: ${Math.round(slow)} ms`)
+  assert(slow < 1000, "the page never stops", slow)
+  await pinch(page, [150, 420], [150, 420], 80, 320)
+  await reach((own) => own > whole * 3, "nearer")
+  await tap(page, "Fit to view")
+  await reach((own) => own === whole, "whole with its button")
+  await tap(page, "Zoom in")
+  await reach((own) => own > whole, "nearer with its button")
+  for (let i = 0; i < 2; i++) await tap(page, "Zoom out")
+  await reach((own) => own === whole, "whole with the button that goes away")
+}
+
 const longQuestion = (n, hour) => ({
   id: `long-${n}`, key: `TDW-Q${n}`, project: "TDW", thread: "thread-tdw-coordinator", title: `Question ${n}: which way should the tide table go?`,
   context: Array.from({ length: 1 + (n % 4) }, (_, i) => `Reason ${i + 1} of question ${n}, with words enough for two or three lines of a phone.`).join("\n\n"),
@@ -382,6 +455,11 @@ const CASES = {
     await tap(page, "Annotate")
     await tap(page, "Open Three bands")
     await tap(page, "Rectangle")
+    // Two fingers draw nothing.
+    await pinch(page, [150, 400], [150, 400], 80, 240)
+    await pinch(page, [150, 400], [150, 400], 300, 40)
+    await page.settle(300)
+    assert(!(await control(page, "Save note")), "two fingers leave no note")
     await page.touch("touchStart", [[120, 380]])
     for (let i = 1; i <= 8; i++) { await page.touch("touchMove", [[120 + i * 12, 380 + i * 8]]); await sleep(16) }
     await page.touch("touchEnd", [])
@@ -600,6 +678,49 @@ const CASES = {
     const other = await open({ query: "?project=TDW&task=TDW-005" })
     await hit(other, "Play The greys", 9000)
     await shows(other, "This browser cannot play the video.")
+  },
+  "two fingers on a video of a phone, ten times, after the page was made larger": async (open, server, shot) => {
+    const page = await onThePhone(open, server)
+    await enlarge(page)
+    await openFilm(page)
+    await until("a page of its own size", async () => (await pageScale(page)) < 1.01, 2000)
+    await fitsFingers(page)
+    await tenTimes(page, "film", shot)
+    await tap(page, "Play (Space)")
+    await pinch(page, [150, 420], [150, 420], 80, 320)
+    await pinch(page, [200, 420], [200, 420], 340, 60)
+    await until("its end", async () => (await frames(page)).painted === 49 && (await control(page, "Play (Space)")), 5000)
+    await tap(page, "Close (Esc)")
+    await until("the viewer to close", async () => !(await control(page, "Zoom in")), 2000)
+    await enlarge(page)
+  },
+  "two fingers on a picture of a phone, ten times, and what is under them stays": async (open, server, shot) => {
+    const page = await onThePhone(open, server)
+    await openFilm(page)
+    await tap(page, "Next item")
+    await until("the picture", async () => !(await control(page, "Play (Space)")), 3000)
+    await tenTimes(page, "picture", shot)
+    same([await colour(page, 120, 440), await colour(page, 150, 440)], ["100", "010"], "around the edge of two bands")
+    await pinch(page, [133, 440], [133, 440], 60, 240)
+    await page.settle(200)
+    same([await colour(page, 115, 440), await colour(page, 150, 440)], ["100", "010"], "around the edge from near")
+    await page.touch("touchStart", [[133, 440]])
+    for (let i = 1; i <= 8; i++) { await page.touch("touchMove", [[133 + i * 10, 440]]); await sleep(16) }
+    await page.touch("touchEnd", [])
+    await page.settle(200)
+    same([await colour(page, 190, 440), await colour(page, 230, 440)], ["100", "010"], "around the edge after one finger moved it")
+  },
+  "a page that stays larger under the viewer lets the fingers out": async (open, server) => {
+    const page = await onThePhone(open, server, "Object.defineProperty(HTMLMetaElement.prototype, 'content', { get() { return this.getAttribute('content') }, set(text) { if (this.name !== 'viewport') this.setAttribute('content', text) } })")
+    await enlarge(page)
+    await openFilm(page)
+    await page.settle(300)
+    assert((await pageScale(page)) > 2, "this browser does not make the page small")
+    for (let i = 0; i < 2; i++) await pinch(page, [200, 400], [200, 400], 300, 60)
+    await until("a page of its own size", async () => (await pageScale(page)) < 1.01, 2000)
+    await page.settle(200)
+    await tap(page, "Close (Esc)")
+    await until("the viewer to close", async () => !(await control(page, "Zoom in")), 2000)
   },
   "the views of a task have theirs, and going back leaves them all at once": async (open, server, shot) => {
     branched(server, "TDW-006")
