@@ -105,3 +105,39 @@ priv fn reject_shown(project_id: str, ref_text: str, comment: str, shown: Option
 pub fn reject_review_on_board(project_id: str, ref_text: str, comment: str, shown: Option<vstack.board.Shown>, notes: BoardNotes = BoardNotes {}) -> BoardDecision needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
     vstack.store.transaction { tx => provide { sql.InTx(tx) } { reject_shown(project_id, ref_text, comment, shown, notes)? } }?
 }
+
+/// The one message a coordinator gets for the decisions of one send. What a decision says beyond its first line
+/// continues under it.
+priv fn decisions_message(notices: Vec<vstack.contracts.CoordinatorNotice>) -> str {
+    let lines: Vec<str> = ["${notices.len()} decisions from the board."]
+    for i in 0..notices.len() { lines.push("${i + 1}. ${notices[i].text.replace("\n", "\n   ").replace("\n   \n", "\n\n")}") }
+    std.text.join(lines, "\n")
+}
+
+/// The decisions one message tells.
+priv struct DecisionMessage {
+    notices: Vec<vstack.contracts.CoordinatorNotice>,
+}
+
+priv fn join_waiting(ids: Vec<str>) -> Vec<vstack.contracts.CoordinatorNotice> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let messages: Vec<DecisionMessage> = []
+    for id in ids {
+        let .Some(notice) = vstack.store.find_notice(id)? else { continue }
+        if !(notice.state is .Pending) { continue }
+        let at = messages.find_index({ own => own.notices[0].project_id == notice.project_id && own.notices[0].thread_id == notice.thread_id })
+        if at is .Some(i) { messages[i].notices.push(notice.clone()) } else { messages.push(DecisionMessage { notices: [notice.clone()] }) }
+    }
+    let out: Vec<vstack.contracts.CoordinatorNotice> = []
+    for message in messages {
+        let first = message.notices[0].clone()
+        if message.notices.len() > 1 { vstack.store.join_notices([own.id.clone() for own in message.notices], decisions_message(message.notices))? }
+        out.push(vstack.store.find_notice(first.id)? ?? first)
+    }
+    out
+}
+
+/// Makes one message of the notices that wait for the same coordinator, and answers one notice per message to send.
+/// One that somebody already sends stays as it is.
+pub fn join_decision_notices(ids: Vec<str>) -> Vec<vstack.contracts.CoordinatorNotice> needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    vstack.store.transaction { tx => provide { sql.InTx(tx) } { join_waiting(ids)? } }?
+}

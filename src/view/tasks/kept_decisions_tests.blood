@@ -1,0 +1,50 @@
+namespace vstack.view
+
+priv fn kept_rejection() -> KeptDecision {
+    KeptDecision {
+        task: "BX-014", decision: .Reject, shown: TaskRevision.of(desk_task()), comment: " Cut off "
+        edits: [NoteEdit { id: "n1", was: "Small", text: "Too small" }, NoteEdit { id: "n2", was: "Old", text: "Older" }]
+    }
+}
+
+priv fn review_note(id: str, text: str) -> vstack.contracts.ReviewNote {
+    vstack.contracts.ReviewNote { id: id.clone(), spot: vstack.contracts.NoteSpot { target: .Review, place: "goal", name: "Goal" }, text: text.clone() }
+}
+
+test "kept decisions come back as they were, one for each task" {
+    let kept = KeptDecisions {}
+    KeptDecisions.keep(mut kept, KeptDecision { task: "BX-014", decision: .Accept, shown: TaskRevision.of(desk_task()) })
+    KeptDecisions.keep(mut kept, KeptDecision { task: "BX-015", decision: .Accept, shown: TaskRevision.of(desk_task()) })
+    KeptDecisions.keep(mut kept, kept_rejection())
+    assert [own.task.clone() for own in kept.list] == ["BX-015", "BX-014"]
+    assert KeptDecisions.parse(std.json.encode(kept)) == kept && KeptDecisions.parse("[1") == KeptDecisions {}
+    assert kept.of("BX-014") is .Some(own) && own.holds(desk_task()) && !own.holds(vstack.contracts.TaskView { updatedAt: "later", ..desk_task() })
+    KeptDecisions.drop(mut kept, ["BX-014"])
+    assert kept.of("BX-014") is .None && kept.list.len() == 1
+}
+
+test "one send carries every decision with its comment and the last words of its notes" {
+    let accept = KeptDecision { task: "BX-015", decision: .Accept, shown: TaskRevision.of(desk_task()) }
+    let notes: Vec<vstack.contracts.ReviewNote> = [review_note("n1", "Small"), review_note("n2", "Written again"), review_note("n3", "New")]
+    let request = decisions_request("/api/board", [kept_rejection().to_send(notes), accept.to_send([])])
+    let shown = r##""shown":{"attempt":"BX-014-A2","commit":"c2","updatedAt":"2026-05-05T10:00:00Z"}"##
+    assert request.href == "/api/decisions"
+    assert request.body == "{\"decisions\":[{\"task\":\"BX-014\",\"action\":\"reject\",$shown,\"comment\":\"Cut off\",\"notes\":[{\"id\":\"n1\",\"text\":\"Too small\"},{\"id\":\"n2\",\"text\":\"Written again\"},{\"id\":\"n3\",\"text\":\"New\"}]},{\"task\":\"BX-015\",\"action\":\"accept\",$shown}]}"
+}
+
+test "the bar counts what is ready for each coordinator" {
+    assert decisions_bar([]) is .None
+    let tide = DecisionReader { title: "Tidewater coordinator" }
+    assert decisions_bar([tide.clone()]) == .Some(ReadyBar { title: "1 decision ready", detail: "1 for Tidewater coordinator", button: "Send", can_send: true })
+    let all: Vec<DecisionReader> = [tide.clone(), DecisionReader { title: "Orchard" }, tide.clone(), DecisionReader { title: "Orchard", changed: true }]
+    assert decisions_bar(all) == .Some(ReadyBar { title: "3 decisions ready", detail: "2 for Tidewater coordinator · 1 for Orchard · 1 changed", button: "Send all", can_send: true })
+    assert decisions_bar([DecisionReader { title: "Orchard", changed: true }]) is .Some(bar) && !bar.can_send && bar.title == "Nothing ready to send"
+}
+
+test "each decision of a send has its own outcome" {
+    let some = DecisionsAnswer.read(200, r##"{"decisions":[{"task":"BX-014","outcome":"recorded"},{"task":"BX-015","outcome":"refused","reason":"It changed"}]}"##)
+    assert some == DecisionsAnswer { recorded: ["BX-014"], refused: [("BX-015", "It changed")] }
+    assert DecisionsAnswer.read(409, r##"{"error":"x","decisions":[{"task":"BX-015","outcome":"refused","reason":"It changed"}]}"##).refused.len() == 1
+    assert DecisionsAnswer.read(500, r##"{"error":"database is locked"}"##).error == "database is locked"
+    assert DecisionsAnswer.read(405, "").error == "the decisions route answered 405"
+}

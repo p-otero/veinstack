@@ -32,6 +32,31 @@ test "a decision writes its event and the text that wakes the coordinator" {
     }
 }
 
+test "the decisions of one send are one message for each coordinator, and each keeps its own notice" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let (one, other, silent) = (new_project("C:/work/demo", "T")?, new_project("C:/work/shop", "S")?, new_project("C:/work/quiet", "Q")?)
+                let _ = vstack.store.register_coordinator_thread(one, "thread-meta")?
+                let _ = vstack.store.register_coordinator_thread(other, "thread-shop")?
+                let made = [
+                    accepted(one, reviewed_task(one, false)?, .None)?.notice.clone(),
+                    accepted(other, reviewed_task(other, false)?, .Some("good"))?.notice.clone(),
+                    accepted(silent, reviewed_task(silent, false)?, .None)?.notice.clone(),
+                    reject_review_on_board(one, reviewed_task(one, false)?, "it flickers\n\nand is slow", .None)?.notice.clone(),
+                ]
+                let messages = join_decision_notices([own.id.clone() for own in made])?
+                assert [(own.thread_id.clone() ?? "", own.text.clone()) for own in messages] == [
+                    ("thread-meta", "2 decisions from the board.\n1. T-001 approved on the board.\n2. T-002 rejected on the board: it flickers\n\n   and is slow"),
+                    ("thread-shop", "S-001 approved on the board: good"),
+                ]
+                assert vstack.store.find_notice(made[3].id)? is .Some(last) && last.text == messages[0].text && last.task_event_id == made[3].task_event_id
+                assert vstack.store.list_drainable_notices()?.len() == 2
+            }
+        }
+    }
+}
+
 test "the notice goes to the attempt's coordinator while it is registered, else to the newest" {
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
@@ -218,14 +243,19 @@ test "a design is approved with nothing checked, and sent back with its notes on
     }
 }
 
-test "the notice of an approval over a point that is not passing says which" {
+test "the notice of an approval over a point that is not passing says which, also among those of one send" {
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
             provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
                 let project = new_project("C:/work/demo")?
+                let _ = vstack.store.register_coordinator_thread(project, "thread-meta")?
                 let task = reviewed_task(project, false)?
                 let _ = vstack.store.check_item(project, task, 1, "fail", .None, .Coordinator)?
-                assert accepted(project, task, .None)?.notice.text == "$task approved on the board with acceptance not passing (#1 fail)."
+                let over = accepted(project, task, .None)?.notice.clone()
+                assert over.text == "$task approved on the board with acceptance not passing (#1 fail)."
+                let other = reviewed_task(project, false)?
+                let messages = join_decision_notices([over.id.clone(), accepted(project, other, .None)?.notice.id.clone()])?
+                assert [own.text.clone() for own in messages] == ["2 decisions from the board.\n1. $task approved on the board with acceptance not passing (#1 fail).\n2. $other approved on the board."]
             }
         }
     }
