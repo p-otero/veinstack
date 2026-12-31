@@ -1,0 +1,72 @@
+/// The driver of the card that the screen hangs from, which takes as long to load as the board to be read.
+///
+/// `pkg/ui` draws on the card that spends least. When the screen hangs from another one, Windows loads that second
+/// driver too, and only after the first. Asked through Direct3D 11 it loads at the same time. Where one card does
+/// both, or something fails, there is nothing to do here and the window opens as it would.
+namespace vstack.desktop
+
+pub shareable extern service Cards {
+    priv fn list(@ptr kind: [u32], @ptr mut made: [u64]) -> i32 = "CreateDXGIFactory1";
+    priv fn load(card: u64, kind: u32, software: u64, flags: u32, levels: u64, count: u32, version: u32, @ptr mut made: [u64], level: u64, context: u64) -> i32 = "D3D11CreateDevice";
+    priv fn read(@ptr mut out: [u64], from: u64, size: u64) -> u64 = "memcpy";
+    @indirect priv fn release(method: u64, own: u64) -> u32;
+    @indirect priv fn screen(method: u64, own: u64, at: u32, @ptr mut made: [u64]) -> i32;
+    @indirect priv fn card(method: u64, own: u64, at: u32, by: u32, @ptr kind: [u32], @ptr mut made: [u64]) -> i32;
+}
+
+/// `IDXGIFactory6` and `IDXGIAdapter1`, as Windows names them, and the places of their methods.
+priv const FACTORY: [u32; 4] = [0xc1b6694fu32, 0x44a9ff09u32, 0x90773cb0u32, 0x171d0a0au32]
+priv const CARD: [u32; 4] = [0x29038f61u32, 0x46263839u32, 0x6808fd91u32, 0x051a0179u32]
+priv const RELEASE: u64 = 2u64
+priv const SCREEN: u64 = 7u64
+priv const CARD_BY_POWER: u64 = 29u64
+priv const LEAST_POWER: u32 = 1u32
+priv const DIRECT3D_11: u32 = 7u32
+priv const MOST_CARDS: u32 = 4u32
+
+priv fn method(own: u64, place: u64) -> u64 needs { Cards } {
+    let found: [u64; 1] = [0u64]
+    let _ = Cards.read(mut found, own, 8u64)
+    let at = found[0] + place * 8u64
+    let _ = Cards.read(mut found, at, 8u64)
+    found[0]
+}
+
+priv fn let_go(own: u64) needs { Cards } { if own != 0u64 { let _ = Cards.release(method(own, RELEASE), own) } }
+
+priv fn has_screen(card: u64) -> bool needs { Cards } {
+    let made: [u64; 1] = [0u64]
+    let _ = Cards.screen(method(card, SCREEN), card, 0u32, mut made)
+    let_go(made[0])
+    made[0] != 0u64
+}
+
+/// The cards with a screen, but for the one where the window is drawn. One without it sleeps on, as a laptop's large
+/// one does.
+priv fn screen_cards() -> Vec<u64> needs { Cards } {
+    let out: Vec<u64> = []
+    let list: [u64; 1] = [0u64]
+    let _ = Cards.list(FACTORY, mut list)
+    if list[0] == 0u64 { return out }
+    for at in 1u32..MOST_CARDS {
+        let made: [u64; 1] = [0u64]
+        let _ = Cards.card(method(list[0], CARD_BY_POWER), list[0], at, LEAST_POWER, CARD, mut made)
+        if made[0] == 0u64 { break }
+        if has_screen(made[0]) { out.push(made[0]) } else { let_go(made[0]) }
+    }
+    let_go(list[0])
+    out
+}
+
+/// Loads those drivers, and keeps them until `shown` is closed: the window has its own by then.
+priv fn warm_cards(shown: std.sync.Channel<bool>) needs { Cards } {
+    let devices: Vec<u64> = []
+    for card in screen_cards() {
+        let made: [u64; 1] = [0u64]
+        let _ = Cards.load(card, 0u32, 0u64, 0u32, 0u64, 0u32, DIRECT3D_11, mut made, 0u64, 0u64)
+        let_go(card)
+        devices.push(made[0])
+    }
+    let _ = try shown.recv()
+    for device in devices { let_go(device) }
+}

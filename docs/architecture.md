@@ -440,6 +440,8 @@ cambio trae solo lo que cambió.
   después de contestar (`read_codes`), y la siguiente pregunta lo trae. Quien pide `/api/board` sin `changes` sí espera.
 - Abrir una tarea tampoco los espera: si el tablero aún no tiene el sitio del código, la tarea sale sin él y la página la pide otra
   vez cuando llega.
+- **La ventana pide el tablero antes de existir** (`Feed.first_read`): se lee mientras Windows prepara la tarjeta gráfica. Si la
+  pantalla cuelga de una tarjeta distinta de la que dibuja, `src/desktop/warm.blood` carga su controlador a la vez, no después.
 - Durante cuatro segundos, si la base no se ha movido, el 304 no mira nada más. Git, GitHub y T3 Code se miran después.
 - La página guarda ya leídos los tableros de seis proyectos (`src/page/shell/shelf.blood`), y volver a uno es inmediato.
 
