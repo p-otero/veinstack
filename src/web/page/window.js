@@ -75,14 +75,14 @@ const kept = () => {
 const keep = (key, value) => { try { localStorage.setItem(key, value) } catch {} }
 
 /** Lets a press become a selection: once text is being selected the app no longer has the pointer. */
-const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage) => {
+const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage, onQuote) => {
   let press = null, touched = false
   const listen = (type, heard) => window.addEventListener(type, heard, { capture: true })
   listen('pointerdown', e => {
     touched = e.pointerType === 'touch'
     if (!e.isPrimary || e.button !== 0) return
     press = surface.contains(e.target) ? { id: e.pointerId, selecting: false } : null
-    if (press && e.pointerType !== 'touch' && !e.shiftKey && !isTyping(e.target)) getSelection().removeAllRanges()
+    if (press && e.pointerType !== 'touch' && !e.shiftKey && !isTyping(e.target) && !onQuote(e)) getSelection().removeAllRanges()
   })
   listen('pointermove', e => {
     if (press?.id !== e.pointerId || isTyping(document.activeElement)) return
@@ -121,6 +121,8 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage
   })
   surface.addEventListener('selectstart', e => { if (ownsDrag()) e.preventDefault() })
   surface.addEventListener('mousedown', e => {
+    // A press on the bar of a selection leaves it, and the keyboard where it is.
+    if (onQuote(e)) return e.preventDefault()
     // After a tap it comes when the app has already moved the keyboard, and would take it to the words.
     if (touched ? !isTyping(e.target) : placesCaret() || (e.detail > 1 && !e.shiftKey && !takesPresses(e))) e.preventDefault()
   })
@@ -317,7 +319,27 @@ export async function openWindow(bytes, width, height, reduced) {
   onContrast(() => relay())
   onPaper(() => relay())
   touches(surface, words.controls)
-  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0, words.takePresses, pinch.leavesToPage)
+  const onQuote = e => {
+    const box = surface.getBoundingClientRect()
+    return blood.on_quote(handle, e.clientX - box.left, e.clientY - box.top) !== 0
+  }
+  /** Tells the page what is selected, once the press that selects is over. It listens before what selects, which keeps the
+   * end of that press to itself. */
+  let dragging = false, telling = 0
+  const tell = () => {
+    clearTimeout(telling)
+    telling = setTimeout(() => {
+      if (ui.dead || dragging) return
+      const own = words.picked()
+      const [x, y, endX, endY] = own?.at ?? [0, 0, 0, 0]
+      if (withText(own?.text ?? '', (ptr, len) => blood.select_page(handle, x, y, endX, endY, own?.first ?? 0, ptr, len))) relay()
+    }, 120)
+  }
+  // The press that becomes a selection is cancelled for the app, which is not its end.
+  window.addEventListener('pointerdown', e => { if (e.isTrusted) dragging = true }, { capture: true })
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, e => { if (e.isTrusted) { dragging = false; tell() } }, { capture: true })
+  document.addEventListener('selectionchange', () => { if (!dragging) tell() })
+  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0, words.takePresses, pinch.leavesToPage, onQuote)
   document.addEventListener('visibilitychange', () => {
     blood.see_page(handle, !document.hidden)
     settle()

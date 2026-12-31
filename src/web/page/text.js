@@ -652,5 +652,24 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     return group
   }
 
-  return { sync, scrollMain, finishScroll, controls, takePresses, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
+  /** What is selected, where its first letter is and where it ends, or null. */
+  const picked = () => {
+    const selection = getSelection()
+    if (selection.isCollapsed || !surface.contains(selection.anchorNode)) return null
+    const range = selection.getRangeAt(0)
+    const rects = [...range.getClientRects()].filter(r => r.width > 0)
+    if (!rects.length) return null
+    const walk = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentNode : range.startContainer
+    let node = walk
+    while (node && !itemOf.has(node)) node = node.parentNode
+    const first = items.indexOf(itemOf.get(node))
+    const start = rects[0], end = rects[rects.length - 1], base = surface.getBoundingClientRect()
+    return {
+      text: selectedText(selection, n => itemOf.get(n)),
+      first: Math.max(0, first),
+      at: [start.left + 1 - base.left, start.top + start.height / 2 - base.top, end.right - base.left, end.bottom - base.top],
+    }
+  }
+
+  return { sync, scrollMain, finishScroll, controls, takePresses, picked, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
 }

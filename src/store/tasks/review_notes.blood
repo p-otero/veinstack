@@ -16,6 +16,8 @@ priv const LONGEST_NOTE: u64 = 4000
 priv const LONGEST_PLACE: u64 = 1000
 /// What is kept of the line of a diff.
 priv const LONGEST_CODE: u64 = 240
+/// What is kept of quoted words.
+priv const LONGEST_QUOTE: u64 = 2004
 
 @derive(sql.Row)
 priv struct ReviewNoteRow {
@@ -85,15 +87,17 @@ priv fn board_notes(scope: sql.Query) -> Map<str, Vec<vstack.contracts.ReviewNot
     out
 }
 
-priv fn note_text(text: str) -> str fails { vstack.contracts.VstackError } {
+/// A note that quotes words may say nothing else.
+priv fn note_text(text: str, quoting: bool) -> str fails { vstack.contracts.VstackError } {
+    if quoting && vstack.domain.js_trim(text) == "" { return "" }
     let own = vstack.domain.text("note", .Some(text.clone()))?
     if own.len() > LONGEST_NOTE { fail rejection("invalid_value", "a note has at most $LONGEST_NOTE bytes") }
     own
 }
 
-priv fn cut_code(code: Option<str>) -> Option<str> {
+priv fn cut_code(code: Option<str>, most: u64 = LONGEST_CODE) -> Option<str> {
     let .Some(text) = code else { return .None }
-    let end = std.num.min(text.len(), LONGEST_CODE)
+    let end = std.num.min(text.len(), most)
     while end > 0 && !text.is_char_boundary(end) { end -= 1 }
     .Some(text[..end].clone())
 }
@@ -120,7 +124,7 @@ priv fn checked_spot(task_id: str, spot: vstack.contracts.NoteSpot) -> vstack.co
     if place.len() > LONGEST_PLACE * 4 || name.len() > LONGEST_PLACE { fail rejection("invalid_value", "the place of a note is too long") }
     let out = vstack.contracts.NoteSpot { target: spot.target, place, name }
     match spot.target {
-        .Review => {},
+        .Review => if spot.code is .Some(text) && vstack.domain.js_trim(text) != "" { out.code = cut_code(spot.code, LONGEST_QUOTE) },
         .Diff => {
             if (spot.line ?? 0) < 1 { fail rejection("invalid_value", "a note on the changes needs its line") }
             out.line = spot.line
@@ -153,7 +157,7 @@ priv fn insert_review_note(project_id: str, ref_text: str, input: NewReviewNote)
         fail rejection("invalid_value", "${row.key} has $MOST_REVIEW_NOTES notes already; send them or remove some")
     }
     let spot = checked_spot(row.id, input.spot)?
-    let text = note_text(input.text)?
+    let text = note_text(input.text, spot.target is .Review && spot.code is .Some(_))?
     let id = Records.fresh_id()?
     let now = now_text()
     let tool: Option<str> = .None
@@ -184,7 +188,8 @@ pub fn change_review_note(project_id: str, ref_text: str, words: vstack.contract
 
 priv fn rewrite_note(task: TaskRow, words: vstack.contracts.NoteWords) needs { Store } fails { vstack.contracts.VstackError } {
     open_note(task, words.id)?
-    exec(sql"UPDATE review_notes SET text = ${note_text(words.text)?}, updated_at = ${now_text()} WHERE id = ${words.id}")?
+    let quoting = number(sql"SELECT COUNT(*) FROM review_notes WHERE id = ${words.id} AND target = 'review' AND code IS NOT NULL")? > 0
+    exec(sql"UPDATE review_notes SET text = ${note_text(words.text, quoting)?}, updated_at = ${now_text()} WHERE id = ${words.id}")?
 }
 
 pub fn remove_review_note(project_id: str, ref_text: str, id: str) needs { Store } fails { vstack.contracts.VstackError } {
