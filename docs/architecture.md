@@ -423,7 +423,7 @@ Review con `tasks.approved_at`, y no hace falta nada más: se cierra sola.
   `defaultBranch` en `projects/<PREFIJO>.yaml`; con `--repo`, `defaultBranches` con el nombre de ese repositorio. Si la rama
   configurada no existe, se dice y ninguna tarea se cierra: no se busca otra.
 - **`git_landed.blood` decide si un commit está en una rama**, de lo más barato a lo más caro: es su antepasado; `git cherry` da
-  cada commit por aplicado; juntarlo no añade nada; alguien lo copió con el mismo autor, fecha y título; o todo lo de la rama
+  cada commit por aplicado; juntarlo no añade nada; alguien lo copió con el mismo autor, fecha y título, en los mismos archivos y con todas las líneas que añade; o todo lo de la rama
   junto es un solo commit. Un squash en el que hubo que resolver un conflicto no se reconoce.
 - **Las subtareas que la persona da por hechas dentro** (al aprobar en el tablero) se cierran con el padre, cuando este llega a la
   rama: hasta entonces siguen abiertas.
