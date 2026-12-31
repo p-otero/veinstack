@@ -632,6 +632,16 @@ Un repositorio es de un solo proyecto, y uno registrado aparte sigue siendo suyo
 - `vstack.page.changes` guarda una `Part` por repositorio de la tarea abierta. Cada una se lee aparte: si una falla, se dice encima de los
   cambios de las demás. Una nota en una línea dice `repositorio: ruta`, porque dos repositorios pueden tener la misma ruta.
 
+## Los ajustes
+
+La ruedita al pie de la barra lateral, y del cajón en el móvil, abre «Settings» (`src/page/settings`): la lista de apartados, por grupos, y al
+lado el elegido. Donde no caben los dos, primero la lista y luego el apartado, que tiene su dirección (`tab`).
+
+Un apartado nuevo es una variante de `settings.Part`, su sitio en `groups`, sus textos en `about` y lo que se ajusta en
+`settings_page.settings_of`. La lista, el móvil, la dirección y el teclado salen de ahí. El primero, «Appearance», tiene los colores,
+la densidad y las esquinas: se guardan en cada aparato con `Ask.Keep`, no en el servidor, así que la pantalla no necesita el
+tablero y se abre también mientras no carga.
+
 ## Las políticas y los modelos
 
 «Policies» (`src/page/policies`) y «Models» (`src/page/models`) cambian ajustes que no ejecutan nada, así que valen también
