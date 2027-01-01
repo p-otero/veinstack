@@ -419,6 +419,12 @@ contesta una línea por tarea. Nunca sube nada.
 - **Un conflicto no mueve nada.** VeinStack abre la reparación y escribe él mismo al chat de quien hizo la tarea, con los
   archivos, la rama y qué cambió allí. El sí de la persona se guarda con el conflicto (`merge_clash`) y vale para esa reparación.
   Si T3 Code no contesta, el mensaje queda en la cola de `vstack serve`.
+- **La rama es la de donde trabajó el agente.** En el checkout compartido, la que T3 Code da al chat solo dice dónde estaba la
+  carpeta, así que `note_places` no la guarda. La pone el informe, aunque venga de otro worktree; y si llega desde la carpeta
+  compartida sin nada nuevo, vale la rama del intento anterior cuando se ha movido desde entonces (`work_record.blood`).
+- **«Ya estaba» no basta para cerrar.** Si lo apuntado ya está en la principal, se niega cuando una comprobación posterior al
+  inicio del intento pasó sobre una rama que sigue fuera y no es de otra tarea, o cuando el intento no apuntó trabajo y ese commit
+  es anterior a él. Dice la rama y cómo apuntarla.
 - Solo conoce el repositorio principal del proyecto, como `vstack check`.
 
 ### Aprobada no es DONE
@@ -432,6 +438,9 @@ Review con `tasks.approved_at`, y no hace falta nada más: se cierra sola.
 - **`git_landed.blood` decide si un commit está en una rama**, de lo más barato a lo más caro: es su antepasado; `git cherry` da
   cada commit por aplicado; juntarlo no añade nada; alguien lo copió con el mismo autor, fecha y título, en los mismos archivos y con todas las líneas que añade; o todo lo de la rama
   junto es un solo commit. Un squash en el que hubo que resolver un conflicto no se reconoce.
+- **Decir solo la carpeta compartida o la rama principal no es decir dónde está el trabajo** (`landed.blood`). Un intento terminado así,
+  sin commits, no cierra la tarea: cuenta la rama del anterior si se movió, y si no, se dice qué intento falta por apuntar y cómo.
+  En la principal tampoco cuentan los commits de otro intento que acabó antes ni los de una fusión (`landing_round.blood`).
 - **Las subtareas que la persona da por hechas dentro** (al aprobar en el tablero) se cierran con el padre, cuando este llega a la
   rama: hasta entonces siguen abiertas.
 - **Con varios repositorios tiene que estar en todos.** Una tarea sin código, o cuya carpeta no tiene git, se cierra al aprobarla.
