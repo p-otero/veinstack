@@ -18,7 +18,10 @@ pub fn limit_of(home: str) -> u64 needs { std.sys.Fs } { said_bytes(part(disk_di
 
 pub fn set_limit(home: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } { keep_setting(home, "limit", "$bytes")? }
 
-/// How much has to go in an hour for the person to be told, 0 for never.
+/// With what is free gone in less than this at the pace of the last hour, it goes fast too.
+pub const SOON_HOURS: i64 = 6
+
+/// How much has to go in an hour for the person to be told, 0 for never, and then nor for running out soon.
 pub fn fast_of(home: str) -> u64 needs { std.sys.Fs } { said_bytes(part(disk_dir(home), "fast"), FAST_BYTES) }
 
 pub fn set_fast(home: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } { keep_setting(home, "fast", "$bytes")? }
@@ -117,13 +120,19 @@ priv fn fell_in(home: str, disk: Disk, space: Space, now: i64) -> Option<i64> ne
 priv fn warning_in(home: str, disk: Disk, space: Space, now: i64) -> Option<vstack.contracts.DiskLow> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
     let limit = limit_of(home)
     if is_little(space, limit) { return .Some(low_in(home, disk, space, limit, now)) }
-    if !is_fast(fell_in(home, disk, space, now), fast_of(home)) { return .None }
+    if !is_fast(fell_in(home, disk, space, now), fast_of(home), space.free) { return .None }
     let free = space.free.to_i64()
     let (then, grew) = told_of(home, disk, free, .Hour, now)
     .Some(vstack.contracts.DiskLow { disk: disk.name.clone(), at: now, free, limit: limit.to_i64(), fast: true, lately: .Hour, then, grew })
 }
 
-priv fn is_fast(fell: Option<i64>, most: u64) -> bool { most > 0 && (fell ?? 0) >= most.to_i64() }
+/// Whether what is free is gone in less than `hours` when `fell` goes each hour.
+priv fn runs_out(fell: i64, free: u64, hours: i64) -> bool { fell > 0 && free.to_i64() / hours < fell }
+
+priv fn is_fast(fell: Option<i64>, most: u64, free: u64) -> bool {
+    let lost = fell ?? 0
+    most > 0 && (lost >= most.to_i64() || runs_out(lost, free, SOON_HOURS))
+}
 
 /// The disk that lost the most of those that lose it fast.
 priv fn fastest(home: str, disks: Vec<Disk>, now: i64) -> Option<(Disk, Space)> needs { DiskSystem, vstack.sqlite.Sys, std.sys.Fs } {
@@ -133,7 +142,7 @@ priv fn fastest(home: str, disks: Vec<Disk>, now: i64) -> Option<(Disk, Space)> 
     for disk in disks {
         let .Some(space) = DiskSystem.space(disk.root) else { continue }
         let fell = fell_in(home, disk, space, now)
-        if !is_fast(fell, least) || (fell ?? 0) <= most { continue }
+        if !is_fast(fell, least, space.free) || (fell ?? 0) <= most { continue }
         most = fell ?? 0
         found = .Some((disk.clone(), space))
     }
@@ -155,7 +164,11 @@ pub fn warning_of(home: str, now: i64) -> vstack.contracts.DiskWarning needs { D
     let little = if out.low is .Some(own) { !own.fast } else { false }
     for disk in disks {
         let .Some(space) = DiskSystem.space(disk.root) else { continue }
-        if fell_in(home, disk, space, now) is .Some(fell) { out.fell = .Some(std.num.max(out.fell ?? fell, fell)) }
+        if fell_in(home, disk, space, now) is .Some(fell) {
+            out.fell = .Some(std.num.max(out.fell ?? fell, fell))
+            // Twice as long, so that a pace around the mark is not news each time.
+            if runs_out(fell, space.free, 2 * SOON_HOURS) { out.soon = true }
+        }
         if little || space.total <= limit { continue }
         let over = space.free.to_i64() - limit.to_i64()
         out.spare = .Some(std.num.min(out.spare ?? over, over))
