@@ -1,0 +1,144 @@
+/// One walk over the folders of a person for what has to be looked at: big files and folders of numbered pictures.
+namespace vstack.disk
+
+/// Less than this is not worth a line of its own.
+pub const WORTH_A_LINE: u64 = 52_428_800
+/// How many numbered pictures make a folder of frames.
+priv const ENOUGH_FRAMES: u64 = 100
+priv const PICTURES: str = "|png|jpg|jpeg|exr|tif|tiff|bmp|webp|tga|dpx|"
+/// How the cameras and phones name their photos, which are numbered too and nobody has rendered.
+priv const BY_A_CAMERA: [str; 8] = ["img_", "dsc", "_mg_", "pxl_", "dji_", "gopr", "imgp", "mvi_"]
+/// Folders where nothing of the person is, whoever they belong to.
+priv const NOT_ENTERED: str = "|.git|node_modules|.venv|venv|appdata|$$recycle.bin|system volume information|"
+
+@derive(Eq, Show)
+pub struct Big {
+    pub path: str,
+    pub bytes: u64,
+    pub length: u64,
+    pub id: u64,
+    pub newest: i64,
+}
+
+@derive(Eq, Show)
+pub struct Frames {
+    pub folder: str,
+    pub count: u64,
+    /// The names of the first and the last one.
+    pub first: str,
+    pub last: str,
+    /// Of everything in the folder, which goes whole.
+    pub weighed: Weighed,
+    /// How many files in it are not one of them.
+    pub others: u64,
+}
+
+/// What a walk looks for and where it does not enter.
+pub struct Walk {
+    pub bigs: Vec<Big>,
+    pub frames: Vec<Frames>,
+    /// Already walked, or offered whole somewhere else. In lower case.
+    priv done: Set<str>,
+}
+
+pub fn Walk.new() -> Walk { Walk { bigs: [], frames: [], done: Set.new() } }
+
+pub fn Walk.leave_out(mut walk: Walk, path: str) { let _ = walk.done.insert(std.text.ascii_lower_str(plain(path))) }
+
+pub fn is_entered(name: str) -> bool {
+    let own = std.text.ascii_lower_str(name)
+    !is_listed(NOT_ENTERED, own) && !is_listed(BUILT, own) && !own.starts_with(GOING)
+}
+
+priv fn ending_of(name: str) -> str {
+    let dot = name.rfind(".") ?? return ""
+    std.text.ascii_lower_str(name[dot + 1..].clone())
+}
+
+/// What is before the number of a picture, its number and its ending; none when it has no number of three digits or more.
+priv fn numbered(name: str) -> Option<(str, u64, str)> {
+    let dot = name.rfind(".") ?? return .None
+    let ending = std.text.ascii_lower_str(name[dot + 1..].clone())
+    if !is_listed(PICTURES, ending) { return .None }
+    let from = dot
+    while from > 0 && std.text.is_ascii_digit(name.byte(from - 1)) { from -= 1 }
+    if dot - from < 3 || dot - from > 12 { return .None }
+    let number: Option<u64> = try std.num.parse_u64(name[from..dot])
+    .Some((std.text.ascii_lower_str(name[..from].clone()), number ?? return .None, ending))
+}
+
+/// The most pictures of a folder that are numbered one after another.
+@derive(Eq, Show)
+struct Run { start: str, ending: str, count: u64, low: u64, high: u64, first: str, last: str }
+
+/// The frames right in a folder, with their first and last name.
+fn run_in(things: Vec<Thing>) -> Option<Run> {
+    let runs: Vec<Run> = []
+    for thing in things {
+        if !(thing.is is .File) { continue }
+        let .Some((start, number, ending)) = numbered(thing.name) else { continue }
+        if BY_A_CAMERA[..].any({ own => start.starts_with(own) }) { continue }
+        let at = runs.find_index({ run => run.start == start && run.ending == ending }) ?? {
+            // A folder with a name for every picture has no frames.
+            if runs.len() > 32 { return .None }
+            runs.push(Run { start, ending, count: 0, low: number, high: number, first: thing.name.clone(), last: thing.name.clone() })
+            runs.len() - 1
+        }
+        runs[at].count += 1
+        if number < runs[at].low { runs[at].low = number; runs[at].first = thing.name.clone() }
+        if number > runs[at].high { runs[at].high = number; runs[at].last = thing.name.clone() }
+    }
+    let best: Option<u64> = .None
+    for at in 0..runs.len() {
+        // The dates that some programs put in a name are numbers too, but far from one another.
+        if runs[at].count < ENOUGH_FRAMES || runs[at].high - runs[at].low >= runs[at].count * 10 { continue }
+        if best is .Some(own) { if runs[own].count >= runs[at].count { continue } }
+        best = .Some(at)
+    }
+    let .Some(at) = best else { return .None }
+    .Some(runs[at].clone())
+}
+
+/// The frames that a folder has now, none when it has not enough or not all of it can be read.
+pub fn frames_in(folder: str) -> Option<Frames> needs { DiskSystem } {
+    let read: Option<Vec<Thing>> = try DiskSystem.things(folder)
+    let .Some(things) = read else { return .None }
+    frames_among(folder, things)
+}
+
+priv fn frames_among(folder: str, things: Vec<Thing>) -> Option<Frames> needs { DiskSystem } {
+    let .Some(run) = run_in(things) else { return .None }
+    let nothing: Option<str> = .Some("")
+    let measured: Option<Weighed> = try weigh(folder, mut nothing)
+    let .Some(weighed) = measured else { return .None }
+    .Some(Frames { folder: plain(folder), count: run.count, first: run.first.clone(), last: run.last.clone(), weighed, others: weighed.files - std.num.min(weighed.files, run.count) })
+}
+
+/// Walks a folder. What cannot be read is passed by: nothing in it is offered.
+pub fn Walk.over(mut walk: Walk, top: str, bigs: bool, frames: bool, stopping: std.sync.Channel<bool>) needs { DiskSystem } {
+    let waiting: Vec<(str, u64)> = [(plain(top), 0)]
+    while waiting.len() > 0 {
+        let (folder, depth) = waiting.pop() ?? break
+        if depth > DEEPEST || stopping.is_closed() { continue }
+        if !walk.done.insert(std.text.ascii_lower_str(folder)) { continue }
+        let read: Option<Vec<Thing>> = try DiskSystem.things(folder)
+        let .Some(things) = read else { continue }
+        if frames {
+            if frames_among(folder, things) is .Some(own) {
+                // It is offered whole, so nothing in it is offered again.
+                if own.weighed.bytes >= WORTH_A_LINE { walk.frames.push(own); continue }
+            }
+        }
+        for thing in things {
+            match thing.is {
+                .Folder => if is_entered(thing.name) { waiting.push((part(folder, thing.name), depth + 1)) },
+                // What takes less than it measures is packed or is not all here: reading it could bring it from the internet.
+                .File => if bigs && thing.bytes >= WORTH_A_LINE && thing.bytes >= thing.length {
+                    let path = part(folder, thing.name)
+                    if !walk.done.contains(std.text.ascii_lower_str(path)) { walk.bigs.push(Big { path, bytes: thing.bytes, length: thing.length, id: thing.id, newest: thing.newest }) }
+                },
+                .LinkToFile | .LinkToFolder => (),
+            }
+        }
+    }
+}

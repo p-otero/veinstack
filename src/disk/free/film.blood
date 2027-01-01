@@ -1,0 +1,73 @@
+/// How many frames a film has, from the index that MP4 and MOV keep. Nothing of its picture is read.
+namespace vstack.disk
+
+/// The index of an hour of film is far under this.
+priv const LONGEST_INDEX: u64 = 33_554_432
+priv const MOST_BOXES: u64 = 4_096
+
+priv fn box_name(raw: [u8], at: u64) -> str { std.text.from_utf8_lossy(raw[at..at + 4]) }
+
+/// Where the box with that name is among those of a stretch: from after its head to its end.
+priv fn boxes(raw: [u8], from: u64, to: u64, name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = from
+    while at + 8 <= to {
+        let size = std.bytes.load_u32_be(raw, at).to_u64()
+        let head = 8u64
+        if size == 1 && at + 16 <= to { size = std.bytes.load_u64_be(raw, at + 8); head = 16 }
+        if size == 0 { size = to - at }
+        if size < head || size > to - at { break }
+        if box_name(raw, at + 4) == name { out.push((at + head, at + size)) }
+        at += size
+    }
+    out
+}
+
+priv fn first_box(raw: [u8], within: Option<(u64, u64)>, name: str) -> Option<(u64, u64)> {
+    let (from, to) = within ?? return .None
+    let found = boxes(raw, from, to, name)
+    if found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+/// The frames of the first track with pictures of an index.
+priv fn frames_of_index(raw: [u8], from: u64, to: u64) -> Option<u64> {
+    for track in boxes(raw, from, to, "trak") {
+        let media = first_box(raw, .Some(track), "mdia")
+        let .Some((kind, kind_end)) = first_box(raw, media, "hdlr") else { continue }
+        if kind + 12 > kind_end || box_name(raw, kind + 8) != "vide" { continue }
+        let .Some((sizes, sizes_end)) = first_box(raw, first_box(raw, first_box(raw, media, "minf"), "stbl"), "stsz") else { continue }
+        if sizes + 12 <= sizes_end { return .Some(std.bytes.load_u32_be(raw, sizes + 8).to_u64()) }
+    }
+    .None
+}
+
+/// None when it is not a film of those or it does not say it.
+pub fn film_frames(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+    let .Some(file) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move file)
+    let measured: Option<u64> = try std.sys.Fs.size(file)
+    let .Some(length) = measured else { return .None }
+    let head = std.bytes.Bytes.new()
+    let at = 0u64
+    for _ in 0..MOST_BOXES {
+        if at + 16 > length { return .None }
+        head.clear()
+        let got: Option<u64> = try std.sys.Fs.read_at(file, at, 16, mut head)
+        if got != .Some(16u64) { return .None }
+        let size = std.bytes.load_u32_be(head.view_of(), 0).to_u64()
+        let skip = 8u64
+        if size == 1 { size = std.bytes.load_u64_be(head.view_of(), 8); skip = 16 }
+        if size == 0 { size = length - at }
+        if size < skip || size > length - at { return .None }
+        if box_name(head.view_of(), 4) == "moov" {
+            if size > LONGEST_INDEX { return .None }
+            let index = std.bytes.Bytes.new()
+            let read: Option<u64> = try std.sys.Fs.read_at(file, at, size, mut index)
+            if read != .Some(size) { return .None }
+            return frames_of_index(index.view_of(), skip, size)
+        }
+        at += size
+    }
+    .None
+}

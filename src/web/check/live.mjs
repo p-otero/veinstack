@@ -1561,6 +1561,99 @@ const CASES = {
       same(sent.length, 1, "and nothing went")
     }
   },
+  "what may be needed is looked at first, one of the same files stays, and what is nowhere else comes out of its copy": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now()
+    const thing = (id, group, name, place, why, note, gb, more) => ({ id, group, name, place, path: `C:\\Harbour\\${id}\\${name}`, why, note, back: "", bytes: Math.round(gb * GB), count: 1, warns: false, same: "", ...more })
+    const twin = (id, name, place, why, gb, same) => thing(id, "duplicates", name, place, why, "", gb, { same })
+    const look = [
+      thing("d1", "downloads", "quay-studio-setup.exe", "Installer", "Downloaded 5 months ago", "Quay Studio is already on this PC", 2.9),
+      thing("d2", "downloads", "winter-scan.iso", "Disc image", "Downloaded 8 months ago", "", 2.1),
+      thing("d3", "downloads", "berth-photos.zip", "Compressed", "Downloaded 4 months ago", "Beside it there is a folder berth-photos", 1.4),
+      twin("s1", "quay-scan.zip", "Users\\sam\\Documents\\scans", "Changed 6 months ago", 4.9, "scan"),
+      twin("s2", "quay-scan.zip", "Users\\sam\\Desktop\\to send", "Changed 4 months ago", 4.9, "scan"),
+      twin("s3", "harbour-talk-raw.mov", "Users\\sam\\Videos\\talks", "Changed 5 months ago", 2.4, "talk"),
+      twin("s4", "harbour-talk-raw.mov", "Users\\sam\\Desktop\\to send", "Changed 4 months ago", 2.4, "talk"),
+      twin("s5", "harbour-talk-raw.mov", "Code\\quay\\assets", "In the project Quay", 2.4, "talk"),
+      thing("f1", "frames", "quay\\renders\\shot-04", "1,440 images, 0001.png to 1440.png", "shot-04.mp4 near it has as many frames", "No file in quay names this folder", 12.6),
+      thing("f2", "frames", "quay\\renders\\shot-07", "2,160 images, 0001.png to 2160.png", "No video near it has as many frames", "No file in quay names this folder", 9.1),
+      thing("f3", "frames", "tidewater\\plates\\harbour", "600 images, 001.png to 600.png", "tidewater\\film.blood names this folder", "Something may be made from it: without it, it cannot be made again", 6.7, { warns: true }),
+      thing("l1", "loose", "2026-11-08-tide-simulator", "In .t3\\scratch", "No chat, project or program uses it, still for 19 days", "41 videos and a .env inside", 14.2, { warns: true }),
+      thing("l2", "loose", "C:\\b24", "Right in the disk", "No chat, project or program uses it, still for 5 days", "60,392 files, most of them builds", 10.9),
+    ]
+    const film = { name: "quay-film", path: "C:\\copies\\quay-film", why: "alone", said: "2 things in it are nowhere else", bytes: Math.round(5.4 * GB), lones: 2, lone: [{ path: "out", is_folder: true, bytes: GB }, { path: ".env", is_folder: false, bytes: 90 }] }
+    const report = () => ({
+      free: 312 * GB, looked_at: now, doing: null, failed: null, asked: [], gone: [], latest: 0, copies: [film], look, lifted: null, huge: [], huge_unread: false, bin: [],
+      things: [{ ...thing("a1", "agents", "tidewater-old", "Copy in .t3\\worktrees", "Pushed, nothing unsaved, still for 6 days", "", 13.3), back: "git worktree add" }],
+      kept: [{ group: "agents", why: "alone", count: 1, bytes: 5 * GB }, { group: "downloads", why: "recent", count: 47, bytes: 12 * GB }, { group: "downloads", why: "small", count: 271, bytes: GB }, { group: "loose", why: "used", count: 4, bytes: 153 * GB }, { group: "loose", why: "recent", count: 5, bytes: 15 * GB }],
+    })
+    for (const view of [{}, PHONE]) for (const scheme of ["dark", "light"]) {
+      const name = (what) => `look-${what}-${view.touch ? "phone" : "pc"}-${scheme}`
+      const own = { now: report() }
+      const sent = []
+      server.rules["/api/disk/free"] = () => [200, own.now]
+      server.rules["/api/disk/free/bin"] = async (request) => {
+        sent.push(JSON.parse(Buffer.concat(await request.toArray())).ids)
+        return [200, (own.now = { ...own.now, doing: { deleting: true, to_bin: true, done: 0, total: 2, name: "quay-scan.zip" } })]
+      }
+      server.rules["/api/disk/free/lift"] = async (request) => {
+        sent.push(JSON.parse(Buffer.concat(await request.toArray())).copy)
+        return [200, (own.now = { ...own.now, doing: { deleting: true, lifts: true, done: 0, total: 1, name: "quay-film" } })]
+      }
+      const page = await open({ query: "?project=TDW&view=disk&tab=free", ...view, before: `localStorage.setItem('vstack-board.color-scheme', '${scheme}')` })
+      const to = async (group, tab) => {
+        if (view.touch && (await control(page, "Back to Free up space"))) await hit(page, "Back to Free up space")
+        await until(`the group ${group}`, () => control(page, `${group}, `), 9000)
+        await hit(page, `${group}, `)
+        await reaches(page, `?project=TDW&view=disk&tab=${tab}`)
+      }
+      await shows(page, "Look first")
+      if (view.touch) { await fitsFingers(page); await shot(page, name("groups")) }
+      await to("Old downloads", "free-downloads")
+      await shows(page, view.touch ? "Installer. Downloaded 5 months ago" : "Quay Studio is already on this PC")
+      await shot(page, name("downloads"))
+      await to("Render frames", "free-frames")
+      await shows(page, "Something may be made from it")
+      await shot(page, name("frames"))
+      await to("Loose folders", "free-loose")
+      await shows(page, "41 videos and a .env inside")
+      await shot(page, name("loose"))
+      await to("Duplicates", "free-duplicates")
+      await shows(page, "3 the same, 2.4 GB each")
+      assert(!(await seen(page, "marked")), "nothing comes marked")
+      await shot(page, name("duplicates"))
+      await hit(page, "Mark the one in Users\\\\sam\\\\Desktop\\\\to send")
+      await until("the other one to stay", () => control(page, "The one in Users\\\\sam\\\\Documents\\\\scans stays"), 1000)
+      await hit(page, "Mark the one in Code\\\\quay\\\\assets")
+      await shows(page, "2 marked", 1000)
+      await shot(page, name("marked"))
+      await hit(page, "Move to the bin…")
+      await shows(page, "Move 2 files to the Recycle Bin?", 1000)
+      same(await holder(page), "Cancel", "the keyboard is on the one that moves nothing")
+      await page.settle(400)
+      await shot(page, name("confirm"))
+      same(sent, [], "nothing goes without a yes")
+      const { x, y } = await page.evaluate("(() => { const own = document.querySelector('[aria-label=\"Move to the bin\"]').getBoundingClientRect(); return { x: own.left + own.width / 2, y: own.top + own.height / 2 } })()")
+      await page.click(x, y)
+      await shows(page, "Moving 1 of 2 to the Recycle Bin", 3000)
+      same(sent, [["s2", "s5"]], "what was sent")
+      own.now = { ...own.now, doing: null, look: look.filter((one) => !one.id.startsWith("s")), latest: 2, gone: [["quay-scan.zip", 4.9], ["harbour-talk-raw.mov", 2.4]].map(([name, gb]) => ({ at: Date.now(), group: "duplicates", name, path: `C:\\Harbour\\${name}`, bytes: Math.round(gb * GB), count: 1, back: "", stayed: "" })) }
+      await shows(page, "2 moved to the Recycle Bin, 7.3 GB", 4000)
+      await hit(page, "Close")
+      await to("Left by agents", "free-agents")
+      await shows(page, "quay-film, 5.4 GB")
+      await shot(page, name("copy"))
+      await hit(page, "Move what is only in quay-film out of it")
+      await shows(page, "Move 2 things out of quay-film?", 1000)
+      await page.settle(400)
+      await shot(page, name("lift"))
+      await hit(page, "Move out")
+      await shows(page, "Moving things out of quay-film", 3000)
+      same(sent[1], film.path, "the copy that was sent")
+      own.now = { ...own.now, doing: null, latest: 0, copies: [], kept: own.now.kept.filter((one) => one.group !== "agents"), lifted: { at: Date.now(), name: "quay-film", to: "C:\\Users\\sam\\Moved out of copies\\quay-film", count: 2, free: true } }
+      await shows(page, "2 things moved out of quay-film", 4000)
+      await shot(page, name("lifted"))
+    }
+  },
   "space that goes fast is said on a screen and on a phone while there is enough, and leads to the folder": async (open, server, shot) => {
     const GB = 2 ** 30, now = Date.now(), path = "C:\\Harbour\\maps"
     const low = {

@@ -31,7 +31,10 @@ pub struct FreePlace {
 pub fn homes_here() -> vstack.disk.Homes needs { std.sys.Env, std.sys.Fs } {
     let user = std.sys.Env.var("USERPROFILE") ?? ""
     let local = std.sys.Env.var("LOCALAPPDATA") ?? "$user\\AppData\\Local"
-    vstack.disk.Homes { user: windows_path(user), local: windows_path(local), temp: windows_path(std.sys.Env.var("TEMP") ?? "$local\\Temp") }
+    vstack.disk.Homes {
+        user: windows_path(user), local: windows_path(local), temp: windows_path(std.sys.Env.var("TEMP") ?? "$local\\Temp"), root: if user.len() < 3 { "" } else { windows_path(user)[..3].clone() }, scratch: windows_path("$user\\.t3\\scratch")
+        path: [windows_path(folder) for folder in (std.sys.Env.var("PATH") ?? "").split(";") if folder.len() > 3]
+    }
 }
 
 priv struct Turn {
@@ -66,11 +69,11 @@ fn Progress.begin_look(progress: Progress) -> bool {
 }
 
 /// The same to delete or to move to the bin, which do not wait for a look.
-fn Progress.begin_delete(progress: Progress, total: u64, to_bin: bool) -> bool {
+fn Progress.begin_delete(progress: Progress, total: u64, to_bin: bool, lifts: bool = false) -> bool {
     progress.turn.with_mutex(|mut turn: Turn| -> bool {
         let is_looking = turn.doing is .Some(_)
         if turn.doing is .Some(own) { if own.deleting { return false } }
-        turn = Turn { doing: .Some(vstack.contracts.FreeDoing { deleting: true, done: 0, total: total.to_i64(), name: "", to_bin }), hurry: is_looking }
+        turn = Turn { doing: .Some(vstack.contracts.FreeDoing { deleting: true, done: 0, total: total.to_i64(), name: "", to_bin, lifts }), hurry: is_looking }
         true
     })
 }
@@ -80,7 +83,7 @@ fn Progress.is_hurried(progress: Progress) -> bool { progress.turn.with_mutex(|m
 fn Progress.say(progress: Progress, done: u64, total: u64, name: str) {
     progress.turn.with_mutex(|mut turn: Turn| {
         if turn.hurry { return }
-        if turn.doing is .Some(own) { turn.doing = .Some(vstack.contracts.FreeDoing { deleting: own.deleting, done: done.to_i64(), total: total.to_i64(), name: name.clone(), to_bin: own.to_bin }) }
+        if turn.doing is .Some(own) { turn.doing = .Some(vstack.contracts.FreeDoing { deleting: own.deleting, done: done.to_i64(), total: total.to_i64(), name: name.clone(), to_bin: own.to_bin, lifts: own.lifts }) }
     })
 }
 
@@ -101,6 +104,8 @@ priv struct FreeSeen {
     huge: Vec<vstack.contracts.FreeThing> = [],
     huge_unread: bool = false,
     bin: Vec<vstack.contracts.FreeThing> = [],
+    look: Vec<vstack.contracts.FreeThing> = [],
+    lifted: Option<vstack.contracts.FreeLifted> = .None,
 }
 
 @derive(std.Json)
@@ -158,7 +163,7 @@ pub fn free_report(place: FreePlace, progress: Progress) -> vstack.contracts.Fre
     let (doing, problem) = progress.now()
     vstack.contracts.FreeReport {
         free: free_now(place.homes), looked_at: seen.looked_at, doing, failed: if problem is .Some(_) { problem } else { seen.failed.clone() }, things, kept: seen.kept.clone(), copies: [seen.copies[i].clone() for i in 0..std.num.min(seen.copies.len(), COPIES_TOLD)]
-        asked, gone: read_gone(place.home, GONE_TOLD), latest: seen.latest, huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone()
+        asked, gone: read_gone(place.home, GONE_TOLD), latest: seen.latest, huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone(), look: seen.look.clone(), lifted: seen.lifted.clone()
     }
 }
 
@@ -235,7 +240,10 @@ priv fn found_now(place: FreePlace, progress: Progress, stopping: std.sync.Chann
     found.sort_by({ a, b => if a.thing.bytes > b.thing.bytes { .Less } else if a.thing.bytes < b.thing.bytes { .Greater } else { a.thing.id.cmp(b.thing.id) } })
     progress.say(0, 0, "Huge files and the Recycle Bin")
     let (huge, huge_unread) = huge_now(place)
-    FreeSeen { looked_at: .Some(now_ms()), found, kept: looked.kept.clone(), copies, latest: 0, huge, huge_unread, bin: bin_now(place.homes) }
+    let look = look_through(place, owners, users, found, copies, now, mut looked, progress, stopping)
+    // What is offered in another place, whole or as it is, is not offered again for being huge.
+    let only_huge: Vec<vstack.contracts.FreeThing> = [one.clone() for one in huge if !look.any({ own => vstack.disk.is_within(own.path, one.path) })]
+    FreeSeen { looked_at: .Some(now_ms()), found, kept: looked.kept.clone(), copies, latest: 0, huge: only_huge, huge_unread, bin: bin_now(place.homes), look }
 }
 
 /// Looks at everything that could go and keeps what it found. When somebody who has to answer does not, nothing is offered.
@@ -247,7 +255,7 @@ pub fn look_for_free(place: FreePlace, progress: Progress, stopping: std.sync.Ch
     let latest = read_seen(place.home).latest
     let written: Result<(), vstack.contracts.VstackError> = if stopping.is_closed() || progress.is_hurried() { .Ok(()) } else {
         match looked {
-            .Ok(seen) => try write_free(place.home, "free.json", FreeSeen { looked_at: seen.looked_at, found: seen.found.clone(), kept: seen.kept.clone(), copies: seen.copies.clone(), latest, huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone() }),
+            .Ok(seen) => try write_free(place.home, "free.json", FreeSeen { looked_at: seen.looked_at, found: seen.found.clone(), kept: seen.kept.clone(), copies: seen.copies.clone(), latest, huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone(), look: seen.look.clone(), lifted: seen.lifted.clone() }),
             .Err(e) => try write_free(place.home, "free.json", FreeSeen { looked_at: .Some(now_ms()), failed: .Some(e.message.clone()), latest }),
         }
     }
@@ -256,12 +264,12 @@ pub fn look_for_free(place: FreePlace, progress: Progress, stopping: std.sync.Ch
 }
 
 /// Who uses what, asked again when it was a while ago.
-priv struct Asker {
+struct Asker {
     users: vstack.disk.Users,
     at: i64,
 }
 
-priv fn Asker.now(mut asker: Asker, place: FreePlace) needs { Freer } fails { vstack.contracts.VstackError } {
+fn Asker.now(mut asker: Asker, place: FreePlace) needs { Freer } fails { vstack.contracts.VstackError } {
     if now_ms() - asker.at < ASK_AGAIN_MS { return }
     asker.users = who_uses(place)?
     asker.at = now_ms()
@@ -408,7 +416,7 @@ priv struct FreedNames { at: i64, name: str, names: Vec<str> }
 priv fn without(seen: FreeSeen, gone: Vec<vstack.contracts.FreeGone>, chosen: Vec<vstack.disk.Found>) -> FreeSeen {
     FreeSeen {
         looked_at: seen.looked_at, failed: .None, found: [one.clone() for one in seen.found if !chosen.any({ own => own.thing.id == one.thing.id })]
-        kept: seen.kept.clone(), copies: seen.copies.clone(), latest: gone.len().to_i64(), huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone()
+        kept: seen.kept.clone(), copies: seen.copies.clone(), latest: gone.len().to_i64(), huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone(), look: seen.look.clone(), lifted: seen.lifted.clone()
     }
 }
 
@@ -439,7 +447,7 @@ pub fn ask_for_free(home: str, ids: Vec<str>) needs { std.sys.Fs } fails { vstac
 }
 
 /// Something the person asked for, that takes longer than a page waits.
-pub enum FreeJob { Look, Delete { ids: Vec<str> }, ToBin { ids: Vec<str> }, Empty { ids: Vec<str> } }
+pub enum FreeJob { Look, Delete { ids: Vec<str> }, ToBin { ids: Vec<str> }, Empty { ids: Vec<str> }, Lift { copy: str } }
 
 /// What the board needs to do it, one job after another.
 pub struct Freeing {
@@ -464,9 +472,9 @@ fn Freeing.report(freeing: Freeing) -> vstack.contracts.FreeReport needs { vstac
 
 fn Freeing.look(freeing: Freeing) { if freeing.progress.begin_look() { let _ = freeing.jobs.try_send(.Look) } }
 
-priv fn Freeing.begin(freeing: Freeing, ids: Vec<str>, to_bin: bool) fails { vstack.contracts.VstackError } {
+priv fn Freeing.begin(freeing: Freeing, ids: Vec<str>, to_bin: bool, lifts: bool = false) fails { vstack.contracts.VstackError } {
     if ids.is_empty() { fail vstack.contracts.VstackError { code: "bad_request", message: "say what to delete" } }
-    if !freeing.progress.begin_delete(ids.len(), to_bin) { fail vstack.contracts.VstackError { code: "free_busy", message: "something is already being deleted; wait until it ends" } }
+    if !freeing.progress.begin_delete(ids.len(), to_bin, lifts) { fail vstack.contracts.VstackError { code: "free_busy", message: "something is already being deleted; wait until it ends" } }
 }
 
 fn Freeing.delete(freeing: Freeing, ids: Vec<str>) fails { vstack.contracts.VstackError } {
@@ -477,6 +485,11 @@ fn Freeing.delete(freeing: Freeing, ids: Vec<str>) fails { vstack.contracts.Vsta
 fn Freeing.to_bin(freeing: Freeing, ids: Vec<str>) fails { vstack.contracts.VstackError } {
     freeing.begin(ids, true)?
     let _ = freeing.jobs.try_send(.ToBin { ids: ids.clone() })
+}
+
+fn Freeing.lift(freeing: Freeing, copy: str) fails { vstack.contracts.VstackError } {
+    freeing.begin([copy.clone()], false, true)?
+    let _ = freeing.jobs.try_send(.Lift { copy: copy.clone() })
 }
 
 fn Freeing.empty_bin(freeing: Freeing, ids: Vec<str>) fails { vstack.contracts.VstackError } {
@@ -499,7 +512,12 @@ fn Freeing.work(freeing: Freeing, stopping: std.sync.Channel<bool>) needs { Free
                 freeing.progress.end(true, problem_of(done))
             }
             .Some(.ToBin { ids }) => {
-                let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try move_huge(freeing.place, ids, freeing.progress, stopping)
+                let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try move_looked(freeing.place, ids, freeing.progress, stopping)
+                freeing.progress.end(true, problem_of(done))
+            }
+            .Some(.Lift { copy }) => {
+                freeing.progress.say(0u64, 1u64, folder_name(copy))
+                let done: Result<(), vstack.contracts.VstackError> = try lift_copy(freeing.place, copy)
                 freeing.progress.end(true, problem_of(done))
             }
             .Some(.Empty { ids }) => {

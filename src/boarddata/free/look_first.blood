@@ -64,12 +64,12 @@ priv fn settle(place: FreePlace, seen: FreeSeen, out: Vec<vstack.contracts.FreeG
         try { vstack.disk.add_line(place.home, "freed.jsonl", std.json.encode(gone))? } catch { vstack.disk.DiskError { message } => fail free_failed(message) }
     }
     let huge: Vec<vstack.contracts.FreeThing> = [one.clone() for one in seen.huge if !moved.any({ id => id == one.id })]
-    let left = FreeSeen { looked_at: seen.looked_at, failed: .None, found: seen.found.clone(), kept: seen.kept.clone(), copies: seen.copies.clone(), latest: out.len().to_i64(), huge, huge_unread: seen.huge_unread, bin: bin_now(place.homes) }
+    let left = FreeSeen { looked_at: seen.looked_at, failed: .None, found: seen.found.clone(), kept: seen.kept.clone(), copies: seen.copies.clone(), latest: out.len().to_i64(), huge, huge_unread: seen.huge_unread, bin: bin_now(place.homes), look: still_to_look(seen.look, moved), lifted: seen.lifted.clone() }
     write_free(place.home, "free.json", left)?
 }
 
-/// Sends the huge files that the person has confirmed to the Recycle Bin. What cannot go there stays and says why.
-pub fn move_huge(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
+/// Sends the huge files, and the rest of what is looked at first, that the person has confirmed to the Recycle Bin. What cannot go there stays and says why.
+pub fn move_looked(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
     let lock = take_turn(place.home)?
     let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try move_alone(place, ids, progress, stopping)
     std.sys.Fs.Lock.release(move lock)
@@ -78,19 +78,24 @@ pub fn move_huge(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: 
 
 priv fn move_alone(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
     let seen = read_seen(place.home)
-    let chosen = chosen_of(seen.huge, ids)?
+    let all = seen.huge.clone()
+    for one in seen.look { all.push(one.clone()) }
+    let chosen = chosen_of(all, ids)?
+    one_stays(seen.look, chosen)?
+    let asker = Asker { users: vstack.disk.Users { folders: [], programs: [] }, at: 0 }
+    let owners: Vec<DiskOwner> = if chosen.all({ one => one.group is .Huge }) { [] } else { disk_owners(place.t3_state)? }
     let out: Vec<vstack.contracts.FreeGone> = []
     let moved: Vec<str> = []
     for at in 0..chosen.len() {
         let own = chosen[at]
         progress.say(at, chosen.len(), own.name)
-        let stayed = if stopping.is_closed() { "vstack was closing" } else if changed(place, own) is .Some(why) { why.clone() } else {
+        let stayed = if stopping.is_closed() { "vstack was closing" } else if look_objection(place, owners, seen.look, chosen, own, mut asker, stopping) is .Some(why) { why.clone() } else {
             let sent: Result<(), vstack.disk.DiskError> = try vstack.disk.move_to_bin(own.path, own.bytes.to_u64())
             match sent { .Ok(_) => "", .Err(e) => e.message.clone() }
         }
         let went = stayed.is_empty()
         if went { moved.push(own.id.clone()) }
-        out.push(vstack.contracts.FreeGone { at: now_ms(), group: .Huge, name: own.name.clone(), path: own.path.clone(), bytes: if went { own.bytes } else { 0 }, count: if went { 1 } else { 0 }, back: "", stayed })
+        out.push(vstack.contracts.FreeGone { at: now_ms(), group: own.group, name: own.name.clone(), path: own.path.clone(), bytes: if went { own.bytes } else { 0 }, count: if went { 1 } else { 0 }, back: "", stayed })
     }
     settle(place, seen, out, moved)?
     out

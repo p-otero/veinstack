@@ -38,6 +38,7 @@ priv const REPARSE_CHANGED: u32 = 0x10_0000
 priv const MATTERS: u32 = 0x13_3306
 
 priv const READ_ONLY: u32 = 0x1
+priv const OF_SYSTEM: u32 = 0x4
 priv const NORMAL: u32 = 0x80
 /// From 1601, in tenths of a microsecond, to 1970.
 priv const EPOCH_TICKS: i64 = 116_444_736_000_000_000
@@ -59,6 +60,12 @@ priv const TO_BIN_FLAGS: u64 = 0x6454
 priv const PRIORITY_IDLE: i32 = -15
 priv const PRIORITY_NORMAL: i32 = 0
 priv const LOOK_AT_PROCESS: u32 = 0x1000
+
+priv const PROGRAMS_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+priv const PROGRAMS_KEY_32: str = "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+priv const KEY_READ: u32 = 0x2_0019
+/// RRF_RT_REG_SZ: only a text, also one with names of variables in it.
+priv const ONLY_TEXT: u32 = 0x2
 
 pub shareable extern service WindowsDisk {
     priv fn create(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
@@ -95,6 +102,10 @@ pub shareable extern service WindowsDisk {
     priv fn mount_name(@ptr root: [u16], @ptr mut name: [u16], capacity: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
     priv fn number(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u32], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
     priv fn operate(@ptr mut operation: [u64]) -> i32 = "SHFileOperationW";
+    priv fn open_key(root: u64, @ptr path: [u16], options: u32, access: u32, @ptr mut key: [u64]) -> i32 = "RegOpenKeyExW";
+    priv fn key_at(key: u64, at: u32, @ptr mut name: [u16], @ptr mut len: [u32], reserved: u64, class: u64, class_len: u64, written: u64) -> i32 = "RegEnumKeyExW";
+    priv fn text_of(key: u64, @ptr inside: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut into: [u16], @ptr mut bytes: [u32]) -> i32 = "RegGetValueW";
+    priv fn close_key(key: u64) -> i32 = "RegCloseKey";
 }
 
 priv fn wide(text: str) -> Vec<u16> {
@@ -334,6 +345,40 @@ priv fn windows_in_use(folder: str) -> InUse needs { WindowsDisk } {
     InUse { programs: [program.clone() for program in windows_programs() if is_within(folder, program)], held: opens(folder, SHARE_ALL) && !opens(folder, 0) }
 }
 
+priv fn registry_text(key: u64, inside: [u16], name: str) -> str needs { WindowsDisk } {
+    let into: Vec<u16> = Vec.filled(1024, 0u16)
+    let bytes: [u32; 1] = [2048]
+    let value = wide(name)
+    if WindowsDisk.text_of(key, inside, value.view_of(), ONLY_TEXT, 0, mut into[..], mut bytes) != 0 || bytes[0] < 2 { return "" }
+    // With the zero at its end.
+    std.utf16.utf16_to_utf8_lossy(into.view_of()[..bytes[0].to_u64() / 2 - 1])
+}
+
+/// The programs under one key of the registry, which is only read.
+priv fn programs_under(root: u64, path: str, mut out: Vec<Installed>) needs { WindowsDisk } {
+    let key: [u64; 1] = [0]
+    let name = wide(path)
+    if WindowsDisk.open_key(root, name.view_of(), 0, KEY_READ, mut key) != 0 { return }
+    let at = 0u32
+    loop {
+        let inside: Vec<u16> = Vec.filled(256, 0u16)
+        let len: [u32; 1] = [256]
+        if WindowsDisk.key_at(key[0], at, mut inside[..], mut len, 0, 0, 0, 0) != 0 { break }
+        at += 1
+        let program = registry_text(key[0], inside.view_of(), "DisplayName")
+        if !program.is_empty() { out.push(Installed { name: program, folder: registry_text(key[0], inside.view_of(), "InstallLocation").replace("\"", "") }) }
+    }
+    let _ = WindowsDisk.close_key(key[0])
+}
+
+priv fn windows_installed() -> Vec<Installed> needs { WindowsDisk } {
+    let out: Vec<Installed> = []
+    programs_under(CURRENT_USER, PROGRAMS_KEY, mut out)
+    programs_under(LOCAL_MACHINE, PROGRAMS_KEY, mut out)
+    programs_under(LOCAL_MACHINE, PROGRAMS_KEY_32, mut out)
+    out
+}
+
 /// A path that Windows takes as it is, however long.
 priv fn exact(path: str) -> Vec<u16> {
     let own = path.replace("/", "\\")
@@ -356,6 +401,9 @@ priv fn read_things(raw: [u8], mut into: Vec<Thing>) {
                 is: if is_link { if is_folder { .LinkToFolder } else { .LinkToFile } } else if is_folder { .Folder } else { .File }
                 bytes: if is_folder { 0 } else { std.bytes.load_u64_le(raw, at + 48) }
                 newest: (std.num.max(made, changed) - EPOCH_TICKS) / 10_000
+                length: if is_folder { 0 } else { std.bytes.load_u64_le(raw, at + 40) }
+                id: std.bytes.load_u64_le(raw, at + 72)
+                of_system: kind & OF_SYSTEM != 0
             })
         }
         if next == 0 { return }
@@ -470,6 +518,7 @@ pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
     fn changes(place: Place, since: JournalAt, mut into: Changes) -> JournalAt fails { JournalLost } { windows_changes(place, since, mut into)? }
     fn in_use(folder: str) -> InUse { windows_in_use(folder) }
     fn programs() -> Vec<str> { windows_programs() }
+    fn installed() -> Vec<Installed> { windows_installed() }
     fn things(folder: str) -> Vec<Thing> fails { DiskError } { windows_things(folder)? }
     fn erase(path: str, is: ThingIs) fails { DiskError } { windows_erase(path, is)? }
     fn bins() -> Vec<str> { windows_bins() }

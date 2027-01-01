@@ -1,0 +1,53 @@
+/// Whether the files of a project name a folder: it could be what something is made from.
+namespace vstack.disk
+
+priv const TEXTS: str = "|blood|js|jsx|mjs|cjs|ts|tsx|py|rs|go|c|h|cc|cpp|hpp|cs|java|kt|swift|rb|php|lua|gd|tscn|tres|json|jsonc|yaml|yml|toml|ini|cfg|conf|xml|html|css|scss|svelte|vue|md|txt|sh|ps1|bat|cmd|glsl|hlsl|sql|csproj|"
+/// Longer than this is data, not something that a person or an agent writes.
+priv const LONGEST_TEXT: u64 = 1_048_576
+
+/// Who names a folder, or that not every file could be asked.
+@derive(Eq, Show)
+pub enum Named { By(str), Nobody, NotKnown }
+
+priv fn is_edge(c: u8) -> bool { c == '"' || c == '\'' || c == '`' || c == '/' || c == 92 }
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-' || c >= 128 }
+
+/// Whether a text has that name as a part of a path: whole, and with a quote or a slash at one of its sides.
+priv fn names(text: str, name: str) -> bool {
+    let from = 0u64
+    loop {
+        let found = text[from..].find(name) ?? return false
+        let (start, end) = (from + found, from + found + name.len())
+        let before = if start == 0 { 32u8 } else { text.byte(start - 1) }
+        let after = if end == text.len() { 32u8 } else { text.byte(end) }
+        if !is_word(before) && !is_word(after) && (is_edge(before) || is_edge(after)) { return true }
+        from = end
+    }
+}
+
+/// Asks every text of `project` for each of those folders of it. Their own files do not count, nor what git ignores by
+/// its name.
+pub fn who_names(project: str, folders: Vec<str>, stopping: std.sync.Channel<bool>) -> Vec<Named> needs { DiskSystem, std.sys.Fs } {
+    let wanted: Vec<str> = [std.text.ascii_lower_str(split_path(plain(folder)).1) for folder in folders]
+    let out: Vec<Named> = [Named.Nobody for _ in folders]
+    let missing = false
+    let waiting: Vec<(str, u64)> = [(plain(project), 0)]
+    while waiting.len() > 0 {
+        let (folder, depth) = waiting.pop() ?? break
+        if folders.any({ own => same_name(plain(own), folder) }) { continue }
+        let read: Option<Vec<Thing>> = if depth > DEEPEST || stopping.is_closed() { .None } else { try DiskSystem.things(folder) }
+        let .Some(things) = read else { missing = true; continue }
+        for thing in things {
+            if thing.is is .Folder { if is_entered(thing.name) { waiting.push((part(folder, thing.name), depth + 1)) }; continue }
+            if !(thing.is is .File) || !is_listed(TEXTS, ending_of(thing.name)) || thing.length == 0 || thing.length > LONGEST_TEXT { continue }
+            let path = part(folder, thing.name)
+            let opened: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            let .Some(bytes) = opened else { missing = true; continue }
+            let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes.view_of()))
+            for at in 0..wanted.len() { if out[at] is .Nobody && names(text, wanted[at]) { out[at] = .By(path.clone()) } }
+        }
+    }
+    if missing { for at in 0..out.len() { if out[at] is .Nobody { out[at] = .NotKnown } } }
+    out
+}

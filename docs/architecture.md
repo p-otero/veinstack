@@ -877,6 +877,36 @@ Lo que no sabe:
 - pnpm enlaza el mismo fichero en varios sitios. Borrar uno de ellos libera menos de lo que dice la pantalla.
 - Lo que ocupa una copia que se queda solo se sabe con el disco vigilado.
 
+### Mirar primero
+
+Lo que quizá haga falta sale aparte, en «Look first», y solo va a la Papelera: nada de ello está entre lo que `vstack disk
+delete` admite. Con lo que se ocupa hasta vaciarla, tiene su propio botón y su propia pregunta.
+
+- **Old downloads**: lo que lleva más de 90 días en `%USERPROFILE%\Downloads` y ocupa más de 50 MB. Se dice si el programa de
+  un instalador ya está en el PC (el registro de Windows) o si al lado de un comprimido está su carpeta.
+- **Duplicates**: ficheros de más de 50 MB iguales byte a byte, también en los proyectos. **Nunca se dice cuál sobra.** El
+  último de cada grupo no se puede marcar, el servidor rechaza la petición si entran todos (`last_one`) y, antes de mover cada uno, se
+  vuelve a comparar con otro que se queda. Dos nombres del mismo fichero no son un duplicado. Lo que solo está en la nube no
+  se lee, para no descargarlo.
+- **Render frames**: carpetas con 100 o más imágenes numeradas. Se busca su nombre en los ficheros de texto de alrededor: si
+  alguno la nombra, se dice cuál, con el color de aviso. No es segura nunca, tampoco cuando nadie la nombra, y se vuelve a
+  buscar antes de moverla. Se dice si un vídeo cercano tiene los mismos fotogramas.
+- **Loose folders**: las de `.t3\scratch` y las que están en la raíz del disco, fuera de proyectos, de Windows, de los programas y
+  del `PATH`, con las mismas preguntas que una copia sobre quién la usa.
+
+**Sacar lo único de una copia.** Una copia que solo se queda por lo que git no tiene lleva «Move them out…». Tras la pregunta,
+eso va a `%USERPROFILE%\Moved out of copies\<copia>`, cada cosa en el sitio que tenía y sin escribir encima de nada. Después se
+vuelve a preguntar todo sobre la copia, y solo si ya no le queda nada pasa a poder marcarse. No se usa Documentos porque
+puede subirse a la nube, y entre lo sacado suele ir un `.env`.
+
+Lo mira `look_through.blood` con `walking`, `same`, `naming`, `film`, `downloads`, `scattered` y `lift` de `vstack.disk`. Las huellas de los
+ficheros grandes se guardan en `disk/sums.json`, con su tamaño y su fecha, para no leerlos otra vez.
+
+Lo que no sabe:
+
+- Una carpeta de Descargas que está en otro sitio no se encuentra.
+- Un programa que forma el nombre de la carpeta de fotogramas por partes no se ve al buscarlo.
+
 ## Cambios grandes
 
 La lista de ficheros llega entera y el parche de cada uno se pide al verlo, sin el tope de 2 MB o 300 ficheros

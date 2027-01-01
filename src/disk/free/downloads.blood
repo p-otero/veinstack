@@ -1,0 +1,126 @@
+/// What was downloaded long ago. Nobody but the person knows whether it is needed.
+namespace vstack.disk
+
+/// How long ago something came to Downloads to be old.
+pub const OLD_DOWNLOAD_MS: i64 = 90 * DAY_MS
+
+priv const DOWNLOAD_KINDS: [(str, str); 7] = [
+    ("|exe|msi|msix|msixbundle|appx|", "Installer")
+    ("|iso|img|", "Disc image")
+    ("|zip|7z|rar|gz|tar|tgz|xz|zst|bz2|", "Compressed")
+    ("|mp4|mov|mkv|avi|webm|", "Video")
+    ("|wav|mp3|flac|ogg|m4a|aac|opus|", "Audio")
+    ("|png|jpg|jpeg|gif|webp|tif|tiff|psd|heic|", "Picture")
+    ("|pdf|doc|docx|ppt|pptx|xls|xlsx|epub|odt|csv|", "Document")
+]
+
+pub fn downloads_of(homes: Homes) -> str { part(plain(homes.user), "Downloads") }
+
+priv fn kind_of(thing: Thing) -> str {
+    if thing.is is .Folder { return "Folder" }
+    for (endings, name) in DOWNLOAD_KINDS { if has_ending(std.text.ascii_lower_str(thing.name), endings) { return name.clone() } }
+    "File"
+}
+
+pub fn ago_text(from: i64, now: i64) -> str {
+    let days = std.num.max((now - from) / DAY_MS, 0)
+    if days < 60 { return if days == 1 { "1 day ago" } else { "$days days ago" } }
+    if days < 365 { return "${days / 30} months ago" }
+    if days < 730 { "1 year ago" } else { "${days / 365} years ago" }
+}
+
+/// Only its letters and numbers, in lower case.
+priv fn bare(text: str) -> str {
+    let out = ""
+    for word in words_in(text) { out.push(word) }
+    out
+}
+
+/// The words of a name: `QuayStudio-Setup_2.1.exe` gives `quay studio setup 2 1 exe`, as Windows would write it.
+priv fn words_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let was_small = false
+    for c in std.bytes.of_str(text) {
+        let is_big = c >= 'A' && c <= 'Z'
+        let is_part = is_big || std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c >= 128
+        if (!is_part || is_big && was_small) && word.len() > 0 { out.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(word.view_of()))); word.clear() }
+        if is_part { word.push(c) }
+        was_small = is_part && !is_big
+    }
+    if word.len() > 0 { out.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(word.view_of()))) }
+    out
+}
+
+/// The program that an installer brought, when one with its name is installed.
+priv fn installed_by(name: str, programs: Vec<Installed>) -> Option<str> {
+    let dot = name.rfind(".") ?? return .None
+    let own = ""
+    for word in words_in(name[..dot]) {
+        // From here on it says which one it is, not what it is.
+        if ["setup", "installer", "install", "win", "windows", "win32", "win64", "x64", "x86", "amd64", "user", "latest", "v"].any({ one => one == word }) || std.text.is_ascii_digit(word.byte(0)) { break }
+        own.push(word)
+    }
+    if own.len() < 4 { return .None }
+    for program in programs { if bare(program.name).starts_with(own) { return .Some(program.name.clone()) } }
+    .None
+}
+
+priv fn stem_of(name: str) -> str { name[..name.rfind(".") ?? name.len()].clone() }
+
+/// What something of Downloads takes, or why it has no line.
+priv fn download_verdict(path: str, thing: Thing, users: Users, now: i64) -> Result<Weighed, (vstack.contracts.FreeStays, Option<i64>)> needs { DiskSystem } {
+    if thing.is is .LinkToFile | .LinkToFolder { return .Err((.Unknown, .None)) }
+    let own = Weighed {}
+    own.add(thing)
+    if thing.is is .Folder {
+        let nothing: Option<str> = .Some("")
+        let inside: Option<Weighed> = try weigh(path, mut nothing)
+        let .Some(all) = inside else { return .Err((.Unknown, .None)) }
+        own = Weighed { bytes: all.bytes, files: all.files, newest: std.num.max(own.newest, all.newest) }
+    }
+    let bytes = Option<i64>.Some(own.bytes.to_i64())
+    if users.has(path) { return .Err((.Used, bytes)) }
+    if now - own.newest < OLD_DOWNLOAD_MS { return .Err((.Recent, bytes)) }
+    if own.bytes < WORTH_A_LINE { return .Err((.Small, bytes)) }
+    .Ok(own)
+}
+
+pub fn look_at_downloads(homes: Homes, users: Users, now: i64, mut looked: Looked, stopping: std.sync.Channel<bool>) needs { DiskSystem } {
+    let folder = downloads_of(homes)
+    if !is_a_folder(folder) { return }
+    let read: Option<Vec<Thing>> = try DiskSystem.things(folder)
+    let .Some(things) = read else { looked.keep(.Downloads, .Unknown, .None); return }
+    let programs = DiskSystem.installed()
+    for thing in things {
+        if stopping.is_closed() { return }
+        if thing.of_system { continue }
+        let path = part(folder, thing.name)
+        match download_verdict(path, thing, users, now) {
+            .Err((why, bytes)) => looked.keep(.Downloads, why, bytes),
+            .Ok(own) => {
+                let kind = kind_of(thing)
+                let beside = stem_of(thing.name)
+                let note = if kind == "Installer" { if installed_by(thing.name, programs) is .Some(program) { "$program is already on this PC" } else { "" } }
+                    else if kind == "Compressed" && things.any({ one => one.is is .Folder && same_name(one.name, beside) }) { "Beside it there is a folder $beside" }
+                    else { "" }
+                looked.found.push(Found {
+                    thing: vstack.contracts.FreeThing {
+                        id: id_of(path), group: .Downloads, name: thing.name.clone(), place: kind, path: path.clone()
+                        why: "Downloaded ${ago_text(own.newest, now)}", back: "", bytes: own.bytes.to_i64(), count: 1, note
+                    }
+                    paths: [path]
+                })
+            }
+        }
+    }
+}
+
+/// Why something of Downloads should stay after all.
+pub fn download_objection(homes: Homes, path: str, users: Users, now: i64) -> Option<str> needs { DiskSystem } {
+    if !same_name(split_path(plain(path)).0, downloads_of(homes)) { return .Some(stays_text(.Unknown)) }
+    let read: Option<Option<Thing>> = try thing_at(path)
+    let .Some(found) = read else { return .Some(stays_text(.Unknown)) }
+    let .Some(thing) = found else { return .Some("it is no longer there") }
+    match download_verdict(path, thing, users, now) { .Ok(_) => .None, .Err((.Recent, _)) => .Some("it has changed since it was shown"), .Err((why, _)) => .Some(stays_text(why)) }
+}

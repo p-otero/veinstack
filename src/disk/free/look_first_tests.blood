@@ -1,0 +1,253 @@
+/// What the person has to look at before it goes. Every folder here is made for the test.
+namespace vstack.disk
+
+priv const DAY: i64 = 86_400_000
+
+/// Programs that are installed only in a test.
+priv layer WithPrograms(name: str, folder: str): DiskSystem needs { DiskSystem } {
+    fn installed() -> Vec<Installed> { [Installed { name: name.clone(), folder: folder.clone() }] }
+    ..
+}
+
+priv fn homes_at(base: str) -> Homes { Homes { user: "$base\\user", local: "$base\\local", temp: "$base\\temp", root: "$base\\root", scratch: "$base\\scratch" } }
+
+/// A file that is worth a line, with that letter all over and another at the place `odd`.
+priv fn put_big(path: str, letter: str, odd: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.of_str(letter.repeat(WORTH_A_LINE + 4096))
+    if odd is .Some(at) { text[at] = '!' }
+    std.sys.Fs.make_dir_all(split_path(path).0)?
+    std.sys.Fs.write_atomic(path, text.view_of())?
+}
+
+priv fn put_frames(folder: str, start: str, count: u64, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "x".repeat(bytes)
+    for at in 1..count + 1 {
+        let digits = "000$at"
+        put("$folder\\$start${digits[digits.len() - 4..]}.png", text)?
+    }
+}
+
+priv fn be32(value: u64) -> Vec<u8> { [(value >> 24 & 0xff).to_u8(), (value >> 16 & 0xff).to_u8(), (value >> 8 & 0xff).to_u8(), (value & 0xff).to_u8()] }
+
+priv fn boxed(name: str, inside: Vec<u8>) -> Vec<u8> {
+    let out = be32(8 + inside.len())
+    for c in std.bytes.of_str(name) { out.push(c) }
+    for c in inside { out.push(c) }
+    out
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for one in parts { for c in one { out.push(c) } }
+    out
+}
+
+priv fn track(kind: str, frames: u64) -> Vec<u8> {
+    let handler = joined([be32(0), be32(0), [c for c in std.bytes.of_str(kind)], be32(0)])
+    let sizes = joined([be32(0), be32(0), be32(frames)])
+    boxed("trak", boxed("mdia", joined([boxed("hdlr", handler), boxed("minf", boxed("stbl", boxed("stsz", sizes)))])))
+}
+
+priv fn film(frames: u64) -> Vec<u8> { joined([boxed("ftyp", be32(0)), boxed("mdat", Vec.filled(100, 0u8)), boxed("moov", joined([track("soun", 999), track("vide", frames)]))]) }
+
+test "the same files are told by all of their bytes, and two names of one file are one" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let stop = quiet_channel()
+        defer std.sync.Channel.release(move stop)
+        std.sys.Fs.make_dir_all("$base\\home\\disk")?
+        put_big("$base\\docs\\a.bin", "a", .None)?
+        put_big("$base\\docs\\copy of a.bin", "a", .None)?
+        // Different only in the middle, where neither its size nor its ends tell it.
+        put_big("$base\\docs\\b.bin", "a", .Some(WORTH_A_LINE / 2))?
+        put_big("$base\\docs\\c.bin", "c", .None)?
+        put("$base\\docs\\small.txt", "a")?
+        put_big("$base\\docs\\node_modules\\a.bin", "a", .None)?
+        cmd(["mklink", "/H", "$base\\docs\\other name of a.bin", "$base\\docs\\a.bin"])?
+        cmd(["mklink", "/J", "$base\\docs\\way", "$base\\docs"])?
+        let walk = Walk.new()
+        walk.over("$base\\docs", true, false, stop)
+        assert walk.bigs.len() == 5
+        for _ in 0u64..2 {
+            let sums = Sums.open("$base\\home")
+            let told: Vec<Vec<Big>> = []
+            for group in as_long(walk.bigs) { for one in sums.same(group, stop) { told.push(one.clone()) } }
+            sums.save("$base\\home", true)
+            assert told.len() == 1 && told[0].len() == 2
+            assert told[0].any({ one => one.path.ends_with("copy of a.bin") }) && told[0].any({ one => one.path.ends_with("\\a.bin") || one.path.ends_with("other name of a.bin") })
+        }
+        assert are_same("$base\\docs\\a.bin", "$base\\docs\\copy of a.bin", stop)
+        for other in ["b.bin", "c.bin", "other name of a.bin", "small.txt", "nothing.bin", "way", "a.bin"] { assert !are_same("$base\\docs\\a.bin", "$base\\docs\\$other", stop) }
+    } }
+}
+
+test "a folder of frames is told by its numbers, and never one of photos or dates" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let stop = quiet_channel()
+        defer std.sync.Channel.release(move stop)
+        put_frames("$base\\film\\shot", "f", 120, 10)?
+        put("$base\\film\\shot\\notes.txt", "x")?
+        put_frames("$base\\film\\few", "", 99, 10)?
+        put_frames("$base\\photos", "IMG_", 120, 10)?
+        for at in 100..220 { put("$base\\dates\\shot-2026${at}0101.png", "x")? }
+        let .Some(own) = frames_in("$base\\film\\shot") else { assert false; return }
+        assert "${own.count} ${own.first} ${own.last} ${own.others} ${own.weighed.files}" == "120 f0001.png f0120.png 1 121"
+        for other in ["film\\few", "photos", "dates", "film", "nothing"] { assert frames_in("$base\\$other") is .None }
+        // So small that it is not worth a line, and then big enough; nothing inside is told twice.
+        let walk = Walk.new()
+        walk.over("$base\\film", true, true, stop)
+        assert walk.frames.is_empty()
+        put_big("$base\\film\\shot\\f0121.png", "x", .None)?
+        let again = Walk.new()
+        again.over("$base\\film", true, true, stop)
+        assert again.frames.len() == 1 && again.frames[0].folder == "$base\\film\\shot" && again.bigs.is_empty()
+        let out = Walk.new()
+        out.leave_out("$base\\FILM\\shot")
+        out.over("$base\\film", true, true, stop)
+        assert out.frames.is_empty() && out.bigs.is_empty()
+    } }
+}
+
+test "a film says its frames, and a file that is not one says nothing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        std.sys.Fs.write_atomic("$base\\a.mp4", film(120).view_of())?
+        assert film_frames("$base\\a.mp4") == .Some(120u64)
+        let whole = film(120)
+        // Cut anywhere, it never says another number.
+        for at in 0..whole.len() {
+            std.sys.Fs.write_atomic("$base\\cut.mp4", whole.view_of()[..at])?
+            assert film_frames("$base\\cut.mp4") is .None
+        }
+        put("$base\\b.mp4", "this is not a film, whatever its name says")?
+        assert film_frames("$base\\b.mp4") is .None && film_frames("$base\\none.mp4") is .None
+    }
+}
+
+test "a folder is named by a path in a text, not by a word that looks like it" {
+    assert names("read(\"plates/harbour/0001.png\")", "harbour") && names("'harbour'", "harbour") && names("c:\\plates\\harbour", "harbour") && names("harbour/0001", "harbour")
+    for text in ["the harbour is big", "harbourside/a", "plates/old-harbour/", "\"harbour_2\"", ""] { assert !names(text, "harbour") }
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let stop = quiet_channel()
+        defer std.sync.Channel.release(move stop)
+        put("$base\\src\\film.blood", "let plates = \"assets/Harbour\"")?
+        put("$base\\node_modules\\a\\index.js", "'shot-04'")?
+        put("$base\\shot-04\\list.txt", "\"shot-04/0001.png\"")?
+        put("$base\\readme.md", "the shot-04 took a while")?
+        std.sys.Fs.make_dir_all("$base\\assets\\harbour")?
+        let told = who_names(base, ["$base\\assets\\harbour", "$base\\shot-04"], stop)
+        assert told == [Named.By("$base\\src\\film.blood"), Named.Nobody]
+        stop.close()
+        assert who_names(base, ["$base\\shot-04"], stop) == [Named.NotKnown]
+    } }
+}
+
+test "an old download says what it is, and nothing new, small or of somebody is told" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } { provide { WithPrograms("Quay Studio 2.1", "") } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let stop = quiet_channel()
+        defer std.sync.Channel.release(move stop)
+        let homes = homes_at(base)
+        let folder = "$base\\user\\Downloads"
+        put_big("$folder\\QuayStudio-Setup_2.0.exe", "a", .None)?
+        put_big("$folder\\berths.zip", "b", .None)?
+        put_big("$folder\\berths\\one.bin", "c", .None)?
+        put("$folder\\note.txt", "x")?
+        let now = now_ms()
+        let early = Looked.new()
+        look_at_downloads(homes, nobody(), now + 89 * DAY, mut early, stop)
+        assert early.found.is_empty() && early.kept.len() == 1 && early.kept[0].count == 4 && early.kept[0].why is .Recent
+        let later = Looked.new()
+        look_at_downloads(homes, nobody(), now + 150 * DAY + DAY / 2, mut later, stop)
+        let told = ["${one.thing.name}: ${one.thing.place}, ${one.thing.why}, ${one.thing.note}" for one in later.found]
+        told.sort()
+        assert told == ["QuayStudio-Setup_2.0.exe: Installer, Downloaded 5 months ago, Quay Studio 2.1 is already on this PC", "berths.zip: Compressed, Downloaded 5 months ago, Beside it there is a folder berths", "berths: Folder, Downloaded 5 months ago, "]
+        assert later.kept.len() == 1 && later.kept[0].why is .Small
+        assert later.found.all({ one => one.thing.group is .Downloads && !one.thing.group.is_safe() })
+        let users = Users { folders: [], programs: ["$folder\\berths\\run.exe"] }
+        assert download_objection(homes, "$folder\\berths", users, now + 150 * DAY) == .Some("somebody is using it now")
+        assert download_objection(homes, "$folder\\berths.zip", users, now + 150 * DAY) is .None
+        assert download_objection(homes, "$folder\\berths.zip", users, now) == .Some("it has changed since it was shown")
+        assert download_objection(homes, "$base\\user\\other.zip", users, now + 150 * DAY) is .Some(_)
+    } } }
+}
+
+test "a loose folder is never of Windows, a program, a project or a chat, and says what is in it" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let stop = quiet_channel()
+        defer std.sync.Channel.release(move stop)
+        let homes = homes_at(base)
+        for name in ["b24", "Windows", "Users", "tools", "work", "apps", "game"] { put_big("$base\\root\\$name\\big.bin", "a", .None)? }
+        put("$base\\root\\b24\\node_modules\\a.js", "x")?
+        put("$base\\root\\b24\\node_modules\\b.js", "x")?
+        put("$base\\root\\game\\unins000.exe", "x")?
+        put_big("$base\\scratch\\tide\\launch.mp4", "a", .None)?
+        put("$base\\scratch\\tide\\.env", "x")?
+        put("$base\\scratch\\tide\\quay\\.git\\HEAD", "x")?
+        put_big("$base\\scratch\\chat\\big.bin", "a", .None)?
+        put("$base\\scratch\\tiny\\a.txt", "x")?
+        cmd(["mklink", "/J", "$base\\root\\way", "$base\\scratch\\tide"])?
+        homes.path = ["$base\\root\\tools\\bin"]
+        let owned: Vec<str> = ["$base\\root\\work\\lumen"]
+        let users = Users { folders: [Used { folder: "$base\\scratch\\chat", by: "a chat" }], programs: [] }
+        let now = now_ms()
+        provide { WithPrograms("Harbour", "$base\\root\\apps\\harbour") } {
+            let looked = Looked.new()
+            let stayed: Vec<str> = []
+            look_at_scattered(homes, owned, users, now + 3 * DAY, mut looked, mut stayed, stop)
+            let told = ["${one.thing.name}: ${one.thing.place}; ${one.thing.note}; ${one.thing.warns}" for one in looked.found]
+            told.sort()
+            assert told == ["$base\\root\\b24: Right in the disk; Builds and packages, 3 files; false", "tide: In $base\\scratch; 1 git repository, 1 video and 1 file that looks like the only one inside; true"]
+            stayed.sort()
+            assert stayed == ["$base\\scratch\\chat", "$base\\scratch\\tiny"]
+            assert ["${one.why.text()} ${one.count}" for one in looked.kept] == ["used 1", "small 1"] || ["${one.why.text()} ${one.count}" for one in looked.kept] == ["small 1", "used 1"]
+            assert scattered_objection(homes, owned, "$base\\root\\b24", users, now + 3 * DAY) is .None
+            assert scattered_objection(homes, owned, "$base\\root\\b24", users, now) == .Some("it has changed in the last 2 days")
+            for name in ["root\\Windows", "root\\tools", "root\\work", "root\\apps", "root\\game", "root\\way", "scratch\\chat", "scratch\\tide\\quay", "root\\nothing"] { assert scattered_objection(homes, owned, "$base\\$name", users, now + 3 * DAY) is .Some(_) }
+        }
+    } }
+}
+
+test "what is nowhere else comes out of a copy, which is left as it was, and nothing is written over" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vslook")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let homes = homes_at(base)
+        let copy = "$base\\trees\\quay"
+        put("$copy\\out\\launch.mp4", "film")?
+        put("$copy\\web\\.env", "KEY=1")?
+        put("$copy\\web\\kept.txt", "x")?
+        let old = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+        for folder in ["$copy\\web", copy.clone()] { std.sys.Fs.set_times(folder, .Omit, .At { value: old })? }
+        let lone: Vec<Lone> = [Lone { path: "out", is_folder: true, bytes: 4 }, Lone { path: "web\\.env", is_folder: false, bytes: 5 }]
+        let to = lift_place(homes, copy)
+        assert to == "$base\\user\\$LIFTED\\quay"
+        assert lift_out(copy, lone, to)? == 2
+        assert is_here("$to\\out\\launch.mp4") && is_here("$to\\web\\.env") && is_here("$copy\\web\\kept.txt") && !is_here("$copy\\out") && !is_here("$copy\\web\\.env")
+        assert std.sys.Fs.stat("$copy\\web")?.modified.ns == old.ns && std.sys.Fs.stat(copy)?.modified.ns == old.ns
+        assert lift_place(homes, copy) == "$to (2)"
+        put("$copy\\out\\launch.mp4", "another")?
+        let said: Result<u64, DiskError> = try lift_out(copy, [lone[0].clone()], to)
+        assert (match said { .Ok(_) => "", .Err(e) => e.message.clone() }).contains("there is already something at")
+        assert std.sys.Fs.read_text("$to\\out\\launch.mp4")? == "film" && is_here("$copy\\out\\launch.mp4")
+        cmd(["mklink", "/J", "$copy\\way", "$base\\user"])?
+        let linked: Result<u64, DiskError> = try lift_out(copy, [Lone { path: "way", is_folder: true, bytes: 0 }], "$base\\user\\x")
+        assert linked is .Err(_) && is_here("$copy\\way")
+    } }
+}

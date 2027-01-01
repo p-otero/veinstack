@@ -1,0 +1,132 @@
+/// Which files are one and the same: first by what they measure, then by how they begin and end, and last by all of it.
+namespace vstack.disk
+
+priv const PIECE: u64 = 1_048_576
+priv const TIP: u64 = 65_536
+priv const SUMS_FILE: str = "sums.json"
+
+/// What a file had the last time it was read whole. It is read again when it is another or has changed.
+@derive(std.Json, Eq, Show)
+priv struct Summed { path: str, length: u64, newest: i64, id: u64, sum: str }
+
+@derive(std.Json)
+priv struct Kept { files: Vec<Summed> = [] }
+
+/// What is known of the files that were read whole.
+pub struct Sums {
+    priv before: Vec<Summed> = [],
+    priv now: Vec<Summed> = [],
+}
+
+/// Adds a stretch of a file to a sum.
+priv fn add_stretch(file: std.os.Fd, from: u64, to: u64, mut sum: std.crypto.Sha256, stopping: std.sync.Channel<bool>) needs { std.sys.Fs } fails { std.sys.IoError, DiskError } {
+    let piece = std.bytes.Bytes.new()
+    let at = from
+    while at < to {
+        if stopping.is_closed() { fail DiskError { message: "it was stopped" } }
+        piece.clear()
+        let got = std.sys.Fs.read_at(file, at, std.num.min(PIECE, to - at), mut piece)?
+        if got == 0 { fail DiskError { message: "it is shorter than it was" } }
+        sum.update(piece.view_of())
+        at += got
+    }
+}
+
+/// The sum of a file, or only of how it begins and ends; none when it cannot be read.
+priv fn sum_of(path: str, length: u64, tips: bool, stopping: std.sync.Channel<bool>) -> Option<str> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+    let .Some(file) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move file)
+    let sum = std.crypto.Sha256.new()
+    let whole = !tips || length <= 2 * TIP
+    let read: Result<(), str> = try {
+        add_stretch(file, 0, if whole { length } else { TIP }, mut sum, stopping)?
+        if !whole { add_stretch(file, length - TIP, length, mut sum, stopping)? }
+        .Ok(())
+    } catch { _ => .Err("") }
+    if read is .Err(_) { return .None }
+    let done = sum.finish()
+    .Some(std.text.to_hex([c for c in done]))
+}
+
+/// Puts together those with the same key, which is none for one that cannot be read. Only what has company matters.
+priv fn together(bigs: Vec<Big>, keys: Vec<Option<str>>) -> Vec<Vec<Big>> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Vec<Big>> = []
+    for i in 0..bigs.len() {
+        let one = bigs[i]
+        let .Some(key) = keys[i] else { continue }
+        if at.lookup(key) is .Some(place) { out[place].push(one.clone()); continue }
+        at.insert(key.clone(), out.len())
+        out.push([one.clone()])
+    }
+    [group.clone() for group in out if group.len() > 1]
+}
+
+pub fn Sums.open(home: str) -> Sums needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(free_file(home, SUMS_FILE))
+    let .Some(bytes) = read else { return Sums {} }
+    let own: Option<Kept> = try std.json.decode<Kept>(std.text.from_utf8_lossy(bytes.view_of()))
+    match own { .Some(kept) => Sums { before: kept.files.clone() }, .None => Sums {} }
+}
+
+/// Keeps what was read for the next time. Unless it was `whole`, what was not asked for now is kept too.
+pub fn Sums.save(sums: Sums, home: str, whole: bool) needs { std.sys.Fs } {
+    let files = sums.now.clone()
+    if !whole { for one in sums.before { if !files.any({ own => own.path == one.path }) { files.push(one.clone()) } } }
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(free_file(home, SUMS_FILE), std.bytes.of_str(std.json.encode(Kept { files })).view_of())
+}
+
+/// The files that measure the same, each once: two names of one file are one file, and deleting one frees nothing.
+pub fn as_long(bigs: Vec<Big>) -> Vec<Vec<Big>> {
+    let seen: Set<u64> = Set.new()
+    let apart: Vec<Big> = [one.clone() for one in bigs if one.id == 0 || seen.insert(one.id)]
+    together(apart, [.Some("${one.length}") for one in apart])
+}
+
+/// Of some that measure the same, those that are the same byte by byte, each group by its path.
+pub fn Sums.same(mut sums: Sums, long: Vec<Big>, stopping: std.sync.Channel<bool>) -> Vec<Vec<Big>> needs { std.sys.Fs } {
+    let out: Vec<Vec<Big>> = []
+    for alike in together(long, [sum_of(one.path, one.length, true, stopping) for one in long]) {
+        let keys: Vec<Option<str>> = []
+        for one in alike {
+            let at = sums.before.find_index({ own => own.path == one.path && own.length == one.length && own.newest == one.newest && own.id == one.id })
+            let sum: Option<str> = if at is .Some(i) { .Some(sums.before[i].sum.clone()) } else { sum_of(one.path, one.length, false, stopping) }
+            keys.push(sum.clone())
+            if sum is .Some(own) { sums.now.push(Summed { path: one.path.clone(), length: one.length, newest: one.newest, id: one.id, sum: own.clone() }) }
+        }
+        for group in together(alike, keys) {
+            let same = group.clone()
+            same.sort_by({ a, b => a.path.cmp(b.path) })
+            out.push(same)
+        }
+    }
+    out
+}
+
+/// Whether two files are the same now, byte by byte, and are not two names of one.
+pub fn are_same(a: str, b: str, stopping: std.sync.Channel<bool>) -> bool needs { DiskSystem, std.sys.Fs } {
+    let (one, other): (Option<Option<Thing>>, Option<Option<Thing>>) = (try thing_at(a), try thing_at(b))
+    let .Some(.Some(x)) = one else { return false }
+    let .Some(.Some(y)) = other else { return false }
+    if !(x.is is .File) || !(y.is is .File) || x.length != y.length || x.id != 0 && x.id == y.id { return false }
+    let first: Option<std.os.Fd> = try std.sys.Fs.open(a, .Read)
+    let .Some(left) = move first else { return false }
+    defer std.sys.Fs.close_quiet(move left)
+    let second: Option<std.os.Fd> = try std.sys.Fs.open(b, .Read)
+    let .Some(right) = move second else { return false }
+    defer std.sys.Fs.close_quiet(move right)
+    let (p, q) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let at = 0u64
+    while at < x.length {
+        if stopping.is_closed() { return false }
+        p.clear()
+        q.clear()
+        let want = std.num.min(PIECE, x.length - at)
+        let got: Option<u64> = try std.sys.Fs.read_at(left, at, want, mut p)
+        let too: Option<u64> = try std.sys.Fs.read_at(right, at, want, mut q)
+        if got != .Some(want) || too != .Some(want) || p.view_of() != q.view_of() { return false }
+        at += want
+    }
+    true
+}

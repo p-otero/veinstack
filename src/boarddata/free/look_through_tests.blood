@@ -1,0 +1,130 @@
+/// What is looked at first, over a computer that is made for the test, with a Recycle Bin that is a folder of it.
+namespace vstack.boarddata
+
+priv const HALF_YEAR: i64 = 15_768_000_000
+
+priv fn write_heavy(path: str, letter: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_in(path, letter.repeat(vstack.disk.WORTH_A_LINE + 4096))? }
+
+priv fn looks(report: vstack.contracts.FreeReport) -> Vec<str> {
+    let out: Vec<str> = ["${one.group.text()} ${one.name}: ${one.why}${if one.note.is_empty() { "" } else { "; ${one.note}" }}${if one.warns { " (!)" } else { "" }}" for one in report.look]
+    out.sort()
+    out
+}
+
+priv fn look_ids(report: vstack.contracts.FreeReport, group: vstack.contracts.FreeGroup) -> Vec<str> { [one.id.clone() for one in report.look if one.group == group] }
+
+priv fn failure_of<T>(done: Result<T, vstack.contracts.VstackError>) -> str { match done { .Ok(_) => "", .Err(e) => e.code.clone() } }
+
+test "each thing to look at is in one place, none is marked as spare, and one of the same always stays" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows, Later(HALF_YEAR) } {
+        let dir = std.r#test.TempDir.with_prefix("vsthrough")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["kept"], [("kept", false)])?
+        let base = own.base
+        own.place.homes.root = "$base\\root"
+        own.place.homes.scratch = "$base\\t3\\scratch"
+        std.sys.Fs.make_dir_all("$base\\bin")?
+        // Two that are the same, one of them in the project, and the same again in Downloads, which is already told there.
+        write_heavy("${own.repo}\\assets\\talk.bin", "t")?
+        write_heavy("$base\\user\\Videos\\talk.bin", "t")?
+        write_heavy("$base\\user\\Desktop\\to send\\talk.bin", "t")?
+        write_heavy("$base\\user\\Downloads\\talk.bin", "t")?
+        write_heavy("$base\\root\\b24\\talk.bin", "t")?
+        // Frames that a text of the project names, others that nobody names, and those of a copy that a chat has.
+        for (folder, letter) in [("${own.repo}\\plates\\harbour", "h"), ("${own.repo}\\renders\\shot", "s"), ("${own.trees}\\kept\\out\\take", "k")] {
+            for at in 100..220 { write_in("$folder\\$at.png", "x")? }
+            write_heavy("$folder\\220.png", letter)?
+        }
+        write_in("${own.repo}\\film.blood", "let from = \"plates/harbour/\"")?
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), TestBin("$base\\bin") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = new_project(own.repo)?
+                look_for_free(own.place, progress, stopping)?
+                let report = free_report(own.place, progress)
+                let told = looks(report)
+                assert told.len() == 8
+                assert told[0].starts_with("downloads talk.bin: Downloaded 6 months ago")
+                assert told[1].starts_with("duplicates talk.bin: ") && told[2].starts_with("duplicates talk.bin: ") && told[3].starts_with("duplicates talk.bin: In the project")
+                assert told[4] == "frames kept\\out\\take: No video near it has as many frames; a chat of T3 Code works in it (!)"
+                assert told[5] == "frames lumen\\plates\\harbour: lumen\\film.blood names this folder; Something may be made from it: without it, it cannot be made again (!)"
+                assert told[6] == "frames lumen\\renders\\shot: No video near it has as many frames; No file in lumen names this folder"
+                assert told[7].starts_with("loose $base\\root\\b24: No chat, project or program uses it")
+                // None of it is ever among what is safe, and by that way none of it goes.
+                assert !report.things.any({ one => !one.group.is_safe() })
+                for one in report.look { assert failure_of(try delete_free(own.place, [one.id.clone()], progress, stopping)) == "not_found" }
+
+                let same = look_ids(report, .Duplicates)
+                assert same.len() == 3 && report.look.all({ one => !(one.group is .Duplicates) || !one.warns && one.note.is_empty() })
+                assert failure_of(try move_looked(own.place, same, progress, stopping)) == "last_one"
+                assert is_at("${own.repo}\\assets\\talk.bin") && is_at("$base\\user\\Videos\\talk.bin") && is_at("$base\\user\\Desktop\\to send\\talk.bin")
+
+                // The one that would stay changed after it was shown: then it is not the same, and nothing goes.
+                let videos = ""
+                for one in report.look { if one.path.ends_with("Videos\\talk.bin") { videos = one.id.clone() } }
+                let others: Vec<str> = [id.clone() for id in same if id != videos]
+                write_heavy("$base\\user\\Videos\\talk.bin", "u")?
+                for gone in move_looked(own.place, others, progress, stopping)? { assert gone.stayed == "there is no other file like it any more" }
+                write_heavy("$base\\user\\Videos\\talk.bin", "t")?
+                let done = move_looked(own.place, others, progress, stopping)?
+                assert done.len() == 2 && done.all({ one => one.stayed.is_empty() && one.group is .Duplicates })
+                assert is_at("$base\\user\\Videos\\talk.bin") && !is_at("$base\\user\\Desktop\\to send\\talk.bin")
+                // Alone, it is no longer repeated.
+                assert look_ids(free_report(own.place, progress), .Duplicates).is_empty()
+
+                // A text that names the folder after it was shown keeps it.
+                let shot = ""
+                for one in report.look { if one.name == "lumen\\renders\\shot" { shot = one.id.clone() } }
+                write_in("${own.repo}\\late.json", "{\"from\":\"renders/shot\"}")?
+                assert move_looked(own.place, [shot.clone()], progress, stopping)?[0].stayed == "lumen\\late.json names it now"
+                std.sys.Fs.remove("${own.repo}\\late.json")?
+                let rest = look_ids(report, .Loose)
+                rest.push(shot)
+                for id in look_ids(report, .Downloads) { rest.push(id.clone()) }
+                for gone in move_looked(own.place, rest, progress, stopping)? { assert gone.stayed == "" && gone.count == 1 }
+                assert !is_at("${own.repo}\\renders\\shot") && !is_at("$base\\root\\b24") && is_at("${own.repo}\\plates\\harbour\\220.png")
+                // All of it is in the bin and nothing was deleted.
+                assert free_report(own.place, progress).bin.len() >= 3
+                let _ = project
+            }
+        }
+    } }
+}
+
+test "what is nowhere else comes out of a copy, and then the copy can go" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows, Later(THREE_DAYS) } {
+        let dir = std.r#test.TempDir.with_prefix("vsthrough")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["film", "used"], [])?
+        for name in ["film", "used"] { write_in("${own.trees}\\$name\\out\\launch.mp4", "film of $name")?; write_in("${own.trees}\\$name\\.env", "KEY=1")? }
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), TestBin("${own.base}\\bin") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let project = new_project(own.repo)?
+                look_for_free(own.place, progress, stopping)?
+                assert free_report(own.place, progress).things.is_empty() && free_report(own.place, progress).copies.len() == 2
+                assert failure_of(try lift_copy(own.place, own.repo)) == "not_found"
+                // Somebody began to work in it after it was shown.
+                let attempt = started(project, new_task(project, "Still open", false)?)?
+                let _ = vstack.store.update_attempt(project, attempt.key, vstack.store.AttemptPatch { worktree: .Some(.Some("${own.trees}\\used")) })?
+                assert failure_of(try lift_copy(own.place, "${own.trees}\\used")) == "free_failed"
+                assert is_at("${own.trees}\\used\\.env")
+
+                lift_copy(own.place, "${own.trees}\\film")?
+                let report = free_report(own.place, progress)
+                let .Some(lifted) = report.lifted else { assert false; return }
+                assert lifted.count == 2 && lifted.free && lifted.to == "${own.base}\\user\\Moved out of copies\\film"
+                assert std.sys.Fs.read_text("${lifted.to}\\out\\launch.mp4")? == "film of film" && is_at("${lifted.to}\\.env")
+                assert report.copies.len() == 1 && report.kept.len() == 1 && report.kept[0].count == 1
+                let done = delete_free(own.place, [id_named(report, "film")], progress, stopping)?
+                assert done[0].stayed == "" && !is_at("${own.trees}\\film") && is_at("${lifted.to}\\out\\launch.mp4")
+            }
+        }
+    } }
+}

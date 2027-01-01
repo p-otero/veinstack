@@ -1,0 +1,131 @@
+/// Folders that chats and agents left outside every project: those of T3 Code without a repository and those right in the
+/// disk. Git has nothing of them, so they are never safe.
+namespace vstack.disk
+
+/// What Windows, its drivers and its installers keep right in a disk.
+priv const OF_WINDOWS: str = "|windows|windows.old|program files|program files (x86)|program files (arm)|programdata|users|documents and settings|recovery|perflogs|system volume information|msocache|config.msi|onedrivetemp|intel|amd|nvidia|drivers|inetpub|boot|efi|esd|swsetup|xboxgames|wpsystem|windowsapps|"
+/// What says that a folder is where a program lives.
+priv const OF_A_PROGRAM: [str; 5] = ["unins000.exe", "uninstall.exe", "steamapps", "steam.dll", "maintenancetool.exe"]
+
+/// What there is inside, so the person knows what they look at.
+@derive(Copy, Eq, Show)
+priv struct Inside {
+    files: u64 = 0,
+    made: u64 = 0,
+    pictures: u64 = 0,
+    films: u64 = 0,
+    keys: u64 = 0,
+    repositories: u64 = 0,
+}
+
+priv fn look_inside(folder: str) -> Option<(Weighed, Inside)> needs { DiskSystem } {
+    let all = Weighed {}
+    let own = Inside {}
+    let waiting: Vec<(str, u64, bool)> = [(plain(folder), 0, false)]
+    while waiting.len() > 0 {
+        let (at, depth, made) = waiting.pop() ?? break
+        let read: Option<Vec<Thing>> = if depth > DEEPEST { .None } else { try DiskSystem.things(at) }
+        let .Some(things) = read else { return .None }
+        for thing in things {
+            all.add(thing)
+            if thing.name == ".git" && !made { own.repositories += 1 }
+            if thing.is is .Folder { waiting.push((part(at, thing.name), depth + 1, made || !is_entered(thing.name) || same_name(thing.name, "target"))); continue }
+            own.files += 1
+            let ending = ending_of(thing.name)
+            if made { own.made += 1 } else if is_listed(PICTURES, ending) { own.pictures += 1 } else if is_listed("|mp4|mov|mkv|avi|webm|", ending) { own.films += 1 } else if is_only_one(thing.name) { own.keys += 1 }
+        }
+    }
+    .Some((all, own))
+}
+
+priv fn some(count: u64, one: str, more: str) -> str { if count == 1 { "1 $one" } else { "${grouped(count)} $more" } }
+
+/// `60,392`.
+pub fn grouped(count: u64) -> str {
+    let digits = "$count"
+    let out = ""
+    for at in 0..digits.len() {
+        if at > 0 && (digits.len() - at) % 3 == 0 { out.push(",") }
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+/// What is inside, and whether it is a reason to keep the folder.
+priv fn Inside.text(own: Inside) -> (str, bool) {
+    let only: Vec<str> = []
+    if own.repositories > 0 { only.push(some(own.repositories, "git repository", "git repositories")) }
+    if own.films > 0 { only.push(some(own.films, "video", "videos")) }
+    if own.keys > 0 { only.push(some(own.keys, "file that looks like the only one", "files that look like the only ones")) }
+    if !only.is_empty() {
+        let last = only.pop() ?? ""
+        return ("${if only.is_empty() { last } else { "${std.text.join(only, ", ")} and $last" }} inside", true)
+    }
+    let files = some(own.files, "file", "files")
+    if own.made * 2 > own.files { return ("Builds and packages, $files", false) }
+    if own.pictures * 2 > own.files { return ("$files, most of them pictures", false) }
+    (files, false)
+}
+
+/// Whether a folder right in the disk is of Windows, of a program or of a project. When in doubt, it is.
+fn is_owned(folder: str, thing: Thing, projects: Vec<str>, system: Vec<str>, programs: Vec<Installed>) -> bool needs { DiskSystem } {
+    let own = std.text.ascii_lower_str(thing.name)
+    if thing.of_system || own.starts_with("$$") || own.starts_with(GOING) || is_listed(OF_WINDOWS, own) { return true }
+    if projects.any({ one => is_within(folder, one) || is_within(one, folder) }) || system.any({ one => is_within(folder, one) }) { return true }
+    if programs.any({ one => one.folder.len() > 3 && is_within(folder, one.folder) }) { return true }
+    let read: Option<Vec<Thing>> = try DiskSystem.things(folder)
+    let .Some(things) = read else { return true }
+    things.any({ one => OF_A_PROGRAM[..].any({ name => same_name(name, one.name) }) })
+}
+
+priv fn scattered_verdict(path: str, users: Users, now: i64) -> Result<(Weighed, Inside), (vstack.contracts.FreeStays, Option<i64>)> needs { DiskSystem } {
+    let .Some((own, inside)) = look_inside(path) else { return .Err((.Unknown, .None)) }
+    let bytes = Option<i64>.Some(own.bytes.to_i64())
+    if users.has(path) { return .Err((.Used, bytes)) }
+    if now - own.newest < STILL_MS { return .Err((.Recent, bytes)) }
+    if own.bytes < WORTH_A_LINE { return .Err((.Small, bytes)) }
+    .Ok((own, inside))
+}
+
+/// Adds the loose folders. `projects` has the folders of every project and its copies. Those that stay go to `stayed`, by their path, to be walked for what is big in them.
+pub fn look_at_scattered(homes: Homes, projects: Vec<str>, users: Users, now: i64, mut looked: Looked, mut stayed: Vec<str>, stopping: std.sync.Channel<bool>) needs { DiskSystem } {
+    let programs = DiskSystem.installed()
+    for (top, is_root) in [(homes.scratch.clone(), false), (homes.root.clone(), true)] {
+        if top.is_empty() { continue }
+        let read: Option<Vec<Thing>> = try DiskSystem.things(top)
+        let .Some(things) = read else { continue }
+        for thing in things {
+            if stopping.is_closed() { return }
+            // A link is the way to somewhere else, and takes nothing.
+            if !(thing.is is .Folder) { continue }
+            let path = part(plain(top), thing.name)
+            if if is_root { is_owned(path, thing, projects, homes.path, programs) } else { projects.any({ one => is_within(path, one) || is_within(one, path) }) } { continue }
+            match scattered_verdict(path, users, now) {
+                .Err((why, bytes)) => { looked.keep(.Loose, why, bytes); if !(why is .Unknown) { stayed.push(path) } }
+                .Ok((own, inside)) => {
+                    let (note, warns) = inside.text()
+                    looked.found.push(Found {
+                        thing: vstack.contracts.FreeThing {
+                            id: id_of(path), group: .Loose, name: if is_root { path.clone() } else { thing.name.clone() }, place: if is_root { "Right in the disk" } else { "In ${short_place(homes, top)}" }, path: path.clone()
+                            why: "No chat, project or program uses it, still for ${days_text(own.newest, now)}", back: "", bytes: own.bytes.to_i64(), count: 1, note, warns
+                        }
+                        paths: [path]
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Why a loose folder should stay after all. It has to be where they are and of nobody, still.
+pub fn scattered_objection(homes: Homes, projects: Vec<str>, path: str, users: Users, now: i64) -> Option<str> needs { DiskSystem } {
+    let read: Option<Option<Thing>> = try thing_at(path)
+    let .Some(found) = read else { return .Some(stays_text(.Unknown)) }
+    let .Some(thing) = found else { return .Some("it is no longer there") }
+    if !(thing.is is .Folder) { return .Some("it is no longer a folder") }
+    let within = split_path(plain(path)).0
+    let is_root = same_name(within, plain(homes.root))
+    if !is_root && !same_name(within, plain(homes.scratch)) { return .Some(stays_text(.Unknown)) }
+    if if is_root { is_owned(path, thing, projects, homes.path, DiskSystem.installed()) } else { projects.any({ one => is_within(path, one) || is_within(one, path) }) } { return .Some("it is of Windows, of a program or of a project") }
+    match scattered_verdict(path, users, now) { .Ok(_) => .None, .Err((why, _)) => .Some(stays_text(why)) }
+}

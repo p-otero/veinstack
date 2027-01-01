@@ -1,0 +1,243 @@
+/// The rest of what the person looks at first: old downloads, files that are the same, render frames and loose folders.
+/// Nobody here knows whether they are needed: it says what is known of each one, and it goes to the Recycle Bin.
+namespace vstack.boarddata
+
+/// Where the person keeps photos: many pictures with a number, and none of them rendered.
+priv const PHOTOS: str = "pictures"
+
+/// What is known of the folder of a project, a copy or a loose folder that is looked through.
+priv struct Top { folder: str, project: str, bigs: bool }
+
+/// The folders of the person right in theirs, without those of the programs.
+priv fn own_folders(homes: vstack.disk.Homes) -> Vec<str> needs { vstack.disk.DiskSystem } {
+    let read: Option<Vec<vstack.disk.Thing>> = try vstack.disk.DiskSystem.things(homes.user)
+    let .Some(things) = read else { return [] }
+    ["${homes.user}\\${one.name}" for one in things if one.is is .Folder && !one.of_system && !one.name.starts_with(".") && vstack.disk.is_entered(one.name)]
+}
+
+/// Everything to go through, each folder once. The copies have the files of their repository again, so nothing of theirs
+/// is told as repeated.
+priv fn tops_of(homes: vstack.disk.Homes, owners: Vec<DiskOwner>, copies: Vec<vstack.contracts.FreeCopy>, loose: Vec<str>) -> Vec<Top> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let out: Vec<Top> = [Top { folder: windows_path(own.root), project: own.name.clone(), bigs: true } for own in owners]
+    for folder in own_folders(homes) { out.push(Top { folder: folder.clone(), project: "", bigs: true }) }
+    for folder in loose { out.push(Top { folder: folder.clone(), project: "", bigs: true }) }
+    for copy in copies { out.push(Top { folder: copy.path.clone(), project: "", bigs: false }) }
+    out
+}
+
+/// The folder whose texts could name that one: its project or its copy, or the one it is in.
+priv fn asked_of(folder: str, tops: Vec<Top>, homes: vstack.disk.Homes) -> str {
+    let best = ""
+    for top in tops {
+        let is_own = (std.path.parent_in(.Windows, top.folder) ?? "") == homes.user
+        if !is_own && top.folder != folder && top.folder.len() > best.len() && vstack.disk.is_within(top.folder, folder) { best = top.folder.clone() }
+    }
+    if best.is_empty() { std.path.parent_in(.Windows, folder) ?? folder } else { best }
+}
+
+/// The last steps of a path, which is how a person knows it.
+priv fn last_steps(path: str, most: u64) -> str {
+    let steps: Vec<str> = [step.clone() for step in path.split("\\")]
+    let from = if steps.len() > most { steps.len() - most } else { 0 }
+    std.text.join([steps[i].clone() for i in from..steps.len()], "\\")
+}
+
+/// A film in the folder or beside it with as many frames.
+priv fn film_of(own: vstack.disk.Frames) -> Option<str> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    for folder in [own.folder.clone(), std.path.parent_in(.Windows, own.folder) ?? own.folder] {
+        let read: Option<Vec<vstack.disk.Thing>> = try vstack.disk.DiskSystem.things(folder)
+        let .Some(things) = read else { continue }
+        for one in things {
+            let name = std.text.ascii_lower_str(one.name)
+            if !(one.is is .File) || one.bytes == 0 || !(name.ends_with(".mp4") || name.ends_with(".mov")) { continue }
+            if vstack.disk.film_frames("$folder\\${one.name}") == .Some(own.count) { return .Some(one.name.clone()) }
+        }
+    }
+    .None
+}
+
+/// What is said of a folder of frames. One that is named could be what something is made from, so that comes first.
+priv fn frames_thing(own: vstack.disk.Frames, named: vstack.disk.Named, film: Option<str>, by: Option<str>, asked: str) -> vstack.contracts.FreeThing {
+    let beside = if film is .Some(name) { "$name near it has as many frames" } else { "No video near it has as many frames" }
+    let whose = if by is .Some(one) { "$one" } else { "" }
+    let (why, note, warns) = match named {
+        .By(path) => ("${last_steps(path, 2)} names this folder", "Something may be made from it: without it, it cannot be made again", true),
+        .NotKnown => (beside, "Not every file near it could be read, so one may name this folder", true),
+        .Nobody => if own.others > 0 { (beside, "${many(own.others, "other file", "other files")} in it would go too", true) } else if !whose.is_empty() { (beside, whose, true) } else { (beside, "No file in ${folder_name(asked)} names this folder", false) },
+    }
+    vstack.contracts.FreeThing {
+        id: "frames-${vstack.disk.id_of(own.folder)}", group: .Frames, name: last_steps(own.folder, 3), place: "${vstack.disk.grouped(own.count)} images, ${own.first} to ${own.last}", path: own.folder.clone()
+        why, back: "", bytes: own.weighed.bytes.to_i64(), count: 1, note, warns
+    }
+}
+
+priv fn look_at_frames(place: FreePlace, tops: Vec<Top>, users: vstack.disk.Users, frames: Vec<vstack.disk.Frames>, now: i64, mut looked: vstack.disk.Looked, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeThing> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let out: Vec<vstack.contracts.FreeThing> = []
+    let left: Vec<(vstack.disk.Frames, str)> = []
+    for own in frames {
+        let bytes = Option<i64>.Some(own.weighed.bytes.to_i64())
+        if users.runs_from(own.folder) { looked.keep(.Frames, .Used, bytes); continue }
+        if now - own.weighed.newest < vstack.disk.STILL_MS { looked.keep(.Frames, .Recent, bytes); continue }
+        left.push((own.clone(), asked_of(own.folder, tops, place.homes)))
+    }
+    // The texts of each project are read once for all of its folders.
+    let done: Set<str> = Set.new()
+    for (_, asked) in left {
+        if !done.insert(asked.clone()) || progress.is_hurried() { continue }
+        let own: Vec<vstack.disk.Frames> = [one.0.clone() for one in left if one.1 == asked]
+        let named = vstack.disk.who_names(asked, [one.folder.clone() for one in own], stopping)
+        for at in 0..own.len() { out.push(frames_thing(own[at], named[at], film_of(own[at]), users.of(own[at].folder), asked)) }
+    }
+    out
+}
+
+/// The same bytes more than once. Every one of them is told and none of them is said to be the spare one.
+priv fn look_at_same(place: FreePlace, tops: Vec<Top>, users: vstack.disk.Users, bigs: Vec<vstack.disk.Big>, now: i64, mut looked: vstack.disk.Looked, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeThing> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let still: Vec<vstack.disk.Big> = []
+    for one in bigs {
+        if vstack.disk.is_not_offered(one.path, private_folders(place)) || users.runs_from(one.path) { continue }
+        if now - one.newest >= vstack.disk.STILL_MS { still.push(one.clone()) }
+    }
+    let sums = vstack.disk.Sums.open(place.home)
+    let out: Vec<vstack.contracts.FreeThing> = []
+    let whole = true
+    for long in vstack.disk.as_long(still) {
+        if stopping.is_closed() || progress.is_hurried() { whole = false; break }
+        progress.say(0, 0, "Files that are the same")
+        for group in sums.same(long, stopping) {
+            for one in group {
+                let project = ""
+                for top in tops { if !top.project.is_empty() && vstack.disk.is_within(top.folder, one.path) { project = top.project.clone() } }
+                out.push(vstack.contracts.FreeThing {
+                    id: "same-${vstack.disk.id_of(one.path)}", group: .Duplicates, name: folder_name(one.path), place: parent_place(place.homes, one.path), path: one.path.clone()
+                    why: if project.is_empty() { "Changed ${vstack.disk.ago_text(one.newest, now)}" } else { "In the project $project" }, back: "", bytes: one.bytes.to_i64(), count: 1, same: vstack.disk.id_of(group[0].path)
+                })
+            }
+        }
+    }
+    sums.save(place.home, whole)
+    out
+}
+
+/// Everything of these four, each thing in one of them only: downloads, then loose folders, then frames, then files that
+/// are the same. `found` is what is offered as safe, where nothing is looked for again.
+priv fn look_through(place: FreePlace, owners: Vec<DiskOwner>, users: vstack.disk.Users, found: Vec<vstack.disk.Found>, copies: Vec<vstack.contracts.FreeCopy>, now: i64, mut looked: vstack.disk.Looked, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeThing> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let keep = never(place, owners)
+    let apart = vstack.disk.Looked.new()
+    progress.say(0, 0, "Old downloads")
+    vstack.disk.look_at_downloads(place.homes, users, now, mut apart, stopping)
+    progress.say(0, 0, "Loose folders")
+    let loose: Vec<str> = []
+    vstack.disk.look_at_scattered(place.homes, project_folders(place, owners), users, now, mut apart, mut loose, stopping)
+    for one in apart.kept { looked.kept.push(one.clone()) }
+    let out: Vec<vstack.contracts.FreeThing> = [one.thing.clone() for one in apart.found if !keep.holds(one.thing.path)]
+
+    let walk = vstack.disk.Walk.new()
+    for one in found { for path in one.paths { walk.leave_out(path) } }
+    for one in out { walk.leave_out(one.path) }
+    walk.leave_out(place.homes.temp)
+    let tops = tops_of(place.homes, owners, copies, loose)
+    for top in tops {
+        if stopping.is_closed() || progress.is_hurried() { return out }
+        progress.say(0, 0, folder_name(top.folder))
+        walk.over(top.folder, top.bigs, std.text.ascii_lower_str(folder_name(top.folder)) != PHOTOS, stopping)
+    }
+    for one in look_at_frames(place, tops, users, [own.clone() for own in walk.frames if !keep.holds(own.folder)], now, mut looked, progress, stopping) { out.push(one.clone()) }
+    for one in look_at_same(place, tops, users, walk.bigs, now, mut looked, progress, stopping) { out.push(one.clone()) }
+    out.sort_by({ a, b => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { a.path.cmp(b.path) } })
+    out
+}
+
+/// The folders of every project and every copy there is of one.
+priv fn project_folders(place: FreePlace, owners: Vec<DiskOwner>) -> Vec<str> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let out: Vec<str> = [windows_path(own.root) for own in owners]
+    for copy in all_copies(owners, place.t3_state) { out.push(copy.clone()) }
+    out
+}
+
+/// Of the files that are the same one always stays, whatever is asked for.
+priv fn one_stays(look: Vec<vstack.contracts.FreeThing>, chosen: Vec<vstack.contracts.FreeThing>) fails { vstack.contracts.VstackError } {
+    for one in chosen {
+        if one.same.is_empty() || look.any({ own => own.same == one.same && !chosen.any({ other => other.id == own.id }) }) { continue }
+        fail vstack.contracts.VstackError { code: "last_one", message: "one of the files that are the same as ${one.name} has to stay: unmark one of them" }
+    }
+}
+
+/// What is left to look at. A file whose others have gone is no longer repeated.
+priv fn still_to_look(look: Vec<vstack.contracts.FreeThing>, moved: Vec<str>) -> Vec<vstack.contracts.FreeThing> {
+    let left: Vec<vstack.contracts.FreeThing> = [one.clone() for one in look if !moved.any({ id => id == one.id })]
+    [one.clone() for one in left if one.same.is_empty() || left.any({ own => own.same == one.same && own.id != one.id })]
+}
+
+/// Why something that was listed does not go to the bin, asked for just before it does.
+priv fn look_objection(place: FreePlace, owners: Vec<DiskOwner>, look: Vec<vstack.contracts.FreeThing>, chosen: Vec<vstack.contracts.FreeThing>, own: vstack.contracts.FreeThing, mut asker: Asker, stopping: std.sync.Channel<bool>) -> Option<str> needs { Freer } {
+    if own.group is .Huge { return changed(place, own) }
+    asker.at = 0
+    let asked: Result<(), vstack.contracts.VstackError> = try asker.now(place)
+    if asked is .Err(e) { return .Some(e.message.clone()) }
+    if never(place, owners).holds(own.path) || vstack.disk.is_not_offered(own.path, private_folders(place)) { return .Some("it is never moved from here") }
+    let now = now_ms()
+    match own.group {
+        .Downloads => vstack.disk.download_objection(place.homes, own.path, asker.users, now),
+        .Loose => vstack.disk.scattered_objection(place.homes, project_folders(place, owners), own.path, asker.users, now),
+        .Frames => frames_objection(place, owners, own, asker.users, now, stopping),
+        .Duplicates => {
+            if asker.users.runs_from(own.path) { return .Some(vstack.disk.stays_text(.Used)) }
+            let others: Vec<vstack.contracts.FreeThing> = [one.clone() for one in look if one.same == own.same && !chosen.any({ other => other.id == one.id })]
+            for other in others { if vstack.disk.are_same(own.path, other.path, stopping) { return .None } }
+            .Some("there is no other file like it any more")
+        }
+        .Huge | .Bin | .Temp | .Agents | .Packages => .Some("it does not go to the Recycle Bin"),
+    }
+}
+
+priv fn frames_objection(place: FreePlace, owners: Vec<DiskOwner>, own: vstack.contracts.FreeThing, users: vstack.disk.Users, now: i64, stopping: std.sync.Channel<bool>) -> Option<str> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    let .Some(frames) = vstack.disk.frames_in(own.path) else { return .Some("it no longer has the frames that were shown") }
+    if users.runs_from(own.path) { return .Some(vstack.disk.stays_text(.Used)) }
+    if now - frames.weighed.newest < vstack.disk.STILL_MS { return .Some(vstack.disk.stays_text(.Recent)) }
+    // The person has already read that it is named, or that nobody knows.
+    if own.warns { return .None }
+    let tops = [Top { folder: folder.clone(), project: "", bigs: false } for folder in project_folders(place, owners)]
+    let named = vstack.disk.who_names(asked_of(own.path, tops, place.homes), [own.path.clone()], stopping)
+    match named[0] { .Nobody => .None, .By(path) => .Some("${last_steps(path, 2)} names it now"), .NotKnown => .Some("not every file that could name it can be read") }
+}
+
+/// Takes what is nowhere else out of a copy that was shown, and asks again whether the copy can go.
+pub fn lift_copy(place: FreePlace, copy: str) needs { Freer } fails { vstack.contracts.VstackError } {
+    let lock = take_turn(place.home)?
+    let done: Result<(), vstack.contracts.VstackError> = try lift_alone(place, copy)
+    std.sys.Fs.Lock.release(move lock)
+    done?
+}
+
+priv fn lift_alone(place: FreePlace, copy: str) needs { Freer } fails { vstack.contracts.VstackError } {
+    let seen = read_seen(place.home)
+    let at = seen.copies.find_index({ own => own.path == copy && own.why is .Alone }) ?? fail vstack.contracts.VstackError { code: "not_found", message: "the list has changed; look again" }
+    let shown = seen.copies[at].clone()
+    let known = vstack.git.Repositories.new()
+    let lone: Vec<vstack.disk.Lone> = match judge(mut known, who_uses(place)?, copy, copy, now_ms()) {
+        .Goes { .. } => [],
+        .Stays { why, said, lone } => if why is .Alone { [one.clone() for one in lone] } else { fail free_failed("nothing was moved: $said") },
+    }
+    let to = vstack.disk.lift_place(place.homes, copy)
+    let count = try { if lone.is_empty() { 0u64 } else { vstack.disk.lift_out(copy, lone, to)? } } catch { vstack.disk.DiskError { message } => fail free_failed(message) }
+    let fresh = vstack.git.Repositories.new()
+    let found = seen.found.clone()
+    let copies = seen.copies.clone()
+    let kept = seen.kept.clone()
+    let free = false
+    match judge(mut fresh, who_uses(place)?, copy, copy, now_ms()) {
+        .Goes { losses, weighed } => {
+            free = true
+            // A build of it that was offered apart goes with it now.
+            found.retain({ one => one.within != copy })
+            found.push(copy_found(place.homes, copy, losses, weighed, now_ms()))
+            copies.retain({ one => one.path != copy })
+            for one in mut kept { if one.group is .Agents && one.why is .Alone { one.count -= 1; if one.bytes is .Some(all) { one.bytes = .Some(all - (shown.bytes ?? 0)) } } }
+            kept.retain({ one => one.count > 0 })
+        }
+        .Stays { why, said, lone } => copies[at] = copy_kept(copy, why, said, [one.clone() for one in lone], shown.bytes),
+    }
+    let lifted = vstack.contracts.FreeLifted { at: now_ms(), name: shown.name.clone(), to, count: count.to_i64(), free }
+    write_free(place.home, "free.json", FreeSeen { looked_at: seen.looked_at, failed: .None, found, kept, copies, latest: 0, huge: seen.huge.clone(), huge_unread: seen.huge_unread, bin: seen.bin.clone(), look: seen.look.clone(), lifted: .Some(lifted) })?
+}

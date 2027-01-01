@@ -4,15 +4,21 @@ namespace vstack.page.disk_free
 
 /// What is in view of it: one of the groups, or what was deleted.
 @derive(Copy, Eq, Show)
-pub enum Part { Temp, Agents, Packages, Huge, Bin, Gone }
+pub enum Part { Temp, Agents, Packages, Huge, Bin, Downloads, Duplicates, Frames, Loose, Gone }
 
 /// The word of each one in an address.
-pub const PARTS: [(Part, str); 6] = [(.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Huge, "free-huge"), (.Bin, "free-bin"), (.Gone, "free-deleted")]
+pub const PARTS: [(Part, str); 10] = [
+    (.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Huge, "free-huge"), (.Bin, "free-bin"), (.Downloads, "free-downloads"), (.Duplicates, "free-duplicates"), (.Frames, "free-frames")
+    (.Loose, "free-loose"), (.Gone, "free-deleted")
+]
+/// What is looked at first, in its order.
+pub const LOOKED: [Part; 6] = [.Huge, .Bin, .Downloads, .Duplicates, .Frames, .Loose]
 pub const WORD: str = "free"
 
-/// What is confirmed: deleting what is safe, moving huge files to the bin or emptying it.
+/// What is confirmed: deleting what is safe, moving to the bin what was looked at, emptying it, or taking out of a copy
+/// what is nowhere else.
 @derive(Copy, Eq, Show)
-pub enum Act { Delete, Move, Empty }
+pub enum Act { Delete, Move, Empty, Lift }
 
 pub struct State {
     pub open: bool = false
@@ -26,11 +32,17 @@ pub struct State {
     pub unfolded: bool = false
     /// What the dialog that is open asks about.
     pub asking: Act = .Delete
+    /// The copy it asks about, by its path.
+    pub lifting: str = ""
     /// What was confirmed is on its way to the server.
     pub sending: bool = false
     pub wrong: str = ""
     /// What went the last time is said until the person has seen it.
     pub told: bool = false
+    /// What came out of a copy is said until the person has seen it.
+    pub told_lift: bool = false
+    /// When the last of them that is known came out, none before the first report.
+    lifted_at: Option<i64> = .None
     going: bool = false
     turn: u64 = 0u64
     ask: u64 = 0u64
@@ -49,10 +61,12 @@ pub enum Msg {
     Read
     /// Shows what is marked and asks, from that button.
     Ask(ui.Id)
-    /// Asks before the huge files go to the Recycle Bin, from that button.
+    /// Asks before what was looked at goes to the Recycle Bin, from that button.
     AskMove(ui.Id)
     /// Asks before the Recycle Bin is emptied, from that button.
     AskEmpty(ui.Id)
+    /// Asks before what is nowhere else comes out of that copy, from that button.
+    AskLift(str, ui.Id)
     Confirm
     /// Marks what an agent asked for, or lets it be.
     MarkAsked
@@ -68,14 +82,38 @@ priv const BUSY_MS: i64 = 1_000
 
 pub fn is_quiet(msg: Msg) -> bool { msg is .Poll(_) || msg is .Read }
 
-pub fn part_of(group: vstack.contracts.FreeGroup) -> Part { match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages, .Huge => .Huge, .Bin => .Bin } }
+pub fn part_of(group: vstack.contracts.FreeGroup) -> Part {
+    match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages, .Huge => .Huge, .Bin => .Bin, .Downloads => .Downloads, .Duplicates => .Duplicates, .Frames => .Frames, .Loose => .Loose }
+}
 
 pub fn things_of(own: vstack.contracts.FreeReport, part: Part) -> Vec<vstack.contracts.FreeThing> {
     match part {
         .Huge => own.huge.clone(),
         .Bin => own.bin.clone(),
+        .Downloads | .Duplicates | .Frames | .Loose => [one.clone() for one in own.look if part_of(one.group) == part],
         _ => [one.clone() for one in own.things if part_of(one.group) == part],
     }
+}
+
+/// The files that are one and the same, together. Those that free the most are first.
+pub fn twins(things: Vec<vstack.contracts.FreeThing>) -> Vec<Vec<vstack.contracts.FreeThing>> {
+    let out: Vec<Vec<vstack.contracts.FreeThing>> = []
+    for one in things {
+        if out.find_index({ own => own[0].same == one.same }) is .Some(at) { out[at].push(one.clone()) } else { out.push([one.clone()]) }
+    }
+    out.sort_by({ a, b => spare(b).cmp(spare(a)) })
+    move out
+}
+
+/// What goes when only one of them stays.
+pub fn spare(twins: Vec<vstack.contracts.FreeThing>) -> i64 { sum(twins) - (if twins.is_empty() { 0 } else { twins[0].bytes }) }
+
+/// What a group can free at most.
+pub fn frees(own: vstack.contracts.FreeReport, part: Part) -> i64 {
+    if !(part is .Duplicates) { return sum(things_of(own, part)) }
+    let out: i64 = 0
+    for group in twins(things_of(own, part)) { out += spare(group) }
+    out
 }
 
 pub fn sum(things: Vec<vstack.contracts.FreeThing>) -> i64 {
@@ -97,15 +135,26 @@ pub fn State.is_marked(f: State, id: str) -> bool { f.marked.any({ own => own ==
 
 pub fn State.marked_things(f: State) -> Vec<vstack.contracts.FreeThing> { if f.report is .Some(own) { [one.clone() for one in own.things if f.is_marked(one.id)] } else { [] } }
 
-/// The huge files that are marked. They go to the bin, so they are apart from what is deleted.
-pub fn State.marked_huge(f: State) -> Vec<vstack.contracts.FreeThing> { if f.report is .Some(own) { [one.clone() for one in own.huge if f.is_marked(one.id)] } else { [] } }
+/// What is marked of what was looked at. It goes to the bin, so it is apart from what is deleted.
+pub fn State.marked_looked(f: State) -> Vec<vstack.contracts.FreeThing> {
+    let .Some(own) = f.report else { return [] }
+    let out: Vec<vstack.contracts.FreeThing> = []
+    for part in LOOKED { if !(part is .Bin) { for one in things_of(own, part) { if f.is_marked(one.id) { out.push(one.clone()) } } } }
+    move out
+}
 
-/// What the button under the page is about: the huge files while they are in view, or when only they are marked.
+/// Whether it is the only one of its files that is not marked. One of them always stays.
+pub fn State.is_last(f: State, one: vstack.contracts.FreeThing) -> bool {
+    let .Some(own) = f.report else { return false }
+    one.same != "" && !f.is_marked(one.id) && own.look.all({ other => other.same != one.same || other.id == one.id || f.is_marked(other.id) })
+}
+
+/// What the button under the page is about: what goes to the bin while it is in view, or when nothing else is marked.
 pub fn State.is_moving(f: State, part: Option<Part>) -> bool {
     match part {
-        .Some(.Huge) => true,
+        .Some(.Huge) | .Some(.Downloads) | .Some(.Duplicates) | .Some(.Frames) | .Some(.Loose) => true,
         .Some(.Temp) | .Some(.Agents) | .Some(.Packages) => false,
-        _ => f.marked_things().is_empty() && !f.marked_huge().is_empty(),
+        _ => f.marked_things().is_empty() && !f.marked_looked().is_empty(),
     }
 }
 
@@ -113,9 +162,18 @@ pub fn State.is_moving(f: State, part: Option<Part>) -> bool {
 pub fn State.asked_things(f: State) -> Vec<vstack.contracts.FreeThing> {
     match f.asking {
         .Delete => f.marked_things(),
-        .Move => f.marked_huge(),
+        .Move => f.marked_looked(),
         .Empty => if f.report is .Some(own) { own.bin.clone() } else { [] },
+        .Lift => [],
     }
+}
+
+/// The copy whose things would come out.
+pub fn State.asked_copy(f: State) -> Option<vstack.contracts.FreeCopy> {
+    let .Some(own) = f.report else { return .None }
+    if !(f.asking is .Lift) { return .None }
+    for one in own.copies { if one.path == f.lifting && one.why is .Alone { return .Some(one.clone()) } }
+    .None
 }
 
 /// What an agent asks for and is not marked yet.
@@ -169,19 +227,32 @@ priv fn open(mut s: vstack.page.State) {
 
 /// What is of this report: marks of what is no longer there go, and the end of a deletion is said.
 priv fn learn(mut s: vstack.page.State, own: vstack.contracts.FreeReport) {
-    s.disk.free.marked = [id.clone() for id in s.disk.free.marked if own.things.any({ one => one.id == id }) || own.huge.any({ one => one.id == id })]
+    s.disk.free.marked = [id.clone() for id in s.disk.free.marked if own.things.any({ one => one.id == id }) || own.huge.any({ one => one.id == id }) || own.look.any({ one => one.id == id })]
     s.disk.free.report = .Some(own.clone())
-    if s.disk.free.deleting() is .Some(_) { s.disk.free.going = true; s.disk.free.told = false; return }
+    // One of the same files went by itself: the person chooses again which one stays.
+    for group in twins(things_of(own, .Duplicates)) {
+        if group.all({ one => s.disk.free.is_marked(one.id) }) { s.disk.free.marked = [id.clone() for id in s.disk.free.marked if !group.any({ one => one.id == id })] }
+    }
+    if s.disk.free.deleting() is .Some(_) { s.disk.free.going = true; s.disk.free.told = false; s.disk.free.told_lift = false; return }
+    let lifted: i64 = if own.lifted is .Some(last) { last.at } else { 0 }
+    let is_new = if s.disk.free.lifted_at is .Some(before) { lifted > before } else { false }
+    s.disk.free.lifted_at = .Some(lifted)
+    if is_new {
+        s.disk.free.going = false
+        s.disk.free.told_lift = true
+        if own.lifted is .Some(last) { s.asks.push(.Say(vstack.page.disk_free_words.lifted_title(last))) }
+        return
+    }
     if !s.disk.free.going || own.doing is .Some(_) { return }
     s.disk.free.going = false
-    if own.failed is .None { s.disk.free.told = true; s.asks.push(.Say(vstack.page.disk_free_words.result_title(own))) }
+    if own.failed is .None && own.latest > 0 { s.disk.free.told = true; s.asks.push(.Say(vstack.page.disk_free_words.result_title(own))) }
 }
 
 /// Opens the dialog that asks, with its first button under the finger.
 priv fn ask(mut s: vstack.page.State, opener: ui.Id, what: Act, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let was = s.disk.free.asking
     s.disk.free.asking = what
-    if s.disk.free.asked_things().is_empty() || !(s.overlay is .None) { s.disk.free.asking = was; return }
+    if (s.disk.free.asked_things().is_empty() && s.disk.free.asked_copy() is .None) || !(s.overlay is .None) { s.disk.free.asking = was; return }
     s.disk.free.wrong = ""
     s.opener = opener
     s.overlay = .Screen
@@ -202,7 +273,7 @@ pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut 
         if s.disk.free.open { arm(mut s, mut cmds) }
         return
     }
-    let acted = what == "delete" || what == "bin" || what == "empty"
+    let acted = what == "delete" || what == "bin" || what == "empty" || what == "lift"
     if acted { s.disk.free.sending = false }
     let .Some(own) = got.data else {
         s.disk.free.wrong = got.error.clone() ?? ""
@@ -213,7 +284,7 @@ pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut 
     s.disk.free.ask += 1u64
     if acted {
         // What was marked for the other button stays marked.
-        let done: Vec<vstack.contracts.FreeThing> = if what == "delete" { s.disk.free.marked_things() } else if what == "bin" { s.disk.free.marked_huge() } else { [] }
+        let done: Vec<vstack.contracts.FreeThing> = if what == "delete" { s.disk.free.marked_things() } else if what == "bin" { s.disk.free.marked_looked() } else { [] }
         s.disk.free.marked = [id.clone() for id in s.disk.free.marked if !done.any({ one => one.id == id })]
         s.disk.free.going = true
         s.disk.free.told = false
@@ -230,6 +301,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             if !s.disk.free.open { return }
             s.disk.free.open = false
             s.disk.free.told = false
+            s.disk.free.told_lift = false
             s.pieces.scroll(vstack.page.disk.PAGE, vstack.kit.scroller.Offset {})
         }
         .Part(part) => {
@@ -240,7 +312,10 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .Mark(id) => {
             let left: Vec<str> = [own.clone() for own in s.disk.free.marked if own != id]
-            if left.len() == s.disk.free.marked.len() { left.push(move id) }
+            if left.len() == s.disk.free.marked.len() {
+                if s.disk.free.report is .Some(own) { if own.look.any({ one => one.id == id && s.disk.free.is_last(one) }) { return } }
+                left.push(move id)
+            }
             s.disk.free.marked = move left
             s.disk.free.wrong = ""
         }
@@ -251,12 +326,23 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Ask(opener) => ask(mut s, opener, .Delete, mut cmds),
         .AskMove(opener) => ask(mut s, opener, .Move, mut cmds),
         .AskEmpty(opener) => ask(mut s, opener, .Empty, mut cmds),
+        .AskLift(copy, opener) => {
+            if s.overlay is .None { s.disk.free.lifting = move copy }
+            ask(mut s, opener, .Lift, mut cmds)
+        }
         .Confirm => {
+            if s.disk.free.asked_copy() is .Some(copy) {
+                if s.disk.free.sending || !(s.overlay is .Screen) { return }
+                s.disk.free.sending = true
+                s.disk.free.wrong = ""
+                call(mut s, "lift", "lift", "{\"copy\":${std.json.encode(copy.path)}}")
+                return
+            }
             let ids: Vec<str> = [one.id.clone() for one in s.disk.free.asked_things()]
             if s.disk.free.sending || ids.is_empty() || !(s.overlay is .Screen) { return }
             s.disk.free.sending = true
             s.disk.free.wrong = ""
-            let way = match s.disk.free.asking { .Delete => "delete", .Move => "bin", .Empty => "empty" }
+            let way = match s.disk.free.asking { .Delete => "delete", .Move => "bin", .Empty => "empty", .Lift => return }
             call(mut s, way, way, "{\"ids\":${std.json.encode(ids)}}")
         }
         .MarkAsked => {
@@ -265,7 +351,7 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             if !asked.is_empty() { s.disk.free.part = .Some(part_of(asked[0].group)) }
         }
         .Unask => call(mut s, "unask", "unask", "{}"),
-        .Seen => s.disk.free.told = false,
+        .Seen => { s.disk.free.told = false; s.disk.free.told_lift = false }
         .Poll(turn) => {
             if turn != s.disk.free.turn || !s.disk.free.open || !(s.screen is .Disk) { return }
             if s.hidden || s.detail.task != "" { arm(mut s, mut cmds) } else { read(mut s) }
