@@ -1217,6 +1217,8 @@ const CASES = {
     await until("no comment to be kept", async () => (await kept())["vstack-board.reject-drafts"] === "{}", 2000)
     const other = await open({ context: page.context })
     await other.evaluate("localStorage.setItem('vstack-board.color-scheme', 'light')")
+    // The tab behind gets so little of a busy machine that it can take seconds to answer: the person comes back to it.
+    await page.call("Page.bringToFront")
     await until("the choice of another tab", () => page.evaluate("document.documentElement.dataset.scheme === 'light'"), 3000)
     same((await kept())["vstack-board.theme"], "liquid", "a choice this page does not have")
   },
