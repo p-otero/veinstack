@@ -2,7 +2,8 @@
 /// goes. One thing at a time, for every process of this computer.
 ///
 /// In `<home>/disk`: `free.json` is what was found the last time, `free-asked.json` what an agent asks for and
-/// `freed.jsonl` everything that was deleted, with what brings it back.
+/// `freed.jsonl` everything that was deleted, with what brings it back. Whoever looks or deletes holds the lock `free` and
+/// says in `free-doing.json` how far it is; whoever wants to delete holds `free-wanted`, and a look leaves when it sees it.
 namespace vstack.boarddata
 
 /// What was found is good for this long. Nothing goes because of it: each thing is asked for again before it goes.
@@ -15,6 +16,15 @@ priv const COPIES_TOLD: u64 = 60
 priv const ASK_AGAIN_MS: i64 = 2_000
 /// How many names of a thing with many go to the record.
 priv const NAMES_KEPT: u64 = 400
+/// Somebody who only asks whether a lock is taken has it for an instant, so nobody gives up at the first try.
+priv const TURN_WAIT_MS: i64 = 1_000
+/// How long a deletion waits for a look to leave.
+priv const LEAVE_WAIT_MS: i64 = 60_000
+priv const TURN_AGAIN_NS: u64 = 50_000_000
+/// How often a look asks whether somebody wants to delete.
+priv const WANTED_MS: i64 = 250
+/// How often it writes down how far it is.
+priv const TOLD_MS: i64 = 1_000
 
 /// Where everything is.
 @derive(Eq, Show)
@@ -36,6 +46,10 @@ priv struct Turn {
     /// Somebody wants to delete, so who is only looking leaves it.
     hurry: bool = false,
     problem: Option<str> = .None,
+    /// The look that goes on has to end without a result.
+    left: bool = false,
+    wanted_at: i64 = 0,
+    told_at: i64 = 0,
 }
 
 /// How far it is, for whoever asks from another task.
@@ -72,9 +86,33 @@ fn Progress.begin_delete(progress: Progress, total: u64) -> bool {
     })
 }
 
-fn Progress.is_hurried(progress: Progress) -> bool { progress.turn.with_mutex(|mut turn: Turn| -> bool { turn.hurry }) }
+/// A look begins in this process.
+fn Progress.start(progress: Progress) { progress.turn.with_mutex(|mut turn: Turn| { turn.left = false; turn.wanted_at = 0; turn.told_at = 0 }) }
 
-fn Progress.say(progress: Progress, done: u64, total: u64, name: str) {
+/// Whether the look has to leave it: the board closes, or somebody of this process or of another wants to delete.
+fn Progress.is_left(progress: Progress, home: str, stopping: std.sync.Channel<bool>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let (left, asks) = progress.turn.with_mutex(|mut turn: Turn| -> (bool, bool) {
+        if turn.hurry { turn.left = true }
+        let asks = !turn.left && now - turn.wanted_at >= WANTED_MS
+        if asks { turn.wanted_at = now }
+        (turn.left, asks)
+    })
+    if left { return true }
+    if !stopping.is_closed() && !(asks && is_taken(home, WANTED)) { return false }
+    progress.turn.with_mutex(|mut turn: Turn| { turn.left = true })
+    true
+}
+
+/// Says how far it is, here and to the other processes.
+fn Progress.say(progress: Progress, home: str, deleting: bool, done: u64, total: u64, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let tells = progress.turn.with_mutex(|mut turn: Turn| -> bool {
+        let tells = deleting || now - turn.told_at >= TOLD_MS
+        if tells { turn.told_at = now }
+        tells
+    })
+    if tells { let _: Result<(), vstack.contracts.VstackError> = try write_free(home, DOING, vstack.contracts.FreeDoing { deleting, done: done.to_i64(), total: total.to_i64(), name: name.clone() }) }
     progress.turn.with_mutex(|mut turn: Turn| {
         if turn.hurry { return }
         if turn.doing is .Some(own) { turn.doing = .Some(vstack.contracts.FreeDoing { deleting: own.deleting, done: done.to_i64(), total: total.to_i64(), name: name.clone() }) }
@@ -145,11 +183,12 @@ priv fn free_now(homes: vstack.disk.Homes) -> i64 needs { vstack.disk.DiskSystem
     space.free.to_i64()
 }
 
-pub fn free_report(place: FreePlace, progress: Progress) -> vstack.contracts.FreeReport needs { vstack.disk.DiskSystem, std.sys.Fs } {
+pub fn free_report(place: FreePlace, progress: Progress) -> vstack.contracts.FreeReport needs { vstack.disk.DiskSystem, std.sys.Fs, std.sys.Clock } {
     let seen = read_seen(place.home)
     let things: Vec<vstack.contracts.FreeThing> = [one.thing.clone() for one in seen.found]
     let asked: Vec<str> = [id.clone() for id in read_asked(place.home) if things.any({ thing => thing.id == id })]
-    let (doing, problem) = progress.now()
+    let (own, problem) = progress.now()
+    let doing = if own is .Some(_) { own } else { doing_elsewhere(place.home) }
     vstack.contracts.FreeReport {
         free: free_now(place.homes), looked_at: seen.looked_at, doing, failed: if problem is .Some(_) { problem } else { seen.failed.clone() }, things, kept: seen.kept.clone(), copies: [seen.copies[i].clone() for i in 0..std.num.min(seen.copies.len(), COPIES_TOLD)]
         asked, gone: read_gone(place.home, GONE_TOLD), latest: seen.latest
@@ -160,6 +199,11 @@ pub fn free_report(place: FreePlace, progress: Progress) -> vstack.contracts.Fre
 priv fn is_old(home: str, now: i64) -> bool needs { std.sys.Fs } {
     let at = read_seen(home).looked_at ?? return true
     now - at > FOUND_FOR_MS || at > now
+}
+
+priv fn is_looked_since(home: str, since: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let at = read_seen(home).looked_at ?? return false
+    at >= since && at <= now_ms()
 }
 
 bundle Freer = { sql.Db, vstack.sqlite.Info, vstack.sqlite.Sys, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, std.sys.Fs, std.sys.Clock }
@@ -185,14 +229,57 @@ priv fn never(place: FreePlace, owners: Vec<DiskOwner>) -> vstack.disk.Keep need
     vstack.disk.Keep { never: [windows_path(place.home), t3, "$user\\.ssh", "$user\\.gnupg"], whole }
 }
 
-/// Only one process of this computer looks or deletes at a time.
-priv fn take_turn(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
-    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(vstack.disk.disk_dir(home))
-    let taken: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try std.sys.Fs.try_lock_path(vstack.disk.free_file(home, "free"))
-    match move taken {
-        .Ok(.Some(lock)) => move lock,
-        .Ok(.None) | .Err(_) => fail vstack.contracts.VstackError { code: "free_busy", message: "another vstack is looking at what can be deleted, or deleting it; try again in a moment" },
+priv const TURN: str = "free"
+priv const WANTED: str = "free-wanted"
+priv const DOING: str = "free-doing.json"
+priv const BUSY: str = "free_busy"
+
+priv fn take(home: str, name: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    (try std.sys.Fs.try_lock_path(vstack.disk.free_file(home, name))).ok() ?? .None
+}
+
+priv fn is_free(home: str, name: str) -> bool needs { std.sys.Fs } {
+    match take(home, name) {
+        .Some(lock) => { std.sys.Fs.Lock.release(move lock); true }
+        .None => false,
     }
+}
+
+/// Whether a process has that lock, and not only for the instant in which it asks the same. Asking makes its file, so
+/// nobody asks where there is no folder yet.
+priv fn is_taken(home: str, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(vstack.disk.disk_dir(home)) ?? false) || is_free(home, name) { return false }
+    std.sys.Clock.sleep(std.time.nanos(TURN_AGAIN_NS))
+    !is_free(home, name)
+}
+
+priv fn take_within(home: str, name: str, wait_ms: i64, message: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(vstack.disk.disk_dir(home))
+    let until = now_ms() + wait_ms
+    loop {
+        if take(home, name) is .Some(lock) { return move lock }
+        if now_ms() >= until { fail vstack.contracts.VstackError { code: BUSY, message: message.clone() } }
+        std.sys.Clock.sleep(std.time.nanos(TURN_AGAIN_NS))
+    }
+}
+
+/// What another process of this computer is doing with this, if it is.
+priv fn doing_elsewhere(home: str) -> Option<vstack.contracts.FreeDoing> needs { std.sys.Fs, std.sys.Clock } {
+    if !is_taken(home, TURN) { return .None }
+    let started = vstack.contracts.FreeDoing { deleting: false, done: 0, total: 0, name: "" }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(vstack.disk.free_file(home, DOING))
+    let .Some(bytes) = read else { return .Some(started) }
+    let told: Option<vstack.contracts.FreeDoing> = try std.json.decode<vstack.contracts.FreeDoing>(std.text.from_utf8_lossy(bytes.view_of()))
+    .Some(told ?? started)
+}
+
+/// A disk that says nothing more once the look has to leave, however big the folder it is in.
+priv layer Leaving(home: str, progress: Progress, stopping: std.sync.Channel<bool>): vstack.disk.DiskSystem needs { vstack.disk.DiskSystem, std.sys.Fs, std.sys.Clock } {
+    fn things(folder: str) -> Vec<vstack.disk.Thing> fails { vstack.disk.DiskError } {
+        if progress.is_left(home, stopping) { fail vstack.disk.DiskError { message: "the look was left" } }
+        vstack.disk.DiskSystem.things(folder)?
+    }
+    ..
 }
 
 priv fn half_deleted(home: str, homes: vstack.disk.Homes, mut looked: vstack.disk.Looked) needs { vstack.disk.DiskSystem, std.sys.Fs } {
@@ -217,11 +304,11 @@ priv fn found_now(place: FreePlace, progress: Progress, stopping: std.sync.Chann
     let looked = vstack.disk.Looked.new()
     half_deleted(place.home, place.homes, mut looked)
     let copies = look_at_copies(place, users, owners, now, mut looked, progress, stopping)
-    progress.say(0, 0, "Build caches")
+    progress.say(place.home, false, 0, 0, "Build caches")
     vstack.disk.look_at_orphans(place.homes, users, now, mut looked, stopping)
-    progress.say(0, 0, "Package caches")
+    progress.say(place.home, false, 0, 0, "Package caches")
     vstack.disk.look_at_packages(place.homes, users, now, mut looked, stopping)
-    progress.say(0, 0, "Temporary files")
+    progress.say(place.home, false, 0, 0, "Temporary files")
     let read: Result<(), vstack.disk.DiskError> = try vstack.disk.look_at_temp(place.homes, users, now, mut looked, stopping)
     if read is .Err(_) { looked.keep(.Temp, .Unknown, .None) }
     let keep = never(place, owners)
@@ -231,13 +318,17 @@ priv fn found_now(place: FreePlace, progress: Progress, stopping: std.sync.Chann
 }
 
 /// Looks at everything that could go and keeps what it found. When somebody who has to answer does not, nothing is offered.
-pub fn look_for_free(place: FreePlace, progress: Progress, stopping: std.sync.Channel<bool>) needs { Freer } fails { vstack.contracts.VstackError } {
-    let lock = take_turn(place.home)?
+/// With `since`, somebody else may have looked after it, and then that is enough.
+pub fn look_for_free(place: FreePlace, progress: Progress, stopping: std.sync.Channel<bool>, since: Option<i64> = .None) needs { Freer } fails { vstack.contracts.VstackError } {
+    let lock = take_within(place.home, TURN, TURN_WAIT_MS, "another vstack is looking at what can be deleted, or deleting it; try again in a moment")?
+    if since is .Some(at) && is_looked_since(place.home, at) { std.sys.Fs.Lock.release(move lock); return }
+    progress.start()
+    progress.say(place.home, false, 0, 0, "")
     vstack.disk.DiskSystem.step_aside(true)
-    let looked: Result<FreeSeen, vstack.contracts.VstackError> = try found_now(place, progress, stopping)
+    let looked: Result<FreeSeen, vstack.contracts.VstackError> = provide { Leaving(place.home, progress, stopping) } { try found_now(place, progress, stopping) }
     vstack.disk.DiskSystem.step_aside(false)
     let latest = read_seen(place.home).latest
-    let written: Result<(), vstack.contracts.VstackError> = if stopping.is_closed() || progress.is_hurried() { .Ok(()) } else {
+    let written: Result<(), vstack.contracts.VstackError> = if progress.is_left(place.home, stopping) { .Ok(()) } else {
         match looked {
             .Ok(seen) => try write_free(place.home, "free.json", FreeSeen { looked_at: seen.looked_at, found: seen.found.clone(), kept: seen.kept.clone(), copies: seen.copies.clone(), latest }),
             .Err(e) => try write_free(place.home, "free.json", FreeSeen { looked_at: .Some(now_ms()), failed: .Some(e.message.clone()), latest }),
@@ -358,9 +449,16 @@ priv fn stayed_text(own: vstack.disk.Found, went: Went) -> str {
 }
 
 /// Deletes what the person has confirmed, and writes down what went and how it comes back. What cannot go stays and
-/// says why.
+/// says why. A look that goes on, in whatever process, leaves it.
 pub fn delete_free(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
-    let lock = take_turn(place.home)?
+    let wanted = take_within(place.home, WANTED, TURN_WAIT_MS, "something is already being deleted; wait until it ends")?
+    let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try delete_in_turn(place, ids, progress, stopping)
+    std.sys.Fs.Lock.release(move wanted)
+    done?
+}
+
+priv fn delete_in_turn(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
+    let lock = take_within(place.home, TURN, LEAVE_WAIT_MS, "another vstack is looking at what can be deleted and does not leave it; try again in a moment")?
     let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try delete_alone(place, ids, progress, stopping)
     std.sys.Fs.Lock.release(move lock)
     done?
@@ -375,7 +473,7 @@ priv fn delete_alone(place: FreePlace, ids: Vec<str>, progress: Progress, stoppi
     let out: Vec<vstack.contracts.FreeGone> = []
     for at in 0..chosen.len() {
         let own = chosen[at]
-        progress.say(at, chosen.len(), own.thing.name)
+        progress.say(place.home, true, at, chosen.len(), own.thing.name)
         let went = delete_found(place, keep, own, mut asker, stopping)
         let gone = vstack.contracts.FreeGone {
             at: now_ms(), group: own.thing.group, name: own.thing.name.clone(), path: own.thing.path.clone(), bytes: went.bytes, count: went.count
@@ -448,9 +546,11 @@ pub fn Freeing.release(move freeing: Freeing) {
     std.sync.Channel.release(move jobs)
 }
 
-/// What is known now. It is looked at again by itself when that was long ago.
+/// What is known now. It is looked at again by itself when that was long ago and nobody is at it.
 fn Freeing.report(freeing: Freeing) -> vstack.contracts.FreeReport needs { vstack.disk.DiskSystem, std.sys.Fs, std.sys.Clock } {
-    if is_old(freeing.place.home, now_ms()) && freeing.progress.now().1 is .None { freeing.look() }
+    let known = free_report(freeing.place, freeing.progress)
+    if known.doing is .Some(_) || freeing.progress.now().1 is .Some(_) || !is_old(freeing.place.home, now_ms()) { return known }
+    freeing.look()
     free_report(freeing.place, freeing.progress)
 }
 
@@ -470,7 +570,9 @@ fn Freeing.work(freeing: Freeing, stopping: std.sync.Channel<bool>) needs { Free
             .None => break,
             .Some(.Look) => {
                 let done: Result<(), vstack.contracts.VstackError> = try look_for_free(freeing.place, freeing.progress, stopping)
-                freeing.progress.end(false, problem_of(done))
+                // Another process is at it, and what it finds is for everybody.
+                let elsewhere = if done is .Err(e) { e.code == BUSY } else { false }
+                freeing.progress.end(false, if elsewhere { .None } else { problem_of(done) })
             }
             .Some(.Delete { ids }) => {
                 let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try delete_free(freeing.place, ids, freeing.progress, stopping)
@@ -485,8 +587,10 @@ priv fn problem_of<T>(done: Result<T, vstack.contracts.VstackError>) -> Option<s
 /// The person has seen what an agent asked for and does not want it asked again.
 pub fn forget_asked(home: str) needs { std.sys.Fs } fails { vstack.contracts.VstackError } { write_free(home, "free-asked.json", AskedFor { ids: [] })? }
 
-/// What was found the last time, looking first if that was long ago or was never.
-pub fn free_or_look(place: FreePlace, again: bool, progress: Progress, stopping: std.sync.Channel<bool>) -> vstack.contracts.FreeReport needs { Freer } fails { vstack.contracts.VstackError } {
-    if again || is_old(place.home, now_ms()) { look_for_free(place, progress, stopping)? }
-    free_report(place, progress)
+/// Since when somebody has to have looked for what is known to do, none when nobody has to look now: it is recent, or
+/// somebody is at it. With `again` what was found until now does not do.
+pub fn look_needed(home: str, known: vstack.contracts.FreeReport, again: bool) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    if known.doing is .Some(_) || !(again || is_old(home, now)) { return .None }
+    .Some(if again { now } else { now - FOUND_FOR_MS })
 }
