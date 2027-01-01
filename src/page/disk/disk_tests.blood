@@ -31,7 +31,7 @@ priv fn disk_report(free: i64) -> vstack.contracts.DiskReport {
     let low = free < 50
     let before = free + 38
     vstack.contracts.DiskReport {
-        disks: [vstack.contracts.DiskName { name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 1000 * DISK_GB, free: free * DISK_GB, limit: 50 * DISK_GB
+        disks: [vstack.contracts.DiskName { name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 1000 * DISK_GB, free: free * DISK_GB, limit: 50 * DISK_GB, fast: 20 * DISK_GB, when_low: .Notice
         on: true, running: true, reading: .None, failed: .None, as_of: .Some(DISK_NOW - 4_000), kinds: [30 * DISK_GB, 0, 0, 0, 10 * DISK_GB, 0, 0, 60 * DISK_GB, 500 * DISK_GB], folder: .Some(disk_folder("C:\\"))
         lately: if low { .Hour } else { .Day }
         then: .Some(vstack.contracts.DiskPoint { at: DISK_NOW - (if low { 3_600_000 } else { 86_400_000 }), free: before * DISK_GB })
@@ -244,4 +244,39 @@ test "sizes, times and marks are said short" {
     assert vstack.page.disk_words.marks(312 * DISK_GB, 336 * DISK_GB, false) == [310 * DISK_GB, 320 * DISK_GB, 330 * DISK_GB, 340 * DISK_GB]
     assert vstack.page.disk_words.marks(24 * DISK_GB, 75 * DISK_GB, true) == [0, 25 * DISK_GB, 50 * DISK_GB, 75 * DISK_GB]
     assert vstack.page.disk_words.is_in("C:\\Code", "C:\\Code\\a") && !vstack.page.disk_words.is_in("C:\\Code", "C:\\Codes")
+}
+
+test "the warning leads to free up space, and says when the space runs out" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.disk(width, disk_report(24))
+        assert d.words().contains("At this pace it runs out in under an hour.")
+        let place = if width > 1000.0 { disk_place().child("warning") } else { disk_place().child("warning").child("actions") }
+        assert d.click(place.child("free").child("hit")) && d.s.disk.free.open
+    }
+    let soon = |free: i64, fell: i64| vstack.page.disk_words.low_text(vstack.contracts.DiskLow { grew: .None, free: free * DISK_GB, then: .Some(vstack.contracts.DiskPoint { at: DISK_NOW - 3_600_000, free: (free + fell) * DISK_GB }), ..low_of(free) })
+    assert soon(100, 20).ends_with("At this pace it runs out in about 5 h.")
+    assert !soon(120, 20).contains("runs out")
+}
+
+test "the warnings are told on the screen, each choice as it is pressed" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.disk(width, disk_report(312))
+        assert d.click(disk_place().child("title").child("warnings").child("hit"))
+        for words in ["Warn when free space is under", "Warn when this much goes in an hour", "When it warns", "Only warn", "New chat", "Never", "200 GB"] { assert d.words().contains(words) }
+        d.send(.Disk(.Set(vstack.contracts.DiskSettings { when_low: .Some(.Thread) })))
+        let (key, path, body) = d.only_call()
+        assert path == "/api/disk/warnings" && body.contains("\"when_low\":\"thread\"")
+        assert d.words().contains("It also opens a chat in T3 Code")
+        let kept = disk_report(312)
+        kept.when_low = .Thread
+        d.send(.Answered(key, 200, std.json.encode(kept)))
+        d.told_disk("/api/disk", kept)
+        assert d.s.disk.saving is .None && d.words().contains("It also opens a chat in T3 Code")
+        // One that does not go through is said, and the screen goes back to what is kept.
+        d.send(.Disk(.Set(vstack.contracts.DiskSettings { limit: .Some(10 * DISK_GB) })))
+        d.send(.Answered(d.only_call().0, 500, "{\"error\":\"the file is in use\"}"))
+        assert d.words().contains("The file is in use") && (d.s.disk.report ?? kept).limit == 50 * DISK_GB
+        d.send(.Close)
+        assert !d.words().contains("Warn when free space is under")
+    }
 }
