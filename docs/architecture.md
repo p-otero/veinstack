@@ -823,8 +823,8 @@ motor; quien vigila es siempre `vstack serve`.
 llevan un triángulo en «Disk», y en el móvil también en el botón del menú. La página pregunta a `/api/disk/low` cada
 30 segundos y al volver a verse. Se dice en voz alta una vez, y otra solo después de haber recuperado 10 GB.
 
-**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora (`--warn-drop <GB>`, 0 para nunca) aunque quede de sobra; entonces
-no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
+**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora, o si al ritmo de esa hora se acaba en menos de 6 h
+(`--warn-drop <GB>`, 0 para ninguna de las dos), aunque quede de sobra; entonces no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
 dice que queda poco, y se vuelve a decir en voz alta.
 
 - Lo libre se pregunta a Windows, así que avisa aunque nadie vigile el disco. Entonces no sabe qué carpeta creció. Un
@@ -836,12 +836,15 @@ dice que queda poco, y se vuelve a decir en voz alta.
   puede reconocer por la carpeta. El motor no sabe nada de tareas.
 - `vstack disk` y `vstack status` dicen lo mismo en una línea, y `vstack disk --json` en `low`; por MCP, con las mismas órdenes.
 
-**Qué más se hace** lo elige la persona con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
+La persona cambia las tres cosas en la pantalla, con «Warnings» (`POST /api/disk/warnings`, los mismos ficheros que las
+órdenes, así que `vstack disk watch` dice lo mismo), y la franja del aviso lleva a «Free up space».
+
+**Qué más se hace** lo elige la persona, ahí o con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
 escribe al chat que coordina el proyecto dueño de la carpeta; `thread` abre un chat de T3 Code que lo mira. A los dos se les
 pide que no borren, muevan ni paren nada.
 
 - Lo hace `vstack serve`, que mira cada minuto. Una vez por aviso, y otra si pasa de bajar deprisa a quedar poco. Vuelve a ser
-  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido.
+  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido y faltan más de 12 h para que se acabe.
 - Lo hecho está en `~/.veinstack/disk/reacted.json`, escrito antes de enviar: ni un reinicio ni un corte repiten un mensaje.
   Con T3 Code cerrado prueba cada 5 minutos mientras dure el aviso. Un chat que quizá se abrió no se abre otra vez.
 - La dueña es la del intento que trabaja en la carpeta, o la que la tiene en su repositorio o en un worktree. Si no es de ninguna,
@@ -891,6 +894,20 @@ En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos;
 `freed.jsonl`, lo borrado con lo que lo devuelve (para una copia, su `git worktree add` completo), que se ve en
 «What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
 vez.
+
+**Contestar nunca espera a un repaso.** `vstack disk free`, también por MCP, dice la última lista y de cuándo es. Si tiene
+más de 15 minutos, no la hay o se pide `--again`, arranca el repaso en otro proceso, fuera del grupo con el que T3 Code
+cierra a un agente, y cortar a quien pregunta no lo corta. El tablero lo hace en su propio proceso. Todos comparten los
+ficheros de `~/.veinstack/disk`:
+
+- quien repasa o borra tiene el cerrojo `free`, así que hay un solo repaso para todos. Windows lo suelta si el proceso
+  muere: la lista de antes sigue y la siguiente pregunta arranca otro;
+- `free-doing.json` dice por dónde va, y solo vale mientras ese cerrojo está cogido;
+- quien va a borrar coge antes `free-wanted`. El repaso lo mira cada cuarto de segundo, también dentro de una carpeta
+  grande, y se va sin escribir nada.
+
+Un corte en el primer segundo, antes de que Windows cree el proceso, puede dejar el repaso sin empezar; lo arranca la
+siguiente pregunta.
 
 Lo que no sabe:
 

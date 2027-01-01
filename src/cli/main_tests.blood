@@ -396,3 +396,64 @@ test "who is not a person at a terminal asks for it and deletes nothing" {
         assert json.contains("\"asked\":[\"abc123\"]") && json.contains("\"copies\":null")
     }
 }
+
+test "answer reads a saved answer by parts, searches it, and refuses paths outside its folder" {
+    provide { NoGit, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.DnsLookup, vstack.sqlite.Sys, vstack.boarddata.Icu, vstack.board.ErrorStream, vstack.board.WindowsProcesses, vstack.disk.WindowsDisk, vstack.desktop.Links, vstack.video.MediaFoundationNative, vstack.update.Registry, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-answer-cmd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let answers = child_path(home, "answers")
+        std.sys.Fs.make_dir_all(answers)?
+        let name = "1700000000000-task-list.txt"
+        let file = child_path(answers, name)
+        let text = "0123456789\nline two with AÑO\nline three needle\n"
+        std.sys.write_text(file.clone(), text)?
+        let first = ran(["answer", name.clone(), "--from", "0", "--count", "11"], home, "")?
+        assert first.code == 0 && first.out.starts_with("0123456789\n")
+        assert first.out.contains("(bytes 0-11 of ${text.len()}; next: vstack answer $name --from 11 --count 11)")
+        let second = ran(["answer", name.clone(), "--from", "11", "--count", "18"], home, "")?
+        assert second.code == 0 && second.out.starts_with("line two with AÑO\n")
+        let whole = ran(["answer", file.clone(), "--from", "11", "--count", "5"], home, "")?
+        assert whole.code == 0 && whole.out.starts_with("line \n")
+        let found = ran(["answer", name.clone(), "--search", "ano"], home, "")?
+        assert found.code == 0 && found.out == "@11: line two with AÑO\n(1 matching line)\n"
+        let snippet_file = child_path(answers, "long.txt")
+        std.sys.write_text(snippet_file, "${std.text.repeat("x", 300)}needle${std.text.repeat("y", 300)}")?
+        let snippet = ran(["answer", "long.txt", "--search", "NEEDLE"], home, "")?
+        assert snippet.code == 0 && snippet.out.contains("@0: …") && snippet.out.contains("needle") && snippet.out.len() < 500
+        let outside = child_path(dir.path(), "outside.txt")
+        std.sys.write_text(outside.clone(), "secret")?
+        let refused = ran(["answer", outside], home, "")?
+        assert refused.code == 1 && refused.err.contains("only answers inside")
+        let traversal = ran(["answer", "../outside.txt"], home, "")?
+        assert traversal.code == 1 && traversal.err.contains("only answers inside")
+        let missing = ran(["answer", "missing.txt"], home, "")?
+        assert missing.code == 1 && missing.err.contains("no answer 'missing.txt'")
+        let bad_from = ran(["answer", name.clone(), "--from", "9999"], home, "")?
+        assert bad_from.code == 2 && bad_from.err.contains("--from is past the end")
+        let bad_count = ran(["answer", name, "--count", "0"], home, "")?
+        assert bad_count.code == 2 && bad_count.err.contains("--count must be at least 1")
+    }
+}
+
+test "task list searches titles without case or accents, also by status and as json" {
+    provide { NoGit, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.DnsLookup, vstack.sqlite.Sys, vstack.boarddata.Icu, vstack.board.ErrorStream, vstack.board.WindowsProcesses, vstack.disk.WindowsDisk, vstack.desktop.Links, vstack.video.MediaFoundationNative, vstack.update.Registry, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-task-search")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        register(home)?
+        assert ran(["task", "add", "--project", "havana", "--title", "Revisar el año nuevo", "--goal", "g", "--acceptance", "ok"], home, "")?.code == 0
+        assert ran(["task", "add", "--project", "havana", "--title", "Pintar la pared", "--goal", "año", "--acceptance", "ok"], home, "")?.code == 0
+        assert ran(["task", "add", "--project", "havana", "--status", "proposed", "--title", "Plano del puerto", "--goal", "g", "--acceptance", "ok"], home, "")?.code == 0
+        let found = ran(["task", "list", "--project", "havana", "--search", "ANO"], home, "")?
+        assert found.code == 0 && found.out.contains("HV-001") && found.out.contains("HV-003") && !found.out.contains("HV-002")
+        let accented = ran(["task", "list", "--project", "havana", "--search", "PLÁNO"], home, "")?
+        assert accented.code == 0 && accented.out.contains("HV-003") && !accented.out.contains("HV-001") && !accented.out.contains("HV-002")
+        let todo = ran(["task", "list", "--project", "havana", "--status", "todo", "--search", "ano"], home, "")?
+        assert todo.code == 0 && todo.out.contains("HV-001") && !todo.out.contains("HV-002") && !todo.out.contains("HV-003")
+        let json = ran(["task", "list", "--project", "havana", "--status", "todo", "--search", "ano", "--json"], home, "")?
+        assert json.code == 0 && json.out.starts_with("[{") && json.out.contains("\"key\":\"HV-001\"") && !json.out.contains("HV-002") && !json.out.contains("HV-003")
+        let none = ran(["task", "list", "--project", "havana", "--search", "nada"], home, "")?
+        assert none.code == 0 && none.out == "no tasks\n"
+    }
+}
