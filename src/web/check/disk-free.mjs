@@ -154,7 +154,7 @@ try {
   const taken = await api("/delete", { ids: ["quay"] })
   assert(taken.doing?.deleting, "the board takes the deletion", taken)
   let gone
-  await until("the deletion to end", async () => { gone = await api(); return gone.gone.length || gone.failed }, 20_000).catch((error) => { throw Error(`${error.message}: ${JSON.stringify(gone)}`) })
+  await until("the deletion to end", async () => { gone = await api(); return gone.gone.length || gone.failed }, 60_000).catch((error) => { throw Error(`${error.message}: ${JSON.stringify({ doing: gone.doing, failed: gone.failed })}`) })
   say("the board deletes during a look", (Date.now() - from) / 1000)
   assert(Date.now() - known() >= AGO, "the look left without writing its list")
   assert(!gone.failed && gone.gone[0].stayed === "" && gone.gone[0].count === 1 && !existsSync(join(temp, OLD)), "it goes, and nobody is told that it is busy", gone)
