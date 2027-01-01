@@ -148,6 +148,17 @@ const CASES = {
     await step("PageUp", 33, (at) => at < down, "goes back")
     await step("ArrowDown", 40, (at) => at > 0, "goes a little down")
     await step("ArrowUp", 38, (at) => at === 0, "goes back")
+    await press(page, "Board")
+    await page.click(1150, 20)
+    const card = await box(page, "TDW-010")
+    await page.key("PageDown", { vk: 34 })
+    await page.settle(250)
+    const moved = await box(page, "TDW-010")
+    assert(moved.top < card.top - 20, "PageDown moves the board", card.top - moved.top)
+    await page.key("PageUp", { vk: 33 })
+    await page.settle(250)
+    const back = await box(page, "TDW-010")
+    assert(Math.abs(back.top - card.top) < 1.5, "PageUp brings the board back", back.top - card.top)
     const kept = await page.evaluate(`(() => {
       const free = (key, more) => { const e = new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true, ...more }); document.getElementById('surface').dispatchEvent(e); return !e.defaultPrevented }
       return ['f', 'p', 'r', 't', 'w', 'l', 'a', 'c', '+', '-', '0', 'Tab'].filter(key => !free(key)).concat(['F5', 'F12', 'F11'].filter(key => !free(key, { ctrlKey: false })))

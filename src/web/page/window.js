@@ -17,7 +17,7 @@ import { localZone } from './zone.js'
 
 const RELAY = '\uE800'
 const COMMAND = 1, SHIFT = 2, ALT = 4
-const KEYS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight: 63235, Home: 63273, End: 63275, Delete: 63272, Enter: 13, Tab: 9, F8: 63243 }
+const KEYS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight: 63235, Home: 63273, End: 63275, PageUp: 63276, PageDown: 63277, Delete: 63272, Enter: 13, Tab: 9, F8: 63243 }
 /** What stays with the browser and the fields even if a view asks for it. */
 const BROWSER = new Set([...'acfjlnoprtuvwxz0123456789+-='])
 /** The only keys the page takes with Alt: the others are the browser's or write a letter. */
@@ -37,7 +37,7 @@ const isTyping = node => node?.tagName === 'INPUT' || node?.tagName === 'TEXTARE
 
 /** Leaves to a field the keys that move or edit inside it. */
 const editsField = (e, command) => isTyping(e.target) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End'
-  || e.key === 'Delete' || (e.key === 'Enter' && e.shiftKey) || (command && e.key.startsWith('Arrow')))
+  || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Delete' || (e.key === 'Enter' && e.shiftKey) || (command && e.key.startsWith('Arrow')))
 
 const relayed = (e, takes) => {
   const command = isMac ? e.metaKey : e.ctrlKey
@@ -51,6 +51,8 @@ const relayed = (e, takes) => {
   if (command && key.length === 1) return !BROWSER.has(key) && takes(key.codePointAt(0), mods) ? { mods, code: key.codePointAt(0) } : null
   const code = KEYS[e.key]
   if (!code) return null
+  // The host scrolls the page for the page keys; a view that asks for them takes them first.
+  if ((e.key === 'PageUp' || e.key === 'PageDown') && !takes(code, mods)) return null
   if (e.key === 'Enter') return !e.repeat && (command ? takes(code, mods) : isTyping(e.target)) ? { mods, code } : null
   if (e.key === 'Tab') return !command && takes(code, mods) ? { mods, code } : null
   return { mods, code }
