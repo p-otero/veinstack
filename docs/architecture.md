@@ -877,6 +877,21 @@ Lo que no sabe:
 - pnpm enlaza el mismo fichero en varios sitios. Borrar uno de ellos libera menos de lo que dice la pantalla.
 - Lo que ocupa una copia que se queda solo se sabe con el disco vigilado.
 
+### Mirar antes
+
+En «Free up space», bajo «Look first», la persona ve los ficheros de más de 1 GB y lo que hay en la Papelera. VeinStack no
+dice que nada de esto sea seguro, y nada viene marcado.
+
+- **Ficheros enormes.** Se buscan solo en las carpetas cuyos ficheros suman 1 GB según el motor (`disk/free/huge.blood`),
+  así que hace falta que el disco se haya leído. No salen los de Windows y los programas, los de `.git`, los discos de WSL y
+  Docker ni lo privado de VeinStack, T3 Code y `.ssh`.
+- **A la Papelera**, con la función de Windows (`disk/free/bin.blood`). Antes se comprueba que el fichero sea el mismo que
+  se listó y que quepa: si la Papelera del disco está apagada, no le cabe o la ruta pasa de 259, Windows lo borraría para
+  siempre, así que se queda y se dice por qué. Después se comprueba que la Papelera lo tenga.
+- **Vaciarla** es otra confirmación y borra solo lo que se listó, por sus identificadores: lo que llega después se queda.
+- El borrado de «lo seguro» no acepta nada de estos dos grupos, y un agente no puede pedirlos: no salen en
+  `vstack disk free`.
+
 ## Cambios grandes
 
 La lista de ficheros llega entera y el parche de cada uno se pide al verlo, sin el tope de 2 MB o 300 ficheros

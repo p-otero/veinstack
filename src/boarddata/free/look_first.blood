@@ -1,0 +1,130 @@
+/// What the person looks at first: the huge files, which go to the Recycle Bin, and what is in it, which is emptied with
+/// a confirmation of its own. Nothing of this is ever told to be safe, and only what was listed goes, by its id.
+namespace vstack.boarddata
+
+/// How many huge files are told.
+priv const HUGE_TOLD: u64 = 500
+
+/// What is never offered as a huge file, besides what is of Windows.
+priv fn private_folders(place: FreePlace) -> Vec<str> needs { std.sys.Fs } {
+    let user = place.homes.user
+    let t3 = std.path.parent_in(.Windows, windows_path(place.t3_state)) ?? "$user\\.t3\\userdata"
+    [windows_path(place.home), t3, "$user\\.ssh", "$user\\.gnupg"]
+}
+
+/// The same file for as long as it neither moves nor changes.
+priv fn huge_id(own: vstack.disk.Huge) -> str { "huge-${vstack.disk.id_of(own.path)}-${own.bytes}-${own.newest}" }
+
+priv fn huge_thing(homes: vstack.disk.Homes, own: vstack.disk.Huge) -> vstack.contracts.FreeThing {
+    vstack.contracts.FreeThing {
+        id: huge_id(own), group: .Huge, name: folder_name(own.path), place: parent_place(homes, own.path), path: own.path.clone(), why: "", back: ""
+        bytes: own.bytes.to_i64(), count: 1, at: .Some(own.newest)
+    }
+}
+
+/// The huge files, and whether no disk has been read yet.
+priv fn huge_now(place: FreePlace) -> (Vec<vstack.contracts.FreeThing>, bool) needs { vstack.disk.DiskSystem, std.sys.Fs, std.sys.Clock } {
+    let found: Result<vstack.disk.HugeFiles, vstack.disk.DiskError> = try vstack.disk.huge_files(place.home, private_folders(place))
+    match move found {
+        .Ok(own) => ([huge_thing(place.homes, own.files[i]) for i in 0..std.num.min(own.files.len(), HUGE_TOLD)], !own.read),
+        .Err(_) => ([], true),
+    }
+}
+
+priv fn bin_thing(homes: vstack.disk.Homes, item: vstack.disk.BinItem) -> vstack.contracts.FreeThing {
+    vstack.contracts.FreeThing {
+        id: "bin-${vstack.disk.id_of(item.content)}", group: .Bin, name: folder_name(item.from), place: parent_place(homes, item.from), path: item.from.clone(), why: if item.folder { "Folder" } else { "" }, back: ""
+        bytes: item.bytes.to_i64(), count: 1, at: .Some(item.deleted)
+    }
+}
+
+priv fn bin_now(homes: vstack.disk.Homes) -> Vec<vstack.contracts.FreeThing> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    [bin_thing(homes, item) for item in vstack.disk.bin_items()]
+}
+
+/// Why a huge file that was listed does not go, asked for just before it does.
+priv fn changed(place: FreePlace, own: vstack.contracts.FreeThing) -> Option<str> needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    if vstack.disk.is_not_offered(own.path, private_folders(place)) { return .Some("it is never moved from here") }
+    let seen: Result<Option<vstack.disk.Thing>, vstack.disk.DiskError> = try vstack.disk.thing_at(own.path)
+    let .Ok(.Some(now)) = seen else { return .Some("it is no longer there") }
+    let same = now.is is .File && own.id == huge_id(vstack.disk.Huge { path: own.path.clone(), bytes: now.bytes, newest: now.newest })
+    if same { .None } else { .Some("it has changed since it was listed") }
+}
+
+/// What was listed with those ids, in the order of the list.
+priv fn chosen_of(list: Vec<vstack.contracts.FreeThing>, ids: Vec<str>) -> Vec<vstack.contracts.FreeThing> fails { vstack.contracts.VstackError } {
+    let chosen: Vec<vstack.contracts.FreeThing> = [one.clone() for one in list if ids.any({ id => id == one.id })]
+    for id in ids { if !chosen.any({ one => one.id == id }) { fail vstack.contracts.VstackError { code: "not_found", message: "the list has changed; look again" } } }
+    chosen
+}
+
+/// Writes down what went, and keeps what is left of both lists.
+priv fn settle(place: FreePlace, seen: FreeSeen, out: Vec<vstack.contracts.FreeGone>, moved: Vec<str>) needs { vstack.disk.DiskSystem, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for gone in out {
+        try { vstack.disk.add_line(place.home, "freed.jsonl", std.json.encode(gone))? } catch { vstack.disk.DiskError { message } => fail free_failed(message) }
+    }
+    let huge: Vec<vstack.contracts.FreeThing> = [one.clone() for one in seen.huge if !moved.any({ id => id == one.id })]
+    let left = FreeSeen { looked_at: seen.looked_at, failed: .None, found: seen.found.clone(), kept: seen.kept.clone(), copies: seen.copies.clone(), latest: out.len().to_i64(), huge, huge_unread: seen.huge_unread, bin: bin_now(place.homes) }
+    write_free(place.home, "free.json", left)?
+}
+
+/// Sends the huge files that the person has confirmed to the Recycle Bin. What cannot go there stays and says why.
+pub fn move_huge(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
+    let lock = take_turn(place.home)?
+    let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try move_alone(place, ids, progress, stopping)
+    std.sys.Fs.Lock.release(move lock)
+    done?
+}
+
+priv fn move_alone(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
+    let seen = read_seen(place.home)
+    let chosen = chosen_of(seen.huge, ids)?
+    let out: Vec<vstack.contracts.FreeGone> = []
+    let moved: Vec<str> = []
+    for at in 0..chosen.len() {
+        let own = chosen[at]
+        progress.say(at, chosen.len(), own.name)
+        let stayed = if stopping.is_closed() { "vstack was closing" } else if changed(place, own) is .Some(why) { why.clone() } else {
+            let sent: Result<(), vstack.disk.DiskError> = try vstack.disk.move_to_bin(own.path, own.bytes.to_u64())
+            match sent { .Ok(_) => "", .Err(e) => e.message.clone() }
+        }
+        let went = stayed.is_empty()
+        if went { moved.push(own.id.clone()) }
+        out.push(vstack.contracts.FreeGone { at: now_ms(), group: .Huge, name: own.name.clone(), path: own.path.clone(), bytes: if went { own.bytes } else { 0 }, count: if went { 1 } else { 0 }, back: "", stayed })
+    }
+    settle(place, seen, out, moved)?
+    out
+}
+
+/// Deletes for good what the person saw in the Recycle Bin and confirmed. What arrived later stays there.
+pub fn empty_bin(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
+    let lock = take_turn(place.home)?
+    let done: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try empty_alone(place, ids, progress, stopping)
+    std.sys.Fs.Lock.release(move lock)
+    done?
+}
+
+priv fn empty_alone(place: FreePlace, ids: Vec<str>, progress: Progress, stopping: std.sync.Channel<bool>) -> Vec<vstack.contracts.FreeGone> needs { Freer } fails { vstack.contracts.VstackError } {
+    let seen = read_seen(place.home)
+    let chosen = chosen_of(seen.bin, ids)?
+    let there: Map<str, vstack.disk.BinItem> = Map.new()
+    for item in vstack.disk.bin_items() { there.insert("bin-${vstack.disk.id_of(item.content)}", item.clone()) }
+    let (bytes, count) = (0i64, 0i64)
+    let stayed: Vec<str> = []
+    for at in 0..chosen.len() {
+        let own = chosen[at]
+        progress.say(at, chosen.len(), own.name)
+        if stopping.is_closed() { stayed.push("vstack was closing"); break }
+        // One that somebody has restored or emptied meanwhile is nothing to do.
+        let item = there.lookup(own.id) ?? continue
+        let erased: Result<vstack.disk.Erased, vstack.disk.DiskError> = try vstack.disk.erase_from_bin(item)
+        match erased {
+            .Ok(gone) => if gone.left == 0 { bytes += own.bytes; count += 1 } else { stayed.push("some of ${own.name} is still there: ${std.text.join(gone.why, ", ")}") },
+            .Err(e) => stayed.push(e.message.clone()),
+        }
+    }
+    let why = if stayed.is_empty() { "" } else { "${stayed.len()} of ${chosen.len()} stayed: ${stayed[0]}" }
+    let out: Vec<vstack.contracts.FreeGone> = [vstack.contracts.FreeGone { at: now_ms(), group: .Bin, name: "Recycle Bin", path: "", bytes, count, back: "", stayed: why }]
+    settle(place, seen, out, [])?
+    move out
+}

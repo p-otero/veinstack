@@ -1,0 +1,94 @@
+/// The Recycle Bin: what it has, how a file gets into it and how it is emptied. Windows keeps each thing in two parts
+/// of the folder of the person: `$I…` says what it was and `$R…` is it.
+namespace vstack.disk
+
+/// From 1601, in tenths of a microsecond, to 1970.
+priv const BIN_EPOCH_TICKS: i64 = 116_444_736_000_000_000
+/// What Windows can send to the bin: a longer path it would delete for good.
+priv const BIN_PATH_UNITS: u64 = 259
+
+@derive(Eq, Show)
+pub struct BinItem {
+    /// `$I…`, what Windows wrote about it.
+    pub info: str,
+    /// `$R…`, the thing itself.
+    pub content: str,
+    /// Where it was.
+    pub from: str,
+    pub bytes: u64,
+    pub deleted: i64,
+    pub folder: bool,
+}
+
+/// What a `$I` file says: its size, when it was deleted and where it was.
+fn read_info(raw: [u8]) -> Option<(u64, i64, str)> {
+    if raw.len() < 28 { return .None }
+    let version = std.bytes.load_u64_le(raw, 0)
+    let (from, units) = match version {
+        1 => (24u64, 260u64),
+        2 => (28u64, std.bytes.load_u32_le(raw, 24).to_u64()),
+        _ => return .None,
+    }
+    let name: Vec<u16> = []
+    for at in 0..units {
+        if from + 2 * at + 2 > raw.len() { break }
+        let unit = std.bytes.load_u16_le(raw, from + 2 * at)
+        if unit == 0 { break }
+        name.push(unit)
+    }
+    if name.is_empty() { return .None }
+    let deleted = (std.bytes.load_u64_le(raw, 16).to_i64() - BIN_EPOCH_TICKS) / 10_000
+    .Some((std.bytes.load_u64_le(raw, 8), deleted, std.utf16.utf16_to_utf8_lossy(name.view_of())))
+}
+
+/// Everything that is in the Recycle Bin of the person, the biggest first.
+pub fn bin_items() -> Vec<BinItem> needs { DiskSystem, std.sys.Fs } {
+    let out: Vec<BinItem> = []
+    for bin in DiskSystem.bins() {
+        // A disk from which nothing was ever deleted has no folder.
+        let listed: Result<Vec<Thing>, DiskError> = try DiskSystem.things(bin)
+        let .Ok(things) = listed else { continue }
+        let contents: Map<str, bool> = Map.new()
+        for one in things { if one.name.starts_with("$$R") { contents.insert(one.name[2..].clone(), one.is is .Folder) } }
+        for one in things {
+            if !one.name.starts_with("$$I") || !(one.is is .File) { continue }
+            let rest = one.name[2..].clone()
+            let folder = contents.lookup(rest) ?? continue
+            let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(part(bin, one.name))
+            let .Ok(raw) = read else { continue }
+            let (bytes, deleted, from) = read_info(raw.view_of()) ?? continue
+            out.push(BinItem { info: part(bin, one.name), content: part(bin, "$$R$rest"), from, bytes, deleted, folder })
+        }
+    }
+    out.sort_by({ a, b => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { a.content.cmp(b.content) } })
+    out
+}
+
+/// Deletes one thing of the bin for good. What says what it was goes only when all of it has gone.
+pub fn erase_from_bin(item: BinItem) -> Erased needs { DiskSystem } fails { DiskError } {
+    let out = erase_all(item.content)?
+    if out.left == 0 { let info = erase_all(item.info)?; out.left = info.left; out.why = info.why.clone() }
+    out
+}
+
+/// Why a file of that size would not get into the bin, but be deleted for good, now or something older in its place.
+fn no_room(path: str, bytes: u64) -> Option<str> needs { DiskSystem, std.sys.Fs } {
+    if std.utf16.utf8_to_utf16(path).len() > BIN_PATH_UNITS { return .Some("its path is too long for the Recycle Bin") }
+    if path.len() < 3 { return .Some("it is not a file") }
+    let root = path[..3].clone()
+    let .Some(limit) = DiskSystem.bin_limit(root) else { return .Some("Windows would delete it for good: the Recycle Bin of this disk is off") }
+    let there: u64 = 0
+    for item in bin_items() { if same_name(item.content[..3], root) { there += item.bytes } }
+    if bytes > limit { return .Some("it is bigger than what the Recycle Bin keeps, so Windows would delete it for good") }
+    if bytes + there > limit { return .Some("the Recycle Bin has no room for it: empty it first") }
+    .None
+}
+
+/// Sends a file to the Recycle Bin, only when it stays there. It fails, and the file stays, in any other case.
+pub fn move_to_bin(path: str, bytes: u64) needs { DiskSystem, std.sys.Fs } fails { DiskError } {
+    let from = plain(path)
+    if no_room(from, bytes) is .Some(why) { fail not_known(why) }
+    DiskSystem.to_bin(from)?
+    if thing_at(from)? is .Some(_) { fail not_known("it is still there") }
+    if !bin_items().any({ item => same_name(item.from, from) }) { fail not_known("it is no longer there, and the Recycle Bin does not have it") }
+}

@@ -1,0 +1,91 @@
+namespace vstack.disk
+
+priv const ONE_GB: u64 = 1_073_741_824
+
+/// A `$I` file as Windows writes it.
+priv fn bin_info(bytes: u64, from: str) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    raw.push_u64_le(2)
+    raw.push_u64_le(bytes)
+    // 2030-01-01 00:00 UTC.
+    raw.push_u64_le(135_379_296_000_000_000)
+    let name = std.utf16.utf8_to_utf16(from)
+    name.push(0)
+    for byte in 0..4 { raw.push((name.len() >> (8 * byte) & 0xff).to_u8()) }
+    for unit in name { raw.push((unit & 0xff).to_u8()); raw.push((unit >> 8).to_u8()) }
+    raw
+}
+
+/// A Recycle Bin that is a folder of the test, which keeps `limit` bytes. What `goes` says is what it does with what it
+/// is sent: `keeps` it, deletes it `for_good` or `refuses`.
+priv layer FakeBin(bin: str, limit: Option<u64>, goes: str): DiskSystem needs { DiskSystem, std.sys.Fs } {
+    fn bins() -> Vec<str> { [bin.clone()] }
+    fn bin_limit(_root: str) -> Option<u64> { limit }
+    fn to_bin(path: str) fails { DiskError } {
+        if goes == "refuses" { fail DiskError { message: "a program has it open" } }
+        let moved: Result<(), std.sys.IoError> = try {
+            if goes == "for_good" { std.sys.Fs.remove(path)? } else {
+                let name = split_path(path).1
+                std.sys.Fs.rename(path, "$bin\\$$R$name")?
+                std.sys.Fs.write_atomic("$bin\\$$I$name", bin_info(5, path).view_of())?
+            }
+        }
+        if moved is .Err(_) { fail DiskError { message: "the test could not move it" } }
+    }
+    ..
+}
+
+priv fn refused(said: Result<(), DiskError>) -> str { match said { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "a file goes to the bin only when it stays there, and only what was listed is emptied" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsbin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let bin = "$base\\bin"
+        std.sys.Fs.make_dir_all(bin)?
+        put("$base\\files\\film.mov", "12345")?
+        provide { FakeBin(bin, .None, "keeps") } { assert refused(try move_to_bin("$base\\files\\film.mov", 5)).contains("the Recycle Bin of this disk is off") }
+        provide { FakeBin(bin, .Some(4), "keeps") } { assert refused(try move_to_bin("$base\\files\\film.mov", 5)).contains("bigger than what the Recycle Bin keeps") }
+        provide { FakeBin(bin, .Some(ONE_GB), "refuses") } { assert refused(try move_to_bin("$base\\files\\film.mov", 5)) == "a program has it open" }
+        let long = "$base\\files\\${"x".repeat(260)}"
+        provide { FakeBin(bin, .Some(ONE_GB), "keeps") } { assert refused(try move_to_bin(long, 5)).contains("too long") }
+        assert is_here("$base\\files\\film.mov")
+        provide { FakeBin(bin, .Some(12), "keeps") } {
+            assert refused(try move_to_bin("$base\\files\\film.mov", 5)) == ""
+            assert !is_here("$base\\files\\film.mov")
+            let items = bin_items()
+            assert items.len() == 1 && items[0].from == "$base\\files\\film.mov" && items[0].bytes == 5 && !items[0].folder && items[0].deleted == 1_893_456_000_000
+            // With 5 of its 12 bytes taken there is no room for 8: Windows would delete something older for good.
+            put("$base\\files\\other.iso", "12345678")?
+            assert refused(try move_to_bin("$base\\files\\other.iso", 8)).contains("no room")
+            assert is_here("$base\\files\\other.iso")
+        }
+        // A file that is gone and not in the bin is never told as moved.
+        put("$base\\files\\gone.bin", "1")?
+        provide { FakeBin(bin, .Some(ONE_GB), "for_good") } { assert refused(try move_to_bin("$base\\files\\gone.bin", 1)).contains("the Recycle Bin does not have it") }
+        // A folder that was deleted before, with a link inside that leads outside of the bin.
+        put("$base\\outside\\kept.txt", "kept")?
+        put("$bin\\$$Rold\\a\\b.txt", "x")?
+        cmd(["mklink", "/J", "$bin\\$$Rold\\link", "$base\\outside"])?
+        std.sys.Fs.write_atomic("$bin\\$$Iold", bin_info(1, "$base\\files\\old").view_of())?
+        put("$bin\\$$Ialone", "not one")?
+        provide { FakeBin(bin, .Some(ONE_GB), "keeps") } {
+            let items = bin_items()
+            assert ["${split_path(one.from).1} ${one.folder}" for one in items] == ["film.mov false", "old true"]
+            let done = erase_from_bin(items[1])?
+            assert done.left == 0
+            assert !is_here("$bin\\$$Rold") && !is_here("$bin\\$$Iold") && is_here("$base\\outside\\kept.txt")
+            assert bin_items().len() == 1 && is_here("$bin\\$$Rfilm.mov")
+        }
+    } }
+}
+
+test "files of Windows, of programs, of git and of virtual disks are never offered as huge" {
+    let never: Vec<str> = ["C:\\Users\\ada\\.veinstack"]
+    let refused_ones: Vec<str> = ["C:\\pagefile.sys", "c:\\hiberfil.sys", "C:\\Windows\\big.dll", "D:\\Program Files (x86)\\game\\data.pak", "C:\\ProgramData\\x\\y.bin", "C:\\$$Recycle.Bin\\S-1\\$$Rx.iso"
+        "C:\\Users\\ada\\AppData\\Local\\wsl\\ext4.vhdx", "C:\\Work\\lumen\\.git\\objects\\pack\\a.pack", "D:\\SteamLibrary\\steamapps\\common\\game\\data.pak", "C:\\Users\\ada\\.veinstack\\big.db"]
+    for path in refused_ones { assert is_not_offered(path, never) }
+    let offered: Vec<str> = ["C:\\big.iso", "C:\\Users\\ada\\Videos\\film.mov", "D:\\Work\\lumen\\models\\a.gguf", "C:\\Users\\ada\\windows\\image.iso"]
+    for path in offered { assert !is_not_offered(path, never) }
+}

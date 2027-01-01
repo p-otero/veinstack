@@ -43,6 +43,19 @@ priv const NORMAL: u32 = 0x80
 priv const EPOCH_TICKS: i64 = 116_444_736_000_000_000
 
 priv const FIXED_DRIVE: u32 = 3
+priv const TOKEN_QUERY: u32 = 0x8
+priv const TOKEN_USER: i32 = 1
+priv const CURRENT_USER: u64 = 0xffff_ffff_8000_0001
+priv const LOCAL_MACHINE: u64 = 0xffff_ffff_8000_0002
+/// RRF_RT_REG_DWORD.
+priv const ONLY_NUMBERS: u32 = 0x10
+priv const EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion"
+/// FO_DELETE.
+priv const DELETE_OPERATION: u64 = 3
+/// FOF_ALLOWUNDO, which is the Recycle Bin, and what keeps Windows from asking or showing anything: FOF_SILENT,
+/// FOF_NOCONFIRMATION, FOF_NOERRORUI and FOF_NO_CONNECTED_ELEMENTS. FOF_WANTNUKEWARNING is the last guard: if the
+/// file would be deleted for good after all, Windows asks the person first.
+priv const TO_BIN_FLAGS: u64 = 0x6454
 priv const PRIORITY_IDLE: i32 = -15
 priv const PRIORITY_NORMAL: i32 = 0
 priv const LOOK_AT_PROCESS: u32 = 0x1000
@@ -68,6 +81,20 @@ pub shareable extern service WindowsDisk {
     priv fn set_attributes(@ptr name: [u16], attributes: u32) -> i32 = "SetFileAttributesW";
     priv fn delete_file(@ptr name: [u16]) -> i32 = "DeleteFileW";
     priv fn remove_folder(@ptr name: [u16]) -> i32 = "RemoveDirectoryW";
+    priv fn this_process() -> u64 = "GetCurrentProcess";
+    priv fn token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    priv fn token_about(token: u64, class: i32, @ptr mut into: [u64], bytes: u32, @ptr mut got: [u32]) -> i32 = "GetTokenInformation";
+    priv fn sid_text(sid: u64, @ptr mut text: [u64]) -> i32 = "ConvertSidToStringSidW";
+    priv fn length(text: u64) -> i32 = "lstrlenW";
+    priv fn copy_from(@ptr mut into: [u16], from: u64, bytes: u64) = "RtlMoveMemory";
+    priv fn free_local(memory: u64) -> u64 = "LocalFree";
+    priv fn heap() -> u64 = "GetProcessHeap";
+    priv fn heap_take(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
+    priv fn heap_give(heap: u64, flags: u32, memory: u64) -> i32 = "HeapFree";
+    priv fn copy_to(to: u64, @ptr from: [u16], bytes: u64) = "RtlMoveMemory";
+    priv fn mount_name(@ptr root: [u16], @ptr mut name: [u16], capacity: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
+    priv fn number(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u32], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
+    priv fn operate(@ptr mut operation: [u64]) -> i32 = "SHFileOperationW";
 }
 
 priv fn wide(text: str) -> Vec<u16> {
@@ -370,6 +397,67 @@ priv fn windows_erase(path: str, is: ThingIs) needs { WindowsDisk } fails { Disk
     if done == 0 { fail DiskError { message: if is_refusal(WindowsDisk.last_error()) { "$path is in use" } else { "$path cannot be deleted" } } }
 }
 
+/// The number of the person, as Windows writes it, which names their folder of each Recycle Bin.
+priv fn person_sid() -> Option<str> needs { WindowsDisk } {
+    let token: [u64; 1] = [0]
+    if WindowsDisk.token(WindowsDisk.this_process(), TOKEN_QUERY, mut token) == 0 { return .None }
+    let about: [u64; 16] = [0; 16]
+    let got: [u32; 1] = [0]
+    let told = WindowsDisk.token_about(token[0], TOKEN_USER, mut about, 128, mut got)
+    let _ = WindowsDisk.close(token[0])
+    if told == 0 { return .None }
+    let text: [u64; 1] = [0]
+    if WindowsDisk.sid_text(about[0], mut text) == 0 { return .None }
+    let length = WindowsDisk.length(text[0]).to_u64()
+    let units: Vec<u16> = Vec.filled(length, 0u16)
+    WindowsDisk.copy_from(mut units[..], text[0], length * 2)
+    let _ = WindowsDisk.free_local(text[0])
+    .Some(std.utf16.utf16_to_utf8_lossy(units.view_of()))
+}
+
+priv fn windows_bins() -> Vec<str> needs { WindowsDisk } {
+    let .Some(sid) = person_sid() else { return [] }
+    ["${disk.root}$$Recycle.Bin\\$sid" for disk in windows_disks()]
+}
+
+priv fn number_of(hive: u64, key: str, name: str) -> Option<u32> needs { WindowsDisk } {
+    let data: [u32; 1] = [0]
+    let size: [u32; 1] = [4]
+    if WindowsDisk.number(hive, wide(key).view_of(), wide(name).view_of(), ONLY_NUMBERS, 0, mut data, mut size) != 0 { return .None }
+    .Some(data[0])
+}
+
+priv fn windows_bin_limit(root: str) -> Option<u64> needs { WindowsDisk } {
+    for hive in [CURRENT_USER, LOCAL_MACHINE] { if (number_of(hive, "$EXPLORER\\Policies\\Explorer", "NoRecycleFiles") ?? 0u32) != 0u32 { return .None } }
+    let volume: [u16; 64] = [0; 64]
+    if WindowsDisk.mount_name(wide(root).view_of(), mut volume, 64) == 0 { return .None }
+    let named = std.utf16.utf16_to_utf8_lossy(volume[..])
+    let from = named.find("{") ?? return .None
+    let to = named.find("}") ?? return .None
+    let key = "$EXPLORER\\Explorer\\BitBucket\\Volume\\${named[from..to + 1]}"
+    if (number_of(CURRENT_USER, key, "NukeOnDelete") ?? 0u32) != 0u32 { return .None }
+    if number_of(CURRENT_USER, key, "MaxCapacity") is .Some(megabytes) { return .Some(megabytes.to_u64() * 1_048_576) }
+    // A disk that nobody has set up takes at least this share of it.
+    let space = windows_space(root) ?? return .None
+    .Some(space.total / 20)
+}
+
+priv fn windows_to_bin(path: str) needs { WindowsDisk } fails { DiskError } {
+    // The list of files ends with two zeros.
+    let from = wide(path.replace("/", "\\"))
+    from.push(0)
+    let bytes = from.len() * 2
+    let heap = WindowsDisk.heap()
+    let list = WindowsDisk.heap_take(heap, 0, bytes)
+    if list == 0 { fail DiskError { message: "there is no memory left" } }
+    WindowsDisk.copy_to(list, from.view_of(), bytes)
+    // SHFILEOPSTRUCTW: the window, what to do, what to, where to, the flags and whether it was left, and two more.
+    let operation: [u64; 7] = [0, DELETE_OPERATION, list, 0, TO_BIN_FLAGS, 0, 0]
+    let failed = WindowsDisk.operate(mut operation)
+    let _ = WindowsDisk.heap_give(heap, 0, list)
+    if failed != 0 || operation[4] >> 32 != 0 { fail DiskError { message: "Windows did not move it to the Recycle Bin: a program has it open, or it may not be moved" } }
+}
+
 pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
     fn disks() -> Vec<Disk> { windows_disks() }
     fn space(root: str) -> Option<Space> { windows_space(root) }
@@ -384,5 +472,8 @@ pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
     fn programs() -> Vec<str> { windows_programs() }
     fn things(folder: str) -> Vec<Thing> fails { DiskError } { windows_things(folder)? }
     fn erase(path: str, is: ThingIs) fails { DiskError } { windows_erase(path, is)? }
+    fn bins() -> Vec<str> { windows_bins() }
+    fn bin_limit(root: str) -> Option<u64> { windows_bin_limit(root) }
+    fn to_bin(path: str) fails { DiskError } { windows_to_bin(path)? }
     fn step_aside(aside: bool) { let _ = WindowsDisk.priority(WindowsDisk.this_thread(), if aside { PRIORITY_IDLE } else { PRIORITY_NORMAL }) }
 }

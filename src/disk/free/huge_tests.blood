@@ -1,0 +1,35 @@
+namespace vstack.disk
+
+/// A computer whose only disk is one folder.
+priv layer OneFolder(root: str): DiskSystem needs { DiskSystem } {
+    fn disks() -> Vec<Disk> { [Disk { name: "H", root: root.clone() }] }
+    ..
+}
+
+test "the huge files come from the folders the engine says are full, and from no disk it has not read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WindowsDisk, vstack.sqlite.Sys } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vshuge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let (root, home) = ("$base\\disk", "$base\\home")
+        put("$root\\a\\small.txt", "x")?
+        put("$root\\a\\b\\keep.txt", "x")?
+        // The space of these is kept for them without writing it, so the test is quick.
+        cmd(["fsutil", "file", "createnew", "$root\\a\\b\\film.mov", "1073741824"])?
+        cmd(["fsutil", "file", "createnew", "$root\\a\\disk.vhdx", "1073741824"])?
+        provide { OneFolder(root) } {
+            let before = huge_files(home, [])?
+            assert !before.read && before.files.is_empty()
+            let stopping = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move stopping)
+            std.sys.Fs.make_dir_all(own_dir(home, "H"))?
+            let watching = begin(home, Disk { name: "H", root: root.clone() }, stopping)?
+            assert watching is .Some(_)
+            if watching is .Some(own) { DiskSystem.close(own.place) }
+            let found = huge_files(home, [])?
+            assert found.read
+            assert ["${one.path} ${one.bytes}" for one in found.files] == ["$root\\a\\b\\film.mov 1073741824"]
+            assert huge_files(home, ["$root\\a\\b"])?.files.is_empty()
+        }
+    } }
+}
