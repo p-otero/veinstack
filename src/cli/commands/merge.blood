@@ -48,6 +48,20 @@ priv fn yes_of(project: vstack.contracts.Project, key: str, work: vstack.work.Me
     yes
 }
 
+/// Nothing has to move only when what is in the main branch already is the work of the task, and not where it began.
+priv fn refuse_elsewhere(cli: Cli, own: Merge) needs { Work } fails { vstack.contracts.VstackError } {
+    let (key, attempt, trunk) = (own.task.key.clone(), own.work.attempt.key.clone(), side_text(own.trunk))
+    let (taken, titles) = vstack.store.others_work(own.project.id, key)?
+    let since = vstack.domain.date_ms(own.work.attempt.started_at) ?? 0
+    for found in vstack.check.checked_outside(cli.home, own.project.prefix, own.trunk, since) {
+        if vstack.work.is_of_another(found.side.name, own.task, taken, titles) { continue }
+        fail vstack.contracts.VstackError { code: "work_elsewhere", message: "$key is not merged and nothing moved: $attempt points at ${side_text(own.work.side)}, which was in $trunk already, but C${found.number} passed on ${side_text(found.side)}, which is not there. If that is its work: vstack attempt update $attempt --branch ${found.side.name} --add-commit ${found.side.sha[..12]}, and merge it again. If it is of something else: vstack task accept $key" }
+    }
+    if vstack.work.is_from_before(own.work) {
+        fail vstack.contracts.VstackError { code: "work_unknown", message: "$key is not merged and nothing moved: $attempt did not say where its work is, and ${side_text(own.work.side)} was there before it. Say its branch: vstack attempt update $attempt --branch <branch>, and merge it again. If it changed nothing: vstack task accept $key --no-merge --reason \"<why>\"" }
+    }
+}
+
 /// One task after another, each into what the one before left. One that cannot be merged does not stop the others: each is looked at
 /// by itself.
 priv fn merge(cli: Cli, a: Args) needs { Work, vstack.work.T3Sender } fails { UsageError, ExitStatus, vstack.contracts.VstackError } {
@@ -77,11 +91,12 @@ priv fn merge_one(cli: Cli, project: vstack.contracts.Project, key: str, said: O
     vstack.work.find_work(mut looked, task)?
     let attempts = vstack.store.list_attempts(project.id, key)?
     let config = vstack.sources.load_project_config(cli.home, project.prefix)?
-    let work = vstack.work.work_to_merge(vstack.work.repositories_of(project)?, task, attempts)?
-    let trunk = local_trunk(work.root, config.default_branch)?
+    let trunk = local_trunk(project.root_path, config.default_branch)?
+    let work = vstack.work.work_to_merge(vstack.work.repositories_of(project)?, task, attempts, trunk.name)?
     let yes = yes_of(project, task.key, work, attempts, said)?
     let own = Merge { project: project.clone(), task: task.clone(), work: work.clone(), trunk: trunk.clone(), yes }
     if vstack.sources.is_landed(work.root, trunk.sha, work.side.sha) {
+        refuse_elsewhere(cli, own)?
         let closed = settle(cli, own, .None)?
         let text = "${task.key} is DONE: ${side_text(work.side)} was in ${side_text(trunk)} already.${closed.more}"
         return MergeView { task: task.key, merged: true, branch: .Some(work.side), trunk: .Some(trunk), text }
