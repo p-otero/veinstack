@@ -873,6 +873,20 @@ En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos;
 «What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
 vez.
 
+**Contestar nunca espera a un repaso.** `vstack disk free`, también por MCP, dice la última lista y de cuándo es. Si tiene
+más de 15 minutos, no la hay o se pide `--again`, arranca el repaso en otro proceso, fuera del grupo con el que T3 Code
+cierra a un agente, y cortar a quien pregunta no lo corta. El tablero lo hace en su propio proceso. Todos comparten los
+ficheros de `~/.veinstack/disk`:
+
+- quien repasa o borra tiene el cerrojo `free`, así que hay un solo repaso para todos. Windows lo suelta si el proceso
+  muere: la lista de antes sigue y la siguiente pregunta arranca otro;
+- `free-doing.json` dice por dónde va, y solo vale mientras ese cerrojo está cogido;
+- quien va a borrar coge antes `free-wanted`. El repaso lo mira cada cuarto de segundo, también dentro de una carpeta
+  grande, y se va sin escribir nada.
+
+Un corte en el primer segundo, antes de que Windows cree el proceso, puede dejar el repaso sin empezar; lo arranca la
+siguiente pregunta.
+
 Lo que no sabe:
 
 - Un programa que tiene abierto un fichero de una carpeta sin ejecutarse desde ella solo se nota al cambiarle el nombre o
