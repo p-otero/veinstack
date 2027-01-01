@@ -251,6 +251,21 @@ for (const known of [true, false]) {
     own.close()
   })
 }
+story("shared: a yes alone closes nothing whose place nobody said", () => {
+  const own = sharing("cape", "CP", true)
+  const waits = (key, ...why) => { has(own.ok("task", "accept", key, "--said", "vale"), "approved, not DONE yet", ...why); same(own.status({ key }), "review", "it is not done") }
+  const joins = (key, number, name) => { own.ok("attempt", "update", `${key}-${number}`, "--branch", name); own.git("merge", "-q", "--no-ff", name); own.ok("coordinate"); same(own.status({ key }), "done", "it closes once its branch is in") }
+  const lost = own.add("lost"), chat = own.hand(lost, "A1"), tree = own.tree("feat/one"); own.write(tree, "one.txt", "1\n"); own.report(own.root, chat, lost, "A1")
+  waits(lost, `${lost}-A1 did not say where its work is`, `vstack attempt update ${lost}-A1 --branch`); joins(lost, "A1", "feat/one")
+  // The first is in by hand, and the repair says main and works in a third branch.
+  const again = own.add("again"), first = own.hand(again, "A1", ["--worktree"]), kept = own.tree("feat/two"); own.write(kept, "two.txt", "2\n"); own.report(kept, first, again, "A1")
+  own.ok("task", "reject", again, "--comment", "more"); const second = own.hand(again, "A2"); own.git("merge", "-q", "--no-ff", "feat/two")
+  own.write(own.tree("fix/third"), "three.txt", "3\n"); own.report(own.root, second, again, "A2"); own.ok("attempt", "update", `${again}-A2`, "--branch", "main")
+  waits(again, `${again}-A2 did not say where its work is`); joins(again, "A2", "fix/third")
+  const main = own.add("main"), on = own.hand(main, "A1"); own.write(own.root, "four.txt", "4\n"); own.report(own.root, on, main, "A1")
+  own.ok("task", "accept", main, "--said", "vale"); same(own.status({ key: main }), "done", "what was done in main closes with the yes")
+  own.close()
+})
 story("shared: a check with the branches of several tasks stops none that is already in", () => {
   const cove = project("cove", "CV"), a = cove.task("a", "a.txt", "a\n"), b = cove.task("b", "b.txt", "b\n")
   has(cove.check(a, b), "PASS"); cove.git("merge", "-q", "--squash", a.branch); cove.git("commit", "-qm", "Both"); has(cove.ok("merge", a.key, "--said", "vale"), "is DONE", "already")

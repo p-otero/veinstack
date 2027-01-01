@@ -438,6 +438,9 @@ Review con `tasks.approved_at`, y no hace falta nada más: se cierra sola.
 - **`git_landed.blood` decide si un commit está en una rama**, de lo más barato a lo más caro: es su antepasado; `git cherry` da
   cada commit por aplicado; juntarlo no añade nada; alguien lo copió con el mismo autor, fecha y título, en los mismos archivos y con todas las líneas que añade; o todo lo de la rama
   junto es un solo commit. Un squash en el que hubo que resolver un conflicto no se reconoce.
+- **Decir solo la carpeta compartida o la rama principal no es decir dónde está el trabajo** (`landed.blood`). Un intento terminado así,
+  sin commits, no cierra la tarea: cuenta la rama del anterior si se movió, y si no, se dice qué intento falta por apuntar y cómo.
+  En la principal tampoco cuentan los commits de otro intento que acabó antes ni los de una fusión (`landing_round.blood`).
 - **Las subtareas que la persona da por hechas dentro** (al aprobar en el tablero) se cierran con el padre, cuando este llega a la
   rama: hasta entonces siguen abiertas.
 - **Con varios repositorios tiene que estar en todos.** Una tarea sin código, o cuya carpeta no tiene git, se cierra al aprobarla.

@@ -7,9 +7,51 @@ pub struct Whereabouts {
     pub found: Vec<FoundBranch>,
 }
 
+/// What an attempt that says the main branch did itself there, of the `commits` it recorded: that branch moves while an agent is
+/// at work, and what others brought meanwhile was written down too. `before` are those of the attempts before it.
+priv fn own_commits(root: str, commits: Vec<str>, before: Vec<str>, claims: Vec<vstack.store.Claim>, ended_at: Option<str>) -> Vec<str> needs { vstack.sources.Git } {
+    let end: Option<i64> = if ended_at is .Some(at) { vstack.domain.date_ms(at) } else { .None }
+    let out: Vec<str> = []
+    for sha in commits {
+        if before.any({ other => vstack.domain.same_commit(other, sha) }) { continue }
+        // Of two tasks at work there at once, the one that ended later also recorded what the other did.
+        let taken = false
+        for claim in claims {
+            if taken || !vstack.domain.same_commit(claim.sha, sha) { continue }
+            let .Some(at) = claim.ended_at.clone() else { continue }
+            taken = end is .None || (vstack.domain.date_ms(at) ?? 0) < (end ?? 0)
+        }
+        if !taken && resolve_commit(root, "$sha^2") is .None { out.push(sha.clone()) }
+    }
+    out
+}
+
+/// The attempts of a task without the commits of somebody else, only to judge where its work is.
+priv fn without_foreign(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> Vec<vstack.contracts.Attempt> needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = trunks.all.clone()
+    let claims = vstack.store.others_commits(all.project.id, task.key)?
+    let before: Vec<str> = []
+    let out: Vec<vstack.contracts.Attempt> = []
+    for attempt in attempts {
+        let own = attempt.clone()
+        if !(own.kind is .Integration) {
+            let root = root_of(all, attempt, attempts)
+            if !own.commits.is_empty() && own.branch is .Some(_) && own.branch == view_at(mut trunks, root).trunk { own.commits = own_commits(root, attempt.commits, before, claims, attempt.ended_at) }
+            for other in mut own.other_repositories {
+                if !other.commits.is_empty() && other.branch is .Some(_) && other.branch == view_at(mut trunks, other.repository).trunk { other.commits = own_commits(other.repository, other.commits, before, claims, attempt.ended_at) }
+            }
+        }
+        for sha in attempt.commits { before.push(sha.clone()) }
+        for other in attempt.other_repositories { for sha in other.commits { before.push(sha.clone()) } }
+        out.push(own)
+    }
+    out
+}
+
 /// The verdict of a task, after looking for its branch when what its attempts recorded does not say where its work is.
 /// `everywhere` looks in every repository of the project and not only where it was planned.
-pub fn whereabouts(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, everywhere: bool) -> Whereabouts needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+pub fn whereabouts(mut trunks: Trunks, task: vstack.contracts.Task, recorded: Vec<vstack.contracts.Attempt>, everywhere: bool) -> Whereabouts needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let attempts = without_foreign(mut trunks, task, recorded)?
     let first = verdict(mut trunks, task, attempts)
     if !(first.state is .Unknown | .Nothing) || first.landings.is_empty() { return Whereabouts { verdict: first, found: [] } }
     let all = trunks.all.clone()
