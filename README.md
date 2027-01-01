@@ -243,7 +243,7 @@ More in [architecture](docs/architecture.md), [environments per task](docs/envir
 
 ## Build
 
-It needs a Windows x86-64 build of Blood 0.0.28, LLVM with `lld-link`, the Visual Studio Build Tools for C++ and
+It needs a Windows x86-64 build of Blood 0.0.30, LLVM with `lld-link`, the Visual Studio Build Tools for C++ and
 Node 24.
 
 ```powershell
