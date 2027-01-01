@@ -1,0 +1,152 @@
+/// How the finished work of a project goes out, from what the person chose, what its repository is and what time it is.
+namespace vstack.work
+
+/// What is the same in every project, with what nobody said put in.
+pub struct CommonWays {
+    pub open: vstack.contracts.OpenWhen = .Review,
+    pub commits: vstack.contracts.CommitWay = .Merge,
+    pub hours: vstack.contracts.LocalHours = vstack.contracts.LocalHours {},
+    /// When the stretch of now ends; none out of it.
+    pub until: Option<str> = .None,
+    /// Why what is written cannot be read.
+    pub wrong: Option<str> = .None,
+}
+
+/// How one project does it.
+pub struct GitWays {
+    pub project: vstack.contracts.Project,
+    pub common: CommonWays,
+    pub written: vstack.contracts.ProjectGit,
+    pub merge: vstack.contracts.MergeWay,
+    /// As `owner/name`; none when it is in no server that vstack knows.
+    pub repository: Option<str>,
+    /// What its address names without saying in which server it is.
+    pub unsure: Option<str>,
+    pub account: str,
+    pub facts: Option<vstack.contracts.RemoteFacts>,
+    pub wrong: Option<str>,
+}
+
+priv fn local_now() -> Option<std.time.DateTime> needs { std.sys.Clock } { (try std.time.local(std.sys.Clock.wall())).ok() }
+
+pub fn common_ways(home: str) -> CommonWays needs { std.sys.Fs, std.sys.Clock } {
+    let read: Result<vstack.sources.ResolvedMachineConfig, vstack.contracts.VstackError> = try vstack.sources.load_machine_config(home)
+    let config = match read { .Ok(found) => found.clone(), .Err(e) => return CommonWays { wrong: .Some(e.message.clone()) } }
+    let hours = config.git.localHours.clone() ?? vstack.contracts.LocalHours {}
+    // Without the time of this computer nobody knows that it is out of them.
+    let until: Option<str> = if local_now() is .Some(now) { vstack.domain.hours_end(hours, now) } else if hours.on { .Some(hours.to.clone()) } else { .None }
+    CommonWays { open: config.git.open ?? .Review, commits: config.git.commits ?? .Merge, hours, until }
+}
+
+/// The repository of a project in the server, as its remote says it and nobody else.
+priv fn repository_of(project: vstack.contracts.Project, provider: Option<vstack.contracts.GitProvider>) -> Option<str> needs { vstack.sources.Git } {
+    let said = vstack.sources.Git.text_or_none(project.root_path, ["config", "--get", "remote.origin.url"]) ?? ""
+    let remote: Option<str> = if said.is_empty() { project.remote_url.clone() } else { .Some(said) }
+    let found = if provider is .Some(_) { vstack.domain.named_github_repository(remote) } else { vstack.domain.github_repository(remote) }
+    if found is .Some(own) { .Some("${own.owner}/${own.name}") } else { .None }
+}
+
+/// The one of the repository's owner when it is signed in, else the one that `gh` has active.
+priv fn usual_account(repository: str, accounts: Vec<str>) -> str {
+    let owner = repository.split("/")[0].clone()
+    for own in accounts { if std.text.eq_ignore_ascii_case(own, owner) { return own.clone() } }
+    if accounts.is_empty() { owner } else { accounts[0].clone() }
+}
+
+pub fn git_ways(home: str, project: vstack.contracts.Project, common: CommonWays) -> GitWays needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let read: Result<vstack.sources.ResolvedProjectConfig, vstack.contracts.VstackError> = try vstack.sources.load_project_config(home, project.prefix)
+    let wrong: Option<str> = match read { .Ok(_) => common.wrong.clone(), .Err(e) => .Some(e.message.clone()) }
+    let written = match read { .Ok(found) => found.git.clone(), .Err(_) => vstack.contracts.ProjectGit {} }
+    let repository = repository_of(project, written.provider)
+    let name = repository.clone() ?? ""
+    let unsure: Option<str> = if repository is .None { repository_of(project, .Some(.GitHub)) } else { .None }
+    let account = written.account.clone() ?? usual_account(name, vstack.store.remote_accounts()?)
+    let facts: Option<vstack.contracts.RemoteFacts> = .None
+    if vstack.store.remote_facts(project.id)? is .Some((said, _)) && is_same_name(said.repository, name) { facts = .Some(said.clone()) }
+    GitWays { project: project.clone(), common: common.clone(), merge: written.merge ?? (if repository is .Some(_) { .Pr } else { .Local }), written, repository, unsure, account, facts, wrong }
+}
+
+/// GitHub answers to any case of a name.
+priv fn is_same_name(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// Who can see the repository. One that never said it is taken as public, which is what asks for more care.
+pub fn GitWays.reach(ways: GitWays) -> vstack.contracts.RepositoryReach { if ways.facts is .Some(own) { own.reach } else { .Public } }
+
+/// Whether its work goes with a request at all.
+pub fn GitWays.by_request(ways: GitWays) -> bool { ways.merge is .Pr && ways.repository is .Some(_) }
+
+/// Whether the person let the work out, of that repository and to whoever sees it now.
+pub fn GitWays.is_allowed(ways: GitWays) -> bool {
+    let .Some(yes) = ways.written.allowed else { return false }
+    is_same_name(yes.repository, ways.repository ?? "") && !(ways.reach() is .Public && yes.reach is .Private)
+}
+
+/// When the hours that hold it now end; none when they do not.
+pub fn GitWays.held_until(ways: GitWays) -> Option<str> { if ways.by_request() && ways.reach() is .Public { ways.common.until.clone() } else { .None } }
+
+/// How a request is joined: as in every project, or as its repository lets it.
+pub fn GitWays.joins(ways: GitWays) -> vstack.contracts.CommitWay {
+    let .Some(own) = ways.facts else { return ways.common.commits }
+    if own.commits.is_empty() || own.commits.contains(ways.common.commits) { ways.common.commits } else { own.commits[0] }
+}
+
+/// Asks who is signed in on this computer and keeps it. Nobody is what it says also when it does not answer.
+pub fn refresh_accounts() needs { vstack.store.Store, vstack.sources.Hub } fails { vstack.contracts.VstackError } {
+    let found = vstack.sources.Hub.accounts()
+    if !found.is_empty() { vstack.store.keep_remote_accounts([(own.login.clone(), own.active) for own in found])? }
+}
+
+/// Asks the server how the repository is now, and keeps it. What it said before stands when it does not answer.
+pub fn refresh_facts(ways: GitWays) -> GitWays needs { vstack.store.Store, vstack.sources.Hub } fails { vstack.contracts.VstackError } {
+    let .Some(repository) = ways.repository else { return ways.clone() }
+    let asked: Option<vstack.contracts.RemoteFacts> = (try vstack.sources.hub_facts(repository, ways.account)).ok()
+    let .Some(facts) = asked else { return ways.clone() }
+    vstack.store.keep_remote_facts(ways.project.id, facts)?
+    GitWays { facts: .Some(facts), ..ways.clone() }
+}
+
+/// What the page and `vstack git` say of one project.
+pub fn GitWays.view(ways: GitWays) -> vstack.contracts.ProjectGitView {
+    let own = ways.facts.clone()
+    let goes = ways.by_request()
+    vstack.contracts.ProjectGitView {
+        prefix: ways.project.prefix.clone(),
+        name: ways.project.name.clone(),
+        merge: if goes { .Pr } else { .Local },
+        chosen: ways.written.merge is .Some(_),
+        repository: ways.repository.clone(),
+        unsure: ways.unsure.clone(),
+        reach: if own is .Some(facts) { .Some(facts.reach) } else { .None },
+        account: if ways.repository is .Some(_) { .Some(ways.account.clone()) } else { .None },
+        asks: goes && !ways.is_allowed(),
+        allowed: if goes && ways.is_allowed() { ways.written.allowed.clone() } else { .None },
+        writes: if own is .Some(facts) && is_same_name(facts.account, ways.account) { .Some(facts.writes) } else { .None },
+        commits: if ways.joins() == ways.common.commits { .None } else { .Some(ways.joins()) },
+        held: ways.held_until() is .Some(_),
+        wrong: if ways.common.wrong is .Some(_) { .None } else { ways.wrong.clone() },
+    }
+}
+
+/// How the request of a task is, for whoever looks at the task.
+pub fn GitWays.pull_view(ways: GitWays, pull: vstack.store.Pull) -> vstack.contracts.PullView {
+    vstack.contracts.PullView {
+        state: pull.state, detail: pull.detail.clone(), number: pull.number, url: pull.url.clone(), base: pull.base.clone() ?? "", repository: ways.repository.clone() ?? "",
+        public: ways.reach() is .Public, checks: pull.checks.clone(),
+    }
+}
+
+/// Git as it is in all the projects, those that wait for the person first.
+pub fn git_view(home: str) -> vstack.contracts.GitView needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let common = common_ways(home)
+    let (asks, rest): (Vec<vstack.contracts.ProjectGitView>, Vec<vstack.contracts.ProjectGitView>) = ([], [])
+    for project in vstack.store.list_projects()? {
+        let view = git_ways(home, project, common)?.view()
+        if view.asks { asks.push(view) } else { rest.push(view) }
+    }
+    for view in rest { asks.push(view.clone()) }
+    vstack.contracts.GitView {
+        common: vstack.contracts.CommonGitView { open: common.open, commits: common.commits, hours: common.hours.clone(), until: common.until.clone(), wrong: common.wrong.clone() },
+        accounts: vstack.store.remote_accounts()?,
+        projects: asks,
+    }
+}

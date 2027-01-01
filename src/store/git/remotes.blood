@@ -1,0 +1,39 @@
+/// What the server of each repository last said, for when it does not answer and for the page, which never asks it.
+namespace vstack.store
+
+@derive(sql.Row)
+priv struct RemoteRow { priv facts: str, priv seen_at: str }
+
+/// The facts of a project with when they were said.
+pub fn remote_facts(project_id: str) -> Option<(vstack.contracts.RemoteFacts, str)> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let .Some(row) = one<RemoteRow>(sql"SELECT facts, seen_at FROM remotes WHERE project_id = $project_id")? else { return .None }
+    let read: Option<vstack.contracts.RemoteFacts> = (try std.json.decode<vstack.contracts.RemoteFacts>(row.facts)).ok()
+    let .Some(facts) = read else { return .None }
+    .Some((facts, row.seen_at.clone()))
+}
+
+pub fn keep_remote_facts(project_id: str, facts: vstack.contracts.RemoteFacts) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"INSERT INTO remotes (project_id, repository, facts, seen_at) VALUES ($project_id, ${facts.repository}, ${vstack.contracts.encode(facts)}, ${now_text()})
+        ON CONFLICT (project_id) DO UPDATE SET repository = excluded.repository, facts = excluded.facts, seen_at = excluded.seen_at")?
+}
+
+@derive(sql.Row)
+priv struct AccountRow { priv login: str, priv active: i64 }
+
+/// Who is signed in on this computer, the one that is active first.
+pub fn remote_accounts() -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    [row.login.clone() for row in rows<AccountRow>(sql"SELECT login, active FROM remote_accounts ORDER BY active DESC, login")?]
+}
+
+/// `accounts` are all of them, each with whether it is the active one.
+pub fn keep_remote_accounts(accounts: Vec<(str, bool)>) needs { Store } fails { vstack.contracts.VstackError } {
+    let had = [(row.login.clone(), row.active == 1) for row in rows<AccountRow>(sql"SELECT login, active FROM remote_accounts ORDER BY active DESC, login")?]
+    if had.len() == accounts.len() && !accounts.any({ own => !had.contains(own) }) { return }
+    transaction { tx => provide { sql.InTx(tx) } {
+        exec(sql"DELETE FROM remote_accounts")?
+        for (login, active) in accounts {
+            let mark: i64 = if active { 1 } else { 0 }
+            exec(sql"INSERT OR REPLACE INTO remote_accounts (login, active) VALUES ($login, $mark)")?
+        }
+    } }?
+}

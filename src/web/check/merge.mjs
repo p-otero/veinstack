@@ -179,6 +179,17 @@ story("integration: the branch of an agent that recorded nothing is found", () =
   same([attempt.branch, attempt.commits.at(-1)], [branch, reef.git("rev-parse", branch)], "it is written down")
   reef.git("merge", "-q", "--no-ff", branch); reef.ok("coordinate"); same(reef.status({ key }), "done", "and closes like the others")
 })
+story("integration: a task goes back to the branch it was given out from, and to another only when somebody says so", () => {
+  const bay = project("bay", "BY"); bay.git("checkout", "-qb", "epic"); bay.write(bay.root, "epic.txt", "e\n")
+  const made = (name) => { const one = bay.task(name, `${name}.txt`, "x\n"); bay.git("-C", one.tree, "merge", "-q", "epic"); bay.ok("attempt", "update", `${one.key}-A1`, "--add-commit", bay.git("rev-parse", one.branch)); return one }
+  const sail = made("sail"), mast = made("mast"), target = (one) => JSON.parse(bay.ok("attempt", "show", `${one.key}-A1`, "--json")).target_branch
+  same([target(sail), target(mast)], ["epic", "epic"], "the branch it came from"); bay.git("checkout", "-q", "main")
+  const check = (one, base) => { const number = bay.ok("check", one.branch, "--base", base).match(/C(\d+)/)[0]; for (const end = Date.now() + 30_000; Date.now() < end;) { const said = bay.inside(bay.root, MAIN, ["check", "status", number]).stdout; if (/PASS|FAIL|LOST/.test(said)) return said } }
+  bay.no(["merge", sail.key, "--said", "vale"], `vstack check ${sail.branch} --base epic`); has(check(sail, "epic"), "PASS")
+  has(bay.ok("task", "accept", sail.key, "--said", "vale"), "is not in epic")
+  const main = bay.git("rev-parse", "main"); has(bay.ok("merge", sail.key), "is DONE", " is in epic@"); same([bay.git("rev-parse", "main"), bay.status(sail)], [main, "done"], "main did not move")
+  has(check(mast, "main"), "PASS"); has(bay.ok("merge", mast.key, "--said", "vale", "--into", "main"), " is in main@"); same(target(mast), "main", "it is written down")
+})
 /** What T3 Code knows of each chat: the shared ones have no folder of their own and say the branch of the project. */
 const chats = () => {
   const file = env.VSTACK_T3_STATE, made = existsSync(file)

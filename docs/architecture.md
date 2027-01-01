@@ -406,7 +406,7 @@ versión de VeinStack que no conozca `check:` rechaza el archivo entero, así qu
 ### Juntar una tarea
 
 `vstack merge OR-004 [OR-005…] [--said "<lo que dijo la persona>"]` lleva cada tarea a la rama principal de este PC, la marca DONE y
-contesta una línea por tarea. Nunca sube nada.
+contesta una línea por tarea. Si el proyecto va con PR, la junta en GitHub ([abajo](#juntar-con-pr)); si no, no sube nada.
 
 - **El sí de la persona** es su aprobación en el tablero, o lo que dijo en el chat. Deja de valer si la devuelve, si se reabre o
   si alguien vuelve a escribir en ella (`merge_task.blood`).
@@ -426,6 +426,28 @@ contesta una línea por tarea. Nunca sube nada.
   inicio del intento pasó sobre una rama que sigue fuera y no es de otra tarea, o cuando el intento no apuntó trabajo y ese commit
   es anterior a él. Dice la rama y cómo apuntarla.
 - Solo conoce el repositorio principal del proyecto, como `vstack check`.
+
+### Juntar con PR
+
+Cada proyecto va con PR o solo en este PC. Lo que depende de su repositorio (`git:` de `projects/<PREFIJO>.yaml`) son la forma, la
+cuenta y el permiso; lo que depende de cómo trabaja la persona (`git:` de `config.yaml`) vale para todos: cuándo se abre la PR, cómo
+entran los commits y el horario local. Se cambia en Ajustes, con `vstack git set` o por MCP, y es el mismo código (`change_ways.blood`).
+
+- **Sin el permiso de la persona no sale nada**, aunque el proyecto esté en GitHub. El permiso es para un repositorio y para quien lo
+  veía ese día: si cambia de dirección o pasa a público, se vuelve a pedir. Un repositorio que aún no ha contestado cuenta como público.
+- **El horario local solo frena lo público** (`local_hours.blood`). Un tramo que acaba antes de empezar acaba al día siguiente.
+  Dentro de él, `vstack merge` junta en este PC, guarda qué subir (`uploads`) y lo dice; al acabar sube todo junto en una PR desde
+  `vstack/pending-<rama>`, que junta `vstack merge --pending`. Mientras espera, las PR de las demás tareas esperan detrás, porque
+  llevarían dentro esos commits.
+- **La PR la abre y la mira `vstack serve`** cada 15 segundos (`going_out.blood`), con un candado por proyecto que `vstack merge`
+  también toma. Sube solo el commit que se entregó, nunca lo que el agente tenga a medias. Una reparación va a la misma PR, y la de
+  una tarea cancelada se cierra si la abrió VeinStack. Lo que dice GitHub queda en `pulls`.
+- **`vstack merge` se niega** si falta el sí, si la PR es un borrador, si choca o si falta una comprobación, y las nombra. Una que no
+  ha contestado cuenta como que falta. El sí se guarda. Después trae la rama a este PC (`catch_up`), sin escribir sobre nada sin commit.
+- **La cuenta es la del proyecto y nunca cambia la que `gh` tiene activa**: cada orden lleva su propio token (`github.blood`), que no
+  se escribe en ningún sitio. Con `VSTACK_OFFLINE` no se llama a GitHub, y `VSTACK_GH` pone otro programa en su lugar: así lo prueba
+  `src/web/check/requests.mjs`, con un GitHub inventado cuyos repositorios son carpetas.
+- **Solo el repositorio principal**, y solo GitHub. GitLab cabe como otro `GitProvider`.
 
 ### Aprobada no es DONE
 

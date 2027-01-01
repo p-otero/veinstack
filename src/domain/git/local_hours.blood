@@ -1,0 +1,91 @@
+/// The hours in which the work of a public repository stays on this computer. Everything is asked with the date and time of its
+/// clock, so a change of the hour needs nothing of its own.
+namespace vstack.domain
+
+priv const DAY_MINUTES: i64 = 1440
+
+/// The minutes of a day that `08:30` says; the hour may go without its zero.
+pub fn day_minutes(text: str) -> Option<i64> {
+    let .Some(groups) = first_match(r##"^(\d{1,2}):(\d{2})\z"##, text) else { return .None }
+    let hour = digits_number(groups[1].clone() ?? "")
+    let minute = digits_number(groups[2].clone() ?? "")
+    if hour > 23 || minute > 59 { .None } else { .Some(hour * 60 + minute) }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn clock_minutes(minutes: i64) -> str { "${two(minutes / 60)}:${two(minutes % 60)}" }
+
+priv fn week_day(date: std.time.Date) -> i64 {
+    // 1970-01-01 was a Thursday.
+    let at = (std.time.days_from_civil(date) + 3) % 7
+    if at < 0 { at + 7 } else { at }
+}
+
+priv fn starts_on(hours: vstack.contracts.LocalHours, day: i64) -> bool {
+    let all: Vec<vstack.contracts.WeekDay> = vstack.contracts.Literal.all()
+    hours.days.contains(all[day.to_u64()])
+}
+
+/// When the stretch that `now` is in ends, as `18:00`; none out of them.
+pub fn hours_end(hours: vstack.contracts.LocalHours, now: std.time.DateTime) -> Option<str> {
+    if !hours.on { return .None }
+    let from = day_minutes(hours.from) ?? return .None
+    let to = day_minutes(hours.to) ?? return .None
+    let at = now.time.hour.to_i64() * 60 + now.time.minute.to_i64()
+    let today = week_day(now.date)
+    let inside = if from < to { at >= from && at < to && starts_on(hours, today) } else {
+        at >= from && starts_on(hours, today) || at < to && starts_on(hours, (today + 6) % 7)
+    }
+    if inside { .Some(clock_minutes(to)) } else { .None }
+}
+
+/// The days a word says: one, or those from one to another, also over the end of the week.
+priv fn days_of(word: str) -> Option<Vec<vstack.contracts.WeekDay>> {
+    let all: Vec<vstack.contracts.WeekDay> = vstack.contracts.Literal.all()
+    let ends = word.split("-")
+    if ends.len() > 2 { return .None }
+    let first: Option<vstack.contracts.WeekDay> = vstack.contracts.parse(ends[0])
+    let last: Option<vstack.contracts.WeekDay> = vstack.contracts.parse(ends[ends.len() - 1])
+    let .Some(from) = first else { return .None }
+    let .Some(to) = last else { return .None }
+    let out: Vec<vstack.contracts.WeekDay> = []
+    let at = 0u64
+    while all[at] != from { at += 1 }
+    loop {
+        out.push(all[at])
+        if all[at] == to { return .Some(out) }
+        at = (at + 1) % 7
+    }
+}
+
+/// `mon-thu 08:00-18:00`, `mon,wed,fri 9:00-14:30` or `fri 22:00-06:00`; none for anything else.
+pub fn read_hours(text: str) -> Option<vstack.contracts.LocalHours> {
+    let words = [word.clone() for word in std.text.split_whitespace(js_lower(text))]
+    if words.len() != 2 { return .None }
+    let named: Vec<vstack.contracts.WeekDay> = []
+    for part in words[0].split(",") { for day in days_of(part) ?? return .None { if !named.contains(day) { named.push(day) } } }
+    let ends = words[1].split("-")
+    if ends.len() != 2 { return .None }
+    let from = day_minutes(ends[0]) ?? return .None
+    let to = day_minutes(ends[1]) ?? return .None
+    if from == to { return .None }
+    let all: Vec<vstack.contracts.WeekDay> = vstack.contracts.Literal.all()
+    .Some(vstack.contracts.LocalHours { on: true, days: [day for day in all if named.contains(day)], from: clock_minutes(from), to: clock_minutes(to) })
+}
+
+/// The same back: `mon-thu 08:00-18:00`, or `off`.
+pub fn hours_text(hours: vstack.contracts.LocalHours) -> str {
+    if !hours.on { return "off" }
+    let all: Vec<vstack.contracts.WeekDay> = vstack.contracts.Literal.all()
+    let parts: Vec<str> = []
+    let at = 0u64
+    while at < 7 {
+        if !hours.days.contains(all[at]) { at += 1; continue }
+        let end = at
+        while end + 1 < 7 && hours.days.contains(all[end + 1]) { end += 1 }
+        parts.push(if end == at { all[at].text() } else if end == at + 1 { "${all[at].text()},${all[end].text()}" } else { "${all[at].text()}-${all[end].text()}" })
+        at = end + 1
+    }
+    "${std.text.join(parts, ",")} ${hours.from}-${hours.to}"
+}

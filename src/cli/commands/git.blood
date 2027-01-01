@@ -1,0 +1,84 @@
+/// `vstack git`: how the finished work of each project gets to its branch, and what is the same in all of them.
+namespace vstack
+
+priv fn day_words(common: vstack.contracts.CommonGitView) -> str {
+    let hours = common.hours.clone()
+    if !hours.on { return "no local hours" }
+    let now = if common.until is .Some(end) { ", now inside them until $end" } else { "" }
+    "local hours ${vstack.domain.hours_text(hours)}$now"
+}
+
+priv fn common_line(common: vstack.contracts.CommonGitView) -> str {
+    if common.wrong is .Some(why) { return "Every project: nothing goes out until this is right: $why" }
+    "Every project: PRs open on ${common.open.text()}, joined with ${common.commits.text()}, ${day_words(common)}"
+}
+
+priv fn project_git_line(own: vstack.contracts.ProjectGitView) -> str {
+    let name = "${own.name} [${own.prefix}]"
+    if own.wrong is .Some(why) { return "$name: nothing goes out until this is right: $why" }
+    let place = own.repository.clone() ?? ""
+    if own.merge is .Local { return "$name: on this computer${if place == "" { "" } else { ", without PRs in $place" }}" }
+    let seen = if own.reach is .Some(reach) { reach.text() } else { "taken as public, GitHub has not said" }
+    let more = ""
+    if own.asks { more.push("; WAITS for the person's OK to push: ask them, then vstack git set --project ${own.prefix} --merge pr --said \"<their words>\"") }
+    if own.writes == .Some(false) { more.push("; that account cannot push there") }
+    if own.commits is .Some(way) { more.push("; joined with ${way.text()}, as the repository does not let the other") }
+    if own.held && !own.asks { more.push("; held by the local hours") }
+    "$name: PR in $place ($seen) as ${own.account ?? ""}$more"
+}
+
+priv fn git_shown(cli: Cli) needs { Work } fails { vstack.contracts.VstackError } {
+    vstack.work.refresh_accounts()?
+    let view = vstack.work.git_view(cli.home)?
+    let lines: Vec<str> = [common_line(view.common)]
+    for own in view.projects { lines.push(project_git_line(own)) }
+    emit(cli, view, std.text.join(lines, "\n"))
+}
+
+/// An agent that was given a task could take away from itself what holds it.
+priv fn refuse_worker() needs { Work } fails { vstack.contracts.VstackError } {
+    let .Some(thread) = own_thread() else { return }
+    if !vstack.sources.is_delegated_thread(thread) && !vstack.store.works_for_another(thread)? { return }
+    fail vstack.contracts.VstackError { code: "not_yours", message: "nothing changed: who was given a task reads how the work goes out and does not change it; the person does, or the chat they talk to" }
+}
+
+priv fn git_choice<T: vstack.contracts.Literal + Copy>(a: Args, name: str) -> Option<T> fails { vstack.contracts.VstackError } {
+    if !a.has(name) { return .None }
+    let given: T = vstack.domain.one_of<T>("--$name", a.text(name))?
+    .Some(given)
+}
+
+priv fn git_set(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let of_one: Vec<str> = [name.clone() for name in ["merge", "account", "provider", "said"] if a.has(name)]
+    let of_all: Vec<str> = [name.clone() for name in ["open", "commits", "local-hours"] if a.has(name)]
+    if of_one.is_empty() && of_all.is_empty() { fail UsageError { message: "say what changes: of a project --merge, --account or --provider; of all of them --open, --commits or --local-hours" } }
+    if !of_one.is_empty() && !of_all.is_empty() { fail UsageError { message: "nothing changed: --${of_one[0]} is of one project and --${of_all[0]} of all of them; change them apart" } }
+    refuse_worker()?
+    if !of_all.is_empty() {
+        if cli.project is .Some(_) { fail UsageError { message: "nothing changed: --${of_all[0]} is the same in every project, so it goes without --project" } }
+        set_common(cli, a)?
+        return
+    }
+    let project = current_project(cli)?
+    vstack.work.refresh_accounts()?
+    // Who sees the repository is part of what the person says yes to.
+    if a.has("merge") || a.has("account") || a.has("provider") { let _ = vstack.work.refresh_facts(vstack.work.git_ways(cli.home, project, vstack.work.common_ways(cli.home))?)? }
+    let ways = vstack.work.change_project_git(cli.home, project, vstack.work.ProjectGitChange {
+        merge: git_choice<vstack.contracts.MergeWay>(a, "merge")?, account: filled(a.text("account")), provider: git_choice<vstack.contracts.GitProvider>(a, "provider")?, said: filled(a.text("said")),
+    })?
+    let view = vstack.work.refresh_facts(ways)?.view()
+    emit(cli, view, "Only ${project.name} changed. ${project_git_line(view)}")
+}
+
+priv fn set_common(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let change = vstack.work.CommonGitChange { open: git_choice<vstack.contracts.OpenWhen>(a, "open")?, commits: git_choice<vstack.contracts.CommitWay>(a, "commits")? }
+    if a.has("local-hours") {
+        let said = a.text("local-hours") ?? ""
+        let hours = vstack.work.common_ways(cli.home).hours.clone()
+        if said == "off" { hours.on = false } else { hours = vstack.domain.read_hours(said) ?? fail UsageError { message: "nothing changed: --local-hours is 'off', or days and hours such as \"mon-thu 08:00-18:00\", not '$said'" } }
+        change.hours = .Some(hours)
+    }
+    vstack.work.change_common_git(cli.home, change)?
+    let view = vstack.work.git_view(cli.home)?
+    emit(cli, view.common, "All the projects changed. ${common_line(view.common)}")
+}

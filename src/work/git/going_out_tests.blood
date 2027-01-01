@@ -1,0 +1,257 @@
+namespace vstack.work
+
+priv struct FakePull { number: i64, base: str, branch: str, title: str, state: str, draft: bool, checks: str }
+
+/// A GitHub with one repository, which is a bare one in the folder of the test, and everything it was asked.
+priv struct FakeServer { bare: str, reach: str, pulls: Vec<FakePull>, asked: Vec<str>, down: bool }
+
+priv fn answer_of(out: str) -> vstack.sources.HubSaid { vstack.sources.HubSaid { ok: true, out: out.clone(), why: "" } }
+priv fn refusal_of(why: str) -> vstack.sources.HubSaid { vstack.sources.HubSaid { ok: false, out: "", why: why.clone() } }
+
+priv fn after_word(args: Vec<str>, word: str) -> str {
+    for i in 0..args.len() { if args[i] == word && i + 1 < args.len() { return args[i + 1].clone() } }
+    ""
+}
+
+priv fn tip_there(bare: str, branch: str) -> str needs { std.sys.Process } {
+    let found: Option<str> = try { .Some(git(bare, ["rev-parse", "refs/heads/$branch"])?) } catch { _ => .None }
+    found ?? ""
+}
+
+priv fn pull_text(server: FakeServer, pull: FakePull) -> str needs { std.sys.Process } {
+    "{\"number\":${pull.number},\"url\":\"https://github.com/acme/quay/pull/${pull.number}\",\"state\":\"${pull.state}\",\"isDraft\":${pull.draft},\"baseRefName\":\"${pull.base}\",\"headRefName\":\"${pull.branch}\",\"headRefOid\":\"${tip_there(server.bare, pull.branch)}\",\"isCrossRepository\":false,\"reviewDecision\":\"\",\"mergeStateStatus\":\"CLEAN\",\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":${pull.checks}}"
+}
+
+priv fn serve_gh(mut server: FakeServer, args: Vec<str>) -> vstack.sources.HubSaid needs { std.sys.Process } {
+    if server.down { return refusal_of("no connection") }
+    if args[0] == "repo" { return answer_of("{\"nameWithOwner\":\"acme/quay\",\"visibility\":\"${server.reach}\",\"viewerPermission\":\"ADMIN\",\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":true}") }
+    match args[1] {
+        "list" => {
+            let own = [pull_text(server, pull) for pull in server.pulls if pull.branch == after_word(args, "--head")]
+            return answer_of("[${std.text.join(own, ",")}]")
+        },
+        "create" => {
+            let number = server.pulls.len().to_i64() + 1
+            server.pulls.push(FakePull { number, base: after_word(args, "--base"), branch: after_word(args, "--head"), title: after_word(args, "--title"), state: "OPEN", draft: false, checks: "[]" })
+            return answer_of("https://github.com/acme/quay/pull/$number\n")
+        },
+        _ => (),
+    }
+    for pull in mut server.pulls {
+        if "${pull.number}" != args[2] { continue }
+        if args[1] == "close" { pull.state = "CLOSED"; return answer_of("") }
+        let seen = pull.clone()
+        return answer_of(pull_text(server, seen))
+    }
+    refusal_of("no such PR")
+}
+
+priv fn now_there(kept: std.sync.Shared<std.sync.Mutex<FakeServer>>) -> FakeServer {
+    std.sync.Shared.with_mutex(kept, |mut own: FakeServer| -> FakeServer { own.clone() })
+}
+
+priv fn change_there(kept: std.sync.Shared<std.sync.Mutex<FakeServer>>, next: FakeServer) {
+    std.sync.Shared.with_mutex(kept, |mut own: FakeServer| { own = next.clone() })
+}
+
+priv layer FakeGitHub(kept: std.sync.Shared<std.sync.Mutex<FakeServer>>): vstack.sources.Hub needs { std.sys.Process } {
+    fn gh(args: Vec<str>, _account: str) -> vstack.sources.HubSaid {
+        let server = now_there(kept)
+        server.asked.push("${args[0]} ${args[1]}")
+        let said = serve_gh(mut server, args)
+        change_there(kept, server)
+        said
+    }
+    fn git(folder: str, args: Vec<str>, _account: str) -> vstack.sources.HubSaid {
+        let server = now_there(kept)
+        server.asked.push(args[0].clone())
+        change_there(kept, server)
+        if server.down { return refusal_of("no connection") }
+        // An address of a folder is a server like any other for git.
+        try { answer_of(git(folder, [word.replace("https://github.com/acme/quay.git", server.bare) for word in args])?) } catch { _ => refusal_of("git refused it") }
+    }
+    fn accounts() -> Vec<vstack.sources.HubAccount> { [vstack.sources.HubAccount { login: "acme", active: true }] }
+}
+
+/// A task whose work is in a branch of its own, delivered and in review.
+priv fn in_review(project: vstack.contracts.Project, branch: str, from: str) -> (str, str) needs { vstack.store.Store, std.sys.Fs, std.sys.Process } fails { vstack.contracts.VstackError, std.sys.IoError, std.sys.Nonzero } {
+    let root = project.root_path.clone()
+    let _ = git(root, ["checkout", "-q", "-b", branch.clone(), from.clone()])?
+    let sha = commit(root, "${branch.replace("/", "-")}.txt")?
+    let _ = git(root, ["checkout", "-q", "main"])?
+    let key = new_task(project.id, ["one"])?
+    let _ = delivered(project.id, key, .None, vstack.store.AttemptPatch { branch: .Some(.Some(branch.clone())), add_commits: [sha.clone()] })?
+    if !(vstack.store.get_task(project.id, key)?.status is .Review) { let _ = vstack.store.set_status(project.id, key, "review", vstack.store.TransitionOptions {})? }
+    (key, sha)
+}
+
+priv fn pull_line(project: str, key: str) -> str needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let .Some(own) = vstack.store.pull_of_task(project, key)? else { return "none" }
+    "${own.state.text()}${if own.number is .Some(number) { " #$number" } else { "" }}${if own.detail == "" { "" } else { ": ${own.detail}" }}"
+}
+
+priv fn branches_there(bare: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } { git(bare, ["for-each-ref", "--format=%(refname:short)"])?.replace("\n", " ") }
+
+test "what is delivered goes up by itself once the person lets it, and only that" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-going")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (home, bare) = (at(dir.path(), "home"), at(dir.path(), "quay.git"))
+        std.sys.Fs.make_dir_all(home)?
+        let env = vstack.sources.read_only_env()
+        let _ = git(dir.path(), ["init", "-q", "--bare", "-b", "main", bare.clone()])?
+        let kept = std.sync.Shared.new_mutex(FakeServer { bare: bare.clone(), reach: "PUBLIC", pulls: [], asked: [], down: false })
+        defer std.sync.Shared.release_mutex(move kept)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(env) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: home.clone() }) } {
+                let server = now_there(kept)
+                let quay = hosted(dir.path(), "quay", "QY", "https://github.com/acme/quay.git")?
+                let root = quay.root_path.clone()
+                let _ = commit(root, "start.txt")?
+                let _ = git(root, ["push", "-q", bare.clone(), "main"])?
+                let (pier, sha) = in_review(quay, "feat/pier", "main")?
+                let open = CommonWays {}
+
+                // Nobody has let it out: it says so, and nothing goes.
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                server = now_there(kept)
+                assert pull_line(quay.id, pier)? == "permission" && branches_there(bare)? == "main" && server.asked == ["repo view"]
+                let _ = change_project_git(home, quay, ProjectGitChange { merge: .Some(.Pr), said: .Some("sí") })?
+
+                // Within the hours nothing goes either, and then it does without anybody asking.
+                provide { FakeGitHub(kept) } { send_project(home, quay, CommonWays { until: .Some("18:00") }, env)? }
+                assert pull_line(quay.id, pier)? == "hours: 18:00" && branches_there(bare)? == "main"
+                provide { FakeGitHub(kept) } { send_project(home, quay, CommonWays { open: .Approval }, env)? }
+                assert pull_line(quay.id, pier)? == "none"
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                assert pull_line(quay.id, pier)? == "open #1" && branches_there(bare)? == "feat/pier main" && tip_there(bare, "feat/pier") == sha
+                server = now_there(kept)
+                assert server.pulls[0].title == "Add feat-pier.txt" && server.pulls[0].base == "main"
+
+                // It is not asked about every time, and never opened twice.
+                server = now_there(kept)
+                server.asked = []
+                change_there(kept, server)
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                server = now_there(kept)
+                assert server.asked == []
+                server = now_there(kept)
+                server.pulls[0].checks = "[{\"__typename\":\"CheckRun\",\"name\":\"gates\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\",\"startedAt\":\"2026-01-02T00:00:00Z\"}]"
+                change_there(kept, server)
+                provide { Later(61_000) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } }
+                let seen = vstack.store.pull_of_task(quay.id, pier)?
+                server = now_there(kept)
+                assert seen is .Some(own) && missing_checks(own.checks) == ["gates (running)"] && own.opened && server.pulls.len() == 1
+
+                // A repair goes into the same one; a commit that nobody delivered stops it, and it is not written over.
+                let _ = git(root, ["checkout", "-q", "feat/pier"])?
+                let repaired = commit(root, "repair.txt")?
+                let _ = git(root, ["checkout", "-q", "main"])?
+                let _ = vstack.store.update_attempt(quay.id, "$pier-A1", vstack.store.AttemptPatch { add_commits: [repaired.clone()] })?
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                server = now_there(kept)
+                assert pull_line(quay.id, pier)? == "open #1" && tip_there(bare, "feat/pier") == repaired && server.pulls.len() == 1
+                let _ = git(root, ["checkout", "-q", "-b", "somebody", "feat/pier"])?
+                let foreign = commit(root, "foreign.txt")?
+                let _ = git(root, ["push", "-q", bare.clone(), "somebody:feat/pier"])?
+                let _ = git(root, ["checkout", "-q", "main"])?
+                provide { Later(125_000) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } }
+                assert pull_line(quay.id, pier)? == "failed #1: PR #1 has commits that nobody delivered (${foreign[..7]}); whoever wrote them delivers them, or they go out of it"
+                assert tip_there(bare, "feat/pier") == foreign
+
+                // What GitHub does not answer stops no review, and is tried again later.
+                let (bell, _) = in_review(quay, "feat/bell", "main")?
+                server = now_there(kept)
+                server.down = true
+                change_there(kept, server)
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                assert pull_line(quay.id, bell)?.contains("no connection") && vstack.store.get_task(quay.id, bell)?.status is .Review
+                server = now_there(kept)
+                server.down = false
+                change_there(kept, server)
+                provide { Later(61_000) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } }
+                assert pull_line(quay.id, bell)? == "open #2"
+
+                // A task that is cancelled takes its own PR with it, and its branch stays.
+                let _ = vstack.store.set_status(quay.id, bell, "cancelled", vstack.store.TransitionOptions { reason: .Some("no") })?
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                server = now_there(kept)
+                assert pull_line(quay.id, bell)? == "closed #2" && server.pulls[1].state == "CLOSED" && tip_there(bare, "feat/bell") != ""
+
+                // One that was done on the main branch itself goes by another name, and never straight to it.
+                server = now_there(kept)
+                assert !server.asked.contains("pr merge") && tip_there(bare, "main") == git(root, ["rev-parse", "main"])?
+            }
+        }
+    }
+}
+
+test "what was merged here goes up first and together, only with a yes for all of it" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-pending")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (home, bare) = (at(dir.path(), "home"), at(dir.path(), "quay.git"))
+        std.sys.Fs.make_dir_all(home)?
+        let env = vstack.sources.read_only_env()
+        let _ = git(dir.path(), ["init", "-q", "--bare", "-b", "main", bare.clone()])?
+        let kept = std.sync.Shared.new_mutex(FakeServer { bare: bare.clone(), reach: "PRIVATE", pulls: [], asked: [], down: false })
+        defer std.sync.Shared.release_mutex(move kept)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(env) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: home.clone() }) } {
+                let server = now_there(kept)
+                let quay = hosted(dir.path(), "quay", "QY", "https://github.com/acme/quay.git")?
+                let (root, open) = (quay.root_path.clone(), CommonWays {})
+                let start = commit(root, "start.txt")?
+                let _ = git(root, ["push", "-q", bare.clone(), "main"])?
+                let _ = change_project_git(home, quay, ProjectGitChange { merge: .Some(.Pr), said: .Some("sí") })?
+                let _ = vstack.store.register_coordinator_thread(quay.id, "thread-meta")?
+                let loose = commit(root, "loose.txt")?
+                let (pier, _) = in_review(quay, "feat/pier", "main")?
+
+                // The task would take with it a commit of main that nobody let out.
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                assert pull_line(quay.id, pier)? == "pending: main has 1 commit that GitHub does not have yet" && branches_there(bare)? == "main"
+
+                // Something else is merged here with a yes: what has none still holds it all.
+                let merged = commit(root, "merged.txt")?
+                vstack.store.keep_upload(quay.id, .Some(pier.clone()), "main", loose, merged, "vale")?
+                provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? }
+                let held = vstack.store.branch_pulls(quay.id)?.lookup("main")
+                assert held is .Some(own) && own.state is .Permission && own.detail == "1 commit of main have no yes to go out" && branches_there(bare)? == "main"
+                vstack.store.keep_upload(quay.id, .None, "main", start, loose, "sube todo")?
+                // A yes given when few saw the repository is not one for everybody.
+                let _ = change_project_git(home, quay, ProjectGitChange { merge: .Some(.Local) })?
+                let _ = change_project_git(home, quay, ProjectGitChange { merge: .Some(.Pr), said: .Some("sí, es privado") })?
+                server = now_there(kept)
+                server.reach = "PUBLIC"
+                change_there(kept, server)
+                provide { Later(61_000) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } }
+                let public = vstack.store.branch_pulls(quay.id)?.lookup("main")
+                assert public is .Some(own) && own.state is .Permission && own.detail == "" && branches_there(bare)? == "main"
+                let _ = change_project_git(home, quay, ProjectGitChange { merge: .Some(.Pr), said: .Some("sí, aunque sea público") })?
+                provide { Later(125_000) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } }
+                server = now_there(kept)
+                assert server.pulls.len() == 1 && server.pulls[0].branch == "vstack/pending-main" && server.pulls[0].title == "Bring main up to date" && tip_there(bare, "vstack/pending-main") == merged
+                assert pull_line(quay.id, pier)?.starts_with("pending:")
+
+                // Who coordinates hears once that its checks ended.
+                let waiting = vstack.store.list_undelivered_messages("2000-01-01T00:00:00.000Z", "m")?
+                assert waiting.is_empty()
+                server = now_there(kept)
+                server.pulls[0].checks = "[{\"context\":\"gates\",\"state\":\"SUCCESS\",\"startedAt\":\"2026-01-02T00:00:00Z\"}]"
+                change_there(kept, server)
+                for late in [190_000i64, 255_000i64] { provide { Later(late) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } } }
+                let told = vstack.store.list_undelivered_messages("2000-01-01T00:00:00.000Z", "m")?
+                assert [own.text.clone() for own in told] == ["VeinStack: PR #1 takes to main of acme/quay what was merged only on this computer ($pier), and its checks passed. Merge it: vstack merge --pending"]
+
+                // Once GitHub has it, the branch here follows and the task gets its own PR.
+                let _ = git(root, ["push", "-q", bare.clone(), "main"])?
+                server = now_there(kept)
+                server.pulls[0].state = "MERGED"
+                change_there(kept, server)
+                provide { Later(320_000) } { provide { FakeGitHub(kept) } { send_project(home, quay, open, env)? } }
+                assert vstack.store.uploads(quay.id)? == [] && vstack.store.branch_pulls(quay.id)?.lookup("main") is .None && pull_line(quay.id, pier)? == "open #2"
+            }
+        }
+    }
+}
