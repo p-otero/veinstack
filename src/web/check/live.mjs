@@ -1693,7 +1693,7 @@ const CASES = {
       assert(!(await seen(page, "marked")), "nothing comes marked")
       await shot(page, name("huge"))
       await hit(page, "Mark windows-image.iso, 7.9 GB")
-      await shows(page, view.touch ? "goes to the Recycle Bin" : "7.9 GB, goes to the Recycle Bin", 1000)
+      await shows(page, view.touch ? "Free once you empty the bin" : "7.9 GB, free once you empty the Recycle Bin", 1000)
       await shot(page, name("huge-marked"))
       await hit(page, "Move to the bin…")
       await shows(page, "Move 1 file to the Recycle Bin?", 1000)
