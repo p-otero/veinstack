@@ -9,6 +9,8 @@ pub struct LiveOptions {
     pub sync_interval_ms: Option<i64>,
     /// The folders of the person.
     pub homes: vstack.disk.Homes,
+    /// The environment of this process, for the git that writes.
+    pub env: Vec<str>,
 }
 
 /// What a running board keeps between requests.
@@ -192,7 +194,13 @@ priv fn accept_with_config(home: str, ref_: vstack.board.TaskRef, reason: Option
     if vstack.store.get_task(ref_.project_id, ref_.key)?.ui {
         ui_change = vstack.work.project_ui_change(vstack.work.repositories_of(project)?, vstack.store.list_attempts(ref_.project_id, ref_.key)?, config.ui_review, vstack.store.list_events(ref_.project_id, ref_.key)?)
     }
-    accept_task_on_board(ref_.project_id, ref_.key, BoardAccept { reason: reason.clone(), approved_by_user: true, themes: .Some(config.themes.clone()), ui_change, close_subtasks: close_subtasks.clone() }, .Some(shown.clone()), notes)?
+    let looked = vstack.work.trunks_of(vstack.work.repositories_of(project)?, config)
+    let place = vstack.work.whereabouts(mut looked, vstack.store.get_task(ref_.project_id, ref_.key)?, vstack.store.list_attempts(ref_.project_id, ref_.key)?, true)?.verdict
+    let outside: Option<str> = if vstack.work.closes(place) { .None } else { .Some(place.detail.clone()) }
+    let done = accept_task_on_board(ref_.project_id, ref_.key, BoardAccept { reason: reason.clone(), approved_by_user: true, themes: .Some(config.themes.clone()), ui_change, outside, close_subtasks: close_subtasks.clone() }, .Some(shown.clone()), notes)?
+    // The page says at once where it is; if it cannot, the next round does.
+    let _ = try vstack.work.settle_landing(mut looked, ref_.key, true)
+    done
 }
 
 /// The notes of a decision with their marks drawn. It takes as long as decoding the pictures does, so nothing is locked.
@@ -387,6 +395,23 @@ priv fn write_reviews(board: LiveBoard, project: Option<vstack.board.ProjectRef>
     provide { vstack.sqlite.Through } { vstack.store.set_review_setting(id, reviews)? }
 }
 
+priv fn read_git_ways(board: LiveBoard) -> vstack.contracts.GitView needs { SharedStore, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+    board.open()?
+    provide { vstack.sqlite.Through } { vstack.work.git_view(board.options.store.home)? }
+}
+
+/// What the person presses is their yes, so it asks for no words.
+priv fn write_git_ways(board: LiveBoard, change: vstack.contracts.GitChange) needs { SharedStore, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+    board.open()?
+    let home = board.options.store.home.clone()
+    let Option.Some(asked) = change.project else { vstack.work.change_common_git(home, vstack.work.CommonGitChange { open: change.open, commits: change.commits, hours: change.localHours.clone() })?; return }
+    provide { vstack.sqlite.Through } {
+        let .Some(project) = vstack.store.list_projects()?.find({ own => own.prefix == asked }) else { fail vstack.contracts.VstackError { code: "not_found", message: "project '$asked' is not registered" } }
+        let said: Option<str> = if change.merge is .Some(.Pr) { .Some(vstack.contracts.SAID_IN_SETTINGS) } else { .None }
+        let _ = vstack.work.change_project_git(home, project, vstack.work.ProjectGitChange { merge: change.merge, account: change.account.clone(), provider: change.provider, said })?
+    }
+}
+
 priv fn read_memory(board: LiveBoard, project: vstack.board.ProjectRef) -> vstack.contracts.MemoryReport needs { SharedStore } fails { vstack.contracts.VstackError } {
     board.open()?
     provide { vstack.sqlite.Through } { memory_report(board.options.t3_state, project)? }
@@ -399,7 +424,9 @@ priv fn write_clean(board: LiveBoard, project: vstack.board.ProjectRef, clean: v
 
 priv fn read_ideas(board: LiveBoard) -> Vec<vstack.contracts.Idea> needs { SharedStore } fails { vstack.contracts.VstackError } {
     board.open()?
-    provide { vstack.sqlite.Through } { placed_ideas(vstack.store.list_ideas()?, board.options.store.home, board.options.t3_state)? }
+    let ideas = provide { vstack.sqlite.Through } { placed_ideas(vstack.store.list_ideas()?, board.options.store.home, board.options.t3_state)? }
+    for idea in mut ideas { for one in mut idea.tasks { one.title = vstack.domain.plain_line(one.title) } }
+    ideas
 }
 
 priv fn send_idea(board: LiveBoard, ask: vstack.contracts.SendIdea) -> vstack.contracts.CoordinatorMessage needs { SharedStore } fails { vstack.contracts.VstackError } {
@@ -494,14 +521,51 @@ priv fn LiveBoard.run_outbox(board: LiveBoard, stopping: std.sync.Channel<bool>)
     }
 }
 
-/// The syncs have connections of their own, so the store is migrated here first: two that find a new
-/// home at once would both create it.
+/// How many tasks that were done before anybody looked at where their work is are looked at in each round.
+priv const DONE_LOOKED_AT: i64 = 20
+
+/// Asks git where the work of every project is, and closes what was approved and is merged. One project that cannot be read
+/// stops none of the others.
+priv fn look_at_every_landing(home: str) needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    for project in vstack.store.list_projects()? {
+        let config: Option<vstack.sources.ResolvedProjectConfig> = try vstack.sources.load_project_config(home, project.prefix)
+        let .Some(settings) = config else { continue }
+        let _ = try vstack.work.look_at_landings(vstack.work.repositories_of(project)?, settings, DONE_LOOKED_AT, false)
+    }
+}
+
+/// The same every so often, until `stopping` closes, apart from the messages: git may take its time.
+priv fn LiveBoard.run_landings(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git } {
+    loop {
+        let _: Result<(), vstack.contracts.VstackError> = try {
+            board.open()?
+            provide { vstack.sqlite.Through } { look_at_every_landing(board.options.store.home)? }
+        }
+        if stopping.recv_timeout(vstack.work.OUTBOX_INTERVAL_MS.to_u64() * 1_000_000) is .Err(.Closed) { break }
+    }
+}
+
 /// What the person asks to delete, and looking at what could be.
 priv fn LiveBoard.run_freeing(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.disk.DiskSystem, vstack.board.WindowsProcesses } {
     provide { vstack.sqlite.Through } { board.freeing.work(stopping) }
 }
 
-priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, std.tasks.Tasks } {
+/// Takes the work of every project to its server and looks at its PRs, until `stopping` closes. GitHub may not answer for a
+/// while, so nothing else waits for it.
+priv fn LiveBoard.run_requests(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git, vstack.sources.Hub, std.sys.Process } {
+    let accounts_at: i64 = 0
+    loop {
+        let _: Result<(), vstack.contracts.VstackError> = try {
+            board.open()?
+            provide { vstack.sqlite.Through } { vstack.work.send_out(board.options.store.home, board.options.env, mut accounts_at)? }
+        }
+        if stopping.recv_timeout(vstack.work.GIT_INTERVAL_MS.to_u64() * 1_000_000) is .Err(.Closed) { break }
+    }
+}
+
+/// The syncs have connections of their own, so the store is migrated here first: two that find a new
+/// home at once would both create it.
+priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool>) needs { SharedStore, vstack.sources.Git, vstack.sources.Hub, std.sys.Process, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, std.tasks.Tasks } {
     let _ = try board.open()
     // Read before anybody asks: Telemetry would wait for it the first time.
     let _ = try board.prices.load(board.options.prices)
@@ -509,16 +573,20 @@ priv fn LiveBoard.keep_current(board: LiveBoard, stopping: std.sync.Channel<bool
     scope {
         let outbox = fork { board.run_outbox(stopping) }
         let freeing = fork { board.run_freeing(stopping) }
+        let landings = fork { board.run_landings(stopping) }
+        let requests = fork { board.run_requests(stopping) }
         board.scheduler.run(board.options.sync_interval_ms, vstack.usage.ATTEMPT_WATCH_INTERVAL_MS, stopping)
         board.freeing.jobs.close()
         let _ = std.tasks.Task.join(move outbox)
         let _ = std.tasks.Task.join(move freeing)
+        let _ = std.tasks.Task.join(move landings)
+        let _ = std.tasks.Task.join(move requests)
     }
 }
 
 /// The board's data from the store of this machine, its repositories, T3 and GitHub.
 pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.board.BoardSource needs {
-    SharedStore, vstack.store.Connection, vstack.sources.Git, Gh, Located, Icu, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.video.VideoDecoder, std.sys.Process, std.tasks.Tasks
+    SharedStore, vstack.store.Connection, vstack.sources.Git, vstack.sources.Hub, Gh, Located, Icu, vstack.disk.DiskSystem, vstack.board.WindowsProcesses, vstack.work.T3Sender, vstack.usage.SyncWork, vstack.video.VideoDecoder, std.sys.Process, std.tasks.Tasks
 } {
     fn projects() -> Vec<vstack.board.ProjectRef> fails { vstack.board.SourceError } { answered(try read_projects(board))? }
     fn board(query: vstack.board.BoardQuery) -> vstack.board.BoardAnswer fails { vstack.board.SourceError } { answered(try read_board(board, query))? }
@@ -564,6 +632,8 @@ pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.b
     fn memory(project: vstack.board.ProjectRef) -> vstack.contracts.MemoryReport fails { vstack.board.SourceError } { answered(try read_memory(board, project))? }
     fn set_clean(project: vstack.board.ProjectRef, clean: vstack.contracts.CleanWhen) fails { vstack.board.SourceError } { answered(try write_clean(board, project, clean))? }
     fn set_reviews(project: Option<vstack.board.ProjectRef>, reviews: Option<vstack.contracts.ReviewWhen>) fails { vstack.board.SourceError } { answered(try write_reviews(board, project, reviews))? }
+    fn git_ways() -> vstack.contracts.GitView fails { vstack.board.SourceError } { answered(try read_git_ways(board))? }
+    fn change_git_ways(change: vstack.contracts.GitChange) fails { vstack.board.SourceError } { answered(try write_git_ways(board, change))? }
     fn models() -> Vec<vstack.contracts.ModelProvider> fails { vstack.board.SourceError } { answered(try read_models(board))? }
     fn keep_quota(own: vstack.contracts.QuotaKeep) fails { vstack.board.SourceError } { answered(try write_keep(board, own))? }
     fn ideas() -> Vec<vstack.contracts.Idea> fails { vstack.board.SourceError } { answered(try read_ideas(board))? }
@@ -573,6 +643,7 @@ pub layer BoardSource.Live(board: LiveBoard, locations: LocationCache): vstack.b
     fn disk_warning() -> vstack.contracts.DiskWarning fails { vstack.board.SourceError } { read_disk_warning(board) }
     fn disk_projects(lately: vstack.contracts.DiskLately) -> vstack.contracts.DiskProjects fails { vstack.board.SourceError } { answered(try read_disk_projects(board, lately))? }
     fn watch_disk(on: bool) fails { vstack.board.SourceError } { answered(try write_disk_watch(board.options.store.home, on))? }
+    fn set_disk_warnings(change: vstack.contracts.DiskSettings) fails { vstack.board.SourceError } { answered(try write_disk_warnings(board.options.store.home, change))? }
     fn free_space() -> vstack.contracts.FreeReport fails { vstack.board.SourceError } { board.freeing.report() }
     fn look_free() fails { vstack.board.SourceError } { board.freeing.look() }
     fn delete_free(ids: Vec<str>) fails { vstack.board.SourceError } { answered(try board.freeing.delete(ids))? }

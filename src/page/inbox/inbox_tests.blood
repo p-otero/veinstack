@@ -2,6 +2,7 @@
 namespace vstack.page.tests
 
 priv const PRICE: str = "\"id\":\"q1\",\"key\":\"TDW-Q1\",\"project\":\"TDW\",\"thread\":\"tdw\",\"title\":\"What happens to a booking when its season price changes?\",\"context\":\"A guest who paid in March may see a new price in June.\",\"options\":[{\"id\":\"keep\",\"label\":\"Keep the price\",\"detail\":\"Nothing changes\"},{\"id\":\"ask\",\"label\":\"Ask the guest\"}],\"recommended\":\"keep\",\"recommendationReason\":\"It never surprises anyone.\",\"blocks\":[{\"id\":\"TDW-012\"}],\"askedAt\":\"2026-12-22T14:42:29.000Z\""
+priv const RICH: str = "\"id\":\"q9\",\"key\":\"TDW-Q9\",\"project\":\"TDW\",\"thread\":\"tdw\",\"title\":\"**Choose** a `plan`\",\"context\":\"The **map** moves with the *keyboard*.\\n\\n- one\\n- two\",\"options\":[{\"id\":\"keep\",\"label\":\"**Keep** the `price`\",\"detail\":\"- nothing changes\"},{\"id\":\"ask\",\"label\":\"Ask the [guest](https://example.test/g)\",\"detail\":\"Shows `both` prices\"}],\"recommended\":\"keep\",\"recommendationReason\":\"It **never** surprises anyone.\",\"blocks\":[],\"askedAt\":\"2026-12-22T14:42:29.000Z\""
 priv const BERTH: str = "\"id\":\"q2\",\"key\":\"TDW-Q2\",\"project\":\"TDW\",\"thread\":\"tdw\",\"title\":\"How long should a berth stay held?\",\"options\":[],\"blocks\":[],\"askedAt\":\"2026-12-22T16:42:29.000Z\""
 priv const LIMIT: str = "\"id\":\"q3\",\"key\":\"ORC-Q1\",\"project\":\"ORC\",\"thread\":\"orc\",\"title\":\"Which limit fits a free key?\",\"options\":[],\"blocks\":[],\"askedAt\":\"2026-12-22T12:42:29.000Z\""
 const LONG_ONE: str = "The office closes at six, but boats arrive until midnight in summer. The guard writes each arrival on paper, and someone types it in the next morning."
@@ -16,7 +17,7 @@ fn box_of(questions: Vec<str>, messages: str, counts: str) -> str {
     "{\"tasks\":[],\"stages\":[],\"inbox\":$inbox,\"projects\":[{\"prefix\":\"ORC\",\"name\":\"Orchard\"},{\"prefix\":\"TDW\",\"name\":\"Tidewater\"}],\"generatedAt\":\"2026-12-22T20:42:29.000Z\"}"
 }
 
-priv fn both() -> str { box_of([waiting(PRICE), waiting(BERTH)], "", "\"TDW\":2,\"ORC\":1") }
+fn both() -> str { box_of([waiting(PRICE), waiting(BERTH)], "", "\"TDW\":2,\"ORC\":1") }
 
 priv fn message(state: str, reason: str) -> str { "{\"id\":\"m1\",\"thread\":\"tdw\",\"state\":\"$state\",\"delivery\":null,\"reason\":$reason,\"createdAt\":\"2026-12-22T19:42:29.000Z\"}" }
 
@@ -314,6 +315,41 @@ test "Open in T3 opens the coordinator's thread" {
     assert d.s.take_effects() == [vstack.page.Effect.OpenLink("http://127.0.0.1:9/tdw")]
 }
 
+test "questions and options paint their Markdown, and picking an option still works" {
+    for width in [1440.0f32, 390.0f32] {
+        for scheme in [vstack.page.Scheme.Light, vstack.page.Scheme.Dark] {
+            let d = Desk.inbox(width, 900.0, box_of([waiting(RICH)], "", "\"TDW\":1"))
+            d.send(.Paint(scheme))
+            let ink = std.text.from_utf8_lossy(d.w.slab.v.decl.bytes.view_of())
+            let words = d.words()
+            for sign in ["**", "`", "~~", "- one", "- two", "[guest]", "(https://example.test/g)"] { assert !ink.contains(sign) }
+            for said in ["Choose a plan", "The map moves with the keyboard.", "• one", "• two", "Keep the price", "nothing changes", "Ask the guest", "Shows both prices", "Why: It never surprises anyone."] { assert ink.contains(said) }
+            assert !words.contains("**") && !words.contains("`") && !words.contains("[guest]")
+            assert words.contains("Keep the price") && words.contains("Ask the guest")
+            let .Some(whole) = d.w.rect_of(card_at("q9")) else { assert false; return }
+            let .Some(inner) = d.w.rect_of(card_at("q9").child("content")) else { assert false; return }
+            let sp = vstack.kit.theme.Space.of(false)
+            let pad = (if width < vstack.page.WIDE { sp.narrow() } else { sp }).surface_pad + 1.0
+            assert (inner.y + inner.h + pad - whole.y - whole.h).abs() < 0.6
+            assert d.click(choice_at("q9", 1u64))
+            assert d.picked("q9") == "ask" && d.s.take_effects().is_empty()
+            assert d.flags(choice_at("q9", 1u64)) & ui.SELECTED != 0u8
+            d.key(.Down, ui.Mods {})
+            assert d.picked("q9") == "keep" && d.w.focused() == choice_at("q9", 0u64)
+        }
+    }
+}
+
+test "the history paints the Markdown of a question and its answer" {
+    let closed = over(RICH, "\"state\":\"answered\",\"answer\":{\"option\":\"keep\",\"text\":\"**Note** `x`\"}")
+    let d = Desk.inbox(1440.0, 900.0, both())
+    d.send(.Inbox(.Show(true, tab_at(true, true))))
+    d.comes("history:1", 200, "{\"questions\":[$closed]}")
+    let ink = std.text.from_utf8_lossy(d.w.slab.v.decl.bytes.view_of())
+    for sign in ["**", "`", "[guest]", "- one"] { assert !ink.contains(sign) }
+    for said in ["Choose a plan", "Keep the price", "Note: Note x"] { assert ink.contains(said) }
+}
+
 test "a long context is folded until it is asked for" {
     let folded = LONG_ONE.repeat(3u64)
     let question = PRICE.replace("A guest who paid in March may see a new price in June.", folded)
@@ -562,4 +598,51 @@ test "a question stays under the eye while others arrive before it or go, and at
         d.gets(more)
         assert d.s.pieces.offset(vstack.page.inbox.PAGE).y == 0.0 && d.shows(card_at("n1"))
     }
+}
+
+test "selected words of a question go into its answer" {
+    let d = Desk.inbox(1440.0, 900.0, both())
+    d.send(.Focus(words_at("q2")))
+    d.send(.Quote(.Selected(vstack.page.quote.Picked { text: "by noon", from: "TDW-Q2", heading: "", x: 300.0, y: 200.0 })))
+    d.send(.Quote(.Insert))
+    assert d.said("q2") == "> by noon\n> — Inbox · TDW-Q2\n"
+}
+
+const NAMING: str = "\"id\":\"q7\",\"key\":\"TDW-Q7\",\"project\":\"TDW\",\"thread\":\"tdw\",\"title\":\"Is TDW-012 ready?\",\"context\":\"Review: http://localhost:4674/open/TDW-012/changes\\n\\nSHA-256 and TDW-999 are not tasks here.\",\"options\":[{\"id\":\"yes\",\"label\":\"Yes, http://localhost:4674/open/TDW-012\"}],\"blocks\":[],\"askedAt\":\"2026-12-22T14:42:29.000Z\""
+
+priv fn naming_tasks() -> str {
+    let found = task("TDW-012", "Season prices", "review", "")
+    box_of([waiting(NAMING)], "", "\"TDW\":1").replace("\"tasks\":[]", "\"tasks\":[$found]")
+}
+
+priv fn links_of(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in d.w.a11y.update.nodes {
+        if !(node.role is .Button) || node.label_len == 0u32 { continue }
+        let from = node.label_at.to_u64()
+        let name = std.text.from_utf8_lossy(d.w.a11y.curr.name_bytes()[from..from + node.label_len.to_u64()])
+        if name.starts_with("Open task") { out.push(move name) }
+    }
+    move out
+}
+
+test "a task that a question names is a link that opens it on its tab, with no address in sight" {
+    let d = Desk.inbox(1440.0, 900.0, naming_tasks())
+    assert links_of(d) == ["Open task: TDW-012", "Open task: TDW-012"]
+    let .Some(board) = d.s.board else { assert false; return }
+    let q = board.inbox.questions[0].clone()
+    let sp = vstack.kit.theme.Space.of(false)
+    let sheet = vstack.page.paper.said(d.s, q.context ?? "", 600.0, vstack.page.paper.Voice { tasks: true }, sp)
+    assert sheet.plain() == "Review: TDW-012 SHA-256 and TDW-999 are not tasks here."
+    let option = vstack.page.paper.said(d.s, q.options[0].label, 600.0, vstack.page.paper.Voice { tasks: true, links: false }, sp)
+    assert option.plain() == "Yes, TDW-012"
+    d.send(.Detail(.Open("TDW-012", ui.Id.none())))
+    assert d.s.detail.task == "TDW-012" && d.s.detail.tab is .Review
+}
+
+test "pressing the link of a task opens its changes" {
+    let d = Desk.inbox(1440.0, 900.0, naming_tasks())
+    let sheet = vstack.page.places.Found { from: 0u64, to: 0u64, place: "TDW-012", task: .Some("changes") }
+    d.send(sheet.msg())
+    assert d.s.detail.task == "TDW-012" && d.s.detail.tab is .Changes
 }

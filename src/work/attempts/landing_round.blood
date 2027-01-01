@@ -1,0 +1,110 @@
+/// Asks git where the work of the tasks is, writes it down and closes the approved ones that are in.
+namespace vstack.work
+
+/// What git says of a task, and the work it found that nobody had written down.
+pub struct Whereabouts {
+    pub verdict: Verdict,
+    pub found: Vec<FoundBranch>,
+}
+
+/// What an attempt that says the main branch did itself there, of the `commits` it recorded: that branch moves while an agent is
+/// at work, and what others brought meanwhile was written down too. `before` are those of the attempts before it.
+priv fn own_commits(root: str, commits: Vec<str>, before: Vec<str>, claims: Vec<vstack.store.Claim>, ended_at: Option<str>) -> Vec<str> needs { vstack.sources.Git } {
+    let end: Option<i64> = if ended_at is .Some(at) { vstack.domain.date_ms(at) } else { .None }
+    let out: Vec<str> = []
+    for sha in commits {
+        if before.any({ other => vstack.domain.same_commit(other, sha) }) { continue }
+        // Of two tasks at work there at once, the one that ended later also recorded what the other did.
+        let taken = false
+        for claim in claims {
+            if taken || !vstack.domain.same_commit(claim.sha, sha) { continue }
+            let .Some(at) = claim.ended_at.clone() else { continue }
+            taken = end is .None || (vstack.domain.date_ms(at) ?? 0) < (end ?? 0)
+        }
+        if !taken && resolve_commit(root, "$sha^2") is .None { out.push(sha.clone()) }
+    }
+    out
+}
+
+/// The attempts of a task without the commits of somebody else, only to judge where its work is.
+priv fn without_foreign(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> Vec<vstack.contracts.Attempt> needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let all = trunks.all.clone()
+    let claims = vstack.store.others_commits(all.project.id, task.key)?
+    let before: Vec<str> = []
+    let out: Vec<vstack.contracts.Attempt> = []
+    for attempt in attempts {
+        let own = attempt.clone()
+        if !(own.kind is .Integration) {
+            let root = root_of(all, attempt, attempts)
+            if !own.commits.is_empty() && own.branch is .Some(_) && own.branch == view_at(mut trunks, root, attempts).trunk { own.commits = own_commits(root, attempt.commits, before, claims, attempt.ended_at) }
+            for other in mut own.other_repositories {
+                if !other.commits.is_empty() && other.branch is .Some(_) && other.branch == view_at(mut trunks, other.repository, attempts).trunk { other.commits = own_commits(other.repository, other.commits, before, claims, attempt.ended_at) }
+            }
+        }
+        for sha in attempt.commits { before.push(sha.clone()) }
+        for other in attempt.other_repositories { for sha in other.commits { before.push(sha.clone()) } }
+        out.push(own)
+    }
+    out
+}
+
+/// The verdict of a task, after looking for its branch when what its attempts recorded does not say where its work is.
+/// `everywhere` looks in every repository of the project and not only where it was planned.
+pub fn whereabouts(mut trunks: Trunks, task: vstack.contracts.Task, recorded: Vec<vstack.contracts.Attempt>, everywhere: bool) -> Whereabouts needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let attempts = without_foreign(mut trunks, task, recorded)?
+    let first = verdict(mut trunks, task, attempts)
+    if !(first.state is .Unknown | .Nothing) || first.landings.is_empty() { return Whereabouts { verdict: first, found: [] } }
+    let all = trunks.all.clone()
+    let roots = planned_roots(all, task)
+    for own in first.landings { if !is_among(roots, own.root) { roots.push(own.root.clone()) } }
+    if everywhere { for own in all.all() { if own.missing is .None && !is_among(roots, own.path) { roots.push(own.path.clone()) } } }
+    let (taken, titles) = vstack.store.others_work(all.project.id, task.key)?
+    let found = find_branches(mut trunks, task, attempts, roots, taken, titles)
+    if found.is_empty() { return Whereabouts { verdict: first, found } }
+    Whereabouts { verdict: verdict(mut trunks, task, with_found(all, attempts, found)), found }
+}
+
+/// Whether an approved task closes with that: its work is in, or there was none to merge.
+pub fn closes(verdict: Verdict) -> bool { verdict.state is .Landed | .Nothing }
+
+/// Looks at one task and says whether it closed it.
+pub fn settle_landing(mut trunks: Trunks, key: str, everywhere: bool) -> bool needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let project = trunks.all.project.id.clone()
+    let task = vstack.store.get_task(project, key)?
+    let attempts = vstack.store.list_attempts(project, key)?
+    let seen_now = whereabouts(mut trunks, task, attempts, everywhere)?
+    if !seen_now.found.is_empty() {
+        keep_found(trunks.all, attempts, seen_now.found)?
+        attempts = vstack.store.list_attempts(project, key)?
+    }
+    // Loose files and branches that nobody recorded change without any of what the mark is made of.
+    let live = attempts.any({ attempt => attempt.status.is_live() })
+    let steady = (live && task.approved_at is .None) || seen_now.verdict.state is .Landed || (seen_now.verdict.state is .Waiting && !seen_now.verdict.landings.any({ own => own.detail.contains("without a commit") }))
+    let mark = if steady { mark_of(mut trunks, attempts) } else { "" }
+    let had = vstack.store.landing_of_task(project, key)?
+    let same = had is .Some(seen) && seen.state == seen_now.verdict.state && seen.detail == seen_now.verdict.detail && seen.mark == mark
+    if !same { vstack.store.keep_landing(project, key, vstack.store.Seen { state: seen_now.verdict.state, detail: seen_now.verdict.detail.clone(), mark })? }
+    if task.approved_at is .None || !closes(seen_now.verdict) || live { return false }
+    let _ = vstack.store.land_task(project, key, seen_now.verdict.detail)?
+    true
+}
+
+/// Looks at every task of a project whose work may have moved, up to `most` done ones that nobody has looked at yet, and
+/// closes the approved ones that are in. What goes wrong with one stops no other. Returns the ones it closed.
+pub fn look_at_landings(all: Repositories, config: vstack.sources.ResolvedProjectConfig, most: i64, everywhere: bool) -> Vec<str> needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let trunks = trunks_of(all, config)
+    let closed: Vec<str> = []
+    for own in vstack.store.landings_to_look_at(all.project.id, most)? {
+        try {
+            if own.seen is .Some(seen) && !seen.mark.is_empty() && seen.mark == mark_of(mut trunks, vstack.store.list_attempts(all.project.id, own.key)?) && !(own.approved && seen.state is .Landed) { continue }
+            if settle_landing(mut trunks, own.key, everywhere)? { closed.push(own.key.clone()) }
+        } catch { _ => () }
+    }
+    closed
+}
+
+/// Writes down where the work of a task is when nobody had, for what is about to read it.
+pub fn find_work(mut trunks: Trunks, task: vstack.contracts.Task) needs { vstack.store.Store, vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let attempts = vstack.store.list_attempts(trunks.all.project.id, task.key)?
+    keep_found(trunks.all, attempts, whereabouts(mut trunks, task, attempts, true)?.found)?
+}

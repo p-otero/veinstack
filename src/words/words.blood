@@ -40,7 +40,9 @@ pub struct TextItem {
     pub align: u8
     pub kind: u8
     pub flags: u8
-    pub pad: u32
+    /// What its line is in a Markdown text, or 0: from the lowest bit, the level of a heading (3 bits), how many lists it is
+    /// in (4), which item of the last one it opens (12) and how many there are (12).
+    pub place: u32
 }
 
 priv const OVERLAY: u32 = 1u32
@@ -202,6 +204,7 @@ priv fn TextFrame.settle(mut f: TextFrame, bytes: [u8]) {
         it.x = step16(it.x - g.x + g.off_x)
         it.y = step16(it.y - g.y + g.off_y)
         hash = fold(fold(fold(hash, it.id), pair(it.x, it.y)), pair(it.w, it.h))
+        hash = fold(hash, it.place.to_u64())
         hash = fold(hash, (it.kind.to_u64() << 8) | it.flags.to_u64() | (it.byte_len.to_u64() << 16))
         let from = it.byte_off.to_u64()
         let end = from + it.byte_len.to_u64()
@@ -238,6 +241,22 @@ priv struct Whole {
     last: u64 = 0u64
     begun: bool = false
 }
+
+/// The four numbers of [[vstack.page.paper.PLACE]] in the bits of [[TextItem]].
+priv fn place_of(text: str) -> u32 {
+    let (out, at) = (0u32, 0u32)
+    let most: [u32; 4] = [7u32, 15u32, 4095u32, 4095u32]
+    let shift: [u32; 4] = [0u32, 3u32, 7u32, 19u32]
+    for part in text.split(" ") {
+        if at >= 4u32 { break }
+        let own = (try std.num.parse_u64(part)).ok() ?? 0u64
+        out |= std.num.min(own, most[at.to_u64()].to_u64()).to_u32() << shift[at.to_u64()]
+        at += 1u32
+    }
+    out
+}
+
+priv const LEVEL: u32 = 7u32
 
 priv const CUT: str = "…"
 
@@ -280,6 +299,7 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
     let mark: u64 = 0u64
     let shield_end: u64 = 0u64
     let gutter_end: u64 = 0u64
+    let (place, place_end) = (0u32, 0u64)
     let whole = Whole {}
     let i: u64 = 0u64
     while i < count {
@@ -303,7 +323,7 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
         let parent = decl.parent[i].to_u64()
         let blank = TextItem {
             id: id.bits, group, box: (id.bits & 0xFFFFFFFFu64).to_u32(), x: at.x, y: at.y, w: at.w, h: at.h, room: at.w
-            byte_off: 0u32, byte_len: 0u32, size: 0.0, face: 0u8, align: 0u8, kind: KIND_TEXT, flags: 0u8, pad: 0u32
+            byte_off: 0u32, byte_len: 0u32, size: 0.0, face: 0u8, align: 0u8, kind: KIND_TEXT, flags: 0u8, place: if i < place_end { place } else { 0u32 }
         }
         if parent < i {
             blank.box = (decl.id[parent].bits & 0xFFFFFFFFu64).to_u32()
@@ -340,6 +360,13 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
                 i += 1u64
                 continue
             }
+            if is_text && parent < i && id == decl.id[parent].child(vstack.page.paper.PLACE) {
+                let from = base.byte_off.to_u64()
+                place = place_of(std.text.from_utf8_lossy(bytes[from..from + base.byte_len.to_u64()]))
+                place_end = decl.end[parent].to_u64()
+                i += 1u64
+                continue
+            }
             let font = decl.font[i]
             let visible = seen(style)
             let spoken = is_text && sem is .Some(_)
@@ -351,6 +378,7 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
                 if parent < i && id == decl.id[parent].child("heading") { flags |= HEADING }
                 let from = base.byte_off.to_u64()
                 if !visible && parent < i && id == decl.id[parent].child(vstack.kit.prose.WHOLE) {
+                    if (base.place & LEVEL) != 0u32 { flags |= HEADING }
                     whole = Whole { end: decl.end[parent].to_u64(), box: (decl.id[parent].bits & 0xFFFFFFFFu64).to_u32(), room: shown.presented[parent].w, at: from, last: from + base.byte_len.to_u64() }
                 } else if visible && i < whole.end {
                     match whole.take(bytes, from, from + base.byte_len.to_u64()) {
@@ -386,4 +414,17 @@ pub fn TextFrame.gather<Msg>(mut f: TextFrame, scene: ui.Scene<Msg>, w: f32, h: 
         i += 1u64
     }
     f.settle(bytes)
+}
+
+/// The heading over the text at `at`, in the same scroll area, or none.
+pub fn TextFrame.heading_over(f: TextFrame, bytes: [u8], at: u64) -> str {
+    if at >= f.items.len() { return "" }
+    let group = f.items[at].group
+    for back in 1u64..at + 1u64 {
+        let it = f.items[at - back]
+        if it.kind != KIND_TEXT || it.group != group || (it.flags & HEADING) == 0u8 && (it.place & LEVEL) == 0u32 { continue }
+        let from = it.byte_off.to_u64()
+        return std.text.from_utf8_lossy(bytes[from..from + it.byte_len.to_u64()])
+    }
+    ""
 }

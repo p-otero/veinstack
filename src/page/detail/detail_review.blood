@@ -19,6 +19,7 @@ priv const GOAL_LINES: u64 = 2
 priv const ALL_SAID: str = "all-said"
 priv const SAID_LINES: u64 = 5
 priv const REPORT: str = "report"
+priv const REPORT_LINES: u64 = 10
 
 /// A line longer than this is hard to follow.
 priv const READING: f32 = 720.0
@@ -86,6 +87,7 @@ pub fn list(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task:
     y += aim
     y += decision(mut out, s, task, at.down(y), t, base)
     y += warnings(mut out, s, task, at.down(y), t, compact)
+    y += request(mut out, s, task, at.down(y), t, base)
     if task.notice is .Some(own) { y += vstack.page.detail_body.notice(mut out, s, task.id, own, at.down(y), t, base) + sp.items }
     if compact { y += sp.items + vstack.page.detail_stage.stage(mut out, s, task, at.down(y + sp.items), t, base, true) }
     y += criteria(mut out, s, task, at.down(y), t, base, compact)
@@ -106,10 +108,84 @@ priv fn takes_note(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State
     vstack.page.notes_marks.target(mut out, s, from, key, own, vstack.kit.tips.Spot { x: at.x - x, y: at.y - y, w: at.w + 2.0 * x, h: h + 2.0 * y }, vstack.page.detail.CHECKS, t, t.page, compact)
 }
 
-/// What there is to see, beside the list of a wide page, and what the agent wrote under it.
+/// What there is to see, beside the list of a wide page, and what the agent wrote where the left does not turn to it.
 pub fn proof(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) -> f32 {
     let y = vstack.page.detail_stage.stage(mut out, s, task, at, t, t.page, false)
+    if turns(s) { return y }
     y + report(mut out, s, task, at.down(y), t, t.page, !vstack.page.detail_stage.has_any(task))
+}
+
+/// Whether the left of Review turns between the summary and the reply. Without pictures or files the reply is at the right.
+pub fn turns(s: vstack.page.State) -> bool {
+    if s.detail.task == "" || !(s.detail.tab is .Review) || vstack.page.detail.is_compact(s) { return false }
+    let .Some(at) = vstack.page.detail.index_of(s, s.detail.task) else { return false }
+    let .Some(board) = s.board else { return false }
+    let .Some(own) = board.tasks[at].handover else { return false }
+    own.rest is .Some(_) && vstack.page.detail_stage.has_any(board.tasks[at])
+}
+
+/// The word of what an agent advises, and its tone.
+priv fn advice_of(own: Option<vstack.contracts.HandoverView>) -> (str, vstack.kit.theme.Tone) {
+    let .Some(told) = own else { return ("No advice", .Neutral) }
+    match told.advice {
+        .Some(.Ready) => ("Ready", .Success),
+        .Some(.Choice) => ("Needs your choice", .Info),
+        .Some(.Drop) => ("Better without it", .Warning),
+        .Some(.Blocked) => ("Blocked", .Destructive),
+        .None => ("No advice", .Neutral),
+    }
+}
+
+/// The side of what turns the left of Review, and what is around both.
+priv const TURN: f32 = 28.0
+priv const TURN_PAD: f32 = 2.0
+/// With less room than this, whose reply it is is left out.
+priv const LEAST_WHO: f32 = 32.0
+
+priv fn turn_side(sp: vstack.kit.theme.Space) -> f32 { sp.pressed(TURN) }
+
+/// How high the line over the left of Review is, with the line under it.
+pub fn turn_height(s: vstack.page.State, sp: vstack.kit.theme.Space) -> f32 { if turns(s) { turn_side(sp) + 2.0 * TURN_PAD + 2.0 * sp.items + 1.0 } else { 0.0 } }
+
+pub fn turn_id(reply: bool) -> ui.Id { vstack.page.detail.panes_id().child("left").child("turn-head").child("line").child("turn").child(if reply { "reply" } else { "summary" }).child("hit") }
+
+/// Over the left of Review, always in sight: what the agent advises, and what turns between the summary and its reply.
+pub fn turn_head(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, task: vstack.contracts.TaskView, t: vstack.kit.theme.Theme, w: f32) {
+    let .Some(own) = task.handover else { return }
+    let .Some(reply) = vstack.page.reader.reply_of(s) else { return }
+    let sp = t.space
+    let on = s.detail.answer
+    let (side, tall) = (turn_side(sp), turn_height(s, sp))
+    let (word, tone) = advice_of(task.handover)
+    let turn = 2.0 * side + 2.0 * TURN_PAD
+    let pill = vstack.kit.marks.pill_width(word, false, sp)
+    let room = w - 2.0 * sp.section - turn - (if on { side + sp.items } else { 0.0 })
+    let left = room - pill - 2.0 * sp.items
+    v.col("turn-head", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(tall - 1.0), align: .Center, gap: sp.items, style: v.style(ui.Style { pad: ui.Insets { left: sp.section, right: sp.section, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+            if pill + sp.items <= room { vstack.kit.marks.pill(mut v, "advice", pill, word, t.tint(tone), false, t, sp) }
+            if left >= LEAST_WHO && own.attempt != "" { vstack.kit.controls.clipped(mut v, "who", "${vstack.view.attempt_name(own.attempt)}, ${vstack.view.format_ago(own.at, s.now_ms)}", SMALL.size, REGULAR, t.quiet, SMALL.line, left) }
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            if on {
+                let done = s.pieces.copied == reply.text
+                vstack.kit.controls.icon_button(mut v, "copy", if done { "Copied" } else { "Copy the reply" }, if done { vstack.kit.icon.CHECK } else { vstack.kit.icon.COPY }, side, if done { t.tint(.Success).solid } else { t.quiet }, vstack.kit.controls.Skin.ghost(t, t.page, t.shape.control_at(side)), .Piece(.Copy("${reply.text}")))
+            }
+            let track = vstack.kit.theme.over(t.page, t.muted, 0.6)
+            let h = side + 2.0 * TURN_PAD
+            v.row("turn", ui.Box { w: .Fixed(turn), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(track), radius: t.shape.control_at(h), pad: ui.Insets.all(TURN_PAD) }) }) { mut v =>
+                v.describe(0u8, "Left side of the review")
+                vstack.kit.controls.toggle(mut v, "summary", "Summary (R)", vstack.kit.icon.LIST, side, !on, t, track, .Detail(.Answer(false)))
+                vstack.kit.controls.toggle(mut v, "reply", "What the agent did, in its words (R)", vstack.kit.icon.FILE_TEXT, side, on, t, track, .Detail(.Answer(true)))
+            }
+        }
+        vstack.kit.bars.rule(mut v, "edge", t.edge)
+    }
+}
+
+/// The reply of the agent, at the left of Review.
+pub fn answer(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) -> f32 {
+    let .Some(own) = vstack.page.reader.reply_of(s) else { return 0.0 }
+    out.told(s, "reply-text", vstack.page.detail_sheet.Slot { x: at.x, y: at.y, w: at.w.min(READING) }, own.text, vstack.page.detail_said.READ, t.ink, t.space)
 }
 
 /// What the agent advises and why, in its words.
@@ -117,19 +193,17 @@ priv fn verdict(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, t
     let sp = t.space
     if task.attempts.is_empty() { return 0.0 }
     let own = task.handover.clone() ?? vstack.contracts.HandoverView { attempt: "", at: "", says: "" }
-    let (word, tone): (str, vstack.kit.theme.Tone) = match own.advice {
-        .Some(.Ready) => ("Ready", .Success),
-        .Some(.Choice) => ("Needs your choice", .Info),
-        .Some(.Drop) => ("Better without it", .Warning),
-        .Some(.Blocked) => ("Blocked", .Destructive),
-        .None => ("No advice", .Neutral),
+    let y: f32 = 0.0
+    // The line over this side says it already.
+    if !turns(s) {
+        let (word, tone) = advice_of(task.handover)
+        let w = out.pill("advice", at.x, at.y, word, t.tint(tone), sp)
+        if own.attempt != "" {
+            let who = "${vstack.view.attempt_name(own.attempt)}, ${vstack.view.format_ago(own.at, s.now_ms)}"
+            let _ = out.clipped("advice-from", at.x + w + sp.items, at.y + (vstack.kit.marks.PILL - SMALL.line) / 2.0, who, SMALL, REGULAR, t.quiet, at.w - w - sp.items)
+        }
+        y = vstack.kit.marks.PILL + sp.items
     }
-    let w = out.pill("advice", at.x, at.y, word, t.tint(tone), sp)
-    if own.attempt != "" {
-        let who = "${vstack.view.attempt_name(own.attempt)}, ${vstack.view.format_ago(own.at, s.now_ms)}"
-        let _ = out.clipped("advice-from", at.x + w + sp.items, at.y + (vstack.kit.marks.PILL - SMALL.line) / 2.0, who, SMALL, REGULAR, t.quiet, at.w - w - sp.items)
-    }
-    let y = vstack.kit.marks.PILL + sp.items
     let says = if own.says == "" { "Its agent left no conclusion." } else { "${vstack.domain.js_trim(own.says)}" }
     y + short_text(mut out, s, ALL_SAID, "what it says", says, vstack.kit.theme.Type { size: sp.title_small.size, line: sp.title_small.line + 2.0 }, if own.says == "" { REGULAR } else { MEDIUM }, if own.says == "" { t.quiet } else { t.ink }, SAID_LINES, at.down(y), t, base) + sp.items
 }
@@ -146,10 +220,29 @@ priv fn short_text(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State
     h + vstack.page.detail_sheet.fold_height(t.space)
 }
 
+/// Whether a text starts with a heading, a list, a quote, a table or some code, which nothing may go before.
+priv fn opens_block(text: str) -> bool {
+    for own in ["# ", "## ", "### ", "#### ", "- ", "* ", "+ ", "> ", "|", "```", "~~~"] { if text.starts_with(own) { return true } }
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    end > 0u64 && (text[end..].starts_with(". ") || text[end..].starts_with(") "))
+}
+
+/// What an agent wrote, of which there are `most` lines until it is asked for whole. `key` is the part that says so.
+priv fn short_said(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, key: str, what: str, text: str, voice: vstack.page.paper.Voice, most: u64, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let open = s.detail.is_open(key)
+    let (h, long) = out.said(s, "$key-text", at, text, vstack.page.detail_said.Wish { w: at.w, voice, most: if open { vstack.page.detail_said.ALL } else { most } }, t.space)
+    if long <= most + 1u64 { return h }
+    let word = if open { "Show less" } else { "Show all" }
+    out.fold(key, at.x, at.y + h, vstack.page.detail_sheet.Fold { name: "$word of $what", text: word, face: MEDIUM, open, msg: .Detail(.Toggle("$key")), ink: t.quiet }, t, base)
+    h + vstack.page.detail_sheet.fold_height(t.space)
+}
+
 priv fn goal(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
     let text = vstack.domain.js_trim(task.goal ?? "")
     if text == "" { return 0.0 }
-    short_text(mut out, s, WHOLE, "the goal", "Goal: $text", TEXT, REGULAR, t.quiet, GOAL_LINES, at, t, base) + t.space.items
+    let voice = vstack.page.paper.Voice { kind: TEXT, ink: .Some(t.quiet) }
+    short_said(mut out, s, WHOLE, "the goal", if opens_block(text) { "Goal:\n\n$text" } else { "Goal: $text" }, voice, GOAL_LINES, at, t, base) + t.space.items
 }
 
 /// What the task waits for the person to say, whole.
@@ -158,16 +251,26 @@ priv fn decision(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
     let y: f32 = 0.0
     if vstack.view.needs_decision(task) {
         y += group(mut out, "decision", "Decision needed", true, at, t)
-        y += out.text("decision-text", at.down(y), vstack.domain.js_trim(task.decisionNeeded ?? ""), TEXT, REGULAR, t.ink) + sp.items
+        y += out.told(s, "decision-text", at.down(y), vstack.domain.js_trim(task.decisionNeeded ?? ""), vstack.page.detail_said.READ, t.ink, sp) + sp.items
     }
     let .Some(board) = s.board else { return y }
     let .Some(nth) = vstack.page.detail_queue.question(board, task.id) else { return y }
     let own = board.inbox.questions[nth].clone()
     y += group(mut out, "question", "A question for you", true, at.down(y), t)
     y += out.text("question-title", at.down(y), own.title, TEXT, MEDIUM, t.ink) + sp.items
-    if own.context is .Some(context) { y += out.text("question-context", at.down(y), vstack.domain.js_trim(context), TEXT, REGULAR, t.ink) + sp.items }
+    if own.context is .Some(context) { y += out.told(s, "question-context", at.down(y), vstack.domain.js_trim(context), vstack.page.detail_said.READ, t.ink, sp) + sp.items }
     let _ = out.button("answer", at.x, at.y + y, vstack.page.detail_sheet.Button { name: "Answer it in the Inbox", text: "Answer in the Inbox", mark: "${vstack.kit.icon.INBOX}", msg: .Go(.Inbox) }, t, base)
     y + vstack.page.detail_sheet.button_height(sp) + sp.items
+}
+
+/// What there is to do about work that is not where the state of its task says, with what git says of it.
+priv fn gap_text(own: vstack.contracts.MergeGapView) -> str {
+    let why = if own.text == "" { "" } else { " Git says: ${own.text}." }
+    match own.kind {
+        .Approved => "Approved. It is done by itself once its work is merged.$why",
+        .DoneUnmerged => "It is done and its work is not merged.$why",
+        .MergedOpen => "Its work is merged and nobody has accepted it.$why",
+    }
 }
 
 /// What nobody should learn after approving. None of it stops an approval.
@@ -178,6 +281,7 @@ priv fn warnings(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
         let named = std.text.join([own.id.clone() for own in task.openSubtasks], ", ")
         list.push(("subtasks", "Its subtasks are not done: $named. Approving asks whether to close them with it."))
     }
+    if task.mergeGap is .Some(own) { list.push(("merge-gap", gap_text(own))) }
     // A task only closes over a point that is not passing when a person approves it so.
     let unmet = vstack.page.model.acceptance_of(task)
     let over = unmet.fail + unmet.open
@@ -192,7 +296,7 @@ priv fn warnings(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
         if own.branch is .Known(branch) && branch.uncommitted is .Some(count) && count > 0 { list.push(("uncommitted$key", if count == 1 { "1 file$of is not in any commit." } else { "$count files$of are not in any commit." })) }
     }
     if task.handover is .Some(own) {
-        if !own.unseen.is_empty() { list.push(("unseen", "It names what is not attached: ${std.text.join(own.unseen, "; ")}.")) }
+        if !own.unseen.is_empty() { list.push(("unseen", "It names what is not attached: ${std.text.join([vstack.page.detail_said.plain(one) for one in own.unseen], "; ")}.")) }
         if own.gaps is .Some(gaps) { list.push(("gaps", "Not checked: $gaps")) }
     }
     let sp = t.space
@@ -205,6 +309,24 @@ priv fn warnings(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, 
         y += h + sp.items
     }
     y
+}
+
+/// The request of the task: where it goes, what its checks say, and the way to it or to what it waits for.
+priv fn request(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color) -> f32 {
+    let .Some(own) = task.pull else { return 0.0 }
+    let sp = t.space
+    let lead = MARK + sp.items
+    out.glyph("pull-mark", at.x, at.y + (TEXT.line - MARK) / 2.0, vstack.kit.icon.PULL_REQUEST, MARK, if vstack.domain.pull_is_stuck(own) { t.tint(.Warning).solid } else { t.quiet })
+    let y = out.text("pull", vstack.page.detail_sheet.Slot { x: at.x + lead, y: at.y, w: at.w - lead }, vstack.domain.pull_line(own), TEXT, REGULAR, t.ink) + sp.items
+    let to: Option<vstack.page.detail_sheet.Button> = if own.state is .Permission && s.live {
+        let prefix = task.id[0u64..task.id.rfind("-") ?? 0u64]
+        .Some(vstack.page.detail_sheet.Button { name: "Git in Settings", text: "Git in Settings", mark: "${vstack.kit.icon.SETTINGS}", msg: .All([.Go(.Settings), .Settings(.Git(.Of(prefix.clone()))), .Settings(.Show(.Git))]) })
+    } else if own.url is .Some(href) {
+        .Some(vstack.page.detail_sheet.Button { name: "See pull request #${own.number ?? 0} on GitHub", text: "See it on GitHub", mark: "${vstack.kit.icon.EXTERNAL_LINK}", msg: .Link(href.clone()) })
+    } else { .None }
+    let .Some(button) = to else { return y }
+    let _ = out.button("pull-open", at.x + lead, at.y + y, button, t, base)
+    y + vstack.page.detail_sheet.button_height(sp) + sp.items
 }
 
 priv fn group(mut out: vstack.page.detail_sheet.Sheet, key: str, text: str, under: bool, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme) -> f32 {
@@ -238,7 +360,7 @@ priv fn row(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task:
     let lead = MARK + sp.items
     let room = at.w - lead - sp.items - MARK
     let open = s.detail.check == .Some(own.at)
-    let words = vstack.kit.prose.height(own.text, kind, REGULAR, room)
+    let words = vstack.page.detail_said.height(s, own.text, room, kind, t.ink, sp)
     let item: Option<vstack.contracts.AcceptanceItemView> = if open { .Some(vstack.view.with_stale_acceptance(task.acceptance)[own.at - 1u64].clone()) } else { .None }
     // What was seen is right below, whole, once it opens.
     let brief = item is .None || (item is .Some(one) && vstack.domain.evidence_parts(one.evidence ?? "").0 == "")
@@ -249,17 +371,18 @@ priv fn row(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task:
     let key = row_key(own.at)
     let from = out.pieces.len()
     let box = vstack.kit.tips.Spot { x: at.x - sp.item_pad_x, y: at.y, w: at.w + 2.0 * sp.item_pad_x, h }
-    let about = spot(own.text, "${if own.now is .Passed { "Checked" } else { "Needs a look" }} · ${own.text}")
+    let name = vstack.page.detail_said.plain(own.text)
+    let about = spot(own.text, "${if own.now is .Passed { "Checked" } else { "Needs a look" }} · $name")
     let skin = vstack.kit.controls.Skin.ghost(t, base, t.shape.choice_at(h))
     // The ring of its notes is under it.
-    if !vstack.page.notes.pins(s, about).is_empty() { skin.fill = ui.Color.clear(); skin.hover = vstack.kit.controls.faded(t.ink, 0.05) }
+    if !vstack.page.notes.pins(s, about).is_empty() { skin.fill = ui.Color.clear(); skin.hover = vstack.kit.controls.faded(t.ink, 0.05); skin.pressed = .Some(vstack.kit.controls.faded(t.ink, 0.1)) }
     let press = if vstack.page.notes.active(s) { vstack.page.notes_marks.press(s, key, about, box, vstack.page.detail.CHECKS, compact, skin) } else {
-        vstack.page.detail_sheet.Press { name: "${own.text}. $state. ${own.note}", skin, msg: .Detail(.Check(if open { .None } else { .Some(own.at) })), flags: if open { ui.EXPANDED } else { 0u8 } }
+        vstack.page.detail_sheet.Press { name: "$name. $state. ${own.note}", skin, msg: .Detail(.Check(if open { .None } else { .Some(own.at) })), flags: if open { ui.EXPANDED } else { 0u8 } }
     }
     press.keys = steps(s, own.at, order)
     out.add(key, box.x, box.y, box.w, box.h, .Press(press))
     out.glyph("$key-mark", at.x, top + (kind.line - MARK) / 2.0, mark, MARK, ink)
-    let _ = out.text("$key-text", vstack.page.detail_sheet.Slot { x: at.x + lead, y: top, w: room }, own.text, kind, REGULAR, t.ink)
+    let _ = out.told(s, "$key-text", vstack.page.detail_sheet.Slot { x: at.x + lead, y: top, w: room }, own.text, kind, t.ink, sp)
     if brief { let _ = out.clipped("$key-note", at.x + lead, top + words + APART, own.note, SMALL, REGULAR, t.quiet, room) }
     vstack.page.notes_marks.noted(mut out, s, from, key, about, box, t, base, compact)
     out.glyph("$key-open", at.x + at.w - MARK, at.y + (h - MARK) / 2.0, if open { vstack.kit.icon.CHEVRON_UP } else { vstack.kit.icon.CHEVRON_DOWN }, MARK, t.quiet)
@@ -271,11 +394,11 @@ priv fn opened(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, it
     let sp = t.space
     let (seen, proof) = vstack.domain.evidence_parts(item.evidence ?? "")
     let y: f32 = 0.0
-    if seen != "" { y += out.text("proof-evidence", at, seen, TEXT, REGULAR, t.ink) + sp.items }
+    if seen != "" { y += out.told(s, "proof-evidence", at, seen, vstack.page.detail_said.READ, t.ink, sp) + sp.items }
     if proof != "" {
         let inner = at.inside(sp.chip_pad + 1.0, sp.inline).down(y)
         let h = vstack.kit.prose.height(proof, META, MONO, inner.w) + 2.0 * sp.inline
-        out.panel("proof-back", at.x, at.y + y, at.w, h, vstack.kit.theme.over(base, t.muted, 0.6), t.edge_on(base), t.shape.choice_at(h))
+        out.panel("proof-back", at.x, at.y + y, at.w, h, t.inset_on(base), t.outline(), t.shape.choice_at(h))
         let _ = out.text("proof-command", inner, proof, META, MONO, t.quiet)
         y += h + sp.items
     }
@@ -350,19 +473,22 @@ priv fn place_line(mut out: vstack.page.detail_sheet.Sheet, key: str, own: vstac
     h
 }
 
-/// What the agent wrote besides its conclusion: folded, or whole where there is nothing else to see.
+/// What the agent wrote besides its conclusion: its first lines, or whole where there is nothing else to see.
 priv fn report(mut out: vstack.page.detail_sheet.Sheet, s: vstack.page.State, task: vstack.contracts.TaskView, at: vstack.page.detail_sheet.Slot, t: vstack.kit.theme.Theme, base: ui.Color, whole: bool) -> f32 {
     let .Some(own) = task.handover else { return 0.0 }
     let .Some(text) = own.rest else { return 0.0 }
     let sp = t.space
-    let slot = vstack.page.detail_sheet.Slot { x: at.x, y: at.y, w: at.w.min(READING) }
-    if whole {
-        let y = group(mut out, "report", "What it wrote", true, slot, t)
-        return y + out.text("report-text", slot.down(y), text, TEXT, REGULAR, t.ink)
+    let slot = vstack.page.detail_sheet.Slot { x: at.x, y: at.y + sp.group, w: at.w.min(READING) }
+    let tall = vstack.page.detail_sheet.button_height(sp)
+    let done = s.pieces.copied == text
+    let copy = vstack.page.detail_sheet.Button {
+        name: if done { "Copied" } else { "Copy what it wrote" }, text: if done { "Copied" } else { "Copy" }, mark: if done { "${vstack.kit.icon.CHECK}" } else { "${vstack.kit.icon.COPY}" }
+        look: .Ghost, msg: .Piece(.Copy("$text")), ink: .Some(t.quiet)
     }
-    let open = s.detail.is_open(REPORT)
-    out.fold(REPORT, slot.x, slot.y + sp.items, vstack.page.detail_sheet.Fold { name: "Everything it wrote", text: "Everything it wrote", face: MEDIUM, open, msg: .Detail(.Toggle("$REPORT")), ink: t.ink }, t, base)
-    let y = sp.items + vstack.page.detail_sheet.fold_height(sp)
-    if !open { return y }
-    y + sp.inline + out.text("report-text", slot.down(y + sp.inline), text, TEXT, REGULAR, t.ink)
+    out.heading("report-title", slot.x, slot.y + (tall - TEXT.line) / 2.0, if whole { "What it wrote" } else { "Everything it wrote" }, TEXT, MEDIUM, if whole { t.quiet } else { t.ink })
+    let _ = out.button("report-copy", slot.x + slot.w - vstack.page.detail_sheet.button_width(copy, sp), slot.y, copy, t, base)
+    let y = tall + sp.inline
+    let voice = vstack.page.paper.Voice { kind: vstack.page.detail_said.READ, ink: .Some(t.ink) }
+    if whole { return sp.group + y + out.told(s, "report-text", slot.down(y), text, voice.kind, t.ink, sp) }
+    sp.group + y + short_said(mut out, s, REPORT, "what it wrote", text, voice, REPORT_LINES, slot.down(y), t, base)
 }

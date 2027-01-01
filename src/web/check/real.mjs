@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url"
 import { copyHome, dataHome } from "../../board/fixtures/data-home.mjs"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
 import { until } from "./browser.mjs"
-import { assert, press, runCases, same, seen } from "./person.mjs"
+import { assert, hit, press, runCases, same, seen } from "./person.mjs"
 
 const [, , , vstack, folder] = process.argv
 const dir = resolve(folder), saved = join(dir, "data.json")
@@ -70,6 +70,32 @@ const CASES = {
     const before = sends()
     await decide(page, "Notify again")
     await until("another try", () => sends() > before, 8000)
+  },
+  "keeps an approved task open until its work is merged, and then closes it by itself": async (open, { home, env, repo }, shot) => {
+    const trunk = `landing-${process.pid}`, git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" })
+    git("branch", trunk, "main")
+    try {
+      execFileSync(resolve(vstack), ["project", "set", "--branch", trunk, "--project", rows(home, "SELECT name FROM projects WHERE prefix = 'BX'")[0].name], { cwd: home, env })
+      const page = await review(open, "BX-003")
+      await decide(page, "Approve")
+      await page.key("Tab", { vk: 9 })
+      await page.key("Tab", { vk: 9 })
+      await page.key("Enter", { vk: 13, text: "\r" })
+      await until("the approval", () => rows(home, "SELECT approved_at FROM tasks WHERE key = 'BX-003'")[0].approved_at !== null, 8000)
+      same(task(home, LARGE).status, "review", "it is not done yet")
+      await shows(page, "Approved. It is done by itself once its work is merged.")
+      await until("the decision to leave", () => page.evaluate(`document.querySelector('button[aria-label^="Approve"]') === null`), 8000)
+      await shot(page, "real-approved-task")
+      const board = await open({ query: "?project=BX", width: 1800 })
+      await hit(board, "Search by ID"); await write(board, "qu")
+      await shows(board, "Approved, to merge"); await shows(board, "Merged, to accept", 40000); await shows(board, "Done, not merged", 40000)
+      await shot(board, "real-approved-board")
+      git("branch", "-f", trunk, "feat/open")
+      await until("the task to close by itself", () => task(home, LARGE).status === "done", 45000)
+      await until("the board to say it", async () => !(await seen(board, "Approved, to merge")), 12000)
+      await shows(board, "Done, not merged")
+      await shot(board, "real-merged-board")
+    } finally { git("branch", "-D", trunk) }
   },
   "sends a task back with a comment of several lines": async (open, { home }, shot) => {
     const page = await review(open, "BX-003")
@@ -178,5 +204,5 @@ await runCases(CASES, async () => {
   if (port === 4674 || port === 4646) throw Error(`${port} is the port of a person's own board`)
   const env = { ...own.env, USERPROFILE: join(dir, "nobody"), HOME: join(dir, "nobody") }
   const root = `http://127.0.0.1:${await start(resolve(vstack), ["serve", "--port", String(port)], { cwd: own.home, env })}/`
-  return { url: root, extra: [{ ...own, env, url: root, root }] }
+  return { url: root, extra: [{ ...own, env, url: root, root, repo: data.box.root }] }
 })

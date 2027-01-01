@@ -1,4 +1,15 @@
+/// Whether the work of a task is in the integration branch of each repository it touched.
 namespace vstack.work
+
+/// What of git tells where the work of the tasks of one repository is, read once for all of them.
+pub struct RepositoryView {
+    pub root: str,
+    /// The branch where its finished work goes; none when it does not have the one the project says, or any.
+    pub trunk: Option<str>,
+    /// Where that branch is, here and on origin.
+    pub tips: Vec<str>,
+    pub branches: Vec<vstack.sources.BranchTip>,
+}
 
 /// Where the work of a task ended up in one repository.
 @derive(Eq, Show)
@@ -9,41 +20,245 @@ pub struct Landing {
     /// The branch it was done on.
     pub branch: Option<str> = .None,
     pub trunk: Option<str> = .None,
-    pub in_trunk: bool = false,
+    pub state: vstack.contracts.LandingState = .Unknown,
+    /// Why, in words for whoever reads the board.
+    pub detail: str = "",
     /// Whether the origin has it on that same branch, as of the last fetch or push; none without an origin.
     pub pushed: Option<bool> = .None,
 }
 
-/// The last commit an attempt recorded there, else the tip of its branch: most reports name only the branch.
-priv fn last_work(root: str, attempts: Vec<vstack.contracts.Attempt>) -> (Option<str>, Option<str>) needs { vstack.sources.Git } {
-    let branch: Option<str> = .None
-    let i = attempts.len()
-    while i > 0 {
-        i -= 1
-        let attempt = attempts[i].clone()
-        if !attempt.kind.is_writing() || !has_record(attempt) { continue }
-        if branch is .None { branch = attempt.branch.clone() }
-        let named: Option<str> = if last_text(attempt.commits) is .Some(sha) { Option<str>.Some(sha.clone()) } else if attempt.branch is .Some(name) { Option<str>.Some("refs/heads/$name") } else { Option<str>.None }
-        let .Some(ref_name) = named else { continue }
-        if resolve_commit(root, ref_name) is .Some(sha) { return (.Some(sha.clone()), attempt.branch.clone()) }
+/// The branch where finished work of `root` goes, as the project says; none when it says nothing of it.
+pub fn configured_branch(all: Repositories, config: vstack.sources.ResolvedProjectConfig, root: str) -> Option<str> needs { std.sys.Fs } {
+    if all.is_main(root) { return config.default_branch.clone() }
+    for name in [all.name_of(root), vstack.sources.repo_id(all.project.root_path, root)] {
+        if config.default_branches.lookup(vstack.domain.js_lower(name)) is .Some(branch) { return .Some(branch.clone()) }
     }
-    (.None, branch)
+    .None
 }
 
-priv fn landing_of(root: str, attempts: Vec<vstack.contracts.Attempt>, configured: Option<str>) -> Landing needs { vstack.sources.Git } {
-    let (commit, branch) = last_work(root, attempts)
-    let landing = Landing { root: root.clone(), commit: commit.clone(), branch, trunk: trunk_of(root, configured) }
-    let .Some(sha) = commit else { return landing }
-    let .Some(trunk) = landing.trunk.clone() else { return landing }
-    landing.in_trunk = on_trunk(root, trunk, sha)
-    if resolve_commit(root, "refs/remotes/origin/$trunk") is .Some(tip) { landing.pushed = .Some(contains(root, sha, tip)) }
-    landing
+priv fn tips_of(branches: Vec<vstack.sources.BranchTip>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for branch in branches { if branch.name == name && !out.contains(branch.sha) { out.push(branch.sha.clone()) } }
+    out
 }
 
-/// Whether what a task did is on the default branch of each repository it touched, and whether the origin has it.
-/// Nothing for a task that wrote no code.
-pub fn landings(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, default_branch: Option<str>) -> Vec<Landing> needs { vstack.sources.Git, std.sys.Fs } {
-    if !attempts.any({ attempt => attempt.kind.is_writing() }) { return [] }
-    let unknown: Option<str> = .None
-    [landing_of(own.root, own.attempts, if all.is_main(own.root) { default_branch } else { unknown }) for own in work_by_repository(all, attempts)]
+/// A repository as its branches are now. One that lacks the branch the project says gets no other in its place: a task
+/// would be done for being somewhere that nobody asked for.
+pub fn view_of(root: str, configured: Option<str>) -> RepositoryView needs { vstack.sources.Git } {
+    let branches = vstack.sources.branch_tips(root)
+    let trunk: Option<str> = if configured is .Some(_) { configured.clone() } else { trunk_of(root, .None) }
+    let tips: Vec<str> = if trunk is .Some(name) { tips_of(branches, name) } else { [] }
+    RepositoryView { root: root.clone(), trunk, tips, branches }
+}
+
+/// The attempt whose work counts in a repository: the newest that delivered or is still at it, else the newest that wrote.
+priv fn counted_writer(attempts: Vec<vstack.contracts.Attempt>) -> Option<vstack.contracts.Attempt> {
+    let any: Option<vstack.contracts.Attempt> = .None
+    for i in 0..attempts.len() {
+        let attempt = attempts[attempts.len() - 1 - i].clone()
+        if !attempt.kind.is_writing() || !has_record(attempt) { continue }
+        if attempt.status is .Succeeded || attempt.status.is_live() { return .Some(attempt) }
+        if any is .None { any = .Some(attempt) }
+    }
+    any
+}
+
+/// Whether somebody went on with the work of `attempt` and recorded nothing: then its branch says where it ends.
+priv fn goes_on_unsaid(attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>) -> bool {
+    for i in (index_of(attempt, attempts) ?? 0) + 1..attempts.len() {
+        if attempts[i].kind.is_writing() && attempts[i].status is .Succeeded && !has_record(attempts[i]) { return true }
+    }
+    false
+}
+
+priv fn short(sha: str) -> str { "${sha[..std.num.min(7, sha.len())]}" }
+
+/// What a checkout has without a commit; none when it is not there or has nothing.
+priv fn loose_work(worktree: Option<str>) -> Option<str> needs { vstack.sources.Git } {
+    let .Some(folder) = worktree else { return .None }
+    let .Some(status) = status_of(folder) else { return .None }
+    if status.uncommitted == 0 { .None } else { .Some("$folder has ${counted(status.uncommitted, "change")} without a commit") }
+}
+
+/// What says that the branch of an attempt has commits of its own although they are in the trunk already.
+priv fn did_work_there(root: str, attempt: vstack.contracts.Attempt, attempts: Vec<vstack.contracts.Attempt>, head: str) -> bool needs { vstack.sources.Git } {
+    if task_change_base(root, attempt, attempts) is .Base { sha } && resolve_commit(root, sha) is .Some(base) { return !contains(root, head, base) }
+    // Without a base, only the time tells them from those of whoever was there before.
+    let .Some(end) = attempt.ended_at.clone() else { return false }
+    let .Some(at) = made_at(root, head) else { return false }
+    let from = vstack.domain.date_ms(attempt.started_at) ?? 0
+    at >= from - MARGIN_MS && at <= (vstack.domain.date_ms(end) ?? 0) + MARGIN_MS
+}
+
+/// Whether a finished attempt only says the main checkout or the main branch: where its agent began, and not where its work is.
+priv fn says_no_place(view: RepositoryView, attempt: vstack.contracts.Attempt, told: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !(attempt.status is .Succeeded) || attempt.kind is .Integration || told.contains(attempt.key) { return false }
+    if attempt.branch is .Some(_) { return attempt.branch == view.trunk }
+    if attempt.worktree is .Some(folder) { same_path(folder, view.root) } else { false }
+}
+
+/// `told` are the attempts that recorded a commit in some repository: in the others they have nothing to say.
+priv fn landing_in(view: RepositoryView, attempts: Vec<vstack.contracts.Attempt>, told: Vec<str>) -> Landing needs { vstack.sources.Git, std.sys.Fs } {
+    let root = view.root.clone()
+    let out = Landing { root: root.clone(), trunk: view.trunk.clone() }
+    if vstack.sources.path_exists(root) && checkout_over(vstack.sources.normalize_path(root)) is .None {
+        out.state = .Nothing
+        out.detail = "$root has no git, so there is nothing to merge"
+        return out
+    }
+    let .Some(trunk) = view.trunk.clone() else { out.detail = "vstack cannot tell which branch finished work goes to in $root"; return out }
+    if view.tips.is_empty() { out.detail = "$root has no branch $trunk, where this project puts finished work"; return out }
+    let .Some(attempt) = counted_writer(attempts) else { out.detail = "nobody recorded its branch or its commits, and no branch says it is of this task"; return out }
+    let silent: Option<str> = .None
+    if says_no_place(view, attempt, told) {
+        let why = "${attempt.key} did not say where its work is: say its branch with vstack attempt update ${attempt.key} --branch <branch>, or its commit with --add-commit <sha>"
+        if loose_work(attempt.worktree) is .Some(loose) { why = "$why; $loose" }
+        let .Some(before) = counted_writer(attempts.filter({ own => !says_no_place(view, own, told) })) else { out.detail = why; return out }
+        silent = .Some(why)
+        attempt = before
+    }
+    out.branch = attempt.branch.clone()
+    let recorded = last_text(attempt.commits)
+    let named: Option<str> = if recorded is .Some(_) { recorded.clone() } else if attempt.branch is .Some(name) { last_text(tips_of(view.branches, name)) } else { .None }
+    if named is .None && attempt.branch is .None && attempt.worktree is .Some(folder) && status_of(folder) is .Some(status) { named = status.head.clone() }
+    let what = if recorded is .Some(sha) { "commit ${short(sha)}" } else if attempt.branch is .Some(name) { "branch $name" } else { "worktree ${attempt.worktree ?? ""}" }
+    let found: Option<str> = if named is .Some(sha) { resolve_commit(root, sha) } else { .None }
+    if found is .Some(said) && (silent is .Some(_) || goes_on_unsaid(attempt, attempts)) && attempt.branch is .Some(name) && last_text(tips_of(view.branches, name)) is .Some(tip) && contains(root, said, tip) { found = .Some(tip.clone()) }
+    let .Some(head) = found else { out.detail = "the $what of ${attempt.key} is no longer in $root"; return out }
+    out.commit = .Some(head.clone())
+    let place = if attempt.branch is .Some(name) && name != trunk { "${short(head)} on $name" } else { short(head) }
+    let inside = view.tips.any({ tip => tip == head }) || is_inside(root, view.tips, head)
+    let on_trunk_itself = attempt.branch == .Some(trunk.clone())
+    if recorded is .None && (on_trunk_itself || (inside && !did_work_there(root, attempt, attempts, head))) {
+        if loose_work(attempt.worktree) is .Some(loose) {
+            out.state = if on_trunk_itself { .Unknown } else { .Waiting }
+            out.detail = loose
+            return out
+        }
+        out.state = if silent is .Some(_) { .Unknown } else { .Nothing }
+        out.detail = silent ?? "nothing of it is outside $trunk"
+        return out
+    }
+    let landed = inside
+    for tip in view.tips { if !landed { landed = vstack.sources.is_landed(root, tip, head) } }
+    // The work of the one before is in, and its branch did not move after what it recorded: nothing tells what the last one did.
+    let moved = recorded is .Some(sha) && resolve_commit(root, sha) != .Some(head.clone())
+    if landed && !moved && silent is .Some(why) { out.detail = why.clone(); return out }
+    out.state = if landed { .Landed } else { .Waiting }
+    out.detail = if landed { "$place is in $trunk" } else { "$place is not in $trunk" }
+    out
+}
+
+priv fn is_inside(root: str, tips: Vec<str>, head: str) -> bool needs { vstack.sources.Git } {
+    for tip in tips { if contains(root, head, tip) { return true } }
+    false
+}
+
+/// What git says of a whole task, and what it was worked out from.
+pub struct Verdict {
+    pub state: vstack.contracts.LandingState,
+    pub detail: str,
+    pub landings: Vec<Landing>,
+}
+
+/// One word for all the repositories of a task: it is in when nothing of it is out or in doubt.
+priv fn together(all: Repositories, landings: Vec<Landing>) -> Verdict needs { std.sys.Fs } {
+    let order: Vec<vstack.contracts.LandingState> = [.Waiting, .Unknown, .Landed, .Nothing]
+    for state in order {
+        let told = landings.filter({ own => own.state == state })
+        if told.is_empty() { continue }
+        let lines: Vec<str> = []
+        for own in told { lines.push(if landings.len() > 1 { "${all.name_of(own.root)}: ${own.detail}" } else { own.detail.clone() }) }
+        return Verdict { state, detail: std.text.join(lines, "; "), landings: landings.clone() }
+    }
+    Verdict { state: .Nothing, detail: "nobody wrote code for it", landings: [] }
+}
+
+/// What every task of a project is looked at with.
+pub struct Trunks {
+    pub all: Repositories,
+    pub config: vstack.sources.ResolvedProjectConfig,
+    /// By the repository and the branch they are about.
+    pub views: Vec<(str, RepositoryView)>,
+}
+
+pub fn trunks_of(all: Repositories, config: vstack.sources.ResolvedProjectConfig) -> Trunks { Trunks { all: all.clone(), config: config.clone(), views: [] } }
+
+/// The branch of the main repository where the work of a task came from, as whoever wrote it last says; none for the one
+/// of the project.
+pub fn target_of(attempts: Vec<vstack.contracts.Attempt>) -> Option<str> {
+    for i in 0..attempts.len() {
+        let attempt = attempts[attempts.len() - 1 - i].clone()
+        if attempt.kind.is_writing() && !(attempt.kind is .Integration) && attempt.target_branch is .Some(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The same in `root`, which only the main repository has.
+priv fn origin_of(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, root: str) -> Option<str> needs { std.sys.Fs } { if all.is_main(root) { target_of(attempts) } else { .None } }
+
+/// The branch where the work of `attempts` goes in `root`, as they or the project say; none when nobody does.
+pub fn finished_in(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, config: Option<vstack.sources.ResolvedProjectConfig>, root: str) -> Option<str> needs { std.sys.Fs } {
+    let origin = origin_of(all, attempts, root)
+    if origin is .Some(_) { return origin }
+    let .Some(own) = config else { return .None }
+    configured_branch(all, own, root)
+}
+
+/// The view of a repository for the work of a task, read the first time that somebody asks for it. A branch it came from
+/// that is no longer anywhere was merged into that of the project.
+pub fn view_at(mut trunks: Trunks, root: str, attempts: Vec<vstack.contracts.Attempt>) -> RepositoryView needs { vstack.sources.Git, std.sys.Fs } {
+    let target = origin_of(trunks.all, attempts, root)
+    if target is .Some(_) {
+        let own = kept_view(mut trunks, root, target)
+        if !own.tips.is_empty() { return own }
+    }
+    kept_view(mut trunks, root, configured_branch(trunks.all, trunks.config, root))
+}
+
+priv fn kept_view(mut trunks: Trunks, root: str, branch: Option<str>) -> RepositoryView needs { vstack.sources.Git, std.sys.Fs } {
+    let key = "${vstack.sources.path_key(root)}@${branch ?? ""}"
+    for (own, view) in trunks.views { if own == key { return view.clone() } }
+    let view = view_of(root, branch)
+    trunks.views.push((key, view.clone()))
+    view
+}
+
+/// What git says of a task with what its attempts recorded.
+pub fn verdict(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> Verdict needs { vstack.sources.Git, std.sys.Fs } {
+    if task.kind is .Design || !attempts.any({ attempt => attempt.kind.is_writing() }) { return Verdict { state: .Nothing, detail: "it has no code to merge", landings: [] } }
+    let all = trunks.all.clone()
+    let out: Vec<Landing> = []
+    let told = [own.key.clone() for own in attempts if !own.commits.is_empty() || own.other_repositories.any({ other => !other.commits.is_empty() })]
+    for own in work_by_repository(all, attempts) { out.push(landing_in(view_at(mut trunks, own.root, attempts), own.attempts, told)) }
+    together(all, out)
+}
+
+/// What the verdict of a task depends on: with the same one, git would say the same again.
+pub fn mark_of(mut trunks: Trunks, attempts: Vec<vstack.contracts.Attempt>) -> str needs { vstack.sources.Git, std.sys.Fs } {
+    let all = trunks.all.clone()
+    let parts: Vec<str> = []
+    for own in work_by_repository(all, attempts) {
+        let view = view_at(mut trunks, own.root, attempts)
+        parts.push("${view.trunk ?? ""}@${std.text.join(view.tips, ",")}")
+        for attempt in own.attempts {
+            if !attempt.kind.is_writing() { continue }
+            let tip = if attempt.branch is .Some(name) { std.text.join(tips_of(view.branches, name), ",") } else { "" }
+            parts.push("${attempt.key} ${attempt.status.text()} ${last_text(attempt.commits) ?? ""} ${attempt.branch ?? ""}@$tip")
+        }
+    }
+    std.text.join(parts, "|")
+}
+
+/// Where the work of a task is in each repository it touched, with whether the origin has it. Nothing for a task that
+/// wrote no code.
+pub fn landings(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> Vec<Landing> needs { vstack.sources.Git, std.sys.Fs } {
+    let out = verdict(mut trunks, task, attempts).landings.clone()
+    for own in mut out {
+        let .Some(head) = own.commit.clone() else { continue }
+        for branch in view_at(mut trunks, own.root, attempts).branches {
+            if branch.on_origin && own.trunk == .Some(branch.name.clone()) { own.pushed = .Some(vstack.sources.is_landed(own.root, branch.sha, head)) }
+        }
+    }
+    out
 }

@@ -1,5 +1,11 @@
 namespace vstack.store
 
+/// The event that closes an approved task once its work is in the integration branch.
+pub const LANDED_EVENT: str = "landed"
+
+/// On an approved task that waits for its merge: the subtasks that close when it lands.
+priv const INSIDE_EVENT: str = "closes_inside"
+
 pub struct TransitionOptions {
     pub reason: Option<str> = .None,
     pub actor: vstack.contracts.ActorRole = .Coordinator,
@@ -27,6 +33,10 @@ pub struct TransitionOptions {
     pub despite_unmet: bool = false,
     /// A subtask closed with its parent, whose pictures show both.
     pub inside_parent: bool = false,
+    /// Open subtasks that do not hold this back, since they close when its work is merged.
+    pub closes_later: Vec<str> = [],
+    /// Its work is not in the integration branch yet: closing it only marks it approved, and it stays in review.
+    pub awaits_merge: bool = false,
 }
 
 pub struct AcceptOptions {
@@ -40,13 +50,15 @@ pub struct AcceptOptions {
     pub despite_unmet: bool = false,
     /// The subtasks a person said are inside this work, which close with it.
     pub close_subtasks: Vec<str> = [],
+    /// Its work is not in the integration branch yet: closing it only marks it approved, and it stays in review.
+    pub awaits_merge: bool = false,
 }
 
 /// A decided task and the `task_events` row of the decision; the notice outbox keys on it.
 pub struct TaskDecision {
     pub task: vstack.contracts.Task,
     pub event_id: str,
-    /// The subtasks that closed with it.
+    /// The subtasks that closed with it, or that will once its work is merged.
     pub closed: Vec<str> = [],
 }
 
@@ -90,7 +102,7 @@ priv fn evidence_attempt(task_id: str) -> Option<AttemptRefRow> needs { sql.Db, 
 /// The themes shown by theme screenshots and the loose pictures attached since the task's last approval.
 priv fn screenshot_evidence(task_id: str) -> (Vec<str>, Vec<str>) needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
     let since = one_cell(sql"SELECT created_at AS cell FROM task_events
-        WHERE task_id = $task_id AND kind = ${vstack.domain.UI_CHANGE_EVENT} AND to_status = 'done' ORDER BY id DESC LIMIT 1")?
+        WHERE task_id = $task_id AND to_status = 'done' AND kind IN (${vstack.domain.UI_CHANGE_EVENT}, $LANDED_EVENT) ORDER BY id DESC LIMIT 1")?
     let attempts = match since {
         .Some(at) => rows<AttemptRefRow>(sql"SELECT id, key, status FROM attempts
             WHERE task_id = $task_id AND started_at >= $at ORDER BY seq")?,
@@ -158,7 +170,17 @@ priv fn require_ui_evidence(row: TaskRow, opts: TransitionOptions) needs { sql.D
 /// A design task that was one before this call too, so changing the kind gets around no check. Its sheet may be all it shows.
 priv fn is_only_design(row: TaskRow, opts: TransitionOptions) -> bool { row.kind.value is .Design && (opts.previous_kind ?? .Design) is .Design }
 
-/// The refusals every path to `done` shares with `task accept`: a person approves a design task, its
+/// Whether what the task brings is a report to be read: a lookup, or research that nothing wrote code after.
+priv fn brings_report(task_id: str) -> bool needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    exists(sql"SELECT 1 AS found FROM tasks t
+        JOIN attempts a ON a.task_id = t.id AND a.kind IN ('research','implementation')
+        JOIN attempt_reports r ON r.attempt_id = a.id AND r.kind = 'result'
+        WHERE t.id = $task_id AND t.kind <> 'design' AND (t.work_kind = 'lookup' OR NOT EXISTS (SELECT 1 FROM attempts w
+            WHERE w.task_id = t.id AND (w.kind = 'implementation' OR (w.repair_of IS NOT NULL AND w.kind NOT IN ('review','integration')))))
+        LIMIT 1")?
+}
+
+/// The refusals every path to `done` shares with `task accept`: a person approves a design task or a report, its
 /// children are closed, no review that asked for changes stands and a `ui` task carries its evidence.
 /// A call that changes the kind or the `ui` flag is checked against both, so neither can slip past a
 /// check. Returns the note an override of the children or the review records.
@@ -167,7 +189,12 @@ priv fn require_accept_checks(row: TaskRow, opts: TransitionOptions) -> Option<s
     if design && !opts.person_approved {
         fail rejection("design_needs_approval", "${row.key} is a design task; a person accepts it: if they already said so in the chat, 'vstack task accept ${row.key} --said \"<their words>\"'; else ask them there, or let them use Approve on the board")
     }
-    let open = vstack.domain.unfinished_children(vstack.domain.children_gating_accept(row.status.value, dependents_of(row.id)?))
+    if !(opts.approved_by_user || opts.actor is .User) && brings_report(row.id)? {
+        fail rejection("report_needs_approval", "${row.key} brings a report for the person; it stays in Review until they accept it: if they already said so in the chat, 'vstack task accept ${row.key} --said \"<their words>\"'; else let them use Approve on the board")
+    }
+    let unfinished = vstack.domain.unfinished_children(vstack.domain.children_gating_accept(row.status.value, dependents_of(row.id)?))
+    // A cancelled one counts as closed once another is done.
+    let open = unfinished.filter { child => !opts.closes_later.contains(child.key.clone()) && !(child.status is .Cancelled && !opts.closes_later.is_empty()) }
     let refusals: Vec<str> = []
     if open.len() > 0 { refusals.push(vstack.domain.children_refusal(row.key, row.status.value, open, find_wait_loop(task_node(row))?)) }
     let code = if refusals.len() > 0 { "children_incomplete" } else { "review_changes" }
@@ -294,29 +321,42 @@ pub fn open_subtasks(project_id: str, ref_text: str) -> Vec<OpenSubtask> needs {
     out
 }
 
-/// Closes the subtasks that a person said are inside the work of `parent`, inside its approval.
-priv fn close_inside(project_id: str, parent: str, opts: AcceptOptions) -> Vec<str> needs { Store } fails { vstack.contracts.VstackError } {
-    if opts.close_subtasks.is_empty() { return [] }
+/// The subtasks among `asked` that are open under `parent`; refused when one cannot close with it.
+priv fn inside_of(project_id: str, parent: str, asked: Vec<str>, approved_by_user: bool) -> Vec<OpenSubtask> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    if asked.is_empty() { return [] }
     let key = find_task_row(project_id, parent)?.key.clone()
-    if !opts.approved_by_user { fail rejection("invalid_value", "$key: only a person says that a subtask is inside its work") }
-    let open = open_subtasks(project_id, parent)?
-    let closed: Vec<str> = []
-    for child in open {
-        if !opts.close_subtasks.contains(child.key.clone()) { continue }
+    if !approved_by_user { fail rejection("invalid_value", "$key: only a person says that a subtask is inside its work") }
+    let out: Vec<OpenSubtask> = []
+    for child in open_subtasks(project_id, parent)? {
+        if !asked.contains(child.key.clone()) { continue }
         if child.keeps is .Some(why) { fail rejection("children_incomplete", "$key: ${child.key} cannot close with it; $why") }
-        let said = "closed with $key: its work is inside it"
-        let _ = transition(project_id, child.key, "done", TransitionOptions {
-            reason: .Some(said),
-            actor: opts.actor,
-            kind: .Some("accept"),
-            approved_by_user: true,
-            despite_unmet: true,
-            inside_parent: true,
-            allowed_from: [child.status],
-        })?
-        closed.push(child.key.clone())
+        out.push(child.clone())
     }
-    closed
+    out
+}
+
+/// Closes a subtask that is inside the work of `parent`.
+priv fn close_inside(project_id: str, parent: str, child: OpenSubtask, actor: vstack.contracts.ActorRole) needs { Store } fails { vstack.contracts.VstackError } {
+    let said = "closed with $parent: its work is inside it"
+    let _ = transition(project_id, child.key, "done", TransitionOptions {
+        reason: .Some(said),
+        actor,
+        kind: .Some("accept"),
+        approved_by_user: true,
+        despite_unmet: true,
+        inside_parent: true,
+        allowed_from: [child.status],
+    })?
+}
+
+/// The subtasks that wait for the merge of `task_id` to close with it.
+priv fn waiting_inside(task_id: str) -> Vec<str> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let note = one_cell(sql"SELECT note AS cell FROM task_events
+        WHERE task_id = $task_id AND kind = $INSIDE_EVENT ORDER BY id DESC LIMIT 1")?
+    match note {
+        .Some(keys) => [key.clone() for key in keys.split(" ") if !key.is_empty()],
+        .None => [],
+    }
 }
 
 /// Why a person's approval of a task in review would be refused, in words for them; `.None` when it would be taken.
@@ -343,26 +383,57 @@ priv fn transition(project_id: str, ref_text: str, to: str, opts: TransitionOpti
     let from = row.status.value
     let target: vstack.contracts.TaskStatus = vstack.domain.one_of("status", .Some(to.clone()))?
     refuse_illegal(row, target, opts)?
+    let waits = target is .Done && opts.awaits_merge
+    let reached: vstack.contracts.TaskStatus = if waits { .Review } else { target }
     let overridden: Option<str> = .None
     if target is .Review { overridden = require_checked(row, opts)? }
     if target is .Done { overridden = require_accept_checks(row, opts)? }
     if vstack.domain.is_closed_status(target) { refuse_live_attempt(row)? }
     if target is .Done {
         settle_acceptance(row, opts)?
-        exec(sql"UPDATE tasks SET status = 'done', accepted_first_pass = ${derive_first_pass(row.id)?}, updated_at = ${now_text()} WHERE id = ${row.id}")?
+        if waits { mark_approved(row.id)? } else { mark_done(row.id)? }
     } else {
-        exec(sql"UPDATE tasks SET status = ${target.text()}, updated_at = ${now_text()} WHERE id = ${row.id}")?
+        exec(sql"UPDATE tasks SET status = ${target.text()}, approved_at = NULL, updated_at = ${now_text()} WHERE id = ${row.id}")?
     }
+    if !(from is .Review && target is .Done) { forget_landing(row.id)? }
     if target is .Cancelled { release_dependents(task_node(row), opts.actor)? }
     if target is .Review | .Done || from is .Done { clear_rejection_note(row.id)? }
     if opts.ui_change is .Some(change) {
-        let _ = event(row.id, vstack.domain.UI_CHANGE_EVENT, opts.actor, EventExtra { from: .Some(from.text()), to: .Some(target.text()), note: .Some(change.text.clone()) })?
+        let _ = event(row.id, vstack.domain.UI_CHANGE_EVENT, opts.actor, EventExtra { from: .Some(from.text()), to: .Some(reached.text()), note: .Some(change.text.clone()) })?
     }
     if overridden is .Some(note) {
-        let _ = event(row.id, "override", opts.actor, EventExtra { from: .Some(from.text()), to: .Some(target.text()), note: .Some(note.clone()) })?
+        let _ = event(row.id, "override", opts.actor, EventExtra { from: .Some(from.text()), to: .Some(reached.text()), note: .Some(note.clone()) })?
     }
     let kind = opts.kind.clone() ?? (if opts.reopen { "reopen" } else { "status" })
-    let event_id = event(row.id, kind, opts.actor, EventExtra { from: .Some(from.text()), to: .Some(target.text()), note: opts.reason.clone() })?
+    let event_id = event(row.id, kind, opts.actor, EventExtra { from: .Some(from.text()), to: .Some(reached.text()), note: opts.reason.clone() })?
+    TaskDecision { task: get_task(project_id, ref_text)?, event_id }
+}
+
+priv fn mark_done(task_id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"UPDATE tasks SET status = 'done', approved_at = NULL, accepted_first_pass = ${derive_first_pass(task_id)?}, updated_at = ${now_text()} WHERE id = $task_id")?
+}
+
+priv fn mark_approved(task_id: str) needs { Store } fails { vstack.contracts.VstackError } {
+    let at = now_text()
+    exec(sql"UPDATE tasks SET status = 'review', approved_at = $at, updated_at = $at WHERE id = $task_id")?
+}
+
+/// An approved task is done, since its work is where it had to be or nothing had to be merged; `why` says which.
+pub fn land_task(project_id: str, ref_text: str, why: str) -> TaskDecision needs { Store } fails { vstack.contracts.VstackError } {
+    transaction { tx => provide { sql.InTx(tx) } { land(project_id, ref_text, why)? } }?
+}
+
+priv fn land(project_id: str, ref_text: str, why: str) -> TaskDecision needs { Store } fails { vstack.contracts.VstackError } {
+    let row = find_task_row(project_id, ref_text)?
+    if row.approved_at is .None { fail rejection("illegal_transition", "${row.key} is ${row.status.value.text()} and is not approved, so a merge does not close it") }
+    refuse_live_attempt(row)?
+    // One that got work of its own since the approval stays open.
+    let later = waiting_inside(row.id)?
+    for child in open_subtasks(project_id, ref_text)? {
+        if later.contains(child.key.clone()) && child.keeps is .None { close_inside(project_id, row.key, child, .User)? }
+    }
+    mark_done(row.id)?
+    let event_id = event(row.id, LANDED_EVENT, .System, EventExtra { from: .Some("review"), to: .Some("done"), note: .Some(why.clone()) })?
     TaskDecision { task: get_task(project_id, ref_text)?, event_id }
 }
 
@@ -394,7 +465,12 @@ priv fn accept(project_id: str, ref_text: str, opts: AcceptOptions) -> TaskDecis
     let row = find_task_row(project_id, ref_text)?
     let status = row.status.value
     let from_parent = vstack.domain.is_parent_accept_from(status) && dependents_of(row.id)?.len() > 0
-    let closed = close_inside(project_id, ref_text, opts)?
+    // While the work waits to be merged, what is inside it stays open: it is no more merged than its parent.
+    // Accepting an approved one again keeps what was said the first time.
+    let asked = if opts.close_subtasks.is_empty() && opts.awaits_merge && row.approved_at is .Some(_) { waiting_inside(row.id)? } else { opts.close_subtasks.clone() }
+    let inside = inside_of(project_id, ref_text, asked, opts.approved_by_user || row.approved_at is .Some(_))?
+    let closed = [child.key.clone() for child in inside]
+    if !opts.awaits_merge { for child in inside { close_inside(project_id, row.key, child, opts.actor)? } }
     let decision = transition(project_id, ref_text, "done", TransitionOptions {
         reason: opts.reason.clone(),
         actor: opts.actor,
@@ -405,8 +481,12 @@ priv fn accept(project_id: str, ref_text: str, opts: AcceptOptions) -> TaskDecis
         ui_change: opts.ui_change.clone(),
         override: opts.override,
         despite_unmet: opts.despite_unmet,
+        awaits_merge: opts.awaits_merge,
+        closes_later: if opts.awaits_merge { closed.clone() } else { [] },
         allowed_from: if from_parent { [status] } else { [] },
     })?
+    // Written each time, so that what was said for an approval that was sent back does not last.
+    if opts.awaits_merge { let _ = event(row.id, INSIDE_EVENT, opts.actor, EventExtra { note: .Some(std.text.join(closed, " ")) })? }
     TaskDecision { task: decision.task.clone(), event_id: decision.event_id.clone(), closed }
 }
 
@@ -421,7 +501,8 @@ priv fn reject(project_id: str, ref_text: str, comment: str, actor: vstack.contr
     if !(row.status.value is .Review) {
         fail rejection("illegal_transition", "${row.key} is ${row.status.value.text()}; only a task in review can be rejected")
     }
-    exec(sql"UPDATE tasks SET status = 'working', decision_needed = $note, updated_at = ${now_text()} WHERE id = ${row.id}")?
+    exec(sql"UPDATE tasks SET status = 'working', approved_at = NULL, decision_needed = $note, updated_at = ${now_text()} WHERE id = ${row.id}")?
+    forget_landing(row.id)?
     let event_id = event(row.id, "review_rejected", actor, EventExtra { from: .Some("review"), to: .Some("working"), note: .Some(note) })?
     TaskDecision { task: get_task(project_id, ref_text)?, event_id }
 }

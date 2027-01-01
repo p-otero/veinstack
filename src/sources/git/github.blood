@@ -1,0 +1,301 @@
+/// GitHub, through the `gh` of the person and always as the account of one project: which one `gh` has active never changes, and
+/// no text says a token. Every way in which something leaves this computer is in this file.
+namespace vstack.sources
+
+priv const HUB_NS: u64 = 60_000_000_000
+/// A push may take a long history with it.
+priv const PUSH_NS: u64 = 600_000_000_000
+priv const MAX_HUB_BYTES: u64 = 8_388_608
+priv const PULL_FIELDS: str = "number,url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,reviewDecision,mergeStateStatus,mergeable,statusCheckRollup"
+/// What of the environment would answer for another account or another repository.
+priv const HUB_ENV: [str; 6] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO"]
+
+@derive(Eq, Show)
+pub struct HubSaid {
+    pub ok: bool,
+    pub out: str,
+    /// Why not, in its own words.
+    pub why: str,
+}
+
+@derive(Eq, Show)
+pub struct HubAccount {
+    pub login: str,
+    /// The one that `gh` uses when nobody says another.
+    pub active: bool,
+}
+
+/// What talks with GitHub.
+pub shareable service Hub {
+    /// One command of `gh` as `account`.
+    fn gh(args: Vec<str>, account: str) -> HubSaid
+    /// One command of git that talks with GitHub as `account`.
+    fn git(folder: str, args: Vec<str>, account: str) -> HubSaid
+    /// Who is signed in on this computer.
+    fn accounts() -> Vec<HubAccount>
+}
+
+priv fn refused_by_hub(why: str) -> HubSaid { HubSaid { ok: false, out: "", why: why.clone() } }
+
+priv fn no_hub_tokens() -> std.sync.Mutex<Map<str, str>> { std.sync.Mutex.new<Map<str, str>>(Map.new()) }
+
+priv fn forget_hub_tokens(move known: std.sync.Mutex<Map<str, str>>) { let _ = std.sync.Mutex.into_inner(move known) }
+
+/// The `gh` to run: `VSTACK_GH` says another, and with `VSTACK_OFFLINE` there is none unless it does.
+pub fn hub_program() -> Option<str> needs { std.sys.Env } {
+    let named = std.sys.Env.var("VSTACK_GH") ?? ""
+    if !named.is_empty() { .Some(named) } else if (std.sys.Env.var("VSTACK_OFFLINE") ?? "").is_empty() { .Some("gh") } else { .None }
+}
+
+/// `installed` is the `gh` to run, none when nobody outside is to be asked; `env` is the environment of this process, without
+/// prompts.
+pub layer Hub.Installed(installed: Option<str>, env: Vec<str>): Hub needs { std.sys.Process } {
+    let known: std.sync.Mutex<Map<str, str>> = no_hub_tokens()
+    defer forget_hub_tokens(move known)
+
+    fn gh(args: Vec<str>, account: str) -> HubSaid {
+        let .Some(program) = installed else { return nobody_asked() }
+        let .Some(token) = token_of(known, program, env, account) else { return not_signed_in(account) }
+        let said = run_hub(program, args, "", hub_env(env, .Some(token.clone())), HUB_NS, token)
+        // Whoever signs in again has another one.
+        if !said.ok { known.with { mut kept => let _ = kept.remove(account) } }
+        said
+    }
+    fn git(folder: str, args: Vec<str>, account: str) -> HubSaid {
+        let .Some(program) = installed else { return nobody_asked() }
+        let .Some(token) = token_of(known, program, env, account) else { return not_signed_in(account) }
+        // Only `gh` answers for the password, so no other account kept on this computer does.
+        let helper = "credential.helper=!\"${program.replace("\\", "/")}\" auth git-credential"
+        let whole: Vec<str> = ["-c", "credential.helper=", "-c", helper, "-c", "core.quotepath=false", "-c", "color.ui=never"]
+        for word in args { whole.push(word.clone()) }
+        let said = run_hub("git", whole, folder, hub_env(env, .Some(token.clone())), PUSH_NS, token)
+        if !said.ok { known.with { mut kept => let _ = kept.remove(account) } }
+        said
+    }
+    fn accounts() -> Vec<HubAccount> {
+        let .Some(program) = installed else { return [] }
+        read_accounts(run_hub(program, ["auth", "status", "--json", "hosts"], "", hub_env(env, .None), HUB_NS, "").out)
+    }
+}
+
+priv fn nobody_asked() -> HubSaid { refused_by_hub("VSTACK_OFFLINE is set, so vstack asks nothing outside this computer") }
+
+priv fn not_signed_in(account: str) -> HubSaid { refused_by_hub("nobody is signed in as $account on this computer: gh auth login") }
+
+priv fn token_of(known: std.sync.Mutex<Map<str, str>>, program: str, env: Vec<str>, account: str) -> Option<str> needs { std.sys.Process } {
+    let kept: Option<str> = known.with { mut all => all.lookup(account).clone() }
+    if kept is .Some(_) { return kept }
+    let printed = vstack.domain.js_trim(run_hub(program, ["auth", "token", "--hostname", "github.com", "--user", account.clone()], "", hub_env(env, .None), HUB_NS, "").out)
+    if printed.is_empty() { return .None }
+    known.with { mut all => all.insert(account.clone(), printed.clone()) }
+    .Some(printed)
+}
+
+priv fn hub_env(env: Vec<str>, token: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in env { if !HUB_ENV.any({ name => std.text.ascii_lower_str(entry).starts_with("${std.text.ascii_lower_str(name)}=") }) { out.push(entry.clone()) } }
+    for entry in ["GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1", "GCM_INTERACTIVE=never"] { out.push(entry.clone()) }
+    if token is .Some(value) { out.push("GH_TOKEN=$value") }
+    out
+}
+
+priv fn run_hub(program: str, args: Vec<str>, folder: str, env: Vec<str>, most_ns: u64, token: str) -> HubSaid needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    if folder != "" { command.cwd = folder.clone() }
+    command.env = .Some(env.clone())
+    command.timeout_ns = most_ns
+    let ran = try std.sys.run_bytes(command, MAX_HUB_BYTES)
+    let .Ok(done) = ran else { return refused_by_hub("$program is not installed on this computer, or Windows did not start it") }
+    let (out, err) = (hidden(std.text.from_utf8_lossy(done.stdout.view_of()), token), hidden(std.text.from_utf8_lossy(done.stderr.view_of()), token))
+    if done.timed_out { return refused_by_hub("GitHub did not answer in time") }
+    if done.status is .Code(0) { return HubSaid { ok: true, out, why: "" } }
+    HubSaid { ok: false, out, why: hub_reason(err) }
+}
+
+priv fn hidden(text: str, secret: str) -> str { if secret.is_empty() { text.clone() } else { text.replace(secret, "…") } }
+
+/// The lines that say what went wrong, without the advice and the progress around them.
+priv fn hub_reason(err: str) -> str {
+    let lines: Vec<str> = []
+    for line in err.replace("\r", "\n").split("\n") {
+        let own = vstack.domain.js_trim(line)
+        if own.is_empty() || own.starts_with("hint:") || own.starts_with("To ") || own.starts_with("Everything") || own.starts_with("remote: ") && !own.contains("rror") { continue }
+        lines.push(own)
+        if lines.len() == 3 { break }
+    }
+    if lines.is_empty() { "GitHub gave no reason" } else { std.text.join(lines, "; ") }
+}
+
+priv fn read_accounts(text: str) -> Vec<HubAccount> {
+    let out: Vec<HubAccount> = []
+    let .Some(document) = vstack.contracts.parse_json(text) else { return out }
+    let .Some(hosts) = vstack.domain.object_field(document, "hosts") else { return out }
+    let .Some(list) = hosts.get_view("github.com") else { return out }
+    for i in 0u64..1000u64 {
+        let .Some(one) = list.at_view(i) else { break }
+        let .Some(login) = vstack.domain.text_field(one.to_owned(), "login") else { continue }
+        out.push(HubAccount { login: login.clone(), active: if one.get_view("active") is .Some(own) { own.as_bool() == .Some(true) } else { false } })
+    }
+    out
+}
+
+/// A request as GitHub has it now.
+@derive(Eq, Show)
+pub struct HubPull {
+    pub number: i64,
+    pub url: str,
+    pub state: vstack.contracts.TaskLinkState,
+    pub base: str,
+    pub branch: str,
+    pub sha: str,
+    /// It comes from a copy of the repository that is of somebody else.
+    pub fork: bool,
+    pub checks: Vec<vstack.contracts.PullCheck>,
+    /// Its branch and the one it goes to changed the same.
+    pub clashes: bool,
+    /// What GitHub still asks for, besides its checks; none when nothing.
+    pub wants: Option<str>,
+}
+
+priv fn hub_failed(what: str, why: str) -> vstack.contracts.VstackError { vstack_error("github_failed", "$what: $why") }
+
+priv fn bool_of(fields: std.json.Value, name: str) -> bool { if fields.get_view(name) is .Some(own) { own.as_bool() == .Some(true) } else { false } }
+
+/// Both kinds of check that GitHub has, as one.
+priv fn check_of_hub(fields: std.json.Value) -> Option<(vstack.contracts.PullCheck, str)> {
+    let at = vstack.domain.text_field(fields, "startedAt") ?? ""
+    if vstack.domain.text_field(fields, "context") is .Some(name) {
+        let state: vstack.contracts.PullCheckState = match vstack.domain.text_field(fields, "state") ?? "" { "SUCCESS" => .Passed, "PENDING" | "EXPECTED" => .Running, _ => .Failed }
+        return .Some((vstack.contracts.PullCheck { name: name.clone(), state }, at))
+    }
+    let .Some(name) = vstack.domain.text_field(fields, "name") else { return .None }
+    let state: vstack.contracts.PullCheckState = if vstack.domain.text_field(fields, "status") != .Some("COMPLETED") { .Running } else {
+        match vstack.domain.text_field(fields, "conclusion") ?? "" { "SUCCESS" | "NEUTRAL" | "SKIPPED" => .Passed, _ => .Failed }
+    }
+    let of = vstack.domain.text_field(fields, "workflowName") ?? ""
+    .Some((vstack.contracts.PullCheck { name: if of == "" || of == name { name.clone() } else { "$of / $name" }, state }, at))
+}
+
+/// The last run of each check: one that was run again is there twice.
+priv fn checks_of_hub(fields: std.json.Value) -> Vec<vstack.contracts.PullCheck> {
+    let out: Vec<(vstack.contracts.PullCheck, str)> = []
+    let .Some(list) = fields.get_view("statusCheckRollup") else { return [] }
+    for i in 0u64..5000u64 {
+        let .Some(one) = list.at_view(i) else { break }
+        let .Some((check, at)) = check_of_hub(one.to_owned()) else { continue }
+        let had: Option<u64> = .None
+        for j in 0..out.len() { if out[j].0.name == check.name { had = .Some(j) } }
+        if had is .Some(j) { if at >= out[j].1 { out[j] = (check.clone(), at) } } else { out.push((check.clone(), at)) }
+    }
+    [own.0.clone() for own in out]
+}
+
+priv fn wanted_by_hub(fields: std.json.Value, checks: Vec<vstack.contracts.PullCheck>) -> Option<str> {
+    match vstack.domain.text_field(fields, "reviewDecision") ?? "" {
+        "REVIEW_REQUIRED" => return .Some("GitHub asks for a review of somebody else"),
+        "CHANGES_REQUESTED" => return .Some("somebody asked for changes in GitHub"),
+        _ => (),
+    }
+    let blocked = vstack.domain.text_field(fields, "mergeStateStatus") == .Some("BLOCKED")
+    if blocked && !checks.any({ check => !(check.state is .Passed) }) { return .Some("the rules of its branch in GitHub do not let it in yet") }
+    .None
+}
+
+priv fn pull_of(fields: std.json.Value) -> Option<HubPull> {
+    let number = fields.get_view("number") ?? return .None
+    let whole: f64 = number.as_f64() ?? return .None
+    let state: vstack.contracts.TaskLinkState = match vstack.domain.text_field(fields, "state") ?? "" {
+        "OPEN" => if bool_of(fields, "isDraft") { .Draft } else { .Open },
+        "MERGED" => .Merged,
+        "CLOSED" => .Closed,
+        _ => return .None,
+    }
+    let checks = checks_of_hub(fields)
+    .Some(HubPull {
+        number: whole.to_i64(),
+        url: vstack.domain.text_field(fields, "url") ?? return .None,
+        state,
+        base: vstack.domain.text_field(fields, "baseRefName") ?? return .None,
+        branch: vstack.domain.text_field(fields, "headRefName") ?? return .None,
+        sha: vstack.domain.text_field(fields, "headRefOid") ?? return .None,
+        fork: bool_of(fields, "isCrossRepository"),
+        clashes: vstack.domain.text_field(fields, "mergeable") == .Some("CONFLICTING"),
+        wants: wanted_by_hub(fields, checks),
+        checks,
+    })
+}
+
+/// What GitHub says of a repository to that account.
+pub fn hub_facts(repository: str, account: str) -> vstack.contracts.RemoteFacts needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.gh(["repo", "view", repository.clone(), "--json", "nameWithOwner,visibility,viewerPermission,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"], account)
+    if !said.ok { fail hub_failed("GitHub does not say anything of $repository", said.why) }
+    let fields = vstack.contracts.parse_json(said.out) ?? .Null
+    let .Some(name) = vstack.domain.text_field(fields, "nameWithOwner") else { fail hub_failed("GitHub does not say anything of $repository", "its answer is not one vstack knows") }
+    let commits: Vec<vstack.contracts.CommitWay> = []
+    for (field, way) in [("mergeCommitAllowed", vstack.contracts.CommitWay.Merge), ("squashMergeAllowed", vstack.contracts.CommitWay.Squash), ("rebaseMergeAllowed", vstack.contracts.CommitWay.Rebase)] { if bool_of(fields, field) { commits.push(way) } }
+    let may = vstack.domain.text_field(fields, "viewerPermission") ?? ""
+    vstack.contracts.RemoteFacts {
+        repository: name.clone(),
+        reach: if vstack.domain.text_field(fields, "visibility") == .Some("PUBLIC") { .Public } else { .Private },
+        commits,
+        account: account.clone(),
+        writes: may == "ADMIN" || may == "MAINTAIN" || may == "WRITE",
+    }
+}
+
+/// The requests of a branch of the repository itself, the newest first.
+pub fn find_pulls(repository: str, account: str, branch: str) -> Vec<HubPull> needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.gh(["pr", "list", "-R", repository.clone(), "--head", branch.clone(), "--state", "all", "--limit", "20", "--json", PULL_FIELDS.clone()], account)
+    if !said.ok { fail hub_failed("GitHub does not say the PRs of $branch", said.why) }
+    let list = vstack.contracts.parse_json(said.out) ?? .Null
+    let out: Vec<HubPull> = []
+    for i in 0u64..20u64 {
+        let .Some(one) = list.at_view(i) else { break }
+        if pull_of(one.to_owned()) is .Some(own) && !own.fork && own.branch == branch { out.push(own.clone()) }
+    }
+    out
+}
+
+pub fn read_pull(repository: str, account: str, number: i64) -> HubPull needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.gh(["pr", "view", "$number", "-R", repository.clone(), "--json", PULL_FIELDS.clone()], account)
+    if !said.ok { fail hub_failed("GitHub does not say how PR #$number is", said.why) }
+    pull_of(vstack.contracts.parse_json(said.out) ?? .Null) ?? fail hub_failed("GitHub does not say how PR #$number is", "its answer is not one vstack knows")
+}
+
+/// Opens the request of a branch that is there already, with nothing in its text.
+pub fn open_pull(repository: str, account: str, base: str, branch: str, title: str) -> HubPull needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.gh(["pr", "create", "-R", repository.clone(), "--base", base.clone(), "--head", branch.clone(), "--title", title.clone(), "--body", ""], account)
+    if !said.ok { fail hub_failed("GitHub did not open the PR of $branch", said.why) }
+    let .Some(number) = vstack.domain.pull_request_number(vstack.domain.js_trim(said.out)) else { fail hub_failed("GitHub did not open the PR of $branch", "its answer is not one vstack knows") }
+    read_pull(repository, account, number)?
+}
+
+pub fn close_pull(repository: str, account: str, number: i64) needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.gh(["pr", "close", "$number", "-R", repository.clone()], account)
+    if !said.ok { fail hub_failed("GitHub did not close PR #$number", said.why) }
+}
+
+/// Merges it only while it is at `sha`. Neither waits for anything nor goes over the rules of the repository.
+pub fn merge_pull(repository: str, account: str, number: i64, way: vstack.contracts.CommitWay, sha: str) needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.gh(["pr", "merge", "$number", "-R", repository.clone(), "--${way.text()}", "--match-head-commit", sha.clone()], account)
+    if !said.ok { fail hub_failed("GitHub did not merge PR #$number", said.why) }
+}
+
+priv fn hub_address(repository: str) -> str { "https://github.com/$repository.git" }
+
+/// Takes a commit to a branch of the repository, which only moves forward.
+pub fn push_commit(folder: str, repository: str, account: str, sha: str, branch: str) needs { Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.git(folder, ["push", "--porcelain", hub_address(repository), "$sha:refs/heads/$branch"], account)
+    if said.ok { return }
+    let why = if said.why.contains("rejected") || said.out.contains("[rejected]") { "it has commits there that this computer does not have" } else { said.why.clone() }
+    fail hub_failed("$branch did not go up to GitHub", why)
+}
+
+/// Where a branch is in the repository now, kept here as the one of origin; none when it has no such branch.
+pub fn fetch_branch(folder: str, repository: str, account: str, branch: str) -> Option<str> needs { Git, Hub } fails { vstack.contracts.VstackError } {
+    let said = Hub.git(folder, ["fetch", "--quiet", "--no-tags", hub_address(repository), "+refs/heads/$branch:refs/remotes/origin/$branch"], account)
+    if said.ok { return Git.text_or_none(folder, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch^{commit}"]) }
+    if said.why.contains("find remote ref") { return .None }
+    fail hub_failed("GitHub does not say where $branch is", said.why)
+}

@@ -136,6 +136,39 @@ priv fn later_writer(attempt: vstack.contracts.Attempt, attempts: Vec<vstack.con
     found
 }
 
+/// Whether the folder that an attempt was given holds nothing of it: the main checkout, which it shares, or one still where it started.
+priv fn holds_nothing(worktree: str, attempt: vstack.contracts.Attempt, root: str) -> bool needs { vstack.sources.Git, std.sys.Fs } {
+    if same_path(worktree, root) { return true }
+    let .Some(status) = status_of(worktree) else { return false }
+    let .Some(head) = status.head.clone() else { return false }
+    let .Some(base) = resolve_commit(worktree, attempt.base_commit.clone() ?? return false) else { return false }
+    status.uncommitted == 0 && contains(worktree, head, base)
+}
+
+/// The work of an attempt that went on in the branch of one before it, when that branch moved since and is not in `head`.
+priv fn went_on(input: WorkRecordInput, head: str, trunk: Option<str>) -> Option<WorkRecord> needs { vstack.sources.Git, std.sys.Fs } {
+    let attempt = input.attempt.clone()
+    let before: Option<vstack.contracts.Attempt> = .None
+    for own in input.attempts[0..index_of(attempt, input.attempts) ?? 0] {
+        if vstack.domain.delivers_task_change(own.kind, own.repair_of) && !(own.kind is .Integration) && own.branch is .Some(_) && own.branch != trunk { before = .Some(own.clone()) }
+    }
+    let .Some(earlier) = before else { return .None }
+    let name = earlier.branch.clone() ?? return .None
+    let .Some(tip) = resolve_commit(input.root, "refs/heads/$name") else { return .None }
+    for known in [last_text(earlier.commits), attempt.base_commit.clone()] { if known is .Some(sha) && resolve_commit(input.root, sha) == .Some(tip.clone()) { return .None } }
+    let from = vstack.domain.date_ms(attempt.started_at) ?? return .None
+    if (made_at(input.root, tip) ?? 0) < from - MARGIN_MS || contains(input.root, tip, head) { return .None }
+    let commits = commits_to_add(input.root, attempt, tip)
+    let record = WorkRecord { branch: .Some(name.clone()), add_commits: commits.add.clone() }
+    if commits.note is .Some(note) { record.notes.push(note.clone()) }
+    let read: Option<Vec<vstack.contracts.GitWorktreeEntry>> = try vstack.sources.list_worktrees(input.root)
+    if (read ?? []).find({ own => own.branch == .Some(name.clone()) }) is .Some(place) {
+        record.worktree = .Some(vstack.sources.normalize_path(place.path))
+        if status_of(place.path) is .Some(status) && status.uncommitted != 0 { record.notes.push(uncommitted_note(place.path, status.uncommitted)) }
+    }
+    .Some(record)
+}
+
 /// Where a writing attempt's work is, read from the checkout its report runs in. The review range is
 /// built from this record, so whatever may not be the attempt's whole work stays out with a note: an
 /// attempt without a record makes the decision ask, one with a wrong record makes it measure too little.
@@ -151,7 +184,7 @@ pub fn work_record(input: WorkRecordInput) -> WorkRecord needs { vstack.sources.
     let top: Option<str> = if of_it { vstack.sources.Git.text_or_none(input.cwd, ["rev-parse", "--show-toplevel"]) } else { .None }
     let .Some(checkout) = top else { return not_recorded(key, "${input.cwd} is not a checkout of ${if input.repositories.is_main(input.root) { input.repositories.project.name.clone() } else { input.repositories.name_of(input.root) }}") }
     let here = if attempt.worktree is .Some(worktree) { same_path(worktree, checkout) } else { false }
-    if attempt.worktree is .Some(worktree) && !here && !(live && input.worktree_reported) {
+    if attempt.worktree is .Some(worktree) && !here && !(live && (input.worktree_reported || holds_nothing(worktree, attempt, input.root))) {
         return not_recorded(key, "$key records worktree $worktree, not $checkout")
     }
     let unreadable = "git cannot read HEAD in $checkout"
@@ -169,8 +202,13 @@ pub fn work_record(input: WorkRecordInput) -> WorkRecord needs { vstack.sources.
     }
 
     let recorded = attempt.commits.len() > 0
-    if attempt.base_commit is .Some(own) && resolve_commit(checkout, own) is .Some(base) && !recorded && contains(checkout, head, base) {
-        let none = not_recorded(key, "HEAD $head in $checkout is the base of $key or older, with ${counted(status.uncommitted, "uncommitted change")}; commit the work and report again")
+    let at_start = attempt.base_commit is .Some(own) && resolve_commit(checkout, own) is .Some(base) && contains(checkout, head, base)
+    if assigned && live && !recorded && attempt.branch is .None {
+        let main = trunk_of(checkout, input.default_branch)
+        if (at_start || main == place.branch) && went_on(input, head, main) is .Some(found) { return found.clone() }
+    }
+    if at_start && !recorded {
+        let none = not_recorded(key, "HEAD $head in $checkout is the base of $key or older, with ${counted(status.uncommitted, "uncommitted change")}; commit the work and report again${if assigned { ", from the checkout that holds it ('folder' in the run tool)" } else { "" }}")
         none.untouched = status.uncommitted == 0
         return none
     }

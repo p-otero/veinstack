@@ -2,7 +2,7 @@
 namespace vstack.page
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Tasks, Inbox, Ideas, Git, Environments, Memory, Policies, Models, Telemetry, Disk }
+pub enum Screen { Tasks, Inbox, Ideas, Git, Environments, Memory, Policies, Models, Telemetry, Disk, Settings }
 
 @derive(Copy, Eq, Show)
 pub enum TasksView { Board, Table, Backlog }
@@ -15,7 +15,7 @@ pub enum Density { Comfortable, Compact }
 
 @derive(Copy, Eq, Show)
 pub enum Overlay {
-    None, Projects, Palette, Appearance, Drawer, Repository, Profile, Model
+    None, Projects, Palette, Drawer, Repository, Profile, Model
     /// A list that the screen in view hangs from one of its own buttons.
     Menu
     /// The dialogs: rejecting a review, approving one, and whatever the screen in view opens.
@@ -30,6 +30,8 @@ pub enum Overlay {
     Env
     /// The card of a note over what it is about.
     Note
+    /// The notes that go with a decision, over the foot of a task.
+    Notes
     /// The decisions that wait to be sent together.
     Decisions
 }
@@ -124,6 +126,7 @@ pub enum Msg {
     Disk(disk.Msg)
     Policies(policies.Msg)
     Models(quota.Msg)
+    Settings(settings.Msg)
     Telemetry(telemetry.Msg)
     Detail(detail.Msg)
     Phone(phone.Msg)
@@ -131,6 +134,7 @@ pub enum Msg {
     Trial(trial.Msg)
     Update(update.Msg)
     Place(places.Msg)
+    Quote(quote.Msg)
 }
 
 pub struct State {
@@ -190,6 +194,7 @@ pub struct State {
     pub disk: disk.State = disk.State {}
     pub policies: policies.State = policies.State {}
     pub models: quota.State = quota.State {}
+    pub settings: settings.State = settings.State {}
     pub telemetry: telemetry.State = telemetry.State {}
     pub detail: detail.State = detail.State {}
     pub phone: phone.State = phone.State {}
@@ -197,6 +202,7 @@ pub struct State {
     pub trial: trial.State = trial.State {}
     pub update: update.State = update.State {}
     pub places: places.State = places.State {}
+    pub quote: quote.State = quote.State {}
     /// The board measured, for as long as nothing it depends on changes.
     sized: Option<Sized> = .None
     /// How wide the window is, by the host. Without it the board is measured in every frame.
@@ -216,7 +222,7 @@ pub fn State.freeze(mut s: State) {
 }
 
 /// Whether a screen can be shown: most ask a server for what is not in the board.
-pub fn State.offers(s: State, screen: Screen) -> bool { s.live || screen is .Tasks || screen is .Inbox || screen is .Telemetry }
+pub fn State.offers(s: State, screen: Screen) -> bool { s.live || screen is .Tasks || screen is .Inbox || screen is .Telemetry || screen is .Settings }
 
 pub fn State.dark(s: State) -> bool {
     match s.scheme {
@@ -324,6 +330,7 @@ priv fn choose(mut s: State, key: str, value: str) {
     if key == vstack.view.REJECT_DRAFTS_KEY { s.reject.drafts = vstack.view.RejectDrafts.parse(.Some("$value")) }
     if key == vstack.view.KEPT_DECISIONS_KEY { batch.restore(mut s, value) }
     if key == notes.COLOUR_KEY { notes.restore(mut s, value) }
+    if key == detail.SIDE_KEY { detail.restore_side(mut s, value) }
     if key == RADIUS_KEY { for (own, name) in RADII { if name == value { s.corners = own } } }
 }
 
@@ -353,6 +360,7 @@ priv fn answered(mut s: State, key: str, status: i64, said: str, mut cmds: ui.Cm
         "env" => env.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "update" => update.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         "try" => trial.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
+        "settings" => settings.on(mut s, .Git(.Answered("$rest", status, "$body")), mut cmds),
         "places" => places.on(mut s, .Answered("$rest", status, "$body"), mut cmds),
         _ => {},
     }
@@ -457,8 +465,8 @@ priv fn moves(msg: Msg) -> bool {
     match msg {
         .Piece(_) | .Focus(_) | .Pan(_) | .Task(_) | .Trial(_) | .Env(_) | .Place(_) => true,
         .Detail(own) => detail.is_apart(own),
-        .Environments(_) | .Ideas(_) | .Memory(_) | .Policies(_) | .Models(_) | .Disk(_) => true,
-        .Answered(key, _, _) => ["git:", "ideas:", "project:", "diff:", "try:", "env:", "memory:", "policies:", "models:", "disk:", "places:"].any(|own: str| -> bool { key.starts_with(own) }),
+        .Environments(_) | .Ideas(_) | .Memory(_) | .Policies(_) | .Models(_) | .Disk(_) | .Settings(.Git(_)) => true,
+        .Answered(key, _, _) => ["git:", "ideas:", "project:", "diff:", "try:", "env:", "memory:", "policies:", "models:", "disk:", "places:", "settings:"].any(|own: str| -> bool { key.starts_with(own) }),
         .All(list) => {
             for own in list { if !moves(own) { return false } }
             true
@@ -467,10 +475,25 @@ priv fn moves(msg: Msg) -> bool {
     }
 }
 
+/// Whether what the page of a task says stays as it is laid: something only moved, or the clock did.
+priv fn rests(msg: Msg) -> bool {
+    match msg {
+        .Piece(_) | .Focus(_) | .Clock(_) => true,
+        .Detail(own) => own is .Picture(_) || own is .VideoFrame { .. },
+        .All(list) => {
+            for own in list { if !rests(own) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if !moves(msg) { s.sized = .None }
+    let still = rests(msg)
     take(mut s, move msg, mut cmds)
     s.measure()
+    if !still { detail_said.keep(mut s) }
 }
 
 priv fn take(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -535,6 +558,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             detail.leave(mut s, mut cmds)
             if inside && !came { return }
             if !came && screen is .Disk { disk.on(mut s, .Free(.Leave), mut cmds) }
+            if !came && screen is .Settings { settings.on(mut s, .List, mut cmds) }
             if came && s.screen is .Environments { project.left(mut s) }
             s.screen = screen
             s.pieces.scroll(TASKS, vstack.kit.scroller.Offset {})
@@ -551,6 +575,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Models => quota.on(mut s, .Opened, mut cmds),
                 .Telemetry => telemetry.on(mut s, .Opened, mut cmds),
                 .Disk => disk.on(mut s, .Opened, mut cmds),
+                .Settings => settings.on(mut s, .List, mut cmds),
                 .Tasks => {},
             }
         }
@@ -588,6 +613,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.screen is .Policies { policies.on(mut s, .Look, mut cmds) }
             if s.screen is .Models { quota.on(mut s, .Look, mut cmds) }
             if s.screen is .Disk { disk.on(mut s, .Look, mut cmds) }
+            settings.on(mut s, .Git(.Look), mut cmds)
         }
         .Open(overlay, opener, landing) => {
             if s.overlay == overlay { close(mut s, mut cmds); return }
@@ -635,6 +661,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SendBack => reject.send(mut s, mut cmds),
         .Batch(own) => batch.on(mut s, move own, mut cmds),
         .Link(href) => s.effects.push(.OpenLink(move href)),
+        .Quote(own) => quote.on(mut s, move own, mut cmds),
         .NotifyAgain(id) => detail.notify(mut s, id),
         .Find(text) => { s.find = move text; s.picked = 0u64; s.pieces.scroll(PALETTE, vstack.kit.scroller.Offset {}) }
         .Pick(by) => {
@@ -668,6 +695,7 @@ priv fn dispatch_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Policies(own) => policies.on(mut s, move own, mut cmds),
         .Disk(own) => disk.on(mut s, move own, mut cmds),
         .Models(own) => quota.on(mut s, move own, mut cmds),
+        .Settings(own) => settings.on(mut s, move own, mut cmds),
         .Telemetry(own) => telemetry.on(mut s, move own, mut cmds),
         .Phone(own) => phone.on(mut s, move own, mut cmds),
         .Env(own) => env.on(mut s, move own, mut cmds),
@@ -688,7 +716,7 @@ pub struct Command {
     pub current: bool
 }
 
-priv const VIEWS: [(Screen, str, str, str); 10] = [
+priv const VIEWS: [(Screen, str, str, str); 11] = [
     (.Tasks, "Tasks", vstack.kit.icon.KANBAN, "board table backlog"),
     (.Inbox, "Inbox", vstack.kit.icon.INBOX, "questions answers"),
     (.Ideas, "Ideas", vstack.kit.icon.LIGHTBULB, "notes write later tags"),
@@ -699,6 +727,7 @@ priv const VIEWS: [(Screen, str, str, str); 10] = [
     (.Models, "Models", vstack.kit.icon.LAYERS, "agents quota limits subscriptions keep"),
     (.Telemetry, "Telemetry", vstack.kit.icon.CHART, "cost tokens cache"),
     (.Disk, "Disk", vstack.kit.icon.FOLDER, "space folders free map projects watch this pc"),
+    (.Settings, "Settings", vstack.kit.icon.SETTINGS, "appearance colours theme light dark density corners preferences git pull request merge local hours account github"),
 ]
 
 pub fn screen_label(screen: Screen) -> str {

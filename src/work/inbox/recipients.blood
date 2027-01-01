@@ -1,0 +1,152 @@
+/// Which project a coordinator means when it names another one. A message cannot be taken out of a chat, so a name that
+/// does not point at a single project gives what is needed to say it right, and nobody guesses.
+namespace vstack.work
+
+/// The projects a name points at.
+@derive(Eq, Show)
+pub enum Recipient {
+    Found { project: vstack.contracts.Project },
+    /// Several are called so.
+    Alike { projects: Vec<vstack.contracts.Project> },
+    /// It is called so, and the prefix that came with the name is not its own. `owner` has that prefix.
+    OtherPrefix { named: Vec<vstack.contracts.Project>, owner: Option<vstack.contracts.Project> },
+    /// Only the prefix of one, and a letter more or less there is another project.
+    OnlyPrefix { project: vstack.contracts.Project },
+    /// The project that asks.
+    Itself,
+    /// None is called so. `closest` are written almost the same.
+    Unknown { closest: Vec<vstack.contracts.Project> },
+}
+
+/// What a project may be called besides its name.
+priv struct Known {
+    project: vstack.contracts.Project,
+    names: Vec<str>,
+    paths: Vec<str>,
+    remotes: Vec<str>,
+}
+
+/// `git@host:owner/name.git` and `https://host/owner/name` as `host/owner/name`.
+priv fn bare_remote(url: str) -> str {
+    let own = vstack.domain.js_lower(vstack.domain.js_trim(url))
+    if (try own.find("://")) is .Ok(at) { own = own[at + 3..].clone() }
+    if (try own.find("@")) is .Ok(at) { own = own[at + 1..].clone() }
+    own = own.replace("\\", "/").replace(":", "/")
+    while own.ends_with("/") { own = own[..own.len() - 1].clone() }
+    if own.ends_with(".git") { own[..own.len() - 4].clone() } else { own }
+}
+
+priv fn known_as(project: vstack.contracts.Project) -> Known needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out = Known { project: project.clone(), names: [vstack.domain.js_lower(vstack.sources.last_part(project.root_path))], paths: [], remotes: [] }
+    for own in repositories_of(project)?.among(vstack.sources.scan_repositories(project.root_path)) {
+        out.names.push(vstack.domain.js_lower(own.name))
+        out.paths.push(vstack.sources.path_key(own.path))
+        if own.remote_url is .Some(url) { out.remotes.push(bare_remote(url)) }
+    }
+    out
+}
+
+priv fn Known.is_called(own: Known, text: str) -> bool needs { std.sys.Fs } {
+    let word = vstack.domain.js_lower(text)
+    if own.names.contains(word) { return true }
+    let remote = bare_remote(text)
+    if !remote.is_empty() && own.remotes.any({ url => url == remote || url.ends_with("/$remote") }) { return true }
+    (word.contains("/") || word.contains("\\")) && own.paths.contains(vstack.sources.path_key(text))
+}
+
+/// Letters and digits only, in small, so that a dash or a space more is no difference.
+priv fn letters_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let own = vstack.domain.js_lower(text)
+    let at: u64 = 0
+    while at < own.len() {
+        let c = std.text.scalar_at(own, at)
+        at += std.text.decode_char(own, at).len
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c > 127 { out.push(c) }
+    }
+    out
+}
+
+/// How many letters are missing, extra, changed or swapped with the next one.
+priv fn typos_between(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let before: Vec<u64> = []
+    let last: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 1..a.len() + 1 {
+        let row: Vec<u64> = [i]
+        for j in 1..b.len() + 1 {
+            let changed: u64 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            let least = std.num.min<u64>(std.num.min<u64>(last[j] + 1, row[j - 1] + 1), last[j - 1] + changed)
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { least = std.num.min<u64>(least, before[j - 2] + 1) }
+            row.push(least)
+        }
+        before = move last
+        last = move row
+    }
+    last[b.len()]
+}
+
+/// Whether every letter of `part` is in `whole`, together.
+priv fn holds(whole: Vec<u32>, part: Vec<u32>) -> bool {
+    if part.len() < 4 || part.len() > whole.len() { return false }
+    for from in 0..whole.len() - part.len() + 1 {
+        let same = for i in 0..part.len() { if whole[from + i] != part[i] { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+
+/// How far what was said is from a name, none when they are nothing alike.
+priv fn distance(said: Vec<u32>, name: Vec<u32>) -> Option<u64> {
+    if said.is_empty() || name.is_empty() { return .None }
+    let typos = typos_between(said, name)
+    if typos <= std.num.max<u64>(1, std.num.max<u64>(said.len(), name.len()) / 3) && typos < name.len() { return .Some(typos) }
+    // "Studio" for "VeinStudio": worse than a slip, and better than nothing.
+    if holds(name, said) || holds(said, name) { .Some(typos) } else { .None }
+}
+
+/// The nearest ones, more than one only when they are as near.
+priv fn closest_to(text: str, all: Vec<Known>) -> Vec<vstack.contracts.Project> {
+    let said = letters_of(text)
+    let out: Vec<vstack.contracts.Project> = []
+    let best: Option<u64> = .None
+    for own in all {
+        let near = distance(said, letters_of(own.project.name))
+        for name in own.names {
+            let other = distance(said, letters_of(name))
+            if other is .Some(d) && (near is .None || near is .Some(n) && d < n) { near = other }
+        }
+        let .Some(d) = near else { continue }
+        if best is .Some(b) && d > b { continue }
+        if best is .Some(b) && d < b { out = [] }
+        best = .Some(d)
+        out.push(own.project.clone())
+    }
+    out
+}
+
+/// Who `text` is, for the project `own_id`: a name of a project first, then its folder or one of its repositories. Capital
+/// letters count for nothing.
+pub fn find_recipient(own_id: str, text: str, prefix: Option<str>) -> Recipient needs { sql.Db, vstack.sqlite.Info, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let said = vstack.domain.js_trim(text)
+    let word = vstack.domain.js_lower(said)
+    let projects = vstack.store.list_projects()?
+    let named = projects.filter({ own => vstack.domain.js_lower(own.name) == word })
+    let all: Vec<Known> = []
+    if named.is_empty() {
+        for project in projects { all.push(known_as(project)?) }
+        named = [own.project.clone() for own in all if own.is_called(said)]
+    }
+    let wanted = vstack.domain.js_upper(vstack.domain.js_trim(prefix ?? ""))
+    if named.is_empty() {
+        let keyed = projects.find({ own => own.prefix == vstack.domain.js_upper(said) })
+        if keyed is .Some(own) { return if own.id == own_id { .Itself } else { .OnlyPrefix { project: own.clone() } } }
+        return .Unknown { closest: closest_to(said, all.filter({ own => own.project.id != own_id })) }
+    }
+    if !wanted.is_empty() {
+        let .Some(own) = named.find({ one => one.prefix == wanted }) else { return .OtherPrefix { named, owner: projects.find({ one => one.prefix == wanted }) } }
+        return if own.id == own_id { .Itself } else { .Found { project: own.clone() } }
+    }
+    let others = named.filter({ own => own.id != own_id })
+    if others.is_empty() { return .Itself }
+    if others.len() == 1 { .Found { project: others[0].clone() } } else { .Alike { projects: others } }
+}

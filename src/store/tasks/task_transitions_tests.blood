@@ -210,6 +210,29 @@ test "the subtasks a person says are inside close with their parent, and one wit
     }
 }
 
+test "the subtasks inside a task that waits for its merge close when it lands, not before" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        let app = new_task(id, "app")?
+        let part = child_task(id, "part", app)?
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $app")?
+        let yes = AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true, awaits_merge: true }
+        let chosen = AcceptOptions { close_subtasks: [part.clone()], ..yes.clone() }
+        let decided = accept_task(id, app, chosen.clone())?
+        assert decided.task.status is .Review && decided.task.approved_at is .Some(_) && decided.closed == [part.clone()]
+        assert get_task(id, part)?.status is .Todo
+        // Sent back and approved again without them, the first yes is gone.
+        let _ = reject_review(id, app, "not yet", .User)?
+        exec(sql"UPDATE tasks SET status = 'review' WHERE key = $app")?
+        assert refused(try accept_task(id, app, yes)).starts_with("children_incomplete")
+        let _ = accept_task(id, app, chosen)?
+        // Accepting it again keeps what was said.
+        let _ = accept_task(id, app, yes)?
+        assert land_task(id, app, "merged")?.task.status is .Done
+        assert get_task(id, part)?.status is .Done
+    }
+}
+
 test "a subtask that changes what is seen closes only with a parent that shows it" {
     provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
         let id = demo()?
@@ -222,6 +245,32 @@ test "a subtask that changes what is seen closes only with a parent that shows i
         // Its pictures are still asked for, and the subtask stays open with it.
         assert refused(try accept_task(id, app, AcceptOptions { actor: .User, approved_by_user: true, despite_unmet: true, close_subtasks: [screen.clone()] })).starts_with("ui_not_approved")
         assert get_task(id, screen)?.status is .Todo
+    }
+}
+
+/// A task in review that an attempt of `kind` reported on.
+priv fn reported(id: str, kind: str, work_kind: Option<str>) -> str needs { Store } fails { vstack.contracts.VstackError } {
+    let key = new_task(id, kind)?
+    let _ = update_task(id, key, TaskPatch { work_kind: .Some(work_kind.clone()) }, .Coordinator)?
+    let attempt = started(id, key, StartAttemptInput { kind: kind.clone(), ..implementation() })?.key.clone()
+    let _ = add_report(id, attempt, "result", "RESULT: READY - x")?
+    let _ = finish_attempt(id, attempt, FinishAttemptInput { status: "succeeded" })?
+    pass_all(id, key)?
+    if get_task(id, key)?.status is .Todo { let _ = set_status(id, key, "working", TransitionOptions {})? }
+    if !(get_task(id, key)?.status is .Review) { let _ = set_status(id, key, "review", TransitionOptions {})? }
+    key
+}
+
+test "a report is closed by the person, and what wrote code after it by the coordinator" {
+    provide { vstack.sqlite.Sys, vstack.sqlite.Open(":memory:", journal_wal: false), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Records.Live("m") } {
+        let id = demo()?
+        for key in [reported(id, "research", .None)?, reported(id, "implementation", .Some("lookup"))?] {
+            assert refused(try accept_task(id, key, AcceptOptions {})).starts_with("report_needs_approval: $key brings a report")
+            assert refused(try set_status(id, key, "done", TransitionOptions { override: true, reason: .Some("x") })).starts_with("report_needs_approval")
+            assert get_task(id, key)?.status is .Review
+            assert accept_task(id, key, AcceptOptions { approved_by_user: true })?.task.status is .Done
+        }
+        assert accept_task(id, reported(id, "implementation", .None)?, AcceptOptions {})?.task.status is .Done
     }
 }
 

@@ -1,0 +1,131 @@
+namespace vstack
+
+priv fn called(project: vstack.contracts.Project) -> str { "${project.name} (${project.prefix})" }
+
+priv fn called_all(projects: Vec<vstack.contracts.Project>) -> str { std.text.join([called(own) for own in projects], ", ") }
+
+/// How many projects are named in the line of all of them.
+priv const PROJECTS_NAMED: u64 = 60
+
+priv fn named_projects(projects: Vec<vstack.contracts.Project>) -> str {
+    if projects.len() <= PROJECTS_NAMED { return called_all(projects) }
+    "${called_all(projects[..PROJECTS_NAMED].to_vec())} and ${projects.len() - PROJECTS_NAMED} more, which are found the same"
+}
+
+/// The other projects and how to write to their coordinators. The names are here so that a wrong one is seen before it is used.
+priv fn other_projects_lines(others: Vec<vstack.contracts.Project>) -> Vec<str> {
+    if others.is_empty() { return [] }
+    [
+        ""
+        "Other projects here: ${named_projects(others)}."
+        "The person wants one of them told something: vstack coordinator tell <its name, copied from here> --text \"…\" [--answer] [--task <the KEY here it is about>]. It finds or opens its coordinator and delivers: never ask the person where it is. Tell them the name and the link it answers."
+        "   --answer when you need one: it comes to this chat, and you are reminded until then. --important instead, only if the person asked for this and said that it matters: the board shows it to them until it is answered. The rest never shows there."
+        "   Refused, nothing was sent. A name written wrong: the answer has the closest one; if it is the one they mean, send it again with that name in this same turn, without asking. Two called the same: again with --prefix, if their words or your notes say which; if not, one question ask, and note what they answer."
+    ]
+}
+
+/// A project among others called the same.
+priv struct AlikeProject {
+    project: vstack.contracts.Project,
+    chat: Option<str>,
+    /// When that chat last did something.
+    worked: Option<str>,
+}
+
+priv fn alike_line(own: AlikeProject) -> str {
+    let chat = if own.chat is .Some(name) { "coordinated by $name" } else { "nobody coordinates it" }
+    let worked = if own.worked is .Some(at) { ", last worked ${minute_of(at)} UTC" } else { "" }
+    "  ${called(own.project)}  ${own.project.root_path}  $chat$worked"
+}
+
+priv fn alike_text(said: str, all: Vec<AlikeProject>) -> str {
+    let lines = [alike_line(own) for own in all]
+    "not sent: ${all.len()} projects are called '$said':\n${std.text.join(lines, "\n")}\nIf the person's words or your notes say which, send it again now with the name and --prefix ${std.text.join([own.project.prefix.clone() for own in all], " or ")}. If not, ask them once with vstack question ask, these as its options, and note the answer."
+}
+
+priv fn other_prefix_text(said: str, prefix: str, named: Vec<vstack.contracts.Project>, owner: Option<vstack.contracts.Project>) -> str {
+    let whose = if owner is .Some(own) { "is the prefix of ${own.name}" } else { "is the prefix of no project" }
+    "not sent: '$said' is ${called_all(named)}, and ${vstack.domain.js_upper(prefix)} $whose. The name and the prefix have to be of the same project: look at which one the person means."
+}
+
+priv fn only_prefix_text(said: str, own: vstack.contracts.Project) -> str {
+    "not sent: '$said' is only the prefix of ${own.name}, ${own.root_path}, and with one letter wrong it would be that of another. If that is the one the person means, send it again now with its name: vstack coordinator tell \"${own.name}\""
+}
+
+priv fn unknown_text(said: str, closest: Vec<vstack.contracts.Project>, others: Vec<vstack.contracts.Project>) -> str {
+    if others.is_empty() { return "not sent: there is no '$said', nor any other project in this VeinStack. Tell the person." }
+    if closest.is_empty() { return "not sent: there is no '$said' in VeinStack, nor anything like it. Tell the person. The projects here: ${named_projects(others)}." }
+    let near = std.text.join(["${called(own)}, ${own.root_path}" for own in closest], "; ")
+    let rest = others.filter({ own => !closest.any({ one => one.id == own.id }) })
+    let more = if rest.is_empty() { "" } else { " The rest: ${named_projects(rest)}." }
+    "not sent: there is no '$said'. The closest: $near.\nIf that is the one the person means, send it again now with that name, without asking. If it does not fit what they said, tell them that '$said' is not in VeinStack.$more"
+}
+
+priv fn waits_because(own: vstack.contracts.Tell) -> str {
+    match own.error {
+        .Some(.ServerNotRunning) => "T3 Code is not open",
+        .Some(.T3Missing) => "the command of T3 Code was not found",
+        .Some(_) => "T3 Code did not answer, so it may have arrived already",
+        .None => if own.thread.is_empty() { "another message is opening the chat that will coordinate it" } else { "that chat is about to start clean, and this goes in its first message" },
+    }
+}
+
+/// How one went, in a few words.
+priv fn tell_state(own: vstack.contracts.Tell) -> str {
+    match own.state {
+        .Sent => "arrived",
+        .Waiting => if own.error is .Some(_) { "waits: ${waits_because(own)}" } else { "waits" },
+        .Refused => "did not arrive: ${own.reason ?? "T3 Code refused it"}",
+        .Withdrawn => if own.reason is .Some(why) { "did not go: $why" } else { "taken back" },
+    }
+}
+
+/// Each with who, how it went and the words, as the project with the prefix `here` tells it.
+priv fn tell_lines(all: Vec<vstack.contracts.Tell>, here: str, before: str) -> Vec<str> {
+    [ "$before${own.key}  ${if own.from_prefix == here { "to ${own.to} (${own.to_prefix})" } else { "from ${own.from} (${own.from_prefix})" }}${if own.answers is .Some(key) { ", answers $key" } else { "" }}${if own.task is .Some(key) { ", about $key" } else { "" }}, ${minute_of(own.written_at)} UTC: ${tell_state(own)}${if own.awaits() { ", waits for an answer" } else { "" }}\n$before  ${beneath(own.text, "$before  ")}${answer_line(own, before)}" for own in all ]
+}
+
+priv fn answer_line(own: vstack.contracts.Tell, before: str) -> str {
+    let .Some(answer) = own.answer else { return "" }
+    "\n$before  ${answer.key} answered, ${minute_of(answer.written_at)} UTC: ${beneath(answer.text, "$before    ")}"
+}
+
+/// How much of each one that waits for its answer is said, and what each list may take.
+priv const AWAITED_START: u64 = 400
+priv const AWAITED_MOST: u64 = 1600
+
+/// The answers that this project owes others, and those that others owe it.
+priv fn awaited_lines(own: vstack.contracts.Project, all: Vec<vstack.contracts.Tell>) -> Vec<str> {
+    let out: Vec<str> = []
+    let owed = all.filter({ one => one.to_prefix == own.prefix })
+    let asked = all.filter({ one => one.to_prefix != own.prefix })
+    if owed.len() > 0 {
+        out.push("Other projects wait for your answer. Give each as soon as you know it: vstack coordinator answer <MESSAGE> --text \"…\"")
+        append(mut out, fitting([awaited_line(one, "from ${one.from} (${one.from_prefix})") for one in owed], AWAITED_MOST, "vstack coordinator told"))
+    }
+    if asked.len() > 0 {
+        out.push("You wait for the answer of other projects, which comes here by itself. No longer needed: vstack coordinator withdraw <MESSAGE>")
+        append(mut out, fitting([awaited_line(one, "to ${one.to} (${one.to_prefix})") for one in asked], AWAITED_MOST, "vstack coordinator told"))
+    }
+    out
+}
+
+priv fn awaited_line(own: vstack.contracts.Tell, who: str) -> str {
+    let about = if own.task is .Some(key) { ", about $key" } else { "" }
+    "  ${own.key} $who$about, ${minute_of(own.written_at)} UTC${if own.important { ", important for the person" } else { "" }}: ${shortened(one_line(own.text), AWAITED_START)}"
+}
+
+priv fn how_it_went(told: vstack.work.Told, chat: str, link: Option<str>, alone: bool) -> str {
+    let own = told.tell
+    let who = "${own.to} (${own.to_prefix})"
+    let place = if own.thread.is_empty() { "" } else if link is .Some(href) { "\nlink: $href" } else { "\nthread: ${own.thread}" }
+    let kept = if own.task is .Some(key) { "It is kept on $key." } else { "vstack coordinator told keeps it." }
+    let again = if told.before { "You already told it this, as ${own.key} at ${minute_of(own.written_at)} UTC, and nothing went again. " } else { "" }
+    let name = if own.answers is .Some(asked) { "${own.key}, your answer to $asked," } else { own.key.clone() }
+    let next = if own.awaits() { " Its answer comes to this chat by itself, and vstack coordinate reminds you of it until then: do not wait for it or ask again.${if own.important { " The board shows it to the person meanwhile." } else { "" }}" } else { "" }
+    match own.state {
+        .Sent => if told.opened { "$name is in a new chat, $chat. Nobody coordinated $who, so VeinStack opened it for this: it coordinates it from now on and uses quota. $kept$place\nTell the person in one line, with the full name, that the chat is new and the link.$next" } else { "${again}$name is in the chat that coordinates $who: $chat.${if own.delivery is .Some(.Queued) { " It is busy, and reads it when its turn ends." } else { "" }} $kept$place\nTell the person in one line, with the full name and the link.$next" },
+        .Waiting => "${again}$name is kept for $who, not delivered yet: ${waits_because(own)}. VeinStack takes it to ${if own.thread.is_empty() { "a new chat, because nobody coordinates it," } else { chat }} by itself${if alone { "" } else { " while its board is open (vstack serve or its window)" }}, once: do not send it again. $kept$place\nTo take it back before it arrives: vstack coordinator withdraw ${own.key}$next",
+        _ => "${again}${own.key} did not arrive to $who: ${own.reason ?? "T3 Code refused it"}. Nothing waits. $kept Tell the person.",
+    }
+}

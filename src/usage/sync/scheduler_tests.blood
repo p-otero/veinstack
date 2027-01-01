@@ -11,6 +11,10 @@ priv struct Passes {
     priv ended: Option<str> = .None,
     /// When the last pass of any process began.
     priv synced_ms: Option<i64> = .None,
+    /// While true, no pass ends.
+    priv held: bool = false,
+    /// How often the watcher asked for the newest attempt end.
+    priv looks: i64 = 0,
 }
 
 priv fn empty_result() -> vstack.contracts.SyncResult {
@@ -25,7 +29,7 @@ priv layer SyncWork.Slow(passes: std.sync.Shared<std.sync.Mutex<Passes>>, ms: i6
         if (counted(passes).synced_ms ?? 0) > since_ms { .None } else { .Some(slow_pass(passes, ms)) }
     }
     fn last_pass_ms() -> Option<i64> { counted(passes).synced_ms }
-    fn finished_attempt() -> Option<str> { passes.with_mutex(|mut it: Passes| -> Option<str> { it.ended.clone() }) }
+    fn finished_attempt() -> Option<str> { looked(passes) }
 }
 
 priv fn slow_pass(passes: std.sync.Shared<std.sync.Mutex<Passes>>, ms: i64) -> vstack.contracts.SyncResult needs { std.sys.Clock } {
@@ -37,11 +41,34 @@ priv fn slow_pass(passes: std.sync.Shared<std.sync.Mutex<Passes>>, ms: i64) -> v
         if it.active > it.peak { it.peak = it.active }
     })
     rest(ms)
+    let _ = awaited(|| -> bool { !counted(passes).held })
     passes.with_mutex(|mut it: Passes| -> () { it.active -= 1 })
     empty_result()
 }
 
 priv fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Waits for what another thread does, a minute at least so that a loaded PC has time; false if it never came.
+priv fn awaited(happened: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..12_000 {
+        if happened() { return true }
+        rest(5)
+    }
+    false
+}
+
+priv fn looked(passes: std.sync.Shared<std.sync.Mutex<Passes>>) -> Option<str> {
+    passes.with_mutex(|mut it: Passes| -> Option<str> {
+        it.looks += 1
+        it.ended.clone()
+    })
+}
+
+/// Waits until the watcher has looked `more` times again: what it was going to do by then is done.
+priv fn watched(passes: std.sync.Shared<std.sync.Mutex<Passes>>, more: i64) -> bool needs { std.sys.Clock } {
+    let until = counted(passes).looks + more
+    awaited(|| -> bool { counted(passes).looks >= until })
+}
 
 priv fn counted(passes: std.sync.Shared<std.sync.Mutex<Passes>>) -> Passes { passes.with_mutex(|mut it: Passes| -> Passes { it.clone() }) }
 
@@ -49,22 +76,28 @@ priv fn is_ok(outcome: SyncOutcome) -> bool { outcome is .Ok { .. } }
 
 test "two requests share one pass" {
     provide { Machine } {
-        let passes: std.sync.Shared<std.sync.Mutex<Passes>> = std.sync.Shared.new_mutex(Passes {})
+        let passes: std.sync.Shared<std.sync.Mutex<Passes>> = std.sync.Shared.new_mutex(Passes { held: true })
         defer std.sync.Shared.release_mutex(move passes)
         let scheduler = SyncScheduler.new()
         defer SyncScheduler.release(move scheduler)
+        let began = false
+        let queued = false
         let same = false
-        provide { SyncWork.Slow(passes, 150) } {
+        provide { SyncWork.Slow(passes, 0) } {
             scope {
                 let first = fork { scheduler.request() }
-                rest(40)
-                assert scheduler.running()
-                let second = scheduler.request()
+                began = awaited(|| -> bool { counted(passes).runs > 0 }) && scheduler.running()
+                let second = fork { scheduler.request() }
+                // A second pass ends the wait too: the counts below then say so.
+                let _ = awaited(|| -> bool { scheduler.joined.len() > 0 || counted(passes).runs > 1 })
+                queued = scheduler.joined.len() == 1
+                passes.with_mutex(|mut it: Passes| -> () { it.held = false })
                 let answered = std.tasks.Task.join(move first)
-                same = is_ok(second) && answered is .Ok(it) && it == second
+                let joined = std.tasks.Task.join(move second)
+                same = answered is .Ok(it) && joined is .Ok(other) && is_ok(other) && it == other
             }
         }
-        assert same
+        assert began && queued && same
         let seen = counted(passes)
         assert (seen.runs, seen.peak) == (1, 1) && !scheduler.running()
         assert scheduler.last() is .Some(outcome) && is_ok(outcome)
@@ -73,7 +106,7 @@ test "two requests share one pass" {
 
 test "the interval repeats, and a slow pass holds off the next one" {
     provide { Machine } {
-        let passes: std.sync.Shared<std.sync.Mutex<Passes>> = std.sync.Shared.new_mutex(Passes {})
+        let passes: std.sync.Shared<std.sync.Mutex<Passes>> = std.sync.Shared.new_mutex(Passes { held: true })
         defer std.sync.Shared.release_mutex(move passes)
         let scheduler = SyncScheduler.new()
         defer SyncScheduler.release(move scheduler)
@@ -83,11 +116,9 @@ test "the interval repeats, and a slow pass holds off the next one" {
         provide { SyncWork.Slow(passes, 60) } {
             scope {
                 let running = fork { scheduler.run(.Some(5), 10_000, stopping) }
-                for _ in 0..1000 {
-                    if scheduler.running() { during = true }
-                    if during && counted(passes).runs > 1 { break }
-                    rest(5)
-                }
+                during = awaited(|| -> bool { counted(passes).runs > 0 }) && scheduler.running()
+                passes.with_mutex(|mut it: Passes| -> () { it.held = false })
+                let _ = awaited(|| -> bool { counted(passes).runs > 1 })
                 stopping.close()
                 let _ = std.tasks.Task.join(move running)
             }
@@ -109,12 +140,13 @@ test "an attempt that ends starts one pass, and an unchanged store none" {
         provide { SyncWork.Slow(passes, 0) } {
             scope {
                 let watching = fork { scheduler.run(.None, 10, stopping) }
-                rest(80)
+                // The first look is the end the watcher starts from.
+                let _ = watched(passes, 3)
                 runs.push(counted(passes).runs)
                 passes.with_mutex(|mut it: Passes| -> () { it.ended = .Some("2026-01-02T11:00:00Z") })
-                rest(150)
+                let _ = awaited(|| -> bool { counted(passes).runs > 0 })
                 runs.push(counted(passes).runs)
-                rest(80)
+                let _ = watched(passes, 8)
                 runs.push(counted(passes).runs)
                 stopping.close()
                 let _ = std.tasks.Task.join(move watching)
@@ -158,14 +190,15 @@ test "an attempt that ends during another process's pass is still read after it"
             scope {
                 let watching = fork { scheduler.run(.None, 5, stopping) }
                 passes.with_mutex(|mut it: Passes| -> () { it.synced_ms = .Some(vstack.domain.date_ms("2026-01-02T10:59:00Z") ?? 0) })
-                rest(60)
+                let _ = watched(passes, 3)
                 passes.with_mutex(|mut it: Passes| -> () { it.ended = .Some("2026-01-02T11:00:00Z") })
-                for _ in 0..1000 { if counted(passes).runs > 2 { break }; rest(5) }
+                let _ = awaited(|| -> bool { counted(passes).runs > 2 })
                 assert counted(passes).runs > 2
                 passes.with_mutex(|mut it: Passes| -> () { it.synced_ms = .Some(vstack.domain.date_ms("2026-01-02T11:01:00Z") ?? 0) })
-                rest(60)
+                // One look may be half way; the next one reads the new pass whole.
+                let _ = watched(passes, 2)
                 let asked = counted(passes).runs
-                rest(80)
+                let _ = watched(passes, 8)
                 assert counted(passes).runs == asked
                 stopping.close()
                 let _ = std.tasks.Task.join(move watching)
@@ -183,7 +216,7 @@ priv layer SyncWork.Taken(passes: std.sync.Shared<std.sync.Mutex<Passes>>): Sync
         .None
     }
     fn last_pass_ms() -> Option<i64> { counted(passes).synced_ms }
-    fn finished_attempt() -> Option<str> { counted(passes).ended.clone() }
+    fn finished_attempt() -> Option<str> { looked(passes) }
 }
 
 test "two processes over one store share the turn to sync" {
@@ -343,10 +376,12 @@ test "a long interval does not keep an attempt that ends from being synced" {
         provide { SyncWork.Slow(passes, 0) } {
             scope {
                 let running = fork { scheduler.run(.Some(60_000), 10, stopping) }
-                rest(80)
+                // Its second look comes after the first pass of the interval.
+                let _ = watched(passes, 2)
                 runs.push(counted(passes).runs)
                 passes.with_mutex(|mut it: Passes| -> () { it.ended = .Some(now_iso()) })
-                rest(150)
+                let _ = awaited(|| -> bool { counted(passes).runs > 1 })
+                let _ = watched(passes, 8)
                 runs.push(counted(passes).runs)
                 stopping.close()
                 let _ = std.tasks.Task.join(move running)

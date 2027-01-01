@@ -23,6 +23,8 @@ pub struct StartAttemptInput {
     pub repair_of: Option<str> = .None,
     /// Target branch of an integration; the kind needs it unless overridden.
     pub branch: Option<str> = .None,
+    /// The branch of the main repository its work goes to; a repair goes where what it repairs went.
+    pub target_branch: Option<str> = .None,
     /// The machine policy's caps on live attempts; absent means a start is never capped.
     pub limits: Option<vstack.contracts.PolicyLimits> = .None,
     /// Why the policy resolved no route, when the caller has no `--provider`/`--model`.
@@ -67,6 +69,7 @@ priv struct StartPlan {
 priv struct Repaired {
     priv id: str,
     priv key: str,
+    priv target_branch: Option<str>,
 }
 
 priv fn refuse_reuse(refusal: str) -> Reuse { Reuse { refusal: .Some(refusal.clone()) } }
@@ -133,7 +136,7 @@ priv fn repaired_attempt(project_id: str, task: TaskRow, ref_text: Option<str>) 
     match found {
         .Ok(row) => {
             if row.task_id != task.id { fail rejection("invalid_value", "repair-of $key belongs to another task") }
-            .Some(Repaired { id: row.id.clone(), key: row.key.clone() })
+            .Some(Repaired { id: row.id.clone(), key: row.key.clone(), target_branch: row.target_branch.clone() })
         }
         .Err(e) => {
             if e.code != "not_found" { fail e }
@@ -204,6 +207,8 @@ priv fn insert_attempt(project_id: str, task_ref: str, input: StartAttemptInput,
     }, input)?
     let repaired = repaired_attempt(project_id, task, input.repair_of)?
     let repair_id: Option<str> = if repaired is .Some(it) { .Some(it.id.clone()) } else { .None }
+    let target = vstack.domain.opt_text(input.target_branch)
+    if repaired is .Some(it) { target = either(target, it.target_branch) }
     let options = plan.reuse.options.clone()
     if input.options is .Some(named) && !named.is_null() { options = .Some(vstack.contracts.encode(named)) }
     let id = Records.fresh_id()?
@@ -217,11 +222,11 @@ priv fn insert_attempt(project_id: str, task_ref: str, input: StartAttemptInput,
     let source_thread = if plan.context_mode is .Reuse { plan.reuse.thread_id.clone() } else { vstack.domain.opt_text(input.source_thread) }
     exec(sql"INSERT INTO attempts (id, machine_id, task_id, seq, key, kind, status, mechanism, environment_id, client_request_id,
             provider_instance_id, model, options, profile, strategy, coordinator_thread_id, coordinator_model, reason,
-            context_mode, thread_id, thread_link, branch, source_thread_id, repair_of, started_at, base_commit, instructions, repository, worktree, updated_at)
+            context_mode, thread_id, thread_link, branch, target_branch, source_thread_id, repair_of, started_at, base_commit, instructions, repository, worktree, updated_at)
         VALUES ($id, ${Records.machine()}, ${task.id}, $seq, $key, ${kind.text()}, 'dispatching', ${plan.mechanism.text()},
             ${vstack.domain.opt_text(input.environment_id)}, $request_id, $provider, $model, $options,
             ${either(vstack.domain.opt_text(input.profile), task.profile)}, ${word_text(plan.strategy)}, $coordinator_thread, $coordinator_model,
-            ${vstack.domain.opt_text(input.reason)}, ${plan.context_mode.text()}, ${plan.reuse.thread_id}, ${plan.reuse.thread_link}, $branch,
+            ${vstack.domain.opt_text(input.reason)}, ${plan.context_mode.text()}, ${plan.reuse.thread_id}, ${plan.reuse.thread_link}, $branch, $target,
             $source_thread, $repair_id, $at, ${vstack.domain.opt_text(input.base_commit)}, ${vstack.domain.opt_text(input.instructions)},
             ${vstack.domain.opt_text(input.repository)}, ${vstack.domain.opt_text(input.worktree)}, $at)")?
     for own in input.other_repositories { let _ = patch_repository(id, own, false)? }

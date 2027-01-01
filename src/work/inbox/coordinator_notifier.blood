@@ -107,12 +107,12 @@ priv fn open_with(cli: T3Cli, folder: str, text: str) -> Opened needs { std.sys.
     command.timeout_ns = cli.timeout_ms.to_u64() * 1_000_000
     let ran: Result<std.sys.Output, std.sys.IoError> = try run_with_input(command, text)
     match ran {
-        .Ok(output) => opened_of(output),
+        .Ok(output) => opened_of(output, folder),
         .Err(e) => if e.kind is .TimedOut { .Refused { error_kind: .Unreachable, reason: "t3 did not answer within ${cli.timeout_ms} ms" } } else { .Refused { error_kind: .T3Missing, reason: "${cli.path} could not be run" } },
     }
 }
 
-priv fn opened_of(output: std.sys.Output) -> Opened {
+priv fn opened_of(output: std.sys.Output, folder: str) -> Opened {
     let stdout = capped(output.stdout)
     if output.status is .Code(0) {
         let answer = vstack.domain.parse_json_object(.Some(vstack.domain.js_trim(stdout)))
@@ -121,6 +121,9 @@ priv fn opened_of(output: std.sys.Output) -> Opened {
         return .Refused { error_kind: .Unreachable, reason: "t3 did not say which chat it opened" }
     }
     let stderr = capped(output.stderr)
+    // It only calls the folder `.`.
+    if matches(NO_PROJECT, stderr) { return .Refused { error_kind: .Rejected, reason: "T3 Code has no project with $folder" } }
+    if matches(NO_MODEL, stderr) { return .Refused { error_kind: .Rejected, reason: "T3 Code has no default model, which is chosen in its settings" } }
     let detail = first_line(stderr)
     .Refused { error_kind: failure_kind(stderr), reason: if detail.len() == 0 { "t3 exited without saying why" } else { detail } }
 }
@@ -176,6 +179,12 @@ priv fn matches(pattern: str, text: str) -> bool {
     (try { regex.compile_pcre(pattern)? } catch { _ => assert false }).is_match(text)
 }
 
+/// The folder is of no project of T3 Code, and asking again changes nothing.
+priv const NO_PROJECT: str = r##"(?m)^No T3 Code project matches '"##
+
+/// Nobody chose the model of a new chat, and none is opened.
+priv const NO_MODEL: str = r##"(?m)^Pass modelSelection: "##
+
 priv const REJECTED: str = r##"(?m)^(?:The message is empty\.|'[^']*' is not a thread id\.|Thread \S+ is archived\b|Thread \S+ is waiting on |The server refused the (?:arguments|request): |This T3 Code server has no \S+ tool\.)"##
 
 /// The kind a line `t3 thread send` prints on stderr decides, as its bundled CLI and server word them.
@@ -186,7 +195,7 @@ priv fn failure_kind(stderr: str) -> vstack.contracts.NoticeErrorKind {
     if matches(r##"(?m)^T3 Code has moved or been removed\."##, stderr) { return .T3Missing }
     if matches(r##"(?m)^Could not reach the T3 Code server "##, stderr) { return .Unreachable }
     if matches(r##"(?im)^Thread \S+ (?:was not found|is deleted)\b"##, stderr) { return .ThreadNotFound }
-    if matches(REJECTED, stderr) { .Rejected } else { .Unreachable }
+    if matches(REJECTED, stderr) || matches(NO_PROJECT, stderr) || matches(NO_MODEL, stderr) { .Rejected } else { .Unreachable }
 }
 
 /// An earlier try may have reached T3 even when the last failure says it never could: a try that
@@ -217,9 +226,10 @@ pub fn deliver_notice(t3_state: str, notice: vstack.contracts.CoordinatorNotice)
 }
 
 /// The same for a message of answers, to the thread that asked and no other. None means another sender
-/// holds the row, or the message belongs to another machine.
+/// holds the row, or the message belongs to another machine. One for a project without a chat opens it.
 pub fn deliver_message(t3_state: str, message: vstack.contracts.CoordinatorMessage) -> Option<vstack.contracts.CoordinatorMessage> needs { Delivery } fails { vstack.contracts.VstackError } {
     if message.machine_id != vstack.store.Records.machine() { return .None }
+    if message.thread_id == vstack.store.TO_OPEN { return deliver_opening(t3_state, message)? }
     if landed_with(t3_state, message.thread_id, message.text, message.created_at)? is .Some(result) {
         return .Some(vstack.store.mark_message_result(message.id, result)?)
     }

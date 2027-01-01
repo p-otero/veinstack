@@ -15,19 +15,20 @@ pub struct MergeWork {
     pub side: vstack.sources.JoinSide,
 }
 
-/// The branch of the newest attempt that names one: a repair in the same chat goes on in the one before.
-priv fn branch_of(attempts: Vec<vstack.contracts.Attempt>) -> Option<str> {
+/// The branch of the newest attempt that names one: a repair in the same chat goes on in the one before. The main branch without a
+/// commit of it only says where the agent began.
+priv fn branch_of(attempts: Vec<vstack.contracts.Attempt>, trunk: str) -> Option<str> {
     let i = attempts.len()
     while i > 0 {
         i -= 1
         if !vstack.domain.delivers_task_change(attempts[i].kind, attempts[i].repair_of) { continue }
-        if attempts[i].branch is .Some(name) { return .Some(name.clone()) }
+        if attempts[i].branch is .Some(name) && !(name == trunk && attempts[i].commits.is_empty()) { return .Some(name.clone()) }
     }
     .None
 }
 
 /// The commit to merge: where its branch is, which has to be what it delivered.
-pub fn work_to_merge(all: Repositories, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>) -> MergeWork needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
+pub fn work_to_merge(all: Repositories, task: vstack.contracts.Task, attempts: Vec<vstack.contracts.Attempt>, trunk: str) -> MergeWork needs { vstack.sources.Git, std.sys.Fs } fails { vstack.contracts.VstackError } {
     if task.status is .Cancelled { fail vstack_error("illegal_state", "${task.key} is cancelled") }
     if attempts.find({ attempt => attempt.status.is_live() }) is .Some(live) { fail vstack_error("live_attempt", "${live.key} is still ${live.status.text()}; it is merged once that one is delivered") }
     let works = work_by_repository(all, attempts)
@@ -37,7 +38,7 @@ pub fn work_to_merge(all: Repositories, task: vstack.contracts.Task, attempts: V
     let .Some(attempt) = subject_of(works[0].attempts) else { fail vstack_error("nothing_to_merge", "nobody has written code for ${task.key}") }
     if !(attempt.status is .Succeeded) { fail vstack_error("illegal_state", "${attempt.key} is ${attempt.status.text()}; only what was delivered is merged") }
     let root = works[0].root.clone()
-    let branch = branch_of(works[0].attempts)
+    let branch = branch_of(works[0].attempts, trunk)
     let tip: Option<str> = if branch is .Some(name) { resolve_commit(root, "refs/heads/$name") } else { .None }
     let recorded: Option<str> = if last_text(attempt.commits) is .Some(last) { resolve_commit(root, last) } else { .None }
     if tip is .Some(at) && recorded is .Some(said) && at != said {
@@ -45,6 +46,13 @@ pub fn work_to_merge(all: Repositories, task: vstack.contracts.Task, attempts: V
     }
     let .Some(sha) = (if tip is .Some(_) { tip } else { recorded }) else { fail vstack_error("nothing_to_merge", "nobody recorded the branch of ${attempt.key}: vstack attempt update ${attempt.key} --branch <branch>") }
     MergeWork { root, attempt, side: vstack.sources.JoinSide { name: branch ?? sha[..12].clone(), sha } }
+}
+
+/// Whether the last attempt recorded no work and `sha` was there before it: then what it did is somewhere else, or nowhere.
+pub fn is_from_before(work: MergeWork) -> bool needs { vstack.sources.Git } {
+    if !work.attempt.commits.is_empty() { return false }
+    if work.attempt.base_commit is .Some(own) && resolve_commit(work.root, own) is .Some(base) { return contains(work.root, work.side.sha, base) }
+    (made_at(work.root, work.side.sha) ?? 0) < (vstack.domain.date_ms(work.attempt.started_at) ?? 0)
 }
 
 @derive(Eq, Show)

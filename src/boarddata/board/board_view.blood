@@ -33,7 +33,7 @@ priv fn liveness_of(attempt: vstack.contracts.Attempt, verdict: Option<vstack.co
 priv fn blocker_of(attempt: vstack.contracts.Attempt) -> Option<vstack.contracts.AttemptBlockerView> {
     let summary = attempt.failure_detail.clone() ?? attempt.outcome.clone() ?? ""
     if !(attempt.status is .Failed) || summary.is_empty() { return .None }
-    .Some(vstack.contracts.AttemptBlockerView { kind: attempt.failure_class.clone() ?? "failed", summary, retryAt: attempt.retry_at.clone() })
+    .Some(vstack.contracts.AttemptBlockerView { kind: attempt.failure_class.clone() ?? "failed", summary: vstack.domain.plain_line(summary), retryAt: attempt.retry_at.clone() })
 }
 
 priv fn check_views(checks: Vec<vstack.contracts.AttemptCheck>) -> Option<Vec<vstack.contracts.AttemptCheckView>> {
@@ -101,6 +101,10 @@ struct ProjectBoard {
     unapprovable: Map<str, str>,
     /// The subtasks not done that may close with a task in review, by its key.
     subtasks: Map<str, Vec<vstack.contracts.OpenSubtaskView>>,
+    /// The tasks whose work is not where their state says, by key.
+    gaps: Map<str, vstack.contracts.MergeGapView>,
+    /// The request of each task that has one, by key.
+    pulls: Map<str, vstack.contracts.PullView>,
     /// By task key.
     notices: Map<str, vstack.contracts.TaskNoticeView>,
     /// Task places by key.
@@ -169,19 +173,34 @@ priv fn latest_notice_views(project_id: str) -> Map<str, vstack.contracts.TaskNo
     out
 }
 
-fn project_board(project: vstack.contracts.Project, records: ProjectRecords, home: str, t3_state: str, now_ms: i64) -> ProjectBoard needs { vstack.store.Store, vstack.work.T3State, Located } fails { vstack.contracts.VstackError } {
+/// The requests of a project, and where they go.
+priv fn pull_views(project: vstack.contracts.Project, home: str) -> Map<str, vstack.contracts.PullView> needs { vstack.store.Store, vstack.sources.Git, Located, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out: Map<str, vstack.contracts.PullView> = Map.new()
+    let kept = vstack.store.pulls_of_project(project.id)?
+    if kept.is_empty() { return out }
+    let ways = provide { LocatedGit(project.root_path) } { vstack.work.git_ways(home, project, vstack.work.common_ways(home))? }
+    for (key, pull) in kept.entries() { out.insert(key.clone(), ways.pull_view(pull)) }
+    out
+}
+
+fn project_board(project: vstack.contracts.Project, records: ProjectRecords, home: str, t3_state: str, now_ms: i64) -> ProjectBoard needs { vstack.store.Store, vstack.work.T3State, vstack.sources.Git, Located, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let repositories = vstack.work.repositories_of(project)?
     let places: Map<str, u64> = Map.new()
     for at in 0..records.records.tasks.len() { places.insert(records.records.tasks[at].key.clone(), at) }
     let config = vstack.sources.load_project_config(home, project.prefix)?
+    let gaps: Map<str, vstack.contracts.MergeGapView> = Map.new()
+    for own in vstack.store.merge_gaps(project.id)? {
+        let kind: vstack.contracts.MergeGap = if own.approved { .Approved } else if own.status is .Done { .DoneUnmerged } else { .MergedOpen }
+        gaps.insert(own.key.clone(), vstack.contracts.MergeGapView { kind, text: if own.seen is .Some(seen) { seen.detail.clone() } else { "" } })
+    }
     let unapprovable: Map<str, str> = Map.new()
     let subtasks: Map<str, Vec<vstack.contracts.OpenSubtaskView>> = Map.new()
     for task in records.records.tasks {
         if !(task.status is .Review) { continue }
         if vstack.store.approval_refusal(project.id, task.key, config.themes.clone())? is .Some(why) {
             unapprovable.insert(task.key.clone(), why.clone())
-        } else {
-            let open = [vstack.contracts.OpenSubtaskView { id: own.key.clone(), title: own.title.clone(), status: own.status } for own in vstack.store.open_subtasks(project.id, task.key)?]
+        } else if task.approved_at is .None {
+            let open = [vstack.contracts.OpenSubtaskView { id: own.key.clone(), title: vstack.domain.plain_line(own.title), status: own.status } for own in vstack.store.open_subtasks(project.id, task.key)?]
             if !open.is_empty() { subtasks.insert(task.key.clone(), open) }
         }
     }
@@ -190,6 +209,8 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
         config,
         unapprovable,
         subtasks,
+        gaps,
+        pulls: pull_views(project, home)?,
         verdicts: liveness_verdicts(project.id, t3_state, now_ms)?,
         notices: latest_notice_views(project.id)?,
         places,
@@ -219,12 +240,14 @@ struct TaskCode {
 }
 
 priv fn recorded_code(attempt: vstack.contracts.Attempt) -> AttemptCode {
-    AttemptCode { branch: attempt.branch.clone(), commits: attempt.commits.clone(), pr_url: attempt.pr_url.clone() ?? .None }
+    AttemptCode { branch: attempt.branch.clone(), commits: attempt.commits.clone(), pr_url: attempt.pr_url.clone() ?? .None, target: attempt.target_branch.clone() }
 }
 
-/// The stages and the branch of the settings are of the main repository; any other has what git says of it.
-priv fn other_context(board: ProjectBoard, root: str) -> LocationContext needs { Located } {
-    location_context(root, git_says_text(root, ["config", "--get", "remote.origin.url"]), vstack.sources.default_project_config())
+/// The stages of the settings are of the main repository; any other has the branch they say for it.
+priv fn other_context(board: ProjectBoard, root: str) -> LocationContext needs { Located, std.sys.Fs } {
+    let config = vstack.sources.default_project_config()
+    config.default_branch = vstack.work.configured_branch(board.repositories, board.config, root)
+    location_context(root, git_says_text(root, ["config", "--get", "remote.origin.url"]), config)
 }
 
 /// How far a change got: nowhere known, its branch, its pull request, or where it had to land.
@@ -375,7 +398,13 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
     for key in task.depends_on {
         let .Some(place) = board.places.lookup(key) else { continue }
         let other = records.records.tasks[place]
-        depends_on.push(vstack.contracts.TaskDependencyView { id: other.key.clone(), title: .Some(other.title.clone()), status: other.status })
+        depends_on.push(vstack.contracts.TaskDependencyView { id: other.key.clone(), title: .Some(vstack.domain.plain_line(other.title)), status: other.status })
+    }
+    let links = code.evidence.links.clone()
+    let pull = board.pulls.lookup(task.key)
+    if pull is .Some(own) && own.url is .Some(href) && !links.any({ one => one.href == href }) {
+        let state: vstack.contracts.TaskLinkState = match own.state { .Merged => .Merged, .Closed => .Closed, _ => .Open }
+        links.push(vstack.contracts.TaskLink { kind: .PullRequest, href: href.clone(), label: "#${own.number ?? 0}", state: .Some(state) })
     }
     let design = task.kind is .Design
     let labels: Vec<str> = []
@@ -383,7 +412,7 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
     if design { labels.push("Design") }
     vstack.contracts.TaskView {
         id: task.key.clone(),
-        title: task.title.clone(),
+        title: vstack.domain.plain_line(task.title),
         goal: .Some(task.goal.clone()),
         project: .Some(board.project.name.clone()),
         status: task.status,
@@ -396,7 +425,8 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         activeAttemptId: active,
         decisionNeeded: task.decision_needed.clone(),
         uiChange: code.ui_change.clone(),
-        awaitingApproval: if task.status is .Review { .Some(true) } else { .None },
+        mergeGap: board.gaps.lookup(task.key),
+        awaitingApproval: if task.status is .Review && task.approved_at is .None { .Some(true) } else { .None },
         approvalRefusal: board.unapprovable.lookup(task.key),
         openSubtasks: board.subtasks.lookup(task.key) ?? [],
         usage: records.task_usage.lookup(task.id),
@@ -404,7 +434,8 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         acceptedFirstPass: task.accepted_first_pass,
         labels: if labels.is_empty() { .None } else { .Some(labels) },
         attachments: if attachments.is_empty() { .None } else { .Some(attachments) },
-        links: if code.evidence.links.is_empty() { .None } else { .Some(code.evidence.links.clone()) },
+        links: if links.is_empty() { .None } else { .Some(links) },
+        pull,
         location: code.evidence.location.clone(),
         handover,
         place,

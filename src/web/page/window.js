@@ -4,6 +4,7 @@ import { contrasted, onContrast } from './contrast.js'
 import { boardServer } from './server.js'
 import { copy, openChat, openLink } from './outside.js'
 import { glass } from './glass.js'
+import { fingers } from './fingers.js'
 import { firstFrame, isFilm, viewerFilm } from './film.js'
 import { address } from './address.js'
 import { pictureShelf } from './pictures.js'
@@ -16,7 +17,7 @@ import { localZone } from './zone.js'
 
 const RELAY = '\uE800'
 const COMMAND = 1, SHIFT = 2, ALT = 4
-const KEYS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight: 63235, Home: 63273, End: 63275, Delete: 63272, Enter: 13, Tab: 9, F8: 63243 }
+const KEYS = { ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234, ArrowRight: 63235, Home: 63273, End: 63275, PageUp: 63276, PageDown: 63277, Delete: 63272, Enter: 13, Tab: 9, F8: 63243 }
 /** What stays with the browser and the fields even if a view asks for it. */
 const BROWSER = new Set([...'acfjlnoprtuvwxz0123456789+-='])
 /** The only keys the page takes with Alt: the others are the browser's or write a letter. */
@@ -36,7 +37,7 @@ const isTyping = node => node?.tagName === 'INPUT' || node?.tagName === 'TEXTARE
 
 /** Leaves to a field the keys that move or edit inside it. */
 const editsField = (e, command) => isTyping(e.target) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End'
-  || e.key === 'Delete' || (e.key === 'Enter' && e.shiftKey) || (command && e.key.startsWith('Arrow')))
+  || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Delete' || (e.key === 'Enter' && e.shiftKey) || (command && e.key.startsWith('Arrow')))
 
 const relayed = (e, takes) => {
   const command = isMac ? e.metaKey : e.ctrlKey
@@ -50,6 +51,8 @@ const relayed = (e, takes) => {
   if (command && key.length === 1) return !BROWSER.has(key) && takes(key.codePointAt(0), mods) ? { mods, code: key.codePointAt(0) } : null
   const code = KEYS[e.key]
   if (!code) return null
+  // The host scrolls the page for the page keys; a view that asks for them takes them first.
+  if ((e.key === 'PageUp' || e.key === 'PageDown') && !takes(code, mods)) return null
   if (e.key === 'Enter') return !e.repeat && (command ? takes(code, mods) : isTyping(e.target)) ? { mods, code } : null
   if (e.key === 'Tab') return !command && takes(code, mods) ? { mods, code } : null
   return { mods, code }
@@ -73,15 +76,23 @@ const kept = () => {
 }
 const keep = (key, value) => { try { localStorage.setItem(key, value) } catch {} }
 
+/** The control with the keyboard, when the press is on it: nothing says again that it takes it. */
+const heldAt = ({ clientX, clientY }) => {
+  const active = document.activeElement
+  if (!active?.matches('button')) return undefined
+  const { left, top, right, bottom } = active.getBoundingClientRect()
+  return clientX >= left && clientX < right && clientY >= top && clientY < bottom ? active : undefined
+}
+
 /** Lets a press become a selection: once text is being selected the app no longer has the pointer. */
-const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses) => {
+const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses, movesPage, onQuote) => {
   let press = null, touched = false
   const listen = (type, heard) => window.addEventListener(type, heard, { capture: true })
   listen('pointerdown', e => {
     touched = e.pointerType === 'touch'
     if (!e.isPrimary || e.button !== 0) return
-    press = surface.contains(e.target) ? { id: e.pointerId, selecting: false } : null
-    if (press && e.pointerType !== 'touch' && !e.shiftKey && !isTyping(e.target)) getSelection().removeAllRanges()
+    press = surface.contains(e.target) ? { id: e.pointerId, selecting: false, held: heldAt(e) } : null
+    if (press && e.pointerType !== 'touch' && !e.shiftKey && !isTyping(e.target) && !onQuote(e)) getSelection().removeAllRanges()
   })
   listen('pointermove', e => {
     if (press?.id !== e.pointerId || isTyping(document.activeElement)) return
@@ -99,7 +110,7 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses) => {
   listen('lostpointercapture', e => { if (e.target !== surface && surface.contains(e.target)) e.stopImmediatePropagation() })
   listen('focusin', e => { if (press && e.target.matches?.('button')) press.control ??= e.target })
   let blockingTouch = false
-  const stopTouch = e => { if (e.cancelable && ownsDrag()) e.preventDefault() }
+  const stopTouch = e => { if (e.cancelable && ownsDrag() && !movesPage()) e.preventDefault() }
   const blockTouch = on => {
     if (on === blockingTouch) return
     blockingTouch = on
@@ -110,7 +121,7 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses) => {
     if (press?.id !== e.pointerId) return
     blockTouch(false)
     if (press.selecting) e.stopImmediatePropagation()
-    else if (getSelection().isCollapsed) takeKeyboard(surface, press.control)
+    else if (getSelection().isCollapsed) takeKeyboard(surface, press.control ?? press.held)
     press = null
   })
   listen('pointercancel', e => {
@@ -120,6 +131,8 @@ const selectByPointer = (surface, ownsDrag, placesCaret, takesPresses) => {
   })
   surface.addEventListener('selectstart', e => { if (ownsDrag()) e.preventDefault() })
   surface.addEventListener('mousedown', e => {
+    // A press on the bar of a selection leaves it, and the keyboard where it is.
+    if (onQuote(e)) return e.preventDefault()
     // After a tap it comes when the app has already moved the keyboard, and would take it to the words.
     if (touched ? !isTyping(e.target) : placesCaret() || (e.detail > 1 && !e.shiftKey && !takesPresses(e))) e.preventDefault()
   })
@@ -179,6 +192,7 @@ export async function openWindow(bytes, width, height, reduced) {
   }
   const words = textLayer(surface, blood, handle, scrollAt, (id, source) => { if (!pictures.has(id)) loadPicture(id, source) }, () => relay(), onScrollState)
   const panes = glass(surface, blood, handle)
+  const pinch = fingers(surface, blood, handle, () => { if (!ui.dead) relay() })
   const withText = (text, call) => {
     const data = encoder.encode(text)
     const size = Math.max(data.length, 1)
@@ -255,6 +269,8 @@ export async function openWindow(bytes, width, height, reduced) {
   const placed = (at, length) => () => {
     words.sync(() => new Uint8Array(blood.memory.buffer, at, length))
     panes()
+    pinch.follow()
+    surface.classList.toggle('across', blood.over_edge(handle) !== 0)
     settle()
     pictures.release()
   }
@@ -314,7 +330,27 @@ export async function openWindow(bytes, width, height, reduced) {
   onContrast(() => relay())
   onPaper(() => relay())
   touches(surface, words.controls)
-  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0, words.takePresses)
+  const onQuote = e => {
+    const box = surface.getBoundingClientRect()
+    return blood.on_quote(handle, e.clientX - box.left, e.clientY - box.top) !== 0
+  }
+  /** Tells the page what is selected, once the press that selects is over. It listens before what selects, which keeps the
+   * end of that press to itself. */
+  let dragging = false, telling = 0
+  const tell = () => {
+    clearTimeout(telling)
+    telling = setTimeout(() => {
+      if (ui.dead || dragging) return
+      const own = words.picked()
+      const [x, y, endX, endY] = own?.at ?? [0, 0, 0, 0]
+      if (withText(own?.text ?? '', (ptr, len) => blood.select_page(handle, x, y, endX, endY, own?.first ?? 0, ptr, len))) relay()
+    }, 120)
+  }
+  // The press that becomes a selection is cancelled for the app, which is not its end.
+  window.addEventListener('pointerdown', e => { if (e.isTrusted) dragging = true }, { capture: true })
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, e => { if (e.isTrusted) { dragging = false; tell() } }, { capture: true })
+  document.addEventListener('selectionchange', () => { if (!dragging) tell() })
+  blockTouch = selectByPointer(surface, () => blood.owns_drag(handle) !== 0, () => blood.places_caret(handle) !== 0, words.takePresses, pinch.leavesToPage, onQuote)
   document.addEventListener('visibilitychange', () => {
     blood.see_page(handle, !document.hidden)
     settle()

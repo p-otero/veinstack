@@ -178,6 +178,13 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
 - `detail_reader` lee los de texto: Markdown compuesto, parches en rojo y verde, y código con colores y números de línea. El
   servidor dice en `AttachmentView.text` cuáles puede leer. Los de más de 2 MiB, los binarios y los de una copia fija del tablero
   se abren como fichero.
+- `page/parts/paper` pone y pinta todo el Markdown: el de un documento (`markdown`) y el de lo que dice un agente (`said`), que
+  conserva sus saltos de línea, sus `Vec<str>` y sus rutas. `draw` lo mueve por sí mismo y solo pinta lo que se ve; `show` lo pinta
+  entero dentro de lo que ya se mueve, y `cut` lo deja en unas líneas sin partir ninguna marca. Un texto de `said` se pone otra vez
+  cuando `places` sabe de más rutas. Cada párrafo, título o celda es un solo texto para un lector de pantalla, y
+  `web/page/text.js` le dice además el nivel de cada título y qué textos son una lista.
+- `detail_said` guarda ya puestos los textos de agente de Review y Details: `State.on` los pone tras cada mensaje y dibujar solo los
+  busca. Donde no caben marcas (nombres, globos de ayuda, el texto de una imagen) van por `detail_said.plain`.
 - El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono de T3 Code. La flecha enseña todos
   los que trabajaron en ella, cada uno con el icono de su proveedor.
 
@@ -399,7 +406,7 @@ versión de VeinStack que no conozca `check:` rechaza el archivo entero, así qu
 ### Juntar una tarea
 
 `vstack merge OR-004 [OR-005…] [--said "<lo que dijo la persona>"]` lleva cada tarea a la rama principal de este PC, la marca DONE y
-contesta una línea por tarea. Nunca sube nada.
+contesta una línea por tarea. Si el proyecto va con PR, la junta en GitHub ([abajo](#juntar-con-pr)); si no, no sube nada.
 
 - **El sí de la persona** es su aprobación en el tablero, o lo que dijo en el chat. Deja de valer si la devuelve, si se reabre o
   si alguien vuelve a escribir en ella (`merge_task.blood`).
@@ -412,7 +419,61 @@ contesta una línea por tarea. Nunca sube nada.
 - **Un conflicto no mueve nada.** VeinStack abre la reparación y escribe él mismo al chat de quien hizo la tarea, con los
   archivos, la rama y qué cambió allí. El sí de la persona se guarda con el conflicto (`merge_clash`) y vale para esa reparación.
   Si T3 Code no contesta, el mensaje queda en la cola de `vstack serve`.
+- **La rama es la de donde trabajó el agente.** En el checkout compartido, la que T3 Code da al chat solo dice dónde estaba la
+  carpeta, así que `note_places` no la guarda. La pone el informe, aunque venga de otro worktree; y si llega desde la carpeta
+  compartida sin nada nuevo, vale la rama del intento anterior cuando se ha movido desde entonces (`work_record.blood`).
+- **«Ya estaba» no basta para cerrar.** Si lo apuntado ya está en la principal, se niega cuando una comprobación posterior al
+  inicio del intento pasó sobre una rama que sigue fuera y no es de otra tarea, o cuando el intento no apuntó trabajo y ese commit
+  es anterior a él. Dice la rama y cómo apuntarla.
 - Solo conoce el repositorio principal del proyecto, como `vstack check`.
+
+### Juntar con PR
+
+Cada proyecto va con PR o solo en este PC. Lo que depende de su repositorio (`git:` de `projects/<PREFIJO>.yaml`) son la forma, la
+cuenta y el permiso; lo que depende de cómo trabaja la persona (`git:` de `config.yaml`) vale para todos: cuándo se abre la PR, cómo
+entran los commits y el horario local. Se cambia en Ajustes, con `vstack git set` o por MCP, y es el mismo código (`change_ways.blood`).
+
+- **Sin el permiso de la persona no sale nada**, aunque el proyecto esté en GitHub. El permiso es para un repositorio y para quien lo
+  veía ese día: si cambia de dirección o pasa a público, se vuelve a pedir. Un repositorio que aún no ha contestado cuenta como público.
+- **El horario local solo frena lo público** (`local_hours.blood`). Un tramo que acaba antes de empezar acaba al día siguiente.
+  Dentro de él, `vstack merge` junta en este PC, guarda qué subir (`uploads`) y lo dice; al acabar sube todo junto en una PR desde
+  `vstack/pending-<rama>`, que junta `vstack merge --pending`. Mientras espera, las PR de las demás tareas esperan detrás, porque
+  llevarían dentro esos commits.
+- **La PR la abre y la mira `vstack serve`** cada 15 segundos (`going_out.blood`), con un candado por proyecto que `vstack merge`
+  también toma. Sube solo el commit que se entregó, nunca lo que el agente tenga a medias. Una reparación va a la misma PR, y la de
+  una tarea cancelada se cierra si la abrió VeinStack. Lo que dice GitHub queda en `pulls`.
+- **`vstack merge` se niega** si falta el sí, si la PR es un borrador, si choca o si falta una comprobación, y las nombra. Una que no
+  ha contestado cuenta como que falta. El sí se guarda. Después trae la rama a este PC (`catch_up`), sin escribir sobre nada sin commit.
+- **La cuenta es la del proyecto y nunca cambia la que `gh` tiene activa**: cada orden lleva su propio token (`github.blood`), que no
+  se escribe en ningún sitio. Con `VSTACK_OFFLINE` no se llama a GitHub, y `VSTACK_GH` pone otro programa en su lugar: así lo prueba
+  `src/web/check/requests.mjs`, con un GitHub inventado cuyos repositorios son carpetas.
+- **Solo el repositorio principal**, y solo GitHub. GitLab cabe como otro `GitProvider`.
+
+### Aprobada no es DONE
+
+Una tarea pasa a DONE cuando su trabajo está en la rama de integración de su repositorio. Hasta entonces, aprobarla la deja en
+Review con `tasks.approved_at`, y no hace falta nada más: se cierra sola.
+
+- **La rama la elige cada proyecto**: `vstack project set --branch dev`, o `none` para volver a la principal. Escribe
+  `defaultBranch` en `projects/<PREFIJO>.yaml`; con `--repo`, `defaultBranches` con el nombre de ese repositorio. Si la rama
+  configurada no existe, se dice y ninguna tarea se cierra: no se busca otra.
+- **`git_landed.blood` decide si un commit está en una rama**, de lo más barato a lo más caro: es su antepasado; `git cherry` da
+  cada commit por aplicado; juntarlo no añade nada; alguien lo copió con el mismo autor, fecha y título, en los mismos archivos y con todas las líneas que añade; o todo lo de la rama
+  junto es un solo commit. Un squash en el que hubo que resolver un conflicto no se reconoce.
+- **Decir solo la carpeta compartida o la rama principal no es decir dónde está el trabajo** (`landed.blood`). Un intento terminado así,
+  sin commits, no cierra la tarea: cuenta la rama del anterior si se movió, y si no, se dice qué intento falta por apuntar y cómo.
+  En la principal tampoco cuentan los commits de otro intento que acabó antes ni los de una fusión (`landing_round.blood`).
+- **Las subtareas que la persona da por hechas dentro** (al aprobar en el tablero) se cierran con el padre, cuando este llega a la
+  rama: hasta entonces siguen abiertas.
+- **Con varios repositorios tiene que estar en todos.** Una tarea sin código, o cuya carpeta no tiene git, se cierra al aprobarla.
+- **Si nadie anotó la rama**, `found_branch.blood` la busca por la clave de la tarea, por su título o por su worktree, y la escribe en
+  el intento. Por el título no vale la que ya es de otra tarea ni la que podría serlo; entre varias gana la que dice la clave y,
+  si empatan, la más reciente.
+- Lo que dijo git queda en `task_landings` con la marca de lo que se miró (`mark`): mientras ninguna rama se mueva, no se vuelve a
+  preguntar. Mira `vstack coordinate`, y `vstack serve` cada 30 segundos.
+- **Lo que no coincide se dice y no se cambia**: DONE sin fusionar y fusionada sin DONE salen en `vstack coordinate`, en su columna y
+  en Review. Una DONE de la que git no sabe decir dónde está su trabajo no sale.
+- `vstack task accept <TAREA> --no-merge --reason "…"` cierra lo que no se va a fusionar, y quita el aviso de una DONE.
 
 ### Los topes de lo que llega al chat
 
@@ -530,6 +591,42 @@ chat: la persona lo sigue viendo entero y los agentes que trabajan lo siguen des
 `src/board/server/memory_routes.blood`: `GET /api/memory?project=` y `POST /api/memory/clean` `{project, clean}`, con `whole` o
 `asked`.
 
+### Avisar al coordinador de otro proyecto
+
+`vstack coordinator tell <proyecto> --text "…" [--task <CLAVE>]` encuentra el chat que coordina ese proyecto, se lo deja y contesta con el
+nombre completo y el enlace, en una sola orden (`src/work/inbox/tells.blood` y `recipients.blood`).
+
+- **Solo se envía cuando el nombre señala a un único proyecto.** Vale el nombre, y si ninguno se llama así, su carpeta o uno de sus
+  repositorios, sin mirar mayúsculas. Un mensaje enviado no se puede recoger, así que nadie adivina.
+- **Con una errata no se envía ni se guarda nada**: la respuesta trae el más parecido y el coordinador repite en el mismo turno. Un nombre
+  bien escrito de un proyecto que no está en VeinStack parece una errata; por eso no se manda solo al más parecido.
+- **Un prefijo solo no envía**: con una letra cambiada es el de otro proyecto. Con dos que se llaman igual salen los dos, y `--prefix` dice
+  cuál; tiene que ser del que lleva ese nombre. Ya no se puede registrar un nombre que solo cambia en mayúsculas.
+- **Al coordinador se le nombran los demás proyectos** en una línea al empezar, para que copie el nombre de ahí.
+- **Solo escribe el chat que coordina.** Un agente con una tarea lo dice en su informe. El que lo recibe lee de qué proyecto y tarea viene,
+  y que no es la persona ni le da permiso para nada.
+- **Va con los demás mensajes del tablero** (`coordinator_messages`): espera con T3 Code cerrado, entra en el primer mensaje si el otro chat
+  va a empezar limpio y se busca en el chat antes de cada intento. Las mismas palabras al mismo proyecto en una hora son el mismo mensaje.
+- **Sin coordinador, o con su chat archivado o borrado, se abre uno** en la misma orden (`openings.blood`), con el modelo que T3 Code tenga
+  por defecto. Gasta cuota, y la respuesta lo dice. El chat queda anotado como coordinador y su primer mensaje le pide que ejecute
+  `vstack coordinate` y le da el aviso.
+- **Se abre uno solo.** El aviso espera sin chat (`TO_OPEN`) y solo lo abre el más antiguo de los que esperan; los demás van detrás, al mismo.
+  Si no se sabe si se abrió, se busca el aviso en todos los chats de T3 Code antes de repetir, y los demás no abren otro mientras tanto. Si
+  alguien empieza a coordinar mientras se abre, se queda con el proyecto.
+- **Si T3 Code no conoce la carpeta**, prueba con los otros repositorios del proyecto. Si no conoce ninguno, o rechaza el mensaje, lo dice, no
+  deja nada pendiente y no reintenta. Nunca añade proyectos a T3 Code.
+- `vstack coordinator withdraw <APP-M3>` retira el que espera, y `vstack coordinator told` enseña los últimos, de ida y de vuelta.
+- **Se contesta sin escribir ningún nombre**: `vstack coordinator answer <APP-M3> --text "…"`, la orden que trae el propio mensaje. Va a quien
+  coordine en ese momento el proyecto que preguntó, por la misma cola, y si nadie lo coordina se abre uno igual. Cada mensaje tiene una
+  respuesta, y **a una respuesta no se contesta**, para que dos coordinadores no se queden hablando solos.
+- **Con `--answer` se recuerda hasta que se conteste**: `vstack coordinate` dice a uno qué debe y al otro qué espera, también en el primer
+  mensaje de un chat que empieza limpio. `withdraw` de uno que ya llegó deja de esperar su respuesta.
+- **El tablero solo enseña lo importante que pide la persona** (P), con `--important`: en «Inbox», bajo sus preguntas y en los dos proyectos,
+  solo hasta que se conteste (`src/page/inbox/inbox_tells.blood`). La respuesta y los demás mensajes no salen: ya los ve en el chat. Si no llegó, lo dice
+  un día, o hasta que se envíe otra vez. No suma en lo que espera por ella.
+
+La tabla `coordinator_tells` guarda a quién, qué, de qué tarea y cómo acabó, y `vstack task show` lo enseña. Quitar el otro proyecto no lo borra.
+
 ## Las ideas
 
 «Ideas» (`src/page/ideas`) guarda lo que la persona apunta para luego, de un proyecto o de ninguno. No es la bandeja «Inbox», que son
@@ -582,6 +679,16 @@ Un repositorio es de un solo proyecto, y uno registrado aparte sigue siendo suyo
   backlog y filtro; Git los da con su nombre, si son de fuera (`outside`) y si ya no están (`missing`), y el elegido va junto al título.
 - `vstack.page.changes` guarda una `Part` por repositorio de la tarea abierta. Cada una se lee aparte: si una falla, se dice encima de los
   cambios de las demás. Una nota en una línea dice `repositorio: ruta`, porque dos repositorios pueden tener la misma ruta.
+
+## Los ajustes
+
+La ruedita al pie de la barra lateral, y del cajón en el móvil, abre «Settings» (`src/page/settings`): la lista de apartados, por grupos, y al
+lado el elegido. Donde no caben los dos, primero la lista y luego el apartado, que tiene su dirección (`tab`).
+
+Un apartado nuevo es una variante de `settings.Part`, su sitio en `groups`, sus textos en `about` y lo que se ajusta en
+`settings_page.settings_of`. La lista, el móvil, la dirección y el teclado salen de ahí. El primero, «Appearance», tiene los colores,
+la densidad y las esquinas: se guardan en cada aparato con `Ask.Keep`, no en el servidor, así que la pantalla no necesita el
+tablero y se abre también mientras no carga.
 
 ## Las políticas y los modelos
 
@@ -716,8 +823,8 @@ motor; quien vigila es siempre `vstack serve`.
 llevan un triángulo en «Disk», y en el móvil también en el botón del menú. La página pregunta a `/api/disk/low` cada
 30 segundos y al volver a verse. Se dice en voz alta una vez, y otra solo después de haber recuperado 10 GB.
 
-**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora (`--warn-drop <GB>`, 0 para nunca) aunque quede de sobra; entonces
-no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
+**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora, o si al ritmo de esa hora se acaba en menos de 6 h
+(`--warn-drop <GB>`, 0 para ninguna de las dos), aunque quede de sobra; entonces no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
 dice que queda poco, y se vuelve a decir en voz alta.
 
 - Lo libre se pregunta a Windows, así que avisa aunque nadie vigile el disco. Entonces no sabe qué carpeta creció. Un
@@ -729,12 +836,15 @@ dice que queda poco, y se vuelve a decir en voz alta.
   puede reconocer por la carpeta. El motor no sabe nada de tareas.
 - `vstack disk` y `vstack status` dicen lo mismo en una línea, y `vstack disk --json` en `low`; por MCP, con las mismas órdenes.
 
-**Qué más se hace** lo elige la persona con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
+La persona cambia las tres cosas en la pantalla, con «Warnings» (`POST /api/disk/warnings`, los mismos ficheros que las
+órdenes, así que `vstack disk watch` dice lo mismo), y la franja del aviso lleva a «Free up space».
+
+**Qué más se hace** lo elige la persona, ahí o con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
 escribe al chat que coordina el proyecto dueño de la carpeta; `thread` abre un chat de T3 Code que lo mira. A los dos se les
 pide que no borren, muevan ni paren nada.
 
 - Lo hace `vstack serve`, que mira cada minuto. Una vez por aviso, y otra si pasa de bajar deprisa a quedar poco. Vuelve a ser
-  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido.
+  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido y faltan más de 12 h para que se acabe.
 - Lo hecho está en `~/.veinstack/disk/reacted.json`, escrito antes de enviar: ni un reinicio ni un corte repiten un mensaje.
   Con T3 Code cerrado prueba cada 5 minutos mientras dure el aviso. Un chat que quizá se abrió no se abre otra vez.
 - La dueña es la del intento que trabaja en la carpeta, o la que la tiene en su repositorio o en un worktree. Si no es de ninguna,
@@ -797,6 +907,20 @@ En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos;
 `freed.jsonl`, lo borrado con lo que lo devuelve (para una copia, su `git worktree add` completo), que se ve en
 «What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
 vez.
+
+**Contestar nunca espera a un repaso.** `vstack disk free`, también por MCP, dice la última lista y de cuándo es. Si tiene
+más de 15 minutos, no la hay o se pide `--again`, arranca el repaso en otro proceso, fuera del grupo con el que T3 Code
+cierra a un agente, y cortar a quien pregunta no lo corta. El tablero lo hace en su propio proceso. Todos comparten los
+ficheros de `~/.veinstack/disk`:
+
+- quien repasa o borra tiene el cerrojo `free`, así que hay un solo repaso para todos. Windows lo suelta si el proceso
+  muere: la lista de antes sigue y la siguiente pregunta arranca otro;
+- `free-doing.json` dice por dónde va, y solo vale mientras ese cerrojo está cogido;
+- quien va a borrar coge antes `free-wanted`. El repaso lo mira cada cuarto de segundo, también dentro de una carpeta
+  grande, y se va sin escribir nada.
+
+Un corte en el primer segundo, antes de que Windows cree el proceso, puede dejar el repaso sin empezar; lo arranca la
+siguiente pregunta.
 
 Lo que no sabe:
 

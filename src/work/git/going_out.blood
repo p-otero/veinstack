@@ -1,0 +1,241 @@
+/// Takes the delivered work to the server by itself, and looks at how its requests are.
+namespace vstack.work
+
+pub const GIT_INTERVAL_MS: i64 = 15_000
+/// A request is looked at, and what failed is tried, no more often than this.
+priv const AGAIN_MS: i64 = 60_000
+priv const ACCOUNTS_MS: i64 = 300_000
+priv const FACTS_MS: i64 = 3_600_000
+/// How long a request without any check may still get one.
+pub const CHECKS_APPEAR_MS: i64 = 60_000
+
+/// What goes out of this computer with git and comes back.
+pub bundle GoingOut = { vstack.store.Store, vstack.sources.Git, vstack.sources.Hub, std.sys.Fs, std.sys.Clock, std.sys.Process }
+
+priv fn is_recent(at: str, ms: i64) -> bool needs { std.sys.Clock } { now_ms() - (vstack.domain.date_ms(at) ?? 0) < ms }
+
+/// A request that did not get there, with the reason as it is read.
+priv fn stuck(state: vstack.contracts.PullState, detail: str, before: Option<vstack.store.Pull>) -> vstack.store.Pull {
+    let out = before.clone() ?? vstack.store.Pull { state }
+    out.state = state
+    out.detail = detail.clone()
+    out
+}
+
+/// The ways of a project with what its server says now, when that is old or of another account.
+pub fn fresh_ways(ways: GitWays, most_ms: i64) -> GitWays needs { GoingOut } fails { vstack.contracts.VstackError } {
+    if ways.repository is .None { return ways.clone() }
+    if ways.facts is .Some(own) && is_same_name(own.account, ways.account) && vstack.store.remote_facts(ways.project.id)? is .Some((_, at)) && is_recent(at, most_ms) { return ways.clone() }
+    refresh_facts(ways)?
+}
+
+/// The branch where the work of a task goes: the one it came from, or that of the project.
+pub fn goes_to(root: str, attempts: Vec<vstack.contracts.Attempt>, config: vstack.sources.ResolvedProjectConfig) -> Option<str> needs { vstack.sources.Git } {
+    if target_of(attempts) is .Some(name) { return .Some(name.clone()) }
+    if config.default_branch is .Some(name) { return .Some(name.clone()) }
+    trunk_of(root, .None)
+}
+
+/// The number that whoever did it wrote down, of a request of that repository.
+priv fn written_number(attempts: Vec<vstack.contracts.Attempt>, repository: str) -> Option<i64> {
+    for i in 0..attempts.len() {
+        let .Some(url) = attempts[attempts.len() - 1 - i].pr_url.clone() ?? .None else { continue }
+        if std.text.ascii_lower_str(url).contains("/${std.text.ascii_lower_str(repository)}/pull/") { return vstack.domain.pull_request_number(url) }
+    }
+    .None
+}
+
+/// What of a task goes to the server: only what was delivered.
+pub fn parcel_of(ways: GitWays, key: str, attempts: Vec<vstack.contracts.Attempt>, work: MergeWork, base: str) -> Parcel needs { vstack.store.Store, vstack.sources.Git } fails { vstack.contracts.VstackError } {
+    let side = work.side.clone()
+    // Work done without a branch, or on the one it goes to, cannot go up by that name.
+    let named = side.name != base && resolve_commit(work.root, "refs/heads/${side.name}") == .Some(side.sha.clone())
+    let number: Option<i64> = if vstack.store.pull_of_task(ways.project.id, key)? is .Some(own) { own.number } else { .None }
+    Parcel {
+        key: key.clone(),
+        branch: if named { side.name.clone() } else { "vstack/${std.text.ascii_lower_str(key)}" },
+        sha: side.sha.clone(),
+        base: base.clone(),
+        number: if number is .Some(_) { number } else { written_number(attempts, ways.repository ?? "") },
+        title: vstack.sources.Git.text_or_none(work.root, ["log", "-1", "--format=%s", side.sha.clone(), "--"]) ?? key,
+    }
+}
+
+/// Takes the local branch to what the server has, when it has nothing of its own. Returns why it could not.
+pub fn catch_up(root: str, base: str, there: str, why: str, env: Vec<str>) -> Option<str> needs { vstack.sources.Git, std.sys.Fs, std.sys.Process } {
+    let .Some(here) = resolve_commit(root, "refs/heads/$base") else { return .None }
+    if contains(root, there, here) { return .None }
+    if !contains(root, here, there) { return .Some("$base has commits here that GitHub does not have") }
+    let moved: Result<(), vstack.contracts.VstackError> = try vstack.sources.land(root, vstack.sources.JoinSide { name: base.clone(), sha: here.clone() }, there, why, env)
+    if moved is .Err(e) { .Some(e.message.clone()) } else { .None }
+}
+
+priv fn counted_commits(shas: Vec<str>) -> str { counted(shas.len().to_i64(), "commit") }
+
+/// How the request of a task is after looking at it; none when it has none to have.
+priv fn send_task(ways: GitWays, all: Repositories, config: vstack.sources.ResolvedProjectConfig, own: vstack.store.Outgoing, env: Vec<str>) -> Option<vstack.store.Pull> needs { GoingOut } fails { vstack.contracts.VstackError } {
+    let (root, had, id) = (ways.project.root_path.clone(), own.pull.clone(), ways.project.id.clone())
+    let attempts = vstack.store.list_attempts(id, own.key)?
+    let .Some(base) = goes_to(root, attempts, config) else { return .None }
+    let found: Option<MergeWork> = (try work_to_merge(all, vstack.store.get_task(id, own.key)?, attempts, base)).ok()
+    // What is not delivered, or is of another repository, has nothing to send yet.
+    let .Some(work) = found else { return had }
+    if had is .Some(pull) && pull.state is .Merged && pull.sha == .Some(work.side.sha.clone()) { return had }
+    if resolve_commit(root, "refs/remotes/origin/$base") is .Some(there) && contains(root, work.side.sha, there) && had is .None { return .None }
+    if ways.wrong is .Some(why) { return .Some(stuck(.Failed, why, had)) }
+    if !ways.is_allowed() { return .Some(stuck(.Permission, "", had)) }
+    let parcel = parcel_of(ways, own.key, attempts, work, base)?
+    let there_already = had is .Some(pull) && pull.state is .Open && pull.sha == .Some(parcel.sha.clone()) && pull.base == .Some(base.clone())
+    if !there_already {
+        if ways.common.open is .Approval && !own.approved && !(had is .Some(pull) && pull.number is .Some(_)) { return .None }
+        if ways.held_until() is .Some(until) { return .Some(stuck(.Hours, until, had)) }
+    }
+    if had is .Some(pull) && (there_already || pull.state is .Failed && pull.sha == .Some(parcel.sha.clone())) && is_recent(pull.seen_at, AGAIN_MS) { return had }
+    try {
+        // Who sees it may have changed since the last time that somebody asked.
+        let now = if there_already { ways.clone() } else { fresh_ways(ways, AGAIN_MS)? }
+        if !now.is_allowed() { return .Some(stuck(.Permission, "", had)) }
+        if !there_already && now.held_until() is .Some(until) { return .Some(stuck(.Hours, until, had)) }
+        let .Some(there) = vstack.sources.fetch_branch(root, now.repository ?? "", now.account, base)? else { fail request_refused("no_branch", "GitHub has no branch $base, where ${own.key} goes; say another with vstack attempt update ${work.attempt.key} --into <branch>") }
+        let waiting = waiting_below(root, base, there, parcel.sha)
+        if !there_already && !waiting.is_empty() { return .Some(stuck(.Pending, "$base has ${counted_commits(waiting)} that GitHub does not have yet", had)) }
+        let record = pull_record(ensure_request(now, parcel)?, had, vstack.domain.iso_text(now_ms()))
+        if record.state is .Merged {
+            if vstack.sources.fetch_branch(root, now.repository ?? "", now.account, base)? is .Some(after) && catch_up(root, base, after, "vstack: PR of ${own.key}", env) is .Some(why) { record.detail = "$base here is behind GitHub: $why" }
+        }
+        .Some(record)
+    } catch { e => .Some(vstack.store.Pull { seen_at: "", sha: .Some(parcel.sha.clone()), base: .Some(base.clone()), ..stuck(.Failed, e.message, had) }) }
+}
+
+/// Closes the request of a task that was cancelled, if nobody but vstack opened it.
+priv fn close_request(ways: GitWays, pull: vstack.store.Pull) -> vstack.store.Pull needs { vstack.sources.Hub } {
+    let .Some(number) = pull.number else { return pull.clone() }
+    if !ways.is_allowed() || ways.held_until() is .Some(_) { return pull.clone() }
+    let closed: Result<(), vstack.contracts.VstackError> = try vstack.sources.close_pull(ways.repository ?? "", ways.account, number)
+    match closed { .Ok(_) => vstack.store.Pull { state: .Closed, detail: "", ..pull.clone() }, .Err(e) => vstack.store.Pull { detail: e.message.clone(), ..pull.clone() } }
+}
+
+/// The branch of the server that takes what was merged here and nobody sent.
+pub fn pending_branch(base: str) -> str { "vstack/pending-$base" }
+
+/// The commits of `base` that the server does not have, apart from those that nobody let out.
+pub struct Waiting {
+    pub base: str,
+    pub there: str,
+    pub here: str,
+    pub all: Vec<str>,
+    pub unsaid: Vec<str>,
+    /// The tasks they are of.
+    pub tasks: Vec<str>,
+}
+
+/// What waits in `base`, after asking the server where that branch is; none when it has no such branch.
+pub fn waiting_in(ways: GitWays, base: str) -> Option<Waiting> needs { GoingOut } fails { vstack.contracts.VstackError } {
+    let root = ways.project.root_path.clone()
+    let .Some(there) = vstack.sources.fetch_branch(root, ways.repository ?? "", ways.account, base)? else { return .None }
+    let .Some(here) = resolve_commit(root, "refs/heads/$base") else { return .None }
+    let said: Map<str, bool> = Map.new()
+    let tasks: Vec<str> = []
+    for own in vstack.store.uploads(ways.project.id)? {
+        if own.branch != base { continue }
+        for sha in commits_between(root, own.from_sha, own.to_sha) { said.insert(sha.clone(), true) }
+        if own.task is .Some(key) && !tasks.contains(key) { tasks.push(key.clone()) }
+    }
+    let all = commits_between(root, there, here)
+    .Some(Waiting { base: base.clone(), there, here, all: all.clone(), unsaid: all.filter({ sha => said.lookup(sha) is .None }), tasks })
+}
+
+/// The request that takes all that waits in a branch.
+pub fn pending_parcel(ways: GitWays, waiting: Waiting) -> Parcel needs { vstack.store.Store } fails { vstack.contracts.VstackError } {
+    let had = vstack.store.branch_pulls(ways.project.id)?.lookup(waiting.base)
+    Parcel {
+        key: "what waits in ${waiting.base}", branch: pending_branch(waiting.base), sha: waiting.here.clone(), base: waiting.base.clone(),
+        number: if had is .Some(own) { own.number } else { .None }, title: "Bring ${waiting.base} up to date",
+    }
+}
+
+/// The line for who coordinates, once for each commit and each end of its checks.
+priv fn tell_ends(ways: GitWays, waiting: Waiting, pull: vstack.store.Pull) -> Option<str> needs { vstack.store.Store, std.sys.Clock } fails { vstack.contracts.VstackError } {
+    if !(pull.state is .Open) || pull.checks.any({ own => own.state is .Running }) || pull.checks.is_empty() && is_recent(pull.pushed_at ?? "", CHECKS_APPEAR_MS) { return pull.told.clone() }
+    let missing = missing_checks(pull.checks)
+    let mark = "${pull.sha ?? ""} ${if missing.is_empty() { "passed" } else { "failed" }}"
+    if pull.told == .Some(mark.clone()) { return pull.told.clone() }
+    let .Some(thread) = vstack.store.project_coordinator(ways.project.id)? else { return pull.told.clone() }
+    let what = "VeinStack: PR #${pull.number ?? 0} takes to ${waiting.base} of ${ways.repository ?? ""} what was merged only on this computer${if waiting.tasks.is_empty() { "" } else { " (${std.text.join(waiting.tasks, ", ")})" }}"
+    let text = if missing.is_empty() { "$what, and its checks passed. Merge it: vstack merge --pending" } else { "$what, and it lacks ${std.text.join(missing, ", ")}. Repair it with a task: what you merge meanwhile goes into the same PR" }
+    let _ = vstack.store.insert_message(vstack.store.InsertMessageInput { project_id: ways.project.id.clone(), machine_id: vstack.store.Records.machine(), thread_id: thread, text })?
+    .Some(mark)
+}
+
+/// Takes what waits in a branch to its request.
+priv fn send_branch(ways: GitWays, base: str, env: Vec<str>) needs { GoingOut } fails { vstack.contracts.VstackError } {
+    let id = ways.project.id.clone()
+    let had = vstack.store.branch_pulls(id)?.lookup(base)
+    if had is .Some(pull) && is_recent(pull.seen_at, AGAIN_MS) && !(pull.state is .Hours) && pull.sha == resolve_commit(ways.project.root_path, "refs/heads/$base") { return }
+    if ways.held_until() is .Some(until) { vstack.store.keep_branch_pull(id, base, stuck(.Hours, until, had))?; return }
+    let looked: Result<Option<Waiting>, vstack.contracts.VstackError> = try waiting_in(ways, base)
+    let waiting = match looked {
+        .Err(e) => { vstack.store.keep_branch_pull(id, base, stuck(.Failed, e.message, had))?; return },
+        .Ok(.None) => { vstack.store.keep_branch_pull(id, base, stuck(.Failed, "GitHub has no branch $base", had))?; return },
+        .Ok(.Some(own)) => own.clone(),
+    }
+    if waiting.all.is_empty() {
+        vstack.store.forget_uploads(id, base)?
+        if had is .Some(_) { vstack.store.forget_branch_pull(id, base)? }
+        let _ = catch_up(ways.project.root_path, base, waiting.there, "vstack: what GitHub has", env)
+        return
+    }
+    if !waiting.unsaid.is_empty() { vstack.store.keep_branch_pull(id, base, vstack.store.Pull { sha: .Some(waiting.here.clone()), ..stuck(.Permission, "${counted_commits(waiting.unsaid)} of $base have no yes to go out", had) })?; return }
+    let sent: Result<Requested, vstack.contracts.VstackError> = try {
+        // Who sees it may have changed since the last time that somebody asked.
+        let now = fresh_ways(ways, AGAIN_MS)?
+        if !now.is_allowed() { vstack.store.keep_branch_pull(id, base, stuck(.Permission, "", had))?; return }
+        if now.held_until() is .Some(until) { vstack.store.keep_branch_pull(id, base, stuck(.Hours, until, had))?; return }
+        ensure_request(now, pending_parcel(now, waiting)?)?
+    }
+    let record = match sent {
+        .Ok(done) => pull_record(done, had, vstack.domain.iso_text(now_ms())),
+        .Err(e) => vstack.store.Pull { sha: .Some(waiting.here.clone()), ..stuck(.Failed, e.message, had) },
+    }
+    record.told = tell_ends(ways, waiting, record)?
+    vstack.store.keep_branch_pull(id, base, record)?
+}
+
+/// One project: first what was merged here, which the rest comes from, and then each task.
+pub fn send_project(home: str, project: vstack.contracts.Project, common: CommonWays, env: Vec<str>) needs { GoingOut } fails { vstack.contracts.VstackError } {
+    let ways = git_ways(home, project, common)?
+    if !ways.by_request() { return }
+    let outgoing = vstack.store.outgoing_tasks(project.id)?
+    let bases: Vec<str> = []
+    for own in vstack.store.uploads(project.id)? { if !bases.contains(own.branch) { bases.push(own.branch.clone()) } }
+    for base in vstack.store.branch_pulls(project.id)?.keys() { if !bases.contains(base) { bases.push(base.clone()) } }
+    ways = fresh_ways(ways, if outgoing.is_empty() && bases.is_empty() { FACTS_MS * 24 } else { FACTS_MS })?
+    if outgoing.is_empty() && bases.is_empty() { return }
+    let .Some(lock) = request_lock(home, project.prefix) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
+    if ways.wrong is .None && ways.is_allowed() { for base in bases { let _ = try send_branch(ways, base, env) } }
+    let config = match try vstack.sources.load_project_config(home, project.prefix) { .Ok(own) => own, .Err(_) => return }
+    let all = repositories_of(project)?
+    for own in outgoing {
+        let _: Result<(), vstack.contracts.VstackError> = try {
+            if own.cancelled {
+                if own.pull is .Some(pull) { vstack.store.keep_pull(project.id, own.key, close_request(ways, pull))? }
+                continue
+            }
+            match send_task(ways, all, config, own, env)? {
+                .Some(pull) => { if pull.seen_at.is_empty() || own.pull != .Some(pull.clone()) { vstack.store.keep_pull(project.id, own.key, pull)? } },
+                .None => { if own.pull is .Some(_) { vstack.store.forget_pull(project.id, own.key)? } },
+            }
+        }
+    }
+}
+
+/// Every project, each by itself. `env` is that of this process, without prompts; `accounts_at` is when somebody last asked who is signed in.
+pub fn send_out(home: str, env: Vec<str>, mut accounts_at: i64) needs { GoingOut } fails { vstack.contracts.VstackError } {
+    if now_ms() - accounts_at > ACCOUNTS_MS {
+        refresh_accounts()?
+        accounts_at = now_ms()
+    }
+    let common = common_ways(home)
+    for project in vstack.store.list_projects()? { let _ = try send_project(home, project, common, env) }
+}

@@ -14,6 +14,9 @@ const MONO_ADVANCE = 0.6
 const MANY = 600, QUIET = 60, PATIENCE = 400, SCROLL_QUIET = 120
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
+/** What the line of a text is in a Markdown text: the level of a heading, and the item of a list. */
+const placeOf = bits => bits ? { level: bits & 7, lists: bits >>> 3 & 15, item: bits >>> 7 & 4095, items: bits >>> 19 } : null
+
 const layer = id => {
   const root = document.createElement('div')
   root.id = id
@@ -42,7 +45,7 @@ const readItems = (memory, at, count, text) => {
     const kind = d.getUint8(50)
     items.push({
       id: d.getBigUint64(0, true), group: d.getUint32(8, true), box: d.getUint32(12, true), x, y, w, h, room,
-      size: d.getFloat32(44, true), face: d.getUint8(48), align: d.getUint8(49), kind, flags: d.getUint8(51), from,
+      size: d.getFloat32(44, true), face: d.getUint8(48), align: d.getUint8(49), kind, flags: d.getUint8(51), from, place: placeOf(d.getUint32(52, true)),
       text: kind === KIND.group ? '' : decoder.decode(text.subarray(from, from + length)),
     })
   }
@@ -217,7 +220,7 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
         else node.setAttribute('aria-hidden', 'true')
         if (flags & HEADING) {
           node.role = 'heading'
-          node.ariaLevel = '2'
+          node.ariaLevel = String(item.place?.level || 2)
         } else node.removeAttribute('role')
       }
       // Its lines are not broken where the painted ones are: loose, they would make the page longer than it is.
@@ -342,6 +345,70 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     else dialog?.removeAttribute('aria-owns')
   }
 
+  let listed = '', listNodes = []
+
+  /**
+   * Tells a screen reader which texts are the items of a list. They are not moved, which would lose what is selected: an empty
+   * node before the first one says that it is the list and which nodes are its own.
+   */
+  const list = () => {
+    const open = [], roots = [], owned = new Map()
+    for (const item of items) {
+      if (item.kind !== KIND.control && !(item.kind === KIND.text && item.flags & SPOKEN)) continue
+      const { lists: depth = 0, item: nth = 0, items: count = 0 } = item.place ?? {}
+      if (!depth || open[0]?.group !== item.group) open.length = 0
+      if (!depth) continue
+      const node = nodes.get(keyOf(item)), here = open[depth - 1]
+      // After the words of an item come only its links; the state of a task goes before them and takes no room.
+      const goesOn = !nth || (here?.nth === nth && (item.kind === KIND.control || here.waits))
+      const follows = here && nth > here.nth && count === here.count
+      open.length = Math.min(open.length, goesOn || follows ? depth : depth - 1)
+      while (open.length < depth) {
+        const next = { group: item.group, nth: 0, count, before: node, items: [] }
+        if (open.length) open.at(-1).items.at(-1).own.push(next)
+        else roots.push(next)
+        next.items.push({ nth: 0, count, own: [] })
+        open.push(next)
+      }
+      const own = open.at(-1)
+      if (!goesOn) {
+        // The first item of the list, or the next one.
+        if (own.items.at(-1).own.length) own.items.push({ nth, count, own: [] })
+        else own.items.at(-1).nth = nth
+        own.nth = nth
+      }
+      own.waits = item.kind === KIND.text && item.w < 1
+      const id = `w${item.kind}${item.id.toString(16)}`
+      owned.set(id, node)
+      own.items.at(-1).own.push(id)
+    }
+    const sign = JSON.stringify(roots, (key, value) => key === 'before' || key === 'group' ? undefined : value)
+    if (sign === listed && listNodes.every(([node, before]) => node.nextSibling === before)) return
+    listed = sign
+    for (const [node] of listNodes) node.remove()
+    listNodes = []
+    for (const [id, node] of owned) node.id = id
+    let named = 0
+    const make = (role, before, ids) => {
+      const node = document.createElement('span')
+      node.role = role
+      node.id = `list${named++}`
+      node.setAttribute('aria-owns', ids.join(' '))
+      before.before(node)
+      listNodes.push([node, before])
+      return node
+    }
+    const build = ({ items: own, before }) => make('list', before, own.map(({ nth, count, own: held }) => {
+      const node = make('listitem', before, held.map(one => typeof one === 'string' ? one : build(one)))
+      if (nth) {
+        node.ariaPosInSet = String(nth)
+        node.ariaSetSize = String(count)
+      }
+      return node.id
+    })).id
+    roots.forEach(build)
+  }
+
   let owning = false
   const ownSoon = () => {
     if (owning) return
@@ -349,6 +416,7 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     setTimeout(() => {
       owning = false
       own()
+      list()
     }, 60)
   }
 
@@ -584,5 +652,24 @@ export const textLayer = (surface, blood, handle, scrollAt, needPicture, redraw,
     return group
   }
 
-  return { sync, scrollMain, finishScroll, controls, takePresses, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
+  /** What is selected, where its first letter is and where it ends, or null. */
+  const picked = () => {
+    const selection = getSelection()
+    if (selection.isCollapsed || !surface.contains(selection.anchorNode)) return null
+    const range = selection.getRangeAt(0)
+    const rects = [...range.getClientRects()].filter(r => r.width > 0)
+    if (!rects.length) return null
+    const walk = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentNode : range.startContainer
+    let node = walk
+    while (node && !itemOf.has(node)) node = node.parentNode
+    const first = items.indexOf(itemOf.get(node))
+    const start = rects[0], end = rects[rects.length - 1], base = surface.getBoundingClientRect()
+    return {
+      text: selectedText(selection, n => itemOf.get(n)),
+      first: Math.max(0, first),
+      at: [start.left + 1 - base.left, start.top + start.height / 2 - base.top, end.right - base.left, end.bottom - base.top],
+    }
+  }
+
+  return { sync, scrollMain, finishScroll, controls, takePresses, picked, state: () => `${changes} ${document.activeElement?.dataset.id}`, selected: () => selectedText(getSelection(), node => itemOf.get(node)) }
 }

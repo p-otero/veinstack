@@ -11,6 +11,8 @@ priv struct Known {
 
 pub struct State {
     known: std.Map<str, Known> = std.Map.new()
+    /// Goes up when what is known of a place changes, for what was laid with it.
+    pub learnt: u64 = 0
     /// A question is on its way.
     asking: bool = false
     /// The server does not say.
@@ -65,17 +67,23 @@ pub fn look(mut s: vstack.page.State, paths: Vec<str>) {
     s.asks.push(.Call { key: "places:look", method: "POST", path: "$API", body: std.json.encode(Asked { paths: move list }) })
 }
 
+priv fn learn(mut s: vstack.page.State, path: str, kind: vstack.contracts.PlaceKind, at_ms: i64) {
+    let was = if s.places.known.get_cloned_str(path) is .Some(own) { own.kind } else { vstack.contracts.PlaceKind.None }
+    if was != kind { s.places.learnt += 1u64 }
+    let _ = s.places.known.insert("$path", Known { kind, at_ms })
+}
+
 priv fn looked(mut s: vstack.page.State, status: i64, body: str) {
     s.places.asking = false
     if status == 403 { s.places.shut = true }
     let answer: Option<vstack.contracts.Places> = if status == 200 { (try std.json.decode<vstack.contracts.Places>(body)).ok() } else { .None }
     let .Some(found) = answer else { s.places.rests_until_ms = s.now_ms + FRESH_MS; return }
-    if s.places.known.len() > MOST_KNOWN { s.places.known.clear() }
-    for own in found.places { let _ = s.places.known.insert("${own.path}", Known { kind: own.kind, at_ms: s.now_ms }) }
+    if s.places.known.len() > MOST_KNOWN { s.places.known.clear(); s.places.learnt += 1u64 }
+    for own in found.places { learn(mut s, own.path, own.kind, s.now_ms) }
 }
 
 /// Whether a file that a text names is read here. Over the page there is room for one thing.
-priv fn reads_here(s: vstack.page.State) -> bool {
+pub fn reads_here(s: vstack.page.State) -> bool {
     s.overlay is .None && (s.detail.task != "" || match s.screen { .Inbox | .Memory | .Git => true, _ => false })
 }
 
@@ -99,13 +107,13 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
             if key == "look" { looked(mut s, status, body); return }
             if key.starts_with("read:") {
                 let path = "${key["read:".len..]}"
-                if status == 404 { let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 }) }
+                if status == 404 { learn(mut s, path, .None, 0) }
                 vstack.page.reader.heard(mut s, path, status, body, mut cmds)
                 return
             }
             if status == 200 { return }
             let path = "${key["open:".len..]}"
-            let _ = s.places.known.insert(path.clone(), Known { kind: .None, at_ms: 0 })
+            learn(mut s, path, .None, 0)
             let said = (try std.json.decode<Complaint>(body)).ok() ?? Complaint {}
             s.asks.push(.Say(said.error ?? "$path did not open"))
         }
@@ -122,9 +130,16 @@ pub struct Found {
     pub kind: Option<vstack.contracts.PlaceKind> = .None
     /// It is a file that is read here.
     pub reads: bool = false
+    /// For a task, whose key is the place: the tab to show it on, or empty.
+    pub task: Option<str> = .None
 }
 
 pub fn Found.msg(own: Found, question: str = "", opener: ui.Id = ui.Id.none()) -> vstack.page.Msg {
+    if own.task is .Some(tab) {
+        let open = vstack.page.Msg.Detail(.Open("${own.place}", opener))
+        for (to, word) in vstack.page.detail.TABS { if word == tab && !(to is .Review) { return .All([open, .Detail(.Tab(to))]) } }
+        return open
+    }
     if own.reads { return .Place(.Read { path: "${own.place}", question: "$question", opener }) }
     if own.kind is .Some(_) { own.shows() } else { .Link("${own.place}") }
 }
@@ -136,6 +151,7 @@ pub const IN_FOLDER: str = "Show in folder"
 
 /// What a press does.
 pub fn Found.act(own: Found) -> str {
+    if own.task is .Some(_) { return "Open task" }
     if own.reads { return "Open file" }
     match own.kind { .Some(.File) => IN_FOLDER, .Some(_) => "Open folder", .None => "Open link" }
 }
@@ -160,6 +176,26 @@ pub fn found(s: vstack.page.State, text: str) -> Vec<Found> {
     move out
 }
 
+/// Only a task of this board opens.
+pub fn has_task(s: vstack.page.State, key: str) -> bool {
+    let .Some(board) = s.board else { return false }
+    board.tasks.any({ task => task.id == key })
+}
+
+/// The places and, among them, the tasks that open, in the order of the text.
+priv fn with_tasks(s: vstack.page.State, places: Vec<Found>, named: Vec<vstack.view.TaskNamed>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let next: u64 = 0u64
+    for own in named {
+        if !has_task(s, own.key) { continue }
+        while next < places.len() && places[next].to <= own.from { out.push(places[next].clone()); next += 1u64 }
+        if next < places.len() && places[next].from < own.to { continue }
+        out.push(Found { from: own.from, to: own.to, place: own.key.clone(), task: .Some(own.tab.clone()) })
+    }
+    while next < places.len() { out.push(places[next].clone()); next += 1u64 }
+    move out
+}
+
 /// The place that the letter at a byte of a text belongs to.
 pub fn found_at(s: vstack.page.State, text: str, at: u64) -> Option<Found> {
     for own in found(s, text) { if at >= own.from && at <= own.to { return .Some(own.clone()) } }
@@ -167,12 +203,13 @@ pub fn found_at(s: vstack.page.State, text: str, at: u64) -> Option<Found> {
 }
 
 /// A text over as many lines as `most` where what it names can be pressed. `t` has the place that it scrolls in, and
-/// `question` is the one that it is of.
-pub fn prose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32, t: vstack.kit.theme.Theme, question: str = "", most: u64 = vstack.kit.prose.ALL) {
-    let list = found(s, text)
+/// `question` is the one that it is of. With `tasks`, the tasks it names open, and a link of one shows its key.
+pub fn prose(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, key: str, text: str, kind: vstack.kit.theme.Type, face: u8, ink: ui.Color, room: f32, t: vstack.kit.theme.Theme, question: str = "", most: u64 = vstack.kit.prose.ALL, tasks: bool = false) {
+    let (shown, named): (str, Vec<vstack.view.TaskNamed>) = if tasks { vstack.view.tasks_named(text) } else { ("$text", []) }
+    let list = with_tasks(s, found(s, shown), named)
     let links: Vec<vstack.kit.prose.Link<vstack.page.Msg>> = [vstack.kit.prose.Link {
         from: list[i].from, to: list[i].to, name: "${list[i].act()}: ${list[i].place}"
-        msg: list[i].msg(question, if list[i].reads { vstack.kit.prose.link_id(v.scope_id().child(key), text, kind, face, room, i, list[i].from) } else { ui.Id.none() })
+        msg: list[i].msg(question, if list[i].reads || list[i].task is .Some(_) { vstack.kit.prose.link_id(v.scope_id().child(key), shown, kind, face, room, i, list[i].from) } else { ui.Id.none() })
     } for i in 0..list.len()]
-    vstack.kit.prose.linked(mut v, key, text, kind, face, ink, room, most, links, t)
+    vstack.kit.prose.linked(mut v, key, shown, kind, face, ink, room, most, links, t)
 }

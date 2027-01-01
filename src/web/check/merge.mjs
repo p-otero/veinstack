@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { assert, same } from "./person.mjs"
 
 const exe = resolve(process.argv[2]), dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-merge-"))), home = join(dir, "home")
@@ -59,7 +60,9 @@ const project = (name, prefix) => {
 }
 
 let failed = 0
-const story = (name, run) => { if (failed) return; try { run(); console.log(`ok   ${name}`) } catch (error) { failed += 1; console.log(`FAIL ${name}\n     ${error.message}`) } }
+/** `integration` runs only the stories of that name and `!integration` the others, which follow from one another. */
+const only = process.argv[3] ?? "", wanted = (name) => only.startsWith("!") ? !name.includes(only.slice(1)) : name.includes(only)
+const story = (name, run) => { if (failed || !wanted(name)) return; try { run(); console.log(`ok   ${name}`) } catch (error) { failed += 1; console.log(`FAIL ${name}\n     ${error.message}`) } }
 const commands = {}
 const began = Date.now()
 
@@ -134,6 +137,170 @@ story("a clash goes back by itself to who did it, and comes again without anothe
   quay.ok("attempt", "finish", `${green.key}-A2`, "--status", "cancelled"); writeFileSync(down, "Thread chat:x was not found\r\n")
   quay.no(["merge", green.key, "--said", "vale"], "T3 Code refused the message", "--to <provider:model>")
   rmSync(down)
+})
+story("integration: an approved task is DONE once somebody merges it, in any of the ways git has", () => {
+  const dock = project("dock", "DK"), plain = dock.task("plain", "plain.txt", "plain\n"), moved = dock.task("moved", "moved.txt", "moved\n"), pressed = dock.task("pressed", "pressed.txt", "pressed\n")
+  dock.write(pressed.tree, "second.txt", "second\n"); dock.ok("attempt", "update", `${pressed.key}-A1`, "--add-commit", dock.git("rev-parse", pressed.branch))
+  const three = [plain, moved, pressed]
+  for (const one of three) has(dock.ok("task", "accept", one.key, "--said", "vale"), `${one.key}  review`, "approved, not DONE yet", `on ${one.branch} is not in main`)
+  has(dock.ok("coordinate"), "Approved, to merge", ...three.map((one) => one.key))
+  same(three.map(dock.status), ["review", "review", "review"], "approved is not DONE")
+  dock.write(dock.root, "other.txt", "of somebody else\n")
+  dock.git("merge", "-q", "--no-ff", plain.branch); dock.git("cherry-pick", moved.branch); dock.git("merge", "-q", "--squash", pressed.branch); dock.git("commit", "-qm", "Both at once")
+  dock.write(dock.root, "pressed.txt", "changed later\n")
+  assert(!dock.ok("coordinate").includes("Approved, to merge"), "nothing waits")
+  same(three.map(dock.status), ["done", "done", "done"], "merge, rebase and squash")
+})
+story("integration: each project says its branch, and the tasks that do not match it are listed", () => {
+  const pier = project("pier", "PR"), first = pier.task("first", "first.txt", "1\n"), second = pier.task("second", "second.txt", "2\n")
+  pier.git("merge", "-q", "--no-ff", first.branch); has(pier.ok("task", "accept", first.key, "--said", "vale"), `${first.key}  done`)
+  pier.no(["project", "set", "--branch", "dev"], "dev")
+  pier.git("branch", "dev", "main~1"); pier.ok("project", "set", "--branch", "dev")
+  has(readFileSync(join(home, "projects/PR.yaml"), "utf8"), "defaultBranch: dev", "suite.mjs")
+  has(pier.ok("coordinate"), "NOT merged", first.key, "is not in dev")
+  same(pier.status(first), "done", "it says so and changes nothing")
+  pier.git("merge", "-q", "--no-ff", second.branch); has(pier.ok("task", "accept", second.key, "--said", "vale"), "is not in dev")
+  pier.git("branch", "-f", "dev", "main"); assert(!pier.ok("coordinate").includes("NOT merged"), "dev has it now")
+  same(pier.status(second), "done", "in dev it is DONE")
+  const third = pier.task("third", "third.txt", "3\n")
+  pier.git("checkout", "-q", "dev"); pier.git("merge", "-q", "--no-ff", third.branch)
+  has(pier.ok("coordinate"), "Merged and not DONE", third.key); same(pier.status(third), "review", "nobody accepted it")
+  const none = pier.task("none", "none.txt", "4\n"); pier.no(["task", "accept", none.key, "--no-merge"], "--reason")
+  has(pier.ok("task", "accept", none.key, "--no-merge", "--reason", "it was only a trial"), `${none.key}  done`)
+  assert(!pier.ok("coordinate").includes("NOT merged"), "it is not listed as unmerged")
+})
+story("integration: the branch of an agent that recorded nothing is found", () => {
+  const reef = project("reef", "RF"), key = reef.ok("task", "add", "--title", "Paint the hull", "--goal", "g", "--acceptance", "a", "--no-ui").match(/\w+-\d+/)[0], tree = join(dir, "far"), branch = `feat/${key.toLowerCase()}-hull`
+  reef.ok("attempt", "start", key, "--kind", "implementation", "--mechanism", "direct", "--provider", "harbour", "--model", "gull-5")
+  reef.git("worktree", "add", "-q", "-b", branch, tree, "main"); reef.write(tree, "hull.txt", "red\n")
+  reef.ok("attempt", "finish", `${key}-A1`, "--status", "succeeded", "--outcome", "painted"); reef.ok("task", "check", key, "--item", "1", "--result", "pass"); reef.ok("task", "set", key, "--status", "review")
+  has(reef.ok("task", "accept", key, "--said", "vale"), `on ${branch} is not in main`)
+  const attempt = JSON.parse(reef.ok("attempt", "show", `${key}-A1`, "--json"))
+  same([attempt.branch, attempt.commits.at(-1)], [branch, reef.git("rev-parse", branch)], "it is written down")
+  reef.git("merge", "-q", "--no-ff", branch); reef.ok("coordinate"); same(reef.status({ key }), "done", "and closes like the others")
+})
+story("integration: a task goes back to the branch it was given out from, and to another only when somebody says so", () => {
+  const bay = project("bay", "BY"); bay.git("checkout", "-qb", "epic"); bay.write(bay.root, "epic.txt", "e\n")
+  const made = (name) => { const one = bay.task(name, `${name}.txt`, "x\n"); bay.git("-C", one.tree, "merge", "-q", "epic"); bay.ok("attempt", "update", `${one.key}-A1`, "--add-commit", bay.git("rev-parse", one.branch)); return one }
+  const sail = made("sail"), mast = made("mast"), target = (one) => JSON.parse(bay.ok("attempt", "show", `${one.key}-A1`, "--json")).target_branch
+  same([target(sail), target(mast)], ["epic", "epic"], "the branch it came from"); bay.git("checkout", "-q", "main")
+  const check = (one, base) => { const number = bay.ok("check", one.branch, "--base", base).match(/C(\d+)/)[0]; for (const end = Date.now() + 30_000; Date.now() < end;) { const said = bay.inside(bay.root, MAIN, ["check", "status", number]).stdout; if (/PASS|FAIL|LOST/.test(said)) return said } }
+  bay.no(["merge", sail.key, "--said", "vale"], `vstack check ${sail.branch} --base epic`); has(check(sail, "epic"), "PASS")
+  has(bay.ok("task", "accept", sail.key, "--said", "vale"), "is not in epic")
+  const main = bay.git("rev-parse", "main"); has(bay.ok("merge", sail.key), "is DONE", " is in epic@"); same([bay.git("rev-parse", "main"), bay.status(sail)], [main, "done"], "main did not move")
+  has(check(mast, "main"), "PASS"); has(bay.ok("merge", mast.key, "--said", "vale", "--into", "main"), " is in main@"); same(target(mast), "main", "it is written down")
+})
+/** What T3 Code knows of each chat: the shared ones have no folder of their own and say the branch of the project. */
+const chats = () => {
+  const file = env.VSTACK_T3_STATE, made = existsSync(file)
+  mkdirSync(dirname(file), { recursive: true }); writeFileSync(join(dirname(file), "environment-id"), "env-1\n")
+  const db = new DatabaseSync(file)
+  if (!made) for (const [name, columns] of Object.entries({
+    threads: "thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT",
+    runs: "run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT DEFAULT '{}'",
+    nodes: "node_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, kind TEXT, status TEXT",
+    turn_items: "turn_item_id TEXT, thread_id TEXT, run_id TEXT, type TEXT, updated_at TEXT, payload_json TEXT DEFAULT '{}'",
+    messages: "message_id TEXT, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT DEFAULT '{}'",
+    subagents: "subagent_id TEXT, thread_id TEXT, run_id TEXT, provider TEXT, child_thread_id TEXT, origin TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT DEFAULT '{}'",
+    provider_turns: "provider_turn_id TEXT, thread_id TEXT, provider_thread_id TEXT, node_id TEXT, run_attempt_id TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT DEFAULT '{}'",
+    runtime_requests: "runtime_request_id TEXT, thread_id TEXT, node_id TEXT, kind TEXT, status TEXT, created_at TEXT, resolved_at TEXT",
+  })) db.exec(`CREATE TABLE orchestration_v2_projection_${name} (${columns})`)
+  return { add: (chat, folder, branch) => db.prepare("INSERT INTO orchestration_v2_projection_threads (thread_id, title, created_at, payload_json) VALUES (?, 'x', ?, ?)").run(chat, new Date().toISOString(), JSON.stringify({ worktreePath: folder, branch })), close: () => db.close() }
+}
+/** A project where agents work in the shared checkout: `hand` gives the task out, `told` is their report from a folder. */
+const sharing = (name, prefix, known) => {
+  const own = project(name, prefix), t3 = chats(), made = { count: 0 }
+  const add = (title) => own.ok("task", "add", "--title", title, "--goal", "g", "--acceptance", "a", "--no-ui").match(/\w+-\d+/)[0]
+  const hand = (key, number, more = []) => {
+    const chat = `chat:${name}-${++made.count}`; if (known) t3.add(chat, null, "main")
+    const line = own.ok("delegate", key, "--to", "harbour:gull-5", "--why", "x", ...more); if (!more.length) has(line, '"isolation":"shared"')
+    assert(own.inside(own.root, chat, ["brief", `${key}-${number}`]).status === 0, "it reads its brief"); own.ok("coordinate")
+    return chat
+  }
+  const report = (folder, chat, key, number) => { const said = own.inside(folder, chat, ["attempt", "report", `${key}-${number}`, "--kind", "result", "--check", "1=seen"], "RESULT: READY - done\n"); assert(said.status === 0, "it reports", said.stderr); own.ok("task", "deliver", key, "--pass", "all"); return said.stderr + said.stdout }
+  const tree = (branch, from = "main") => { const folder = join(dir, `${name}-${branch.replaceAll("/", "-")}`); own.git("worktree", "add", "-q", "-b", branch, folder, from); return folder }
+  const branch = (key, number) => JSON.parse(own.ok("attempt", "show", `${key}-${number}`, "--json")).branch ?? null
+  const lands = (key, name) => { const before = own.git("rev-parse", "main"); has(own.check({ branch: name }), "PASS"); has(own.ok("merge", key, "--said", "vale"), "is DONE", `${name}@`, "checked by"); assert(own.git("rev-parse", "main") !== before, "main moved"); own.git("merge-base", "--is-ancestor", name, "main"); same(own.status({ key }), "done", "it is done") }
+  const stays = (key, ...why) => { own.no(["merge", key, "--said", "vale"], ...why); same(own.status({ key }), "review", "it is not done") }
+  return { ...own, add, hand, report, tree, branch, lands, stays, close: t3.close }
+}
+for (const known of [true, false]) {
+  const said = known ? "T3 Code says main" : "T3 Code says nothing", mark = known ? "K" : "N"
+  story(`shared: the branch of the agent is kept and joined, ${said}`, () => {
+    const own = sharing(`shore${mark}`, `S${mark}`, known)
+    // From a worktree of its own.
+    const far = own.add("far"), chat = own.hand(far, "A1"), tree = own.tree("feat/one"); own.write(tree, "one.txt", "1\n")
+    own.report(tree, chat, far, "A1"); same(own.branch(far, "A1"), "feat/one", "the branch of its worktree"); own.lands(far, "feat/one")
+    // In another branch of the shared folder.
+    const near = own.add("near"), here = own.hand(near, "A1"); own.git("checkout", "-qb", "feat/two"); own.write(own.root, "two.txt", "2\n")
+    own.report(own.root, here, near, "A1"); own.git("checkout", "-q", "main"); same(own.branch(near, "A1"), "feat/two", "the branch it changed to"); own.lands(near, "feat/two")
+    // A second one that goes on in the worktree of the first and reports from the shared folder.
+    const again = own.add("again"), first = own.hand(again, "A1", ["--worktree"]), kept = own.tree("feat/three"); own.write(kept, "three.txt", "3\n"); own.report(kept, first, again, "A1")
+    own.ok("task", "reject", again, "--comment", "more"); const second = own.hand(again, "A2"); own.write(kept, "four.txt", "4\n")
+    own.report(own.root, second, again, "A2"); same(own.branch(again, "A2"), "feat/three", "the branch of the one before, which moved"); own.lands(again, "feat/three")
+    // In main itself: there is nothing to move.
+    const main = own.add("main"), on = own.hand(main, "A1"); own.write(own.root, "five.txt", "5\n"); own.report(own.root, on, main, "A1")
+    has(own.ok("merge", main, "--said", "vale"), "is DONE", "already")
+    own.close()
+  })
+  story(`shared: what nobody knows where it is is not DONE, ${said}`, () => {
+    const own = sharing(`reef${mark}`, `R${mark}`, known)
+    const lost = own.add("lost"), chat = own.hand(lost, "A1"), tree = own.tree("feat/one"); own.write(tree, "one.txt", "1\n")
+    has(own.report(own.root, chat, lost, "A1"), "from the checkout that holds it"); has(own.check({ branch: "feat/one" }), "PASS")
+    own.stays(lost, "nobody recorded the branch", "--branch")
+    own.ok("attempt", "update", `${lost}-A1`, "--branch", "feat/one"); own.lands(lost, "feat/one")
+    // The first is in by hand, and the repair works in a third branch that it does not say.
+    const again = own.add("again"), first = own.hand(again, "A1", ["--worktree"]), kept = own.tree("feat/two"); own.write(kept, "two.txt", "2\n"); own.report(kept, first, again, "A1")
+    own.ok("task", "reject", again, "--comment", "more"); const second = own.hand(again, "A2"); own.git("merge", "-q", "--no-ff", "feat/two")
+    const third = own.tree("fix/third"); own.write(third, "three.txt", "3\n"); own.report(own.root, second, again, "A2"); has(own.check({ branch: "fix/third" }), "PASS")
+    own.stays(again, "passed on fix/third@", "which is not there", "--branch fix/third --add-commit")
+    own.ok("attempt", "update", `${again}-A2`, "--branch", "fix/third", "--add-commit", own.git("rev-parse", "fix/third")); own.lands(again, "fix/third")
+    // The same without a check and with nothing new in main.
+    const quiet = own.add("quiet"), one = own.hand(quiet, "A1", ["--worktree"]), place = own.tree("feat/four"); own.write(place, "four.txt", "4\n"); own.report(place, one, quiet, "A1"); own.git("merge", "-q", "--no-ff", "feat/four")
+    own.ok("task", "reject", quiet, "--comment", "more"); const two = own.hand(quiet, "A2"); own.write(own.tree("fix/fifth"), "five.txt", "5\n"); own.report(own.root, two, quiet, "A2")
+    own.stays(quiet, "did not say where its work is", "--no-merge")
+    own.close()
+  })
+  story(`shared: what others brought to main is not the work of the agent, ${said}`, () => {
+    const own = sharing(`bight${mark}`, `B${mark}`, known)
+    const other = (name) => { own.git("checkout", "-qb", name); own.write(own.root, `${name}.txt`, "other\n"); own.git("checkout", "-q", "main"); own.git("merge", "-q", "--no-ff", name) }
+    // The agent works in a branch that it does not say, and no check has passed on it.
+    const lost = (key, number, chat, branch, why) => {
+      own.write(own.tree(branch), `${key}.txt`, "mine\n"); own.report(own.root, chat, key, number)
+      same(own.branch(key, number), "main", "it recorded main"); own.stays(key, why, `vstack attempt update ${key}-${number} --branch`, "--no-merge")
+      own.ok("attempt", "update", `${key}-${number}`, "--branch", branch, "--add-commit", own.git("rev-parse", branch)); own.lands(key, branch)
+    }
+    const repair = (name, arrives, why) => {
+      const key = own.add(name), chat = own.hand(key, "A1", ["--worktree"]), kept = own.tree(`feat/${name}`); own.write(kept, `${name}.txt`, "1\n"); own.report(kept, chat, key, "A1")
+      own.ok("task", "reject", key, "--comment", "more"); const second = own.hand(key, "A2"); arrives(`feat/${name}`); lost(key, "A2", second, `fix/${name}`, why)
+    }
+    repair("joined", (first) => own.git("merge", "-q", "--no-ff", first), "did not say where its work is")
+    repair("forward", (first) => own.git("merge", "-q", "--ff-only", first), "did not say where its work is")
+    repair("waiting", () => other("one"), "on feat/waiting is not in main")
+    const only = own.add("only"), chat = own.hand(only, "A1"); other("two"); lost(only, "A1", chat, "fix/only", "did not say where its work is")
+    const main = own.add("main"), on = own.hand(main, "A1"); other("three"); own.write(own.root, "main.txt", "1\n"); own.report(own.root, on, main, "A1")
+    has(own.ok("merge", main, "--said", "vale"), "is DONE", "already"); own.close()
+  })
+}
+story("shared: a yes alone closes nothing whose place nobody said", () => {
+  const own = sharing("cape", "CP", true)
+  const waits = (key, ...why) => { has(own.ok("task", "accept", key, "--said", "vale"), "approved, not DONE yet", ...why); same(own.status({ key }), "review", "it is not done") }
+  const joins = (key, number, name) => { own.ok("attempt", "update", `${key}-${number}`, "--branch", name); own.git("merge", "-q", "--no-ff", name); own.ok("coordinate"); same(own.status({ key }), "done", "it closes once its branch is in") }
+  const lost = own.add("lost"), chat = own.hand(lost, "A1"), tree = own.tree("feat/one"); own.write(tree, "one.txt", "1\n"); own.report(own.root, chat, lost, "A1")
+  waits(lost, `${lost}-A1 did not say where its work is`, `vstack attempt update ${lost}-A1 --branch`); joins(lost, "A1", "feat/one")
+  // The first is in by hand, and the repair says main and works in a third branch.
+  const again = own.add("again"), first = own.hand(again, "A1", ["--worktree"]), kept = own.tree("feat/two"); own.write(kept, "two.txt", "2\n"); own.report(kept, first, again, "A1")
+  own.ok("task", "reject", again, "--comment", "more"); const second = own.hand(again, "A2"); own.git("merge", "-q", "--no-ff", "feat/two")
+  own.write(own.tree("fix/third"), "three.txt", "3\n"); own.report(own.root, second, again, "A2"); own.ok("attempt", "update", `${again}-A2`, "--branch", "main")
+  waits(again, `${again}-A2 did not say where its work is`); joins(again, "A2", "fix/third")
+  const main = own.add("main"), on = own.hand(main, "A1"); own.write(own.root, "four.txt", "4\n"); own.report(own.root, on, main, "A1")
+  own.ok("task", "accept", main, "--said", "vale"); same(own.status({ key: main }), "done", "what was done in main closes with the yes")
+  own.close()
+})
+story("shared: a check with the branches of several tasks stops none that is already in", () => {
+  const cove = project("cove", "CV"), a = cove.task("a", "a.txt", "a\n"), b = cove.task("b", "b.txt", "b\n")
+  has(cove.check(a, b), "PASS"); cove.git("merge", "-q", "--squash", a.branch); cove.git("commit", "-qm", "Both"); has(cove.ok("merge", a.key, "--said", "vale"), "is DONE", "already")
+  has(cove.ok("merge", b.key, "--said", "vale"), "is DONE", "checked by C1")
 })
 story("nothing went out of this computer", () => {
   same(quay.git("ls-remote", "origin").split("\n").filter((one) => one.includes("refs/")).length, 1, "the origin has only its main branch")

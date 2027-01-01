@@ -12,10 +12,13 @@ test "the machine config sets the interval and rejects what it does not know" {
     assert parse_machine_config("serve:\n  autoStart: false\n", "c")?.serve_auto_start == .Some(false)
     assert !parse_machine_config("update:\n  check: false\n", "c")?.update_check && parse_machine_config("update: {}\n", "c")?.update_check
     let heading = "invalid_machine_config: invalid machine config config.yaml:\n  "
-    assert machine_error("telemetry: {}\n") == "${heading}telemetry: unknown key (one of sync|serve|try|update)"
+    assert machine_error("telemetry: {}\n") == "${heading}telemetry: unknown key (one of sync|serve|try|update|git)"
     assert machine_error("sync:\n  minutes: 4\n") == "${heading}sync.minutes: unknown key (one of intervalMinutes)"
     assert machine_error("sync:\n  intervalMinutes: -5\n") == "${heading}sync.intervalMinutes: must not be negative"
     assert machine_error("sync:\n  intervalMinutes: soon\n") == "${heading}sync.intervalMinutes: Expected number"
+    assert parse_machine_config("git:\n  open: approval\n  localHours:\n    on: true\n    days: [mon, thu]\n    from: \"08:00\"\n    to: \"18:30\"\n", "c")?.git.localHours is .Some(hours) && vstack.domain.hours_text(hours) == "mon,thu 08:00-18:30"
+    assert machine_error("git:\n  open: never\n").starts_with("${heading}git.open: ")
+    assert machine_error("git:\n  localHours:\n    on: true\n    days: []\n    from: \"8\"\n    to: \"18:00\"\n") == "${heading}git.localHours.from: must be an hour, such as \"08:30\"\n  git.localHours.days: say at least one day"
     assert machine_error("sync: [\n").starts_with("${heading}yaml: ")
 }
 
@@ -214,6 +217,30 @@ test "a project says what checks it has, and every mistake in them has its place
     let bad: Result<ResolvedProjectConfig, vstack.contracts.VstackError> = try parse_project_config("check:\n  when: always\n  steps:\n    - command: ' '\n      copy: ../x\n      minutes: 0\n      retry: 1\n", "T.yaml")
     let said = (bad.err() ?? { assert false; return }).message
     for line in ["check.when: unknown key", "check.steps.0.retry: unknown key", "check.steps.0.command: must not be empty", "check.steps.0.copy: a copy is named", "check.steps.0.minutes: must be between 1 and 1440"] { assert said.contains(line) }
+}
+
+test "a project says where its finished work goes, in each repository, and the rest of its file stays as it was" {
+    let before = "# ours\nstages:\n  dev:\n    branch: dev # few\n"
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-branch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/projects")?
+        let file = project_config_file(dir.path(), "SHOP")
+        std.sys.write_text(file, before)?
+        save_branch(dir.path(), "SHOP", .None, .Some("dev"))?
+        save_branch(dir.path(), "SHOP", .Some("Engine"), .Some("release/2"))?
+        save_branch(dir.path(), "SHOP", .Some("site"), .Some("main"))?
+        let read = load_project_config(dir.path(), "SHOP")?
+        assert read.default_branch == .Some("dev") && read.default_branches.lookup("engine") == .Some("release/2") && read.default_branches.lookup("site") == .Some("main")
+        save_branch(dir.path(), "SHOP", .Some("engine"), .None)?
+        save_branch(dir.path(), "SHOP", .Some("site"), .None)?
+        save_branch(dir.path(), "SHOP", .None, .None)?
+        let after = load_project_config(dir.path(), "SHOP")?
+        assert after.default_branch is .None && after.default_branches.len() == 0
+        assert std.sys.Fs.read_text(file)?.starts_with("# ours\nstages:\n  dev:\n    branch: dev # few\n")
+    }
+    let bad = match (try parse_project_config("defaultBranches:\n  site: ' '\n", "p")) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert bad.contains("defaultBranches.site")
 }
 
 test "a project says which themes its screens have, and the rest of its file stays as it was" {

@@ -1,0 +1,176 @@
+/// Quoting what is selected: a small bar beside it takes the words to the notes of the review, or into the text area that had
+/// the keyboard, with where they come from. The host says what is selected; the browser and the window each select their own way.
+namespace vstack.page.quote
+
+/// The most of a selection that is kept.
+pub const MOST: u64 = 2000
+
+pub struct State {
+    pub picked: Option<Picked> = .None
+    /// The text area that had the keyboard last, by the name of its draft and the node of its field.
+    field: Option<(str, ui.Id)> = .None
+}
+
+/// What is selected, where it comes from and the point of the window where its end is.
+@derive(Eq, Show)
+pub struct Picked {
+    pub text: str
+    /// The file or the question it is in, or none.
+    pub from: str
+    /// The heading over it, or none.
+    pub heading: str
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Selected(Picked)
+    Gone
+    Field(str, ui.Id)
+    /// Writes a note on the words.
+    Note
+    /// Puts them in the text area.
+    Insert
+}
+
+priv fn short(text: str) -> str {
+    let whole = vstack.domain.js_trim(text.replace("\r\n", "\n"))
+    if whole.len() <= MOST { return "$whole" }
+    let end = MOST
+    while end > 0 && !whole.is_char_boundary(end) { end -= 1 }
+    "${whole[0u64..end]}…"
+}
+
+priv fn screen_name(s: vstack.page.State) -> str {
+    match s.screen {
+        .Tasks => "Tasks", .Inbox => "Inbox", .Ideas => "Ideas", .Git => "Git", .Environments => "Environments"
+        .Memory => "Memory", .Policies => "Policies", .Models => "Models", .Telemetry => "Telemetry", .Disk => "Disk", .Settings => "Settings"
+    }
+}
+
+priv fn tab_name(tab: vstack.page.detail.Tab) -> str {
+    match tab { .Review => "Review", .Try => "Try it", .Changes => "Changes", .Details => "Details" }
+}
+
+/// `APP-004 · Review · report.md · What changed`
+pub fn reference(s: vstack.page.State, own: Picked) -> str {
+    let parts: Vec<str> = []
+    if s.detail.task != "" { parts.push("${s.detail.task}"); parts.push(tab_name(s.detail.tab)) } else { parts.push(screen_name(s)) }
+    for name in [own.from.clone(), own.heading.clone()] {
+        let trimmed = vstack.domain.js_trim(name)
+        if trimmed != "" && !parts.contains("$trimmed") { parts.push("$trimmed") }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// The words as they go into a text area.
+pub fn block(s: vstack.page.State, own: Picked) -> str {
+    let lines: Vec<str> = ["> $line" for line in short(own.text).split("\n")]
+    lines.push("> — ${reference(s, own)}")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Whether the words can be a note of the review in view.
+priv fn notes_take(s: vstack.page.State) -> bool { vstack.page.notes.offered(s) && (s.overlay is .None || s.overlay is .Reader) }
+
+/// The message for what is selected: its words, the heading over it, where it starts and where it ends.
+pub fn selected<Msg>(s: vstack.page.State, scene: ui.Scene<Msg>, move text: str, move heading: str, start: (f32, f32), end: (f32, f32)) -> vstack.page.Msg {
+    .Quote(.Selected(Picked { text: move text, from: from_at(s, scene, start.0, start.1), heading: move heading, x: end.0, y: end.1 }))
+}
+
+/// The file or the question that is at a point of the window.
+priv fn from_at<Msg>(s: vstack.page.State, scene: ui.Scene<Msg>, x: f32, y: f32) -> str {
+    let named: Vec<(str, str)> = []
+    // The scrolled text of each place where a file is read.
+    if s.detail.reply is .Some(own) { named.push(("${vstack.page.reader.NAME}", own.own.name.clone())) }
+    if s.detail.answer && vstack.page.reader.reply_of(s) is .Some(own) { named.push(("${vstack.page.detail.REPLY}", own.name.clone())) }
+    if s.detail.reply is .None && s.detail.named is .Some(own) { named.push(("${vstack.page.reader.NAMED}", vstack.page.reader.name_of(own.own))) }
+    if s.detail.reply is .None && s.detail.paper is .Some(own) { for key in [vstack.page.reader.NAME, vstack.page.reader.BESIDE] { named.push(("$key", vstack.page.reader.name_of(own.own))) } }
+    if s.detail.task == "" && s.screen is .Inbox && s.board is .Some(board) {
+        for own in board.inbox.questions { named.push(("${own.id}", "${own.key}")) }
+    }
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown.presented
+    let out = ""
+    for i in 0u64..std.num.min<u64>(decl.id.len(), shown.len()) {
+        let parent = decl.parent[i]
+        if parent == ui.NO_NODE { continue }
+        let at = shown[i]
+        if !(x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h) { continue }
+        for (key, label) in named { if decl.id[i] == decl.id[parent.to_u64()].child(key) { out = label.clone() } }
+    }
+    move out
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Selected(own) => s.quote.picked = if vstack.domain.js_trim(own.text) == "" { .None } else { .Some(move own) },
+        .Gone => s.quote.picked = .None,
+        .Field(name, id) => s.quote.field = .Some((move name, id)),
+        .Note => {
+            let .Some(own) = s.quote.picked.clone() else { return }
+            if !notes_take(s) { return }
+            if s.overlay is .Reader { vstack.page.close(mut s, mut cmds) }
+            let from = reference(s, own)
+            let spot = vstack.contracts.NoteSpot { target: .Review, place: from.clone(), name: from, code: .Some(short(own.text)) }
+            let at = vstack.kit.tips.Spot { x: own.x, y: own.y, w: 1.0, h: 1.0 }
+            s.quote.picked = .None
+            vstack.page.notes.on(mut s, .Write(vstack.page.notes.Draft { spot: move spot, colour: s.detail.notes.colour, at }), mut cmds)
+        }
+        .Insert => {
+            let .Some(own) = s.quote.picked.clone() else { return }
+            let .Some((name, id)) = s.quote.field.clone() else { return }
+            let words = block(s, own)
+            s.quote.picked = .None
+            vstack.page.on(mut s, .Piece(.Write(name, .Insert(words))), mut cmds)
+            cmds.focus(id)
+        }
+    }
+}
+
+pub fn bar_id() -> ui.Id { ui.key("vstack").child("quote").child("place").child("line").child("bar") }
+
+/// Whether a point of the window is on the bar, which must not end the selection.
+pub fn over<Msg>(scene: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    let .Some(node) = scene.slab.v.decl.find(bar_id()) else { return false }
+    let at = scene.slab.shown.presented[node.to_u64()]
+    x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h
+}
+
+priv const PAD: f32 = 4.0
+priv const APART: f32 = 8.0
+
+/// Draws the bar over everything else. It is there only when what it offers can be done.
+pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    let .Some(own) = s.quote.picked else { return }
+    let note = notes_take(s)
+    let field = if s.quote.field is .Some((_, id)) { v.decl.find(id) is .Some(_) } else { false }
+    if !note && !field { return }
+    let sp = t.space
+    let h = sp.pressed(sp.control_small)
+    let w = 2.0 * PAD + 2.0 + (if note { button_width("Add note", t) } else { 0.0 }) + (if field { button_width("Quote", t) } else { 0.0 }) + (if note && field { sp.inline } else { 0.0 })
+    let tall = h + 2.0 * PAD + 2.0
+    let x = own.x.min(v.width() - w - APART).max(APART)
+    let y = if own.y + APART + tall <= v.height() { own.y + APART } else { (own.y - tall - 3.0 * APART).max(APART) }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("quote", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        vstack.page.at(mut v, x.round(), y.round()) { mut v =>
+            let style = v.style(ui.Style { blocks_input: true, bg: .Some(t.popover), border_w: 1.0, border: .Some(t.floating_edge()), radius: t.shape.control_at(tall), pad: ui.Insets.all(PAD + 1.0), ..t.floating() })
+            v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(tall), gap: sp.inline, style }) { mut v =>
+                if note { button(mut v, "note", "Add note", .Quote(.Note), h, t) }
+                if field { button(mut v, "field", "Quote", .Quote(.Insert), h, t) }
+            }
+        }
+    }
+}
+
+priv fn button_width(text: str, t: vstack.kit.theme.Theme) -> f32 { vstack.kit.controls.text_button_width(text, t.space.control_pad) }
+
+priv fn button(mut v: ui.View<vstack.page.Msg>, key: str, text: str, move msg: vstack.page.Msg, h: f32, t: vstack.kit.theme.Theme) {
+    let w = button_width(text, t)
+    vstack.kit.controls.pressable(mut v, key, text, w, h, vstack.kit.controls.Skin.ghost(t, t.popover, t.shape.control_at(h)), move msg, 0u8) { mut v =>
+        vstack.kit.controls.gap_w(mut v, "lead", t.space.control_pad)
+        vstack.kit.controls.line(mut v, "text", text, vstack.kit.theme.TEXT.size, vstack.kit.metrics.MEDIUM, t.ink, vstack.kit.theme.TEXT.line)
+    }
+}

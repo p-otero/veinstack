@@ -1,0 +1,142 @@
+/// The request of each task and that of each branch, and what was merged on this computer only.
+namespace vstack.store
+
+/// The request of a task, or of all that waits in a branch.
+@derive(Eq, Show)
+pub struct Pull {
+    pub state: vstack.contracts.PullState,
+    pub detail: str = "",
+    pub number: Option<i64> = .None,
+    pub url: Option<str> = .None,
+    /// The branch it goes to.
+    pub base: Option<str> = .None,
+    /// The one it takes there, and where it was left.
+    pub branch: Option<str> = .None,
+    pub sha: Option<str> = .None,
+    /// Nobody had opened it before vstack did.
+    pub opened: bool = false,
+    pub checks: Vec<vstack.contracts.PullCheck> = [],
+    /// When its last commit got there.
+    pub pushed_at: Option<str> = .None,
+    /// The commit that whoever coordinates knows that it passed or failed with. Only that of a branch.
+    pub told: Option<str> = .None,
+    pub seen_at: str = "",
+}
+
+@derive(sql.Row)
+priv struct PullRow {
+    priv owner: str,
+    priv state: Word<vstack.contracts.PullState>,
+    priv detail: str,
+    priv number: Option<i64>,
+    priv url: Option<str>,
+    priv base: Option<str>,
+    priv branch: Option<str>,
+    priv sha: Option<str>,
+    priv opened: i64,
+    priv checks: Option<str>,
+    priv pushed_at: Option<str>,
+    priv told: Option<str>,
+    priv seen_at: str,
+}
+
+priv fn pull_row(row: PullRow) -> Pull {
+    let checks: Option<Vec<vstack.contracts.PullCheck>> = if row.checks is .Some(text) { (try std.json.decode<Vec<vstack.contracts.PullCheck>>(text)).ok() } else { .None }
+    Pull {
+        state: row.state.value, detail: row.detail.clone(), number: row.number, url: row.url.clone(), base: row.base.clone(), branch: row.branch.clone(), sha: row.sha.clone(),
+        opened: row.opened == 1, checks: checks ?? [], pushed_at: row.pushed_at.clone(), told: row.told.clone(), seen_at: row.seen_at.clone(),
+    }
+}
+
+priv fn task_pulls(condition: sql.Query) -> Map<str, Pull> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, Pull> = Map.new()
+    for row in rows<PullRow>(sql"SELECT t.key AS owner, p.state, p.detail, p.number, p.url, p.base, p.branch, p.sha, p.opened, p.checks, p.pushed_at, NULL AS told, p.seen_at
+        FROM pulls p JOIN tasks t ON t.id = p.task_id WHERE $condition")? { out.insert(row.owner.clone(), pull_row(row)) }
+    out
+}
+
+pub fn pull_of_task(project_id: str, key: str) -> Option<Pull> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    task_pulls(sql"t.project_id = $project_id AND t.key = $key")?.lookup(key)
+}
+
+/// Those of a whole project, by the key of their task.
+pub fn pulls_of_project(project_id: str) -> Map<str, Pull> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } { task_pulls(sql"t.project_id = $project_id")? }
+
+/// Keeps how the request of a task is now.
+pub fn keep_pull(project_id: str, key: str, pull: Pull) needs { Store } fails { vstack.contracts.VstackError } {
+    let opened: i64 = if pull.opened { 1 } else { 0 }
+    let task = find_task_row(project_id, key)?
+    exec(sql"INSERT INTO pulls (task_id, state, detail, number, url, base, branch, sha, opened, checks, pushed_at, seen_at)
+        VALUES (${task.id}, ${pull.state.text()}, ${pull.detail}, ${pull.number}, ${pull.url}, ${pull.base}, ${pull.branch}, ${pull.sha}, $opened, ${vstack.contracts.encode(pull.checks)}, ${pull.pushed_at}, ${now_text()})
+        ON CONFLICT (task_id) DO UPDATE SET state = excluded.state, detail = excluded.detail, number = excluded.number, url = excluded.url, base = excluded.base,
+            branch = excluded.branch, sha = excluded.sha, opened = excluded.opened, checks = excluded.checks, pushed_at = excluded.pushed_at, seen_at = excluded.seen_at")?
+}
+
+pub fn forget_pull(project_id: str, key: str) needs { Store } fails { vstack.contracts.VstackError } {
+    let task = find_task_row(project_id, key)?
+    exec(sql"DELETE FROM pulls WHERE task_id = ${task.id}")?
+}
+
+/// A task whose work may have to go out, or whose request may have moved.
+pub struct Outgoing {
+    pub key: str,
+    pub approved: bool,
+    pub cancelled: bool,
+    pub pull: Option<Pull>,
+}
+
+@derive(sql.Row)
+priv struct OutgoingRow { priv key: str, priv status: Word<vstack.contracts.TaskStatus>, priv approved_at: Option<str> }
+
+/// Those in review that somebody wrote, and those that were cancelled with their request open.
+pub fn outgoing_tasks(project_id: str) -> Vec<Outgoing> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let pulls = pulls_of_project(project_id)?
+    [Outgoing { key: row.key.clone(), approved: row.approved_at is .Some(_), cancelled: row.status.value is .Cancelled, pull: pulls.lookup(row.key) } for row in rows<OutgoingRow>(sql"SELECT t.key, t.status, t.approved_at FROM tasks t
+        LEFT JOIN pulls p ON p.task_id = t.id WHERE t.project_id = $project_id AND (
+            (t.status = 'review' AND EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = t.id AND a.kind IN ('implementation','integration')))
+            OR (t.status = 'cancelled' AND p.state = 'open' AND p.opened = 1)) ORDER BY t.seq")?]
+}
+
+/// Commits that were merged on this computer only, with the words that let them out.
+@derive(sql.Row, Eq, Show)
+pub struct Upload {
+    pub branch: str,
+    pub from_sha: str,
+    pub to_sha: str,
+    pub said: str,
+    pub task: Option<str>,
+}
+
+/// What a merge on this computer leaves to be sent; `key` is its task, none when the person let out what was there.
+pub fn keep_upload(project_id: str, key: Option<str>, branch: str, from: str, to: str, said: str) needs { Store } fails { vstack.contracts.VstackError } {
+    let task: Option<str> = if key is .Some(own) { .Some(find_task_row(project_id, own)?.id) } else { .None }
+    exec(sql"INSERT INTO uploads (project_id, task_id, branch, from_sha, to_sha, said, at) VALUES ($project_id, $task, $branch, $from, $to, $said, ${now_text()})")?
+}
+
+pub fn uploads(project_id: str) -> Vec<Upload> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    rows<Upload>(sql"SELECT u.branch, u.from_sha, u.to_sha, u.said, t.key AS task FROM uploads u LEFT JOIN tasks t ON t.id = u.task_id WHERE u.project_id = $project_id ORDER BY u.id")?
+}
+
+/// All that waited in a branch has got there.
+pub fn forget_uploads(project_id: str, branch: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"DELETE FROM uploads WHERE project_id = $project_id AND branch = $branch")?
+}
+
+/// The requests that take to each branch what was merged here, by that branch.
+pub fn branch_pulls(project_id: str) -> Map<str, Pull> needs { sql.Db, vstack.sqlite.Info } fails { vstack.contracts.VstackError } {
+    let out: Map<str, Pull> = Map.new()
+    for row in rows<PullRow>(sql"SELECT base AS owner, state, detail, number, url, base, branch, sha, 1 AS opened, checks, pushed_at, told, seen_at
+        FROM branch_pulls WHERE project_id = $project_id")? { out.insert(row.owner.clone(), pull_row(row)) }
+    out
+}
+
+pub fn keep_branch_pull(project_id: str, base: str, pull: Pull) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"INSERT INTO branch_pulls (project_id, base, state, detail, number, url, branch, sha, checks, told, pushed_at, seen_at)
+        VALUES ($project_id, $base, ${pull.state.text()}, ${pull.detail}, ${pull.number}, ${pull.url}, ${pull.branch}, ${pull.sha}, ${vstack.contracts.encode(pull.checks)}, ${pull.told}, ${pull.pushed_at}, ${now_text()})
+        ON CONFLICT (project_id, base) DO UPDATE SET state = excluded.state, detail = excluded.detail, number = excluded.number, url = excluded.url, branch = excluded.branch,
+            sha = excluded.sha, checks = excluded.checks, told = excluded.told, pushed_at = excluded.pushed_at, seen_at = excluded.seen_at")?
+}
+
+pub fn forget_branch_pull(project_id: str, base: str) needs { Store } fails { vstack.contracts.VstackError } {
+    exec(sql"DELETE FROM branch_pulls WHERE project_id = $project_id AND base = $base")?
+}

@@ -13,6 +13,7 @@ pub struct ProjectStageSpec {
 @derive(Eq, Show)
 pub struct ResolvedProjectConfig {
     pub t3_deep_links: bool,
+    /// Where finished work goes in the main repository; none for the main branch that git knows.
     pub default_branch: Option<str>,
     /// Empty: the default `branch`, `pr`, `merged` progression.
     pub stages: Vec<ProjectStageSpec>,
@@ -24,6 +25,10 @@ pub struct ResolvedProjectConfig {
     pub app: vstack.contracts.TrySettings = vstack.contracts.TrySettings {},
     /// What `vstack check` runs; none when nobody has said it.
     pub check: Option<vstack.contracts.CheckSettings> = .None,
+    /// Where finished work goes in each other repository that says it, by its name in lower case.
+    pub default_branches: Map<str, str> = Map.new(),
+    /// How its finished work goes out, as written.
+    pub git: vstack.contracts.ProjectGit = vstack.contracts.ProjectGit {},
 }
 
 pub fn default_project_config() -> ResolvedProjectConfig {
@@ -333,10 +338,29 @@ priv fn check_issues(check: vstack.contracts.CheckSettings, document: std.json.V
     issues
 }
 
+/// What GitHub takes as the name of an account; it goes in a question to `gh`.
+pub fn is_account(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw { if !((c | 32) >= 'a' && (c | 32) <= 'z' || std.text.is_ascii_digit(c) || c == '-' || c == '_') { return false } }
+    raw.len > 0 && raw.len <= 100 && !text.starts_with("-")
+}
+
+priv fn project_git_issues(git: vstack.contracts.ProjectGit, document: std.json.Value) -> Vec<str> {
+    let written = vstack.domain.object_field(document, "git")
+    let issues = unknown_keys(written, vstack.contracts.project_git_keys(), "git.")
+    if written is .Some(own) { add_lines(mut issues, unknown_keys(vstack.domain.object_field(own, "allowed"), vstack.contracts.push_allowed_keys(), "git.allowed.")) }
+    if git.account is .Some(account) && !is_account(account) { issues.push("git.account: must be the name of an account") }
+    issues
+}
+
 /// Rules the shape cannot express.
 priv fn project_issues(document: std.json.Value, config: vstack.contracts.ProjectConfig) -> Vec<str> {
     let issues = unknown_keys(.Some(document.clone()), vstack.contracts.project_config_keys(), "")
     if config.defaultBranch.is_some() && vstack.domain.opt_text(config.defaultBranch) is .None { issues.push("defaultBranch: must not be empty") }
+    for (name, branch) in (config.defaultBranches ?? Map.new()).entries() {
+        if !names_repository(name) { issues.push("defaultBranches: must be names of repositories of the project") }
+        if !is_branch_name(branch) { issues.push("defaultBranches.$name: must be the name of a branch") }
+    }
     if config.ui is .Some(ui) {
         if ui.themes is .Some(themes) {
             let distinct: Set<str> = Set.new()
@@ -351,6 +375,7 @@ priv fn project_issues(document: std.json.Value, config: vstack.contracts.Projec
     }
     if config.app is .Some(app) { add_lines(mut issues, try_issues(app, document)) }
     if config.check is .Some(check) { add_lines(mut issues, check_issues(check, document)) }
+    if config.git is .Some(git) { add_lines(mut issues, project_git_issues(git, document)) }
     issues
 }
 
@@ -358,6 +383,7 @@ priv fn resolved_project(config: vstack.contracts.ProjectConfig) -> ResolvedProj
     let out = default_project_config()
     out.t3_deep_links = config.t3DeepLinks ?? true
     out.default_branch = vstack.domain.opt_text(config.defaultBranch)
+    for (name, branch) in (config.defaultBranches ?? Map.new()).entries() { out.default_branches.insert(vstack.domain.js_lower(name), branch.clone()) }
     if config.stages is .Some(stages) {
         for (id, stage) in stages.entries() {
             out.stages.push(ProjectStageSpec {
@@ -375,6 +401,7 @@ priv fn resolved_project(config: vstack.contracts.ProjectConfig) -> ResolvedProj
     }
     if config.app is .Some(app) { out.app = app.clone() }
     out.check = config.check.clone()
+    out.git = config.git.clone() ?? vstack.contracts.ProjectGit {}
     out
 }
 

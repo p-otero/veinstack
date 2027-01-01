@@ -30,7 +30,7 @@ priv fn Desk.answers(mut d: Desk, notes: Vec<str>) {
     d.send(.Answered(key, 200, kept(notes)))
 }
 
-priv fn Desk.drag(mut d: Desk, from: (f32, f32), to: (f32, f32)) {
+fn Desk.drag(mut d: Desk, from: (f32, f32), to: (f32, f32)) {
     d.act(.Move { x: from.0, y: from.1 })
     d.act(.Down { x: from.0, y: from.1 })
     d.act(.Move { x: (from.0 + to.0) / 2.0, y: (from.1 + to.1) / 2.0 })
@@ -243,7 +243,7 @@ test "a press on a line of the changes writes a note on it" {
 
 test "a rejection takes the notes as they are in its dialog, and needs no comment with them" {
     let d = Desk.noted(1440.0, 1000.0, [on_criterion("RN-1", "Try it at noon."), on_picture("RN-2", "Too dark")])
-    d.press_id(on_bar("reject"))
+    d.press_id(foot("reject"))
     assert d.told(vstack.page.dialog.button_id("Reject with 2 notes"))
     d.s.pieces.write(vstack.page.notes.words_name("RN-2"), " ")
     d.send(.SendBack)
@@ -259,7 +259,7 @@ test "a rejection takes the notes as they are in its dialog, and needs no commen
 
 test "a note can go away from the dialog of a decision, and one that comes meanwhile brings its words" {
     let d = Desk.noted(1440.0, 1000.0, [on_criterion("RN-1", "Try it at noon.")])
-    d.press_id(on_bar("reject"))
+    d.press_id(foot("reject"))
     d.send(.Detail(.Note(.Remove("RN-1"))))
     let (key, path, _) = d.call()
     assert path == "$NOTES/RN-1/remove"
@@ -274,7 +274,7 @@ test "a note can go away from the dialog of a decision, and one that comes meanw
 
 test "an approval takes the notes too" {
     let d = Desk.noted(1440.0, 1000.0, [on_criterion("RN-1", "Try it at noon.")])
-    d.press_id(on_bar("approve"))
+    d.press_id(foot("approve"))
     assert d.s.overlay is .Approve
     assert d.s.pieces.written(vstack.page.notes.words_name("RN-1")) == "Try it at noon."
     d.send(.Detail(.Confirm))
@@ -283,10 +283,48 @@ test "an approval takes the notes too" {
     assert body.contains("\"notes\":[{\"id\":\"RN-1\",\"text\":\"Try it at noon.\"}]")
 }
 
+test "the foot says how many notes go with the decision and lists them without deciding" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.noted(width, 900.0, [on_criterion("RN-1", "Try it at noon."), on_picture("RN-2", "Too dark")])
+        let opener = vstack.page.detail_foot.notes_id(d.s, width)
+        assert d.name(opener) == "2 notes go with your decision"
+        d.press_id(opener)
+        assert d.s.overlay is .Notes
+        assert d.s.take_asks().is_empty()
+        let words = std.text.from_utf8_lossy(d.w.a11y.curr.name_bytes())
+        assert words.contains("Your 2 notes") && words.contains("Not sent until you decide") && words.contains("Delete note 2")
+        d.key(.Escape, ui.Mods {})
+        assert d.s.overlay is .None && d.w.focused() == opener
+    }
+}
+
+test "a note of the list is written again and kept, or deleted, and the list closes with the last" {
+    let d = Desk.noted(1440.0, 900.0, [on_criterion("RN-1", "Try it at noon.")])
+    let opener = vstack.page.detail_foot.notes_id(d.s, 1440.0)
+    assert d.name(opener) == "1 note goes with your decision"
+    d.press_id(opener)
+    d.send(.Detail(.Note(.Edit("RN-1"))))
+    assert d.s.pieces.written(vstack.page.notes.edit_name("RN-1")) == "Try it at noon."
+    d.send(.Detail(.Note(.Cancel)))
+    assert d.s.detail.notes.editing == "" && d.s.take_asks().is_empty()
+    d.send(.Detail(.Note(.Edit("RN-1"))))
+    d.s.pieces.write(vstack.page.notes.edit_name("RN-1"), "At dusk.")
+    d.send(.Detail(.Note(.Rewrite)))
+    let (key, path, body) = d.call()
+    assert key == "task:note:TDW-005" && path == "$NOTES/RN-1" && body == "{\"text\":\"At dusk.\"}"
+    d.send(.Answered(key, 200, kept([on_criterion("RN-1", "At dusk.")])))
+    assert d.s.overlay is .Notes && d.s.detail.notes.editing == ""
+    d.send(.Detail(.Note(.Remove("RN-1"))))
+    let (gone, where, _) = d.call()
+    assert where == "$NOTES/RN-1/remove"
+    d.send(.Answered(gone, 200, kept([])))
+    assert d.s.overlay is .None && !d.told(opener)
+}
+
 test "the bar says how many notes there are, and has nothing to turn on where nobody decides" {
     let d = Desk.noted(1440.0, 900.0, [on_criterion("RN-1", "Try it at noon."), on_picture("RN-2", "Too dark")])
     assert d.told(on_bar("annotate"))
-    assert std.text.from_utf8_lossy(d.w.a11y.curr.name_bytes()).contains("2 notes")
+    assert d.name(vstack.page.detail_foot.notes_id(d.s, 1440.0)) == "2 notes go with your decision"
     d.send(.Task("TDW-005"))
     d.s.detail.channel = .None
     d.send(.All([]))
@@ -352,4 +390,48 @@ test "a task opened from the Inbox takes notes as ever" {
     d.key(.Enter, ui.Mods { cmd: true })
     let (key, path, _) = d.call()
     assert key == "task:note:TDW-005" && path == NOTES
+}
+
+priv fn Desk.selects(mut d: Desk, text: str) {
+    d.send(.Quote(.Selected(vstack.page.quote.Picked { text: "$text", from: "report.md", heading: "What changed", x: 300.0, y: 200.0 })))
+}
+
+priv fn quote_button(key: str) -> ui.Id { vstack.page.quote.bar_id().child(key).child("hit") }
+
+test "selected words go to a note with where they come from, and need no comment" {
+    let d = Desk.reading_of(1440.0, 900.0)
+    let _ = d.s.take_asks()
+    d.selects("The legend is cut off")
+    assert d.told(quote_button("note"))
+    assert !d.told(quote_button("field"))
+    assert d.click(quote_button("note"))
+    assert d.s.overlay is .Note && d.s.quote.picked is .None
+    d.send(.Detail(.Note(.Save)))
+    let (key, path, body) = d.call()
+    assert key == "task:note:TDW-005" && path == NOTES
+    assert body == "{\"spot\":{\"target\":\"review\",\"place\":\"TDW-005 · Review · report.md · What changed\",\"name\":\"TDW-005 · Review · report.md · What changed\",\"code\":\"The legend is cut off\"},\"colour\":\"red\",\"text\":\"\",\"attempt\":\"TDW-005-A2\"}"
+}
+
+test "selected words go into the text area that had the keyboard, on lines of their own" {
+    let d = Desk.reading_of(1440.0, 900.0)
+    d.send(.Detail(.Note(.Turn)))
+    assert d.click(beside("check1"))
+    d.act(.Commit { text: "See this:" })
+    d.selects("one\ntwo")
+    assert d.told(quote_button("field"))
+    assert !d.told(quote_button("note"))
+    assert d.click(quote_button("field"))
+    assert d.s.pieces.written(vstack.page.notes.FIELD) == "See this:\n> one\n> two\n> — TDW-005 · Review · report.md · What changed\n"
+    assert d.w.focused() == vstack.page.notes.field_id(d.s)
+}
+
+test "the bar goes with the selection, and offers no field that is not there" {
+    let d = Desk.reading_of(1440.0, 900.0)
+    d.send(.Detail(.Note(.Turn)))
+    assert d.click(beside("check1"))
+    d.key(.Escape, ui.Mods {})
+    d.selects("gone")
+    assert !d.told(quote_button("field"))
+    d.send(.Quote(.Gone))
+    assert !d.told(quote_button("note"))
 }

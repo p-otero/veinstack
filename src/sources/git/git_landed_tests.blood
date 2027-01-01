@@ -1,0 +1,111 @@
+namespace vstack.sources
+
+/// Whether what `branch` has is in main.
+priv fn in_main(repo: str, branch: str) -> bool needs { Git } { is_landed(repo, commit_of(repo, "refs/heads/main") ?? "", commit_of(repo, "refs/heads/$branch") ?? "") }
+
+test "work is in a branch however it got there: merged, rebased, rebased over a clash or squashed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Git.Direct(read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-landed")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let repo = "${dir.path()}/repo"
+            branched(repo, [("feat/merged", "a.txt", "a\n"), ("feat/picked", "b.txt", "b\n"), ("feat/clash", "lamp.txt", "one\nTWO\nthree\n"), ("feat/squash", "c.txt", "c\n"), ("feat/out", "d.txt", "d\n"), ("feat/amended", "e.txt", "e\n")])?
+            let _ = git(repo, ["checkout", "-q", "feat/squash"])?
+            let _ = commit(repo, "c.txt", "c\nmore\n")?
+            let _ = git(repo, ["checkout", "-q", "main"])?
+            for branch in ["feat/merged", "feat/picked", "feat/clash", "feat/squash", "feat/out", "feat/amended"] { assert !in_main(repo, branch) }
+            let _ = git(repo, ["merge", "-q", "--no-ff", "-m", "Join", "feat/merged"])?
+            assert in_main(repo, "feat/merged")
+
+            let _ = commit(repo, "lamp.txt", "ONE\n2\nthree\n")?
+            let _ = git(repo, ["cherry-pick", "feat/picked"])?
+            let _ = commit(repo, "b.txt", "b\nand then others\n")?
+            assert in_main(repo, "feat/picked")
+
+            // What the clash was settled with is in no commit of the branch.
+            let clashed = (try git(repo, ["cherry-pick", "feat/clash"])).ok()
+            assert clashed is .None
+            put(repo, "lamp.txt", "ONE\nTWO\nthree\n")?
+            let _ = git(repo, ["add", "-A"])?
+            let _ = git(repo, ["-c", "core.editor=true", "cherry-pick", "--continue"])?
+            assert in_main(repo, "feat/clash")
+
+            let _ = git(repo, ["merge", "-q", "--squash", "feat/squash"])?
+            let _ = git(repo, ["commit", "-q", "-m", "All of c at once"])?
+            let _ = commit(repo, "c.txt", "c\nmore\nand then others\n")?
+            assert in_main(repo, "feat/squash")
+            assert !in_main(repo, "feat/out")
+
+            // It goes on after its copy: the title, the author and the hour are the same, and what it does is not.
+            let _ = git(repo, ["cherry-pick", "feat/amended"])?
+            assert in_main(repo, "feat/amended")
+            let _ = git(repo, ["checkout", "-q", "feat/amended"])?
+            put(repo, "e.txt", "e\nfixed\n")?
+            let _ = git(repo, ["add", "-A"])?
+            let _ = git_later(repo, ["commit", "-q", "--amend", "--no-edit"])?
+            assert !in_main(repo, "feat/amended")
+        }
+    }
+}
+
+test "two commits of the same author, second and title are not copies when they bring different lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Git.Direct(read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-twins")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let repo = "${dir.path()}/repo"
+            branched(repo, [])?
+            for (branch, text) in [("feat/blue", "blue\n"), ("feat/green", "green\n")] {
+                let _ = git(repo, ["checkout", "-q", "-b", branch.clone(), "main"])?
+                put(repo, "f.txt", text)?
+                let _ = git(repo, ["add", "-A"])?
+                let _ = git_at(repo, ["commit", "-q", "-m", "Write f"], 1700000000)?
+            }
+            let _ = git(repo, ["checkout", "-q", "main"])?
+            let _ = git(repo, ["merge", "-q", "--ff-only", "feat/blue"])?
+            assert in_main(repo, "feat/blue")
+            assert !in_main(repo, "feat/green")
+        }
+    }
+}
+
+/// `git` with what it commits written and made at `second`.
+priv fn git_at(cwd: str, args: Vec<str>, second: i64) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    for word in ["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false"] { command.args.push(word.clone()) }
+    for word in args { command.args.push(word.clone()) }
+    command.cwd = cwd.clone()
+    let env = read_only_env()
+    env.push("GIT_AUTHOR_DATE=@$second +0000")
+    env.push("GIT_COMMITTER_DATE=@$second +0000")
+    command.env = .Some(env)
+    std.sys.Process.run(command)?.stdout
+}
+
+/// `git` an hour from now.
+priv fn git_later(cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    for word in ["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false"] { command.args.push(word.clone()) }
+    for word in args { command.args.push(word.clone()) }
+    command.cwd = cwd.clone()
+    let env = read_only_env()
+    env.push("GIT_COMMITTER_DATE=@${std.sys.Clock.wall().ns / 1_000_000_000 + 3600} +0000")
+    command.env = .Some(env)
+    std.sys.Process.run(command)?.stdout
+}
+
+test "a branch is told with where it is, here and on origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Git.Direct(read_only_env()) } {
+            let dir = std.r#test.TempDir.with_prefix("vstack-tips")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let repo = "${dir.path()}/repo"
+            branched(repo, [("feat/a", "a.txt", "a\n")])?
+            let _ = git(repo, ["update-ref", "refs/remotes/origin/dev", "main"])?
+            let _ = git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev"])?
+            let tips = branch_tips(repo)
+            assert ["${tip.name} ${tip.on_origin}" for tip in tips] == ["feat/a false", "main false", "dev true"]
+            assert tips[2].sha == tips[1].sha && tips[0].at > 0
+        }
+    }
+}

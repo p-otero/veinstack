@@ -27,6 +27,8 @@ pub struct State {
     pub sending: bool = false
     /// The note that is being removed.
     pub leaving: str = ""
+    /// The note that is being written again in the list.
+    pub editing: str = ""
     pub error: str = ""
     /// What was written of a note whose card was closed, for when it opens again.
     left: Option<(vstack.contracts.NoteSpot, str)> = .None
@@ -44,6 +46,12 @@ pub enum Msg {
     /// Gives up what is being written.
     Discard
     Remove(str)
+    /// Opens the list of the notes of the task in view, from the button that says how many there are.
+    List(ui.Id)
+    /// Writes again a note in that list, gives it up, or keeps it.
+    Edit(str)
+    Cancel
+    Rewrite
     Colour(vstack.contracts.NoteColour)
     Tool(vstack.contracts.NoteTool)
     Draw(vstack.contracts.NoteMark)
@@ -54,6 +62,8 @@ pub enum Msg {
 /// The text area of the card, and where the one of a note in a decision keeps its words.
 pub const FIELD: str = "review-note"
 pub fn words_name(id: str) -> str { "note-words:$id" }
+/// Where the list of notes keeps the words of the one being written again.
+pub fn edit_name(id: str) -> str { "note-edit:$id" }
 
 pub const COLOUR_KEY: str = "vstack-board.note-colour"
 
@@ -96,8 +106,11 @@ pub fn number(s: vstack.page.State, draft: Draft) -> u64 {
 
 /// Whether two notes are on the same part of the page. Each mark on a picture is a place of its own.
 fn same_place(a: vstack.contracts.NoteSpot, b: vstack.contracts.NoteSpot) -> bool {
-    !(a.target is .Media) && a.target == b.target && a.place == b.place && a.line == b.line && a.side == b.side
+    !(a.target is .Media) && a.target == b.target && a.place == b.place && a.line == b.line && a.side == b.side && (a.target is .Diff || a.code == b.code)
 }
+
+/// The words that a note quotes, none but for a note on quoted text. Such a note needs nothing else written.
+pub fn quoted(spot: vstack.contracts.NoteSpot) -> Option<str> { if spot.target is .Review { spot.code.clone() } else { .None } }
 
 /// A note as it shows on what it is about.
 @derive(Copy, Eq, Show)
@@ -218,7 +231,8 @@ pub fn arrived(mut s: vstack.page.State) {
 /// Why a decision cannot take its notes, if so.
 pub fn refusal(s: vstack.page.State, task: str) -> str {
     let list = words(s, task)
-    for i in 0..list.len() { if list[i].text == "" { return "Note ${i + 1} says nothing. Write it, or remove it." } }
+    let own = of_task(s, task)
+    for i in 0..list.len() { if list[i].text == "" && quoted(own[i].spot) is .None { return "Note ${i + 1} says nothing. Write it, or remove it." } }
     ""
 }
 
@@ -316,7 +330,7 @@ priv fn save(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let .Some(path) = path_of(s, task) else { return }
     if s.detail.notes.sending { return }
     let text = vstack.domain.js_trim(s.pieces.written(FIELD))
-    if text == "" {
+    if text == "" && quoted(draft.spot) is .None {
         s.detail.notes.error = "Write what the next attempt should know."
         cmds.focus(field_id(s))
         return
@@ -328,6 +342,43 @@ priv fn save(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     }
     let body = if draft.id == "" { std.json.encode(Written { spot: draft.spot, colour: draft.colour, text, attempt }) } else { std.json.encode(Rewritten { text }) }
     s.asks.push(.Call { key: "task:note:$task", method: "POST", path: if draft.id == "" { path } else { "$path/${draft.id}" }, body })
+    s.detail.notes.sending = true
+    s.detail.notes.error = ""
+}
+
+/// Shows the notes of the task in view, which decides nothing.
+priv fn list(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if !offered(s) || all(s).is_empty() { return }
+    if s.overlay is .Notes { vstack.page.close(mut s, mut cmds); return }
+    s.detail.notes.error = ""
+    s.overlay = .Notes
+    s.opener = opener
+    s.pieces.first = ui.Id.none()
+    s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+    cmds.focus(vstack.page.dialog.close_id())
+}
+
+priv fn edit(mut s: vstack.page.State, id: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let list = all(s)
+    let nth = list.find_index({ own => own.id == id }) ?? return
+    let kept = s.batch.kept.of(subject(s))
+    let text = if kept is .Some(own) { own.notes(list)[nth].text.clone() } else { list[nth].text.clone() }
+    let name = edit_name(id)
+    s.detail.notes.editing = "$id"
+    s.detail.notes.error = ""
+    s.pieces.write(name, text)
+    s.pieces.enter(name)
+    cmds.focus(vstack.page.area.field_id(vstack.page.dialog.body_id().child("notes").child(id).child("said").child("words"), name))
+}
+
+priv fn rewrite(mut s: vstack.page.State) {
+    let id = "${s.detail.notes.editing}"
+    let task = subject(s)
+    if id == "" || s.detail.notes.sending { return }
+    let .Some(path) = path_of(s, task) else { return }
+    let text = vstack.domain.js_trim(s.pieces.written(edit_name(id)))
+    if text == "" { s.detail.notes.error = "Write what the next attempt should know."; return }
+    s.asks.push(.Call { key: "task:note:$task", method: "POST", path: "$path/$id", body: std.json.encode(Rewritten { text }) })
     s.detail.notes.sending = true
     s.detail.notes.error = ""
 }
@@ -352,6 +403,8 @@ pub fn answered(mut s: vstack.page.State, gone: bool, task: str, status: i64, bo
         return
     }
     vstack.page.detail.put_notes(mut s, task, kept.notes.clone())
+    if !gone || s.detail.notes.editing == left { s.detail.notes.editing = "" }
+    if s.overlay is .Notes && kept.notes.is_empty() { vstack.page.close(mut s, mut cmds); return }
     let .Some(draft) = s.detail.notes.draft else { return }
     if subject(s) == task && (!gone || draft.id == left) { let _ = put_down(mut s, false, mut cmds) }
 }
@@ -373,6 +426,7 @@ pub fn dropped(mut s: vstack.page.State) {
     s.detail.notes.draft = .None
     s.detail.notes.drawing = .None
     s.detail.notes.sending = false
+    s.detail.notes.editing = ""
     s.detail.notes.error = ""
 }
 
@@ -402,7 +456,7 @@ priv fn drawn(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let .Some(own) = in_viewer(s) else { return }
     if mark.tool is .Pin { mark.x = mark.x2; mark.y = mark.y2 }
     else if (mark.x2 - mark.x).abs() < LEAST_MARK && (mark.y2 - mark.y).abs() < LEAST_MARK { return }
-    let spot = vstack.contracts.NoteSpot { target: .Media, place: media_id(own, s.dark()), name: own.name.clone(), mark: .Some(mark) }
+    let spot = vstack.contracts.NoteSpot { target: .Media, place: media_id(own, s.dark()), name: vstack.page.detail_said.plain(own.name), mark: .Some(mark) }
     if vstack.page.detail.active_video(s) is .Some(video) {
         spot.positionMs = .Some(video.position_ms)
         if video.fps > 0.1 { spot.frame = .Some(video.frame_number().to_i64()) }
@@ -423,6 +477,10 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Save => save(mut s, mut cmds),
         .Discard => { let _ = put_down(mut s, false, mut cmds) }
         .Remove(id) => remove(mut s, id),
+        .List(opener) => list(mut s, opener, mut cmds),
+        .Edit(id) => edit(mut s, id, mut cmds),
+        .Cancel => { s.detail.notes.editing = ""; s.detail.notes.error = "" }
+        .Rewrite => rewrite(mut s),
         .Colour(colour) => {
             s.detail.notes.colour = colour
             if s.detail.notes.draft.clone() is .Some(draft) { if draft.id == "" { draft.colour = colour; s.detail.notes.draft = .Some(move draft) } }
