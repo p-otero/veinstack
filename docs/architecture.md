@@ -591,7 +591,8 @@ nombre completo y el enlace, en una sola orden (`src/work/inbox/tells.blood` y `
 - **Con `--answer` se recuerda hasta que se conteste**: `vstack coordinate` dice a uno qué debe y al otro qué espera, también en el primer
   mensaje de un chat que empieza limpio. `withdraw` de uno que ya llegó deja de esperar su respuesta.
 - **El tablero solo enseña lo importante que pide la persona** (P), con `--important`: en «Inbox», bajo sus preguntas y en los dos proyectos,
-  hasta que se conteste y un día más (`src/page/inbox/inbox_tells.blood`). No suma en lo que espera por ella. Lo demás ya lo ve en el chat.
+  solo hasta que se conteste (`src/page/inbox/inbox_tells.blood`). La respuesta y los demás mensajes no salen: ya los ve en el chat. Si no llegó, lo dice
+  un día, o hasta que se envíe otra vez. No suma en lo que espera por ella.
 
 La tabla `coordinator_tells` guarda a quién, qué, de qué tarea y cómo acabó, y `vstack task show` lo enseña. Quitar el otro proyecto no lo borra.
 

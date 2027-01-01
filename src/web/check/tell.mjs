@@ -1,4 +1,4 @@
-// node --no-warnings src/web/check/tell.mjs VSTACK_EXE [--only WORD] : the coordinator of a project tells that of another one something.
+// node --no-warnings src/web/check/tell.mjs VSTACK_EXE [--only WORD] [--shots FOLDER] : the coordinator of a project tells that of another one something.
 // The real program with a home of its own for each case and a T3 Code that is only a script: it can be closed, or take the message and
 // then not answer. What arrived is what the chat has. The cases go at the same time, and the longest waits for a retry of the board.
 import { execFileSync, spawn, spawnSync } from "node:child_process"
@@ -7,11 +7,11 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { start, stopAll } from "../../board/fixtures/servers.mjs"
-import { until } from "./browser.mjs"
+import { launch, until } from "./browser.mjs"
 import { freePort } from "./harbour.mjs"
-import { assert, option, same } from "./person.mjs"
+import { assert, helpers, option, same, seen } from "./person.mjs"
 
-const exe = resolve(process.argv[2]), only = option("--only"), dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-tell-")))
+const exe = resolve(process.argv[2]), only = option("--only"), shots = option("--shots"), dir = realpathSync.native(mkdtempSync(join(tmpdir(), "vstack-tell-")))
 const BOSS = "chat:harbour", GULL = "chat:gull", WORKER = "chat:worker", TOLD = "Version 3 is out: the port is now 4100"
 const now = () => new Date().toISOString()
 
@@ -86,7 +86,7 @@ const site = () => {
     }),
     tell: (to, ...more) => chat(BOSS, ["coordinator", "tell", to, "--task", "HB-001", "--text", TOLD, ...more]),
     kept: () => ["coordinator_tells", "coordinator_messages"].map((table) => read(store, `SELECT count(*) AS n FROM ${table}`)[0].n),
-    serve: async () => { const port = await freePort(); await start(exe, ["serve", "--port", String(port)], { cwd: join(root, "harbour"), env }) },
+    serve: async () => { const port = await freePort(); await start(exe, ["serve", "--port", String(port)], { cwd: join(root, "harbour"), env }); return `http://127.0.0.1:${port}/` },
   }
   return own
 }
@@ -315,6 +315,43 @@ const cases = {
     own.is("closed", false)
     await until("the answer to arrive", () => own.rows("SELECT count(*) AS n FROM coordinator_messages WHERE state = 'sent'")[0].n === 2, 75_000)
     same(own.got().map((it) => it.chat), [BOSS, GULL], "each once")
+  },
+  async "the board shows nothing of what coordinators tell each other but what the person asked as important, until it is answered"(own) {
+    if (shots) mkdirSync(shots, { recursive: true })
+    const gull = (...args) => own.did(GULL, ["coordinator", ...args], "", join(own.root, "gull-app"))
+    const ORDINARY = ["The berths moved to the north pier", "Which colour has the new buoy?", "It is yellow", "Who paints the ferry?"], ASKED = "Ask them which port the ferry uses from May"
+    own.did(BOSS, ["coordinator", "tell", "GullStudio", "--task", "HB-001", "--text", ORDINARY[0]])
+    own.did(BOSS, ["coordinator", "tell", "GullStudio", "--text", ORDINARY[1], "--answer"])
+    gull("answer", "HB-M2", "--text", ORDINARY[2])
+    gull("tell", "Harbour", "--text", ORDINARY[3], "--answer")
+    const url = await own.serve(), browser = await launch()
+    assert(browser, "chrome is installed")
+    const pages = []
+    try {
+      for (const [size, options] of [["pc", { width: 1440, height: 900 }], ["phone", { width: 390, height: 844, touch: true, scale: 2 }]]) {
+        for (const color of ["light", "dark"]) {
+          for (const prefix of ["HB", "GLS"]) pages.push({ name: `${size}-${color}-${prefix}`, page: await browser.open(`${url}?project=${prefix}&view=inbox`, { ...options, media: { "prefers-color-scheme": color }, before: helpers }) })
+        }
+      }
+      const all = (what, probe) => Promise.all(pages.map(({ name, page }) => until(`${what} in ${name}`, () => probe(page), 20_000)))
+      const keep = async (when) => { for (const { name, page } of pages) { await page.settle(400); if (shots) await page.shot(join(shots, `${when}-${name}.png`)) } }
+      const words = (page) => page.evaluate("wordsOf().map((own) => own.textContent).join(' ')")
+      const quiet = async (when) => {
+        for (const { name, page } of pages) { const text = await words(page); for (const one of [...ORDINARY, "Between projects", ASKED]) assert(!text.includes(one), `${when}, ${name} does not show ${one}`, text) }
+      }
+      await all("nothing waits", (page) => seen(page, "Nothing is waiting for you"))
+      await keep("1-ordinary")
+      await quiet("with ordinary messages")
+      own.did(BOSS, ["coordinator", "tell", "GullStudio", "--task", "HB-001", "--text", ASKED, "--important"])
+      await all("what was asked", (page) => seen(page, "Ask them which port"))
+      await keep("2-important")
+      for (const { name, page } of pages) { const text = await words(page); has(text, "Between projects"); for (const one of ORDINARY) assert(!text.includes(one), `${name} shows only that`, text) }
+      gull("answer", "HB-M3", "--text", "4100, the same as now")
+      await all("it to go", async (page) => !(await seen(page, "Between projects")))
+      await keep("3-answered")
+      await quiet("once answered")
+      for (const { name, page } of pages) { assert(!(await words(page)).includes("4100"), `${name} does not show the answer`); same(page.errors, [], "errors") }
+    } finally { await browser.close() }
   },
   async "taken without an answer, it is not sent twice"(own) {
     own.is("lost", true)
