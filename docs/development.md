@@ -47,11 +47,12 @@ real board may be.
 Without `VSTACK_HOME` the data is in `~/.veinstack`.
 
 `vstack check <branch>…` runs all of it over the branches joined to `main`. What it runs is in
-`~/.veinstack/projects/<PREFIX>.yaml`; for this repository, with the `blood.exe` of the version in `package.lock`:
+`~/.veinstack/projects/<PREFIX>.yaml`; for this repository, with the whole path of the `blood.exe` of the version in
+`package.lock`, also in `BLOOD`, which is the one that `build.mjs` runs:
 
 ```yaml
 check:
-  env: { BLOOD_CACHE_MAX_GB: "30" }
+  env: { BLOOD_CACHE_MAX_GB: "30", BLOOD: 'C:\path\to\blood.exe' }
   steps:
     - command: blood pkg fetch && blood check vstack.main
     - copy: desktop
@@ -59,9 +60,20 @@ check:
       again: blood test --dev --failed --timeout=600
     - command: blood test --dev --timeout=180
       again: blood test --dev --failed --timeout=600
+    - copy: page
+      command: blood pkg fetch && node src/web/build.mjs dist/page
+    - copy: page
+      command: node src/web/check/page.mjs dist/page
+      again: node src/web/check/page.mjs dist/page --failed
+    - copy: page
+      command: node src/web/check/live.mjs dist/page
+      again: node src/web/check/live.mjs dist/page --failed
 ```
 
 The steps before the first `copy` go first. Then each copy and the rest go at the same time, each in a folder of its own.
+
+`page.mjs`, `live.mjs` and the others that end with `picked=… passed=… failed=…` name each case that failed, and with
+`--failed` they repeat only those. Each one keeps its list in `dist/failed`.
 
 ## Rules of the code
 
