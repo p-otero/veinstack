@@ -1,0 +1,175 @@
+/// Git in Settings: how the finished work of each project reaches its branch, and what is the same in all of them. An agent
+/// changes the same with `vstack git`, so it is read again while it is in view. `settings_git_rows` says what there is to set.
+namespace vstack.page.settings_git
+
+/// The lists that open in it.
+@derive(Copy, Eq, Show)
+pub enum List { Project, Account, From, Until }
+
+/// The name of a list for `picks`.
+pub fn List.key(list: List) -> str {
+    match list { .Project => "settings-project", .Account => "settings-account", .From => "settings-from", .Until => "settings-until" }
+}
+
+pub struct State {
+    /// The project in view. Without one that is there, the one of the board or the first.
+    pub project: str = ""
+    pub ways: vstack.page.held.Held<vstack.contracts.GitView> = vstack.page.held.empty<vstack.contracts.GitView>()
+    /// What is written in the open list to find one, and where its keyboard is.
+    pub sought: str = ""
+    pub aim: u64 = 0u64
+    /// Which of the waits for the next read counts.
+    turn: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// The part comes into view.
+    Opened
+    /// The same, with this project in it.
+    Of(str)
+    Look
+    Poll(u64)
+    Turn(List)
+    Seek(str)
+    Aim(u64)
+    /// The option of a list, by its place.
+    Pick(List, u64)
+    Merge(vstack.contracts.MergeWay)
+    /// The yes of the person to take the work of the project in view out of this computer.
+    Allow
+    Change(vstack.contracts.GitChange)
+    Day(vstack.contracts.WeekDay)
+    /// The server's answer to an `Ask.Call` whose key began with `settings:`, without that start.
+    Answered(str, i64, str)
+}
+
+priv const API: str = "/api/settings/git"
+priv const POLL_MS: i64 = 5000
+
+pub fn is_in_view(s: vstack.page.State) -> bool { s.live && s.screen is .Settings && s.settings.part == .Some(.Git) && s.detail.task == "" }
+
+priv fn read(mut s: vstack.page.State) { s.asks.push(.Call { key: "settings:read", method: "GET", path: "$API", body: "" }) }
+
+priv fn arm(s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) { cmds.after(std.time.millis(POLL_MS), .Settings(.Git(.Poll(s.settings.git.turn)))) }
+
+/// The project whose settings are in view.
+pub fn project(s: vstack.page.State) -> Option<vstack.contracts.ProjectGitView> {
+    let .Some(view) = s.settings.git.ways.data else { return .None }
+    for wanted in [s.settings.git.project.clone(), s.project.clone() ?? ""] {
+        if view.projects.find({ own => own.prefix == wanted }) is .Some(own) { return .Some(own.clone()) }
+    }
+    if view.projects.is_empty() { .None } else { .Some(view.projects[0].clone()) }
+}
+
+/// How everything is with `change` made, until the server says it.
+priv fn changed(view: vstack.contracts.GitView, change: vstack.contracts.GitChange) -> vstack.contracts.GitView {
+    let next = view.clone()
+    for own in mut next.projects {
+        if change.project != .Some(own.prefix.clone()) { continue }
+        if change.merge is .Some(way) { own.merge = way; own.asks = false; own.chosen = true }
+        if change.account is .Some(account) { own.account = .Some(account.clone()); own.writes = .None }
+    }
+    next.common.open = change.open ?? next.common.open
+    next.common.commits = change.commits ?? next.common.commits
+    if change.localHours is .Some(hours) {
+        next.common.hours = hours.clone()
+        if !hours.on { next.common.until = .None }
+    }
+    move next
+}
+
+priv fn send(mut s: vstack.page.State, change: vstack.contracts.GitChange) {
+    let .Some(now) = s.settings.git.ways.data else { return }
+    let next = changed(now, change)
+    // Who can see a repository is only known once the server has said which one it is.
+    if next == now && change.provider is .None { return }
+    let turn = s.settings.git.ways.change(next)
+    s.asks.push(.Call { key: "settings:$turn", method: "POST", path: "$API/change", body: std.json.encode(change) })
+}
+
+priv fn of_project(s: vstack.page.State) -> vstack.contracts.GitChange {
+    vstack.contracts.GitChange { project: if project(s) is .Some(own) { .Some(own.prefix.clone()) } else { .None } }
+}
+
+priv fn set_hours(mut s: vstack.page.State, hours: vstack.contracts.LocalHours) { send(mut s, vstack.contracts.GitChange { localHours: .Some(hours.clone()) }) }
+
+priv fn pick(mut s: vstack.page.State, list: List, at: u64) {
+    let .Some(view) = s.settings.git.ways.data.clone() else { return }
+    match list {
+        .Project => if at < view.projects.len() { s.settings.git.project = view.projects[at].prefix.clone() },
+        .Account => {
+            let own = project(s) ?? return
+            let names = vstack.page.settings_git_rows.accounts(view, own)
+            if at < names.len() { send(mut s, vstack.contracts.GitChange { account: .Some(names[at].clone()), ..of_project(s) }) }
+        }
+        .From | .Until => {
+            let times = vstack.page.settings_git_rows.times(s, view.common.hours, list)
+            if at >= times.len() { return }
+            let hours = view.common.hours.clone()
+            if list is .From { hours.from = times[at].clone() } else { hours.to = times[at].clone() }
+            set_hours(mut s, hours)
+        }
+    }
+}
+
+priv fn day(mut s: vstack.page.State, own: vstack.contracts.WeekDay) {
+    let .Some(view) = s.settings.git.ways.data else { return }
+    let hours = view.common.hours.clone()
+    let all: Vec<vstack.contracts.WeekDay> = vstack.contracts.Literal.all()
+    hours.days = [one for one in all if hours.days.contains(one) != (one == own)]
+    if hours.days.is_empty() { s.asks.push(.Say("One day has to stay. Local hours go off in their own row.")); return }
+    set_hours(mut s, hours)
+}
+
+priv fn opened(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    if !s.live { return }
+    s.settings.git.turn += 1u64
+    s.settings.git.ways.wrong = ""
+    read(mut s)
+    arm(s, mut cmds)
+}
+
+pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    match move msg {
+        .Opened => opened(mut s, mut cmds),
+        .Of(prefix) => s.settings.git.project = move prefix,
+        .Look => if is_in_view(s) { read(mut s) },
+        .Poll(turn) => {
+            if turn != s.settings.git.turn || !(s.screen is .Settings) || s.settings.part != .Some(.Git) { return }
+            arm(s, mut cmds)
+            if !s.hidden && is_in_view(s) { read(mut s) }
+        }
+        .Turn(list) => {
+            s.settings.git.sought = ""
+            let (opener, field) = vstack.page.settings_page.list_ids(s, list)
+            if vstack.page.settings_git_rows.finder(s, list) is .Some(own) {
+                s.settings.git.aim = own.picked
+                let (area, at) = own.start(s.theme().space)
+                s.pieces.scroll(area, at)
+            }
+            // A finger has its list before it, and a field that takes the keyboard would cover it.
+            vstack.page.picks.turn_to(mut s, list.key(), opener, if s.touch { opener } else { field }, mut cmds)
+        }
+        .Seek(text) => {
+            s.settings.git.sought = move text
+            s.settings.git.aim = 0u64
+            for list in [List.Project, .From, .Until] {
+                if vstack.page.settings_git_rows.finder(s, list) is .Some(own) { s.pieces.scroll(own.start(s.theme().space).0, vstack.kit.scroller.Offset {}) }
+            }
+        }
+        .Aim(at) => s.settings.git.aim = at,
+        .Pick(list, at) => {
+            pick(mut s, list, at)
+            vstack.page.picks.shut(mut s, mut cmds)
+        }
+        .Merge(way) => if project(s) is .Some(own) { if own.merge != way { send(mut s, vstack.contracts.GitChange { merge: .Some(way), ..of_project(s) }) } },
+        .Allow => send(mut s, vstack.contracts.GitChange { merge: .Some(.Pr), ..of_project(s) }),
+        .Change(change) => send(mut s, change),
+        .Day(own) => day(mut s, own),
+        .Answered(key, status, body) => {
+            if key == "read" { s.settings.git.ways.read(status, body); return }
+            s.asks.push(.Say(if s.settings.git.ways.saved(key, status, body) { "Saved" } else { "Not saved. ${s.settings.git.ways.wrong}" }))
+        }
+    }
+}
