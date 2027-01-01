@@ -4,11 +4,15 @@ namespace vstack.page.disk_free
 
 /// What is in view of it: one of the groups, or what was deleted.
 @derive(Copy, Eq, Show)
-pub enum Part { Temp, Agents, Packages, Gone }
+pub enum Part { Temp, Agents, Packages, Huge, Bin, Gone }
 
 /// The word of each one in an address.
-pub const PARTS: [(Part, str); 4] = [(.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Gone, "free-deleted")]
+pub const PARTS: [(Part, str); 6] = [(.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Huge, "free-huge"), (.Bin, "free-bin"), (.Gone, "free-deleted")]
 pub const WORD: str = "free"
+
+/// What is confirmed: deleting what is safe, moving huge files to the bin or emptying it.
+@derive(Copy, Eq, Show)
+pub enum Act { Delete, Move, Empty }
 
 pub struct State {
     pub open: bool = false
@@ -20,6 +24,8 @@ pub struct State {
     pub marked: Vec<str> = []
     /// The copies that stay are listed one by one.
     pub unfolded: bool = false
+    /// What the dialog that is open asks about.
+    pub asking: Act = .Delete
     /// What was confirmed is on its way to the server.
     pub sending: bool = false
     pub wrong: str = ""
@@ -43,6 +49,10 @@ pub enum Msg {
     Read
     /// Shows what is marked and asks, from that button.
     Ask(ui.Id)
+    /// Asks before the huge files go to the Recycle Bin, from that button.
+    AskMove(ui.Id)
+    /// Asks before the Recycle Bin is emptied, from that button.
+    AskEmpty(ui.Id)
     Confirm
     /// Marks what an agent asked for, or lets it be.
     MarkAsked
@@ -58,11 +68,15 @@ priv const BUSY_MS: i64 = 1_000
 
 pub fn is_quiet(msg: Msg) -> bool { msg is .Poll(_) || msg is .Read }
 
-pub fn part_of(group: vstack.contracts.FreeGroup) -> Part { match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages } }
+pub fn part_of(group: vstack.contracts.FreeGroup) -> Part { match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages, .Huge => .Huge, .Bin => .Bin } }
 
-pub fn group_of(part: Part) -> Option<vstack.contracts.FreeGroup> { match part { .Temp => .Some(.Temp), .Agents => .Some(.Agents), .Packages => .Some(.Packages), .Gone => .None } }
-
-pub fn things_of(own: vstack.contracts.FreeReport, part: Part) -> Vec<vstack.contracts.FreeThing> { [one.clone() for one in own.things if part_of(one.group) == part] }
+pub fn things_of(own: vstack.contracts.FreeReport, part: Part) -> Vec<vstack.contracts.FreeThing> {
+    match part {
+        .Huge => own.huge.clone(),
+        .Bin => own.bin.clone(),
+        _ => [one.clone() for one in own.things if part_of(one.group) == part],
+    }
+}
 
 pub fn sum(things: Vec<vstack.contracts.FreeThing>) -> i64 {
     let out: i64 = 0
@@ -82,6 +96,27 @@ pub fn State.part_now(f: State, wide: bool) -> Option<Part> {
 pub fn State.is_marked(f: State, id: str) -> bool { f.marked.any({ own => own == id }) }
 
 pub fn State.marked_things(f: State) -> Vec<vstack.contracts.FreeThing> { if f.report is .Some(own) { [one.clone() for one in own.things if f.is_marked(one.id)] } else { [] } }
+
+/// The huge files that are marked. They go to the bin, so they are apart from what is deleted.
+pub fn State.marked_huge(f: State) -> Vec<vstack.contracts.FreeThing> { if f.report is .Some(own) { [one.clone() for one in own.huge if f.is_marked(one.id)] } else { [] } }
+
+/// What the button under the page is about: the huge files while they are in view, or when only they are marked.
+pub fn State.is_moving(f: State, part: Option<Part>) -> bool {
+    match part {
+        .Some(.Huge) => true,
+        .Some(.Temp) | .Some(.Agents) | .Some(.Packages) => false,
+        _ => f.marked_things().is_empty() && !f.marked_huge().is_empty(),
+    }
+}
+
+/// What the confirmation that is open is about.
+pub fn State.asked_things(f: State) -> Vec<vstack.contracts.FreeThing> {
+    match f.asking {
+        .Delete => f.marked_things(),
+        .Move => f.marked_huge(),
+        .Empty => if f.report is .Some(own) { own.bin.clone() } else { [] },
+    }
+}
 
 /// What an agent asks for and is not marked yet.
 pub fn State.asked(f: State) -> Vec<vstack.contracts.FreeThing> {
@@ -134,12 +169,25 @@ priv fn open(mut s: vstack.page.State) {
 
 /// What is of this report: marks of what is no longer there go, and the end of a deletion is said.
 priv fn learn(mut s: vstack.page.State, own: vstack.contracts.FreeReport) {
-    s.disk.free.marked = [id.clone() for id in s.disk.free.marked if own.things.any({ one => one.id == id })]
+    s.disk.free.marked = [id.clone() for id in s.disk.free.marked if own.things.any({ one => one.id == id }) || own.huge.any({ one => one.id == id })]
     s.disk.free.report = .Some(own.clone())
     if s.disk.free.deleting() is .Some(_) { s.disk.free.going = true; s.disk.free.told = false; return }
     if !s.disk.free.going || own.doing is .Some(_) { return }
     s.disk.free.going = false
     if own.failed is .None { s.disk.free.told = true; s.asks.push(.Say(vstack.page.disk_free_words.result_title(own))) }
+}
+
+/// Opens the dialog that asks, with its first button under the finger.
+priv fn ask(mut s: vstack.page.State, opener: ui.Id, what: Act, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let was = s.disk.free.asking
+    s.disk.free.asking = what
+    if s.disk.free.asked_things().is_empty() || !(s.overlay is .None) { s.disk.free.asking = was; return }
+    s.disk.free.wrong = ""
+    s.opener = opener
+    s.overlay = .Screen
+    s.pieces.first = vstack.page.dialog.button_id("Cancel")
+    s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+    cmds.focus(vstack.page.dialog.button_id("Cancel"))
 }
 
 /// The answer to one of these, by the key of its call.
@@ -154,7 +202,8 @@ pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut 
         if s.disk.free.open { arm(mut s, mut cmds) }
         return
     }
-    if what == "delete" { s.disk.free.sending = false }
+    let acted = what == "delete" || what == "bin" || what == "empty"
+    if acted { s.disk.free.sending = false }
     let .Some(own) = got.data else {
         s.disk.free.wrong = got.error.clone() ?? ""
         s.asks.push(.Say(s.disk.free.wrong.clone()))
@@ -162,8 +211,10 @@ pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut 
     }
     // A read that was on its way is from before.
     s.disk.free.ask += 1u64
-    if what == "delete" {
-        s.disk.free.marked = []
+    if acted {
+        // What was marked for the other button stays marked.
+        let done: Vec<vstack.contracts.FreeThing> = if what == "delete" { s.disk.free.marked_things() } else if what == "bin" { s.disk.free.marked_huge() } else { [] }
+        s.disk.free.marked = [id.clone() for id in s.disk.free.marked if !done.any({ one => one.id == id })]
         s.disk.free.going = true
         s.disk.free.told = false
         if s.overlay is .Screen && s.screen is .Disk { vstack.page.close(mut s, mut cmds) }
@@ -197,20 +248,16 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Fold => s.disk.free.unfolded = !s.disk.free.unfolded,
         .Again => call(mut s, "look", "look", "{}"),
         .Read => if s.disk.free.open { read(mut s) },
-        .Ask(opener) => {
-            if s.disk.free.marked.is_empty() || !(s.overlay is .None) { return }
-            s.disk.free.wrong = ""
-            s.opener = opener
-            s.overlay = .Screen
-            s.pieces.first = vstack.page.dialog.button_id("Cancel")
-            s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
-            cmds.focus(vstack.page.dialog.button_id("Cancel"))
-        }
+        .Ask(opener) => ask(mut s, opener, .Delete, mut cmds),
+        .AskMove(opener) => ask(mut s, opener, .Move, mut cmds),
+        .AskEmpty(opener) => ask(mut s, opener, .Empty, mut cmds),
         .Confirm => {
-            if s.disk.free.sending || s.disk.free.marked.is_empty() || !(s.overlay is .Screen) { return }
+            let ids: Vec<str> = [one.id.clone() for one in s.disk.free.asked_things()]
+            if s.disk.free.sending || ids.is_empty() || !(s.overlay is .Screen) { return }
             s.disk.free.sending = true
             s.disk.free.wrong = ""
-            call(mut s, "delete", "delete", "{\"ids\":${std.json.encode(s.disk.free.marked)}}")
+            let way = match s.disk.free.asking { .Delete => "delete", .Move => "bin", .Empty => "empty" }
+            call(mut s, way, way, "{\"ids\":${std.json.encode(ids)}}")
         }
         .MarkAsked => {
             let asked = s.disk.free.asked()

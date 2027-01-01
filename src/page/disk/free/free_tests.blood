@@ -180,3 +180,69 @@ test "Disk says how much can go once it is known" {
         assert Desk.disk(width, own).words().contains("is safe to delete")
     }
 }
+
+priv fn first_thing(id: str, group: vstack.contracts.FreeGroup, name: str, gb: i64) -> vstack.contracts.FreeThing {
+    vstack.contracts.FreeThing { id: "$id", group, name: "$name", place: "Users\\sam\\Videos", path: "C:\\Users\\sam\\Videos\\$name", why: "", back: "", bytes: gb * DISK_GB, count: 1, at: .Some(DISK_NOW - 90 * 86_400_000) }
+}
+
+/// The report with huge files and something in the bin.
+priv fn first_report() -> vstack.contracts.FreeReport {
+    let own = free_report()
+    own.huge = [first_thing("h1", .Huge, "model-32b.gguf", 21), first_thing("h2", .Huge, "windows-image.iso", 7)]
+    own.bin = [first_thing("b1", .Bin, "old-take.mov", 9), first_thing("b2", .Bin, "notes.zip", 2)]
+    own
+}
+
+test "a huge file goes to the bin only after it is asked, apart from what is deleted" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.free(width, first_report())
+        d.send(.Disk(.Free(.Mark("a1"))))
+        d.send(.Disk(.Free(.Part(.Some(.Huge)))))
+        for own in ["model-32b.gguf", "21 GB", "Changed 3 months ago", "goes to the Recycle Bin."] { assert d.words().contains(own) }
+        // What is marked to be deleted has no button here.
+        assert d.w.rect_of(free_bar()) is .None
+        let tick = free_row(width, 1u64)
+        assert d.name(tick) == "Mark windows-image.iso, 7 GB" && d.click(tick)
+        assert d.words().contains("1 marked") && d.words().contains("goes to the Recycle Bin") && !d.words().contains("leaves")
+        assert d.click(free_bar().child("move").child("hit"))
+        assert d.words().contains("Move 1 file to the Recycle Bin?") && d.name(d.w.focused()) == "Cancel" && d.s.take_asks().is_empty()
+        assert d.click(vstack.page.dialog.button_id("Move to the bin"))
+        let (key, path, body) = d.only_call()
+        assert path == "/api/disk/free/bin" && body == "{\"ids\":[\"h2\"]}"
+        let done = first_report()
+        done.huge = [done.huge[0].clone()]
+        done.gone = [vstack.contracts.FreeGone { at: DISK_NOW, group: .Huge, name: "windows-image.iso", path: "C:\\x", bytes: 7 * DISK_GB, count: 1, back: "" }]
+        done.latest = 1
+        d.send(.Answered(key, 200, std.json.encode(done)))
+        // What was marked for the other button is still marked.
+        assert d.words().contains("1 moved to the Recycle Bin, 7 GB") && d.s.disk.free.marked == ["a1"]
+    }
+}
+
+test "the bin shows what it has, and it is emptied only after another confirmation" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.free(width, first_report())
+        d.send(.Disk(.Free(.Part(.Some(.Bin)))))
+        for own in ["old-take.mov", "notes.zip", "Deleted 3 months ago", "2 in the bin"] { assert d.words().contains(own) }
+        assert d.click(free_bar().child("delete").child("hit"))
+        assert d.words().contains("Empty the Recycle Bin?") && d.words().contains("It cannot be undone") && d.s.take_asks().is_empty()
+        d.send(.Close)
+        assert d.s.take_asks().is_empty()
+        assert d.click(free_bar().child("delete").child("hit")) && d.click(vstack.page.dialog.button_id("Empty the bin"))
+        d.send(.Disk(.Free(.Confirm)))
+        let (_, path, body) = d.only_call()
+        assert path == "/api/disk/free/empty" && body == "{\"ids\":[\"b1\",\"b2\"]}"
+    }
+}
+
+test "an empty bin and a disk that was not read say so, and have nothing to press" {
+    let own = free_report()
+    own.huge_unread = true
+    let d = Desk.free(1440.0, own)
+    d.send(.Disk(.Free(.Part(.Some(.Huge)))))
+    assert d.words().contains("VeinStack has not read this disk yet") && d.w.rect_of(free_bar()) is .None
+    d.send(.Disk(.Free(.Part(.Some(.Bin)))))
+    assert d.words().contains("The Recycle Bin is empty") && d.w.rect_of(free_bar()) is .None
+    d.send(.Disk(.Free(.AskEmpty(ui.Id.none()))))
+    assert d.s.overlay is .None
+}

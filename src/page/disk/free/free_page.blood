@@ -37,6 +37,8 @@ priv const COPY_LINE: f32 = 52.0
 priv const LONE_LINE: f32 = 24.0
 /// How many are told one by one before a number stands for the rest.
 priv const MOST_THINGS: u64 = 200u64
+/// The column of a huge file or of a thing of the bin that says when.
+priv const WHEN: f32 = 168.0
 priv const MOST_LONE: u64 = 5u64
 priv const EYES: u64 = 3u64
 
@@ -48,17 +50,17 @@ priv fn act(msg: vstack.page.disk_free.Msg) -> vstack.page.Msg { .Disk(.Free(msg
 
 /// The pieces of a page one under another, each with its height.
 @derive(Eq, Show, Copy)
-priv enum Piece { Looking, Failed, Wrong, Asked, Result, First, Shelves, Name, About, List, Empty, Eye(u64), Stays, Copies, Gone }
+priv enum Piece { Looking, Failed, Wrong, Asked, Result, First, Shelves, Name, About, List, More, Empty, Eye(u64), Stays, Copies, Gone }
 
 priv fn is_wide(w: f32, sp: vstack.kit.theme.Space) -> bool { w - 2.0 * sp.surface_pad >= WIDE }
 
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, at: ui.Rect) {
     let sp = t.space
     let wide = is_wide(at.w, sp)
-    let bar = if !has_bar(s) { 0.0 } else if wide { BAR } else { N_BAR }
+    let part = s.disk.free.part_now(wide)
+    let bar = if !has_bar(s, part) { 0.0 } else if wide { BAR } else { N_BAR }
     let shown = if bar > 0.0 { ui.Rect { h: at.h - bar - t.foot, ..at } } else { at }
     let foot = if bar > 0.0 { 0.0 } else { t.foot }
-    let part = s.disk.free.part_now(wide)
     let side = if wide { sp.surface_pad } else { N_SIDE }
     let room = at.w - 2.0 * side
     let split = wide && s.disk.free.report is .Some(_)
@@ -79,7 +81,7 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
                 }
             }
         }
-        if bar > 0.0 { marked_bar(mut v, s, t, at.w, bar, side, wide) }
+        if bar > 0.0 { marked_bar(mut v, s, part, t, at.w, bar, side, wide) }
     }
 }
 
@@ -89,8 +91,13 @@ priv fn height_of(list: Vec<(Piece, f32)>) -> f32 {
     (h - GAP).max(0.0)
 }
 
-/// Whether there is something under the page: what is marked, or how far what was confirmed is.
-priv fn has_bar(s: vstack.page.State) -> bool { s.disk.free.deleting() is .Some(_) || !s.disk.free.marked.is_empty() }
+/// Whether there is something under the page: what is marked or can be emptied, or how far what was confirmed is.
+priv fn has_bar(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>) -> bool {
+    if s.disk.free.deleting() is .Some(_) { return true }
+    if part == .Some(.Bin) { return if s.disk.free.report is .Some(own) { !own.bin.is_empty() } else { false } }
+    if s.disk.free.is_moving(part) { return !s.disk.free.marked_huge().is_empty() }
+    !s.disk.free.marked_things().is_empty()
+}
 
 priv fn title(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, t: vstack.kit.theme.Theme, room: f32, wide: bool) {
     let sp = t.space
@@ -172,6 +179,7 @@ priv fn pieces(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, w
     if now is .Gone { out.push(if own.gone.is_empty() { (.Empty, 80.0) } else { (.Gone, vstack.kit.lists.height([gone_height(one, w, wide) for one in own.gone], 0.0)) }); return out }
     let things = shown_things(own, now)
     if !things.is_empty() { out.push((.List, vstack.kit.lists.height([thing_height(one, w, wide) for one in things], 0.0))) } else if own.failed is .None { out.push((.Empty, 80.0)) }
+    if vstack.page.disk_free.things_of(own, now).len() > things.len() { out.push((.More, TEXT.line)) }
     if now is .Agents { let looks = eyes(own); for i in 0..looks.len() { out.push((.Eye(i), eye_height(looks[i], w))) } }
     let kept = kept_of(own, now)
     if !kept.is_empty() { out.push((.Stays, stays_height(now, kept, w, wide))) }
@@ -203,7 +211,8 @@ priv fn column(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: Opti
             .Name => vstack.kit.controls.line(mut v, "name", vstack.page.disk_free_words.name(now), sp.title_small.size, vstack.kit.metrics.SEMIBOLD, t.ink, sp.title_small.line),
             .About => vstack.kit.prose.draw(mut v, "about", vstack.page.disk_free_words.about(now), TEXT, REGULAR, t.quiet, w),
             .List => things(mut v, s, shown_things(own, now), t, w, h, wide),
-            .Empty => v.col("empty", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => say(mut v, "text", if now is .Gone { "Nothing yet" } else { "Nothing here can go now" }, TEXT, REGULAR, t.quiet) },
+            .Empty => v.col("empty", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => vstack.kit.prose.draw(mut v, "text", vstack.page.disk_free_words.empty(now, own.huge_unread), TEXT, REGULAR, t.quiet, w) },
+            .More => say(mut v, "more", "and ${vstack.view.format_count((vstack.page.disk_free.things_of(own, now).len() - shown_things(own, now).len()).to_i64())} more, all of them smaller", SMALL, REGULAR, t.quiet),
             .Eye(i) => eye(mut v, i, eyes(own)[i], t, w, h),
             .Stays => stays(mut v, s, now, kept_of(own, now), t, w, h, wide),
             .Copies => copies(mut v, own, t, w, h),
@@ -238,6 +247,12 @@ priv fn shelf_rows(own: vstack.contracts.FreeReport) -> Vec<(str, str, Vec<(vsta
     let safe: Vec<(vstack.page.disk_free.Part, str)> = [(part, vstack.page.disk_words.size(vstack.page.disk_free.sum(vstack.page.disk_free.things_of(own, part)))) for part in [vstack.page.disk_free.Part.Temp, .Agents, .Packages]]
     let out: Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> = []
     if own.looked_at is .Some(_) { out.push(("Safe to delete", vstack.page.disk_words.size(vstack.page.disk_free.sum(own.things)), move safe)) }
+    if own.looked_at is .Some(_) && own.failed is .None {
+        let huge = if own.huge_unread { "—" } else { vstack.page.disk_words.size(vstack.page.disk_free.sum(own.huge)) }
+        let bin = vstack.page.disk_words.size(vstack.page.disk_free.sum(own.bin))
+        let both = vstack.page.disk_words.size(vstack.page.disk_free.sum(own.huge) + vstack.page.disk_free.sum(own.bin))
+        out.push(("Look first", both, [(.Huge, huge), (.Bin, bin)]))
+    }
     if !own.gone.is_empty() { out.push(("Already gone", "", [(.Gone, "")])) }
     move out
 }
@@ -306,8 +321,11 @@ priv fn narrow_group(mut v: ui.View<vstack.page.Msg>, i: u64, part: vstack.page.
 
 priv fn narrow_words(own: vstack.contracts.FreeThing) -> str { "${own.why}. ${vstack.page.disk_free_words.returns(own.back)}" }
 
+priv fn is_looked_at(own: vstack.contracts.FreeThing) -> bool { own.group is .Huge || own.group is .Bin }
+
 priv fn thing_height(own: vstack.contracts.FreeThing, w: f32, wide: bool) -> f32 {
     if wide { return LINE }
+    if is_looked_at(own) { return 20.0 + HEAD + 2.0 * SMALL.line }
     20.0 + HEAD + vstack.kit.prose.height(narrow_words(own), SMALL, REGULAR, w - EDGES - N_TICK - 8.0)
 }
 
@@ -316,7 +334,10 @@ priv fn things(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, list: Vec<
         for i in 0..list.len() {
             let own = list[i]
             let on = s.disk.free.is_marked(own.id)
-            vstack.kit.lists.row(mut v, i, thing_height(own, w, wide), i > 0u64, t) { mut v => if wide { thing(mut v, own, on, t, w - EDGES) } else { narrow_thing(mut v, own, on, t, w - EDGES) } }
+            vstack.kit.lists.row(mut v, i, thing_height(own, w, wide), i > 0u64, t) { mut v =>
+                if is_looked_at(own) { if wide { first_thing(mut v, s, own, on, t, w - EDGES) } else { narrow_first(mut v, s, own, on, t, w - EDGES) }; return }
+                if wide { thing(mut v, own, on, t, w - EDGES) } else { narrow_thing(mut v, own, on, t, w - EDGES) }
+            }
         }
     }
 }
@@ -351,6 +372,45 @@ priv fn narrow_thing(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.Free
             say(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink)
         }
         vstack.kit.prose.draw(mut v, "why", narrow_words(own), SMALL, REGULAR, t.quiet, inner)
+    }
+}
+
+// ---------------------------------------------------------------- what is looked at first
+
+/// A huge file is marked; what is in the bin only goes all at once, so it has its kind instead.
+priv fn lead(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.FreeThing, on: bool, side: f32, t: vstack.kit.theme.Theme) {
+    if own.group is .Huge { tick(mut v, own, on, side, t); return }
+    v.col("kind", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v => vstack.kit.controls.glyph(mut v, "icon", if own.why == "" { vstack.kit.icon.FILE } else { vstack.kit.icon.FOLDER }, 16.0, t.quiet) }
+}
+
+priv fn first_thing(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.FreeThing, on: bool, t: vstack.kit.theme.Theme, w: f32) {
+    lead(mut v, own, on, TICK, t)
+    vstack.kit.controls.gap_w(mut v, "gap", 8.0)
+    let button = if own.group is .Huge { N_TICK + 4.0 } else { 0.0 }
+    let words = w - TICK - 8.0 - WHEN - SIZE - 8.0 - button
+    v.col("words", ui.Box { w: .Fixed(words), h: .Hug }) { mut v =>
+        say_in(mut v, "name", own.name, TEXT, MEDIUM, t.ink, words - 16.0)
+        say_in(mut v, "place", own.place, SMALL, REGULAR, t.quiet, words - 16.0)
+    }
+    v.col("when", ui.Box { w: .Fixed(WHEN), h: .Hug }) { mut v => say_in(mut v, "text", vstack.page.disk_free_words.when_text(own, s.now_ms), TEXT, REGULAR, t.quiet, WHEN - 12.0) }
+    vstack.page.disk_parts.say_right(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink, SIZE)
+    if own.group is .Bin { return }
+    vstack.kit.controls.gap_w(mut v, "gap2", 12.0)
+    vstack.kit.controls.icon_button(mut v, "show", "Show ${own.name} in its folder", vstack.kit.icon.FOLDER_OPEN, N_TICK, t.quiet, vstack.kit.controls.Skin.ghost(t, t.stat, t.shape.control_at(N_TICK)), .Place(.Open(own.path.clone())))
+}
+
+priv fn narrow_first(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, own: vstack.contracts.FreeThing, on: bool, t: vstack.kit.theme.Theme, w: f32) {
+    let inner = w - N_TICK - 8.0
+    lead(mut v, own, on, N_TICK, t)
+    vstack.kit.controls.gap_w(mut v, "gap", 4.0)
+    v.col("words", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+        v.row("first", ui.Box { w: .Fixed(inner), h: .Fixed(HEAD) }) { mut v =>
+            say_in(mut v, "name", own.name, TEXT, MEDIUM, t.ink, inner - 74.0)
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            say(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink)
+        }
+        say_in(mut v, "when", vstack.page.disk_free_words.when_text(own, s.now_ms), SMALL, REGULAR, t.quiet, inner)
+        say_in(mut v, "place", own.place, SMALL, REGULAR, t.quiet, inner)
     }
 }
 
@@ -561,7 +621,7 @@ priv fn Notice.buttons(n: Notice, mut v: ui.View<vstack.page.Msg>, base: ui.Colo
 }
 
 /// What is marked in every group and the button that asks once more. While it goes, how far it is.
-priv fn marked_bar(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32, h: f32, side: f32, wide: bool) {
+priv fn marked_bar(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, t: vstack.kit.theme.Theme, w: f32, h: f32, side: f32, wide: bool) {
     let sp = t.space
     let .Some(own) = s.disk.free.report else { return }
     v.col("bar", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.page) }) }) { mut v =>
@@ -578,11 +638,13 @@ priv fn marked_bar(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vst
             }
             return
         }
-        let things = s.disk.free.marked_things()
+        let emptying = part == .Some(.Bin)
+        let moving = s.disk.free.is_moving(part)
+        let things = if emptying { own.bin.clone() } else if moving { s.disk.free.marked_huge() } else { s.disk.free.marked_things() }
         let bytes = vstack.page.disk_free.sum(things)
         let size = vstack.page.disk_words.size(bytes)
-        let count = "${things.len()} marked"
-        let after = if own.free > 0 { "leaves ${vstack.page.disk_words.size(own.free + bytes)} free" } else { "" }
+        let count = if emptying { "${things.len()} in the bin" } else { "${things.len()} marked" }
+        let after = if emptying { if own.free > 0 { "leaves ${vstack.page.disk_words.size(own.free + bytes)} free" } else { "" } } else if moving { "goes to the Recycle Bin" } else if own.free > 0 { "leaves ${vstack.page.disk_words.size(own.free + bytes)} free" } else { "" }
         v.row("line", ui.Box { w: .Fixed(w), h: .Fixed(h - 1.0), align: .Center, gap: 8.0, style }) { mut v =>
             if wide {
                 say(mut v, "count", count, TEXT, MEDIUM, t.ink)
@@ -596,9 +658,15 @@ priv fn marked_bar(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vst
             v.spacer("rest", .Fill, .Fixed(1.0))
             let tall = sp.pressed(sp.control)
             let round = t.shape.control_at(tall)
-            if wide { vstack.kit.controls.text_button(mut v, "none", "Unmark all", "Unmark all", tall, sp.control_pad, t.ink, vstack.kit.controls.Skin.ghost(t, t.page, round), act(.Unmark)) }
-            let words = "Delete $size…"
-            vstack.kit.controls.text_button(mut v, "delete", words, words, tall, sp.control_pad, if t.dark { t.page } else { t.primary_ink }, vstack.kit.controls.Skin.destructive(t, round), act(.Ask(v.scope_id().child("delete").child("hit"))))
+            if wide && !emptying { vstack.kit.controls.text_button(mut v, "none", "Unmark all", "Unmark all", tall, sp.control_pad, t.ink, vstack.kit.controls.Skin.ghost(t, t.page, round), act(.Unmark)) }
+            if moving {
+                let words = "Move to the bin…"
+                vstack.kit.controls.text_button(mut v, "move", words, words, tall, sp.control_pad, t.primary_ink, vstack.kit.controls.Skin.primary(t, round), act(.AskMove(v.scope_id().child("move").child("hit"))))
+                return
+            }
+            let words = if emptying { "Empty the bin…" } else { "Delete $size…" }
+            let opener = v.scope_id().child("delete").child("hit")
+            vstack.kit.controls.text_button(mut v, "delete", words, words, tall, sp.control_pad, if t.dark { t.page } else { t.primary_ink }, vstack.kit.controls.Skin.destructive(t, round), act(if emptying { .AskEmpty(opener) } else { .Ask(opener) }))
         }
     }
 }
@@ -607,15 +675,24 @@ priv const ASKED: f32 = 52.0
 
 /// Asks once more with everything that goes in sight, over the page.
 pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
-    let list = s.disk.free.marked_things()
-    if !s.disk.free.open || list.is_empty() { return }
+    let all = s.disk.free.asked_things()
+    if !s.disk.free.open || all.is_empty() { return }
+    let list: Vec<vstack.contracts.FreeThing> = [all[i].clone() for i in 0u64..std.num.min(all.len(), MOST_THINGS)]
     let w = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, t.space)
     let tall = vstack.kit.lists.height([ASKED for _ in list], 0.0)
+    let size = vstack.page.disk_words.size(vstack.page.disk_free.sum(all))
+    let what = s.disk.free.asking
+    let (title, about, button) = match what {
+        .Delete => ("Delete ${vstack.page.disk_free_words.count_text(all)}?", vstack.page.disk_free_words.confirm_text(all), "Delete $size"),
+        .Move => ("Move ${vstack.page.disk_free_words.files_text(all)} to the Recycle Bin?", vstack.page.disk_free_words.move_text(all), "Move to the bin"),
+        .Empty => (vstack.page.disk_free_words.empty_title(), vstack.page.disk_free_words.empty_text(all), "Empty the bin"),
+    }
+    let look: vstack.page.dialog.Look = if what is .Move { .Primary } else { .Destructive }
     vstack.page.dialog.draw(mut v, vstack.page.dialog.Frame {
-        title: "Delete ${vstack.page.disk_free_words.count_text(list)}?", about: vstack.page.disk_free_words.confirm_text(list), body: tall, maximizable: false, wrong: s.disk.free.wrong.clone()
+        title, about, body: tall, maximizable: false, wrong: s.disk.free.wrong.clone()
         buttons: [
             vstack.page.dialog.Button { text: "Cancel", look: .Plain, msg: .Close }
-            vstack.page.dialog.Button { text: "Delete ${vstack.page.disk_words.size(vstack.page.disk_free.sum(list))}", look: .Destructive, msg: act(.Confirm), waits: s.disk.free.sending }
+            vstack.page.dialog.Button { text: button, look, msg: act(.Confirm), waits: s.disk.free.sending }
         ]
     }, t) { mut v =>
         vstack.kit.lists.frame(mut v, "list", w, tall, t, t.dialog) { mut v =>
@@ -625,7 +702,7 @@ pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.k
                     let room = w - EDGES - MARGIN - SIZE - 8.0
                     v.col("words", ui.Box { w: .Fixed(room + 8.0), h: .Hug }) { mut v =>
                         say_in(mut v, "name", own.name, TEXT, MEDIUM, t.ink, room)
-                        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.back), SMALL, REGULAR, t.quiet, room)
+                        say_in(mut v, "back", if is_looked_at(own) { own.place.clone() } else { vstack.page.disk_free_words.returns(own.back) }, SMALL, REGULAR, t.quiet, room)
                     }
                     vstack.page.disk_parts.say_right(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink, SIZE)
                 }

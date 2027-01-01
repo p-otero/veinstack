@@ -1,0 +1,91 @@
+/// The files that take a lot. Which folders can have one is in what the engine keeps, so only those are listed.
+namespace vstack.disk
+
+/// A file from this size on is a huge one.
+pub const HUGE_BYTES: u64 = 1_073_741_824
+
+/// Folders right in a disk that belong to Windows and to the programs, which have their own tools.
+priv const SYSTEM_FOLDERS: str = "|windows|windows.old|program files|program files (x86)|programdata|$$recycle.bin|system volume information|recovery|"
+/// Files right in a disk that Windows keeps for itself.
+priv const SYSTEM_FILES: str = "|pagefile.sys|hiberfil.sys|swapfile.sys|"
+
+@derive(Eq, Show)
+pub struct Huge {
+    pub path: str,
+    pub bytes: u64,
+    /// The later of when it was made and when it changed.
+    pub newest: i64,
+}
+
+pub struct HugeFiles {
+    /// Some disk has been read by the engine: without that it does not know which folders to look in.
+    pub read: bool,
+    /// The biggest first.
+    pub files: Vec<Huge>,
+}
+
+/// Whether a file is never offered: it is of Windows, of a program, of git, a disk of WSL or Docker, or in `never`.
+pub fn is_not_offered(path: str, never: Vec<str>) -> bool {
+    let own = std.text.ascii_lower_str(plain(path))
+    if own.len() < 4 || own.byte(1) != ':' || own.byte(2) != '\\' { return true }
+    let below = own[3..].clone()
+    let steps: Vec<str> = [step.clone() for step in below.split("\\")]
+    if steps.is_empty() { return true }
+    let first = steps[0].clone()
+    if steps.len() > 1u64 && SYSTEM_FOLDERS.contains("|$first|") { return true }
+    let name = steps[steps.len() - 1u64].clone()
+    if steps.len() == 1u64 && SYSTEM_FILES.contains("|$name|") { return true }
+    if name.ends_with(".vhdx") || name.ends_with(".vhd") { return true }
+    if steps.any({ step => step == ".git" || step == "." || step == ".." || step.is_empty() }) || own.contains("\\steamapps\\common\\") { return true }
+    never.any({ folder => is_within(folder, own) })
+}
+
+/// The folders whose own files add up to a huge one, by what the engine keeps of one disk.
+priv fn full_folders(mut tree: Tree) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < tree.head.count {
+        let run = tree.run(at)?
+        for i in 0..run.len() {
+            let folder = run[i]
+            if folder.id == 0 || folder.is_denied() || folder.own + folder.shared_bytes() < HUGE_BYTES { continue }
+            out.push(tree.path((at + i).to_u32())?)
+        }
+        at += run.len()
+        tree.forget()
+    }
+    out
+}
+
+/// The huge files of every disk that has been read.
+pub fn huge_files(home: str, never: Vec<str>) -> HugeFiles needs { DiskSystem, std.sys.Fs, std.sys.Clock } fails { DiskError } {
+    let out = HugeFiles { read: false, files: [] }
+    for disk in DiskSystem.disks() {
+        let folders: Option<Vec<str>> = .None
+        for _ in 0..TRIES {
+            let .Some(tree) = open_settled(home, disk.name) else { break }
+            let read: Result<Vec<str>, std.sys.IoError> = try full_folders(mut tree)
+            let settled = is_same(mut tree)
+            Tree.close(move tree)
+            if !settled { continue }
+            match move read {
+                .Ok(found) => { folders = .Some(found.clone()); break }
+                .Err(e) => fail not_known("what is known of ${disk.root} cannot be read: $e"),
+            }
+        }
+        let .Some(found) = folders else { continue }
+        out.read = true
+        for folder in found {
+            // One that went after the engine saw it has nothing.
+            let listed: Result<Vec<Thing>, DiskError> = try DiskSystem.things(folder)
+            let .Ok(things) = listed else { continue }
+            for one in things {
+                if !(one.is is .File) || one.bytes < HUGE_BYTES { continue }
+                let path = part(folder, one.name)
+                if !is_not_offered(path, never) { out.files.push(Huge { path, bytes: one.bytes, newest: one.newest }) }
+            }
+        }
+    }
+    out.files.sort_by({ a, b => if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { a.path.cmp(b.path) } })
+    out
+}

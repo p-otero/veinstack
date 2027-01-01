@@ -1,0 +1,81 @@
+namespace vstack.boarddata
+
+/// A computer with one empty Recycle Bin, a folder of the test, that takes 1 GB.
+priv layer TestBin(bin: str): vstack.disk.DiskSystem needs { vstack.disk.DiskSystem, std.sys.Fs } {
+    fn bins() -> Vec<str> { [bin.clone()] }
+    fn bin_limit(_root: str) -> Option<u64> { .Some(1_073_741_824) }
+    fn to_bin(path: str) fails { vstack.disk.DiskError } {
+        let name = folder_name(path)
+        let moved: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.rename(path, "$bin\\$$R$name")?
+            std.sys.Fs.write_atomic("$bin\\$$I$name", written(path).view_of())?
+        }
+        if moved is .Err(_) { fail vstack.disk.DiskError { message: "the test could not move it" } }
+    }
+    ..
+}
+
+/// What Windows writes about a thing of 4 bytes that was at `from`.
+priv fn written(from: str) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    raw.push_u64_le(2)
+    raw.push_u64_le(4)
+    raw.push_u64_le(135_379_296_000_000_000)
+    let name = std.utf16.utf8_to_utf16(from)
+    name.push(0)
+    for byte in 0..4 { raw.push((name.len() >> (8 * byte) & 0xff).to_u8()) }
+    for unit in name { raw.push((unit & 0xff).to_u8()); raw.push((unit >> 8).to_u8()) }
+    raw
+}
+
+priv fn as_huge(place: FreePlace, path: str) -> vstack.contracts.FreeThing needs { vstack.disk.DiskSystem } fails { vstack.disk.DiskError } {
+    let now = vstack.disk.thing_at(path)?
+    let .Some(own) = now else { fail vstack.disk.DiskError { message: "the test made no file" } }
+    huge_thing(place.homes, vstack.disk.Huge { path: path.clone(), bytes: own.bytes, newest: own.newest })
+}
+
+test "a huge file goes to the bin as it was listed, and the bin is emptied of what was seen in it and no more" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows } {
+        let dir = std.r#test.TempDir.with_prefix("vsfirst")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = windows_path(dir.path())
+        let bin = "$base\\bin"
+        std.sys.Fs.make_dir_all(bin)?
+        write_in("$base\\files\\film.mov", "film")?
+        write_in("$base\\files\\changed.iso", "iso")?
+        write_in("$base\\files\\never.bin", "x")?
+        let homes = vstack.disk.Homes { user: "$base\\user", local: "$base\\user\\AppData\\Local", temp: "$base\\user\\AppData\\Local\\Temp" }
+        let place = FreePlace { home: "$base\\home", t3_state: "$base\\t3\\userdata\\statev2.sqlite", homes }
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), TestBin(bin) } {
+            let huge: Vec<vstack.contracts.FreeThing> = [as_huge(place, "$base\\files\\film.mov")?, as_huge(place, "$base\\files\\changed.iso")?]
+            write_free(place.home, "free.json", FreeSeen { looked_at: .Some(1), huge: huge.clone() })?
+            write_in("$base\\files\\changed.iso", "another iso altogether")?
+
+            // Nothing that is not in the list, and nothing of it by the way that deletes for good.
+            let unknown: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try move_huge(place, ["$base\\files\\never.bin"], progress, stopping)
+            assert unknown is .Err(_)
+            let deleted: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try delete_free(place, [huge[0].id.clone()], progress, stopping)
+            assert deleted is .Err(_) && is_at("$base\\files\\film.mov")
+
+            let done = move_huge(place, [huge[0].id.clone(), huge[1].id.clone()], progress, stopping)?
+            assert ["${one.name} ${one.count} ${one.stayed}" for one in done] == ["film.mov 1 ", "changed.iso 0 it has changed since it was listed"]
+            assert !is_at("$base\\files\\film.mov") && is_at("$base\\files\\changed.iso") && is_at("$base\\files\\never.bin")
+            let after = free_report(place, progress)
+            assert after.huge.len() == 1 && after.huge[0].name == "changed.iso" && after.latest == 2
+            assert after.bin.len() == 1 && after.bin[0].name == "film.mov" && after.bin[0].bytes == 4
+
+            // What arrives after the person looked stays in the bin.
+            std.sys.Fs.write_atomic("$bin\\$$Rlate", b"late")?
+            std.sys.Fs.write_atomic("$bin\\$$Ilate", written("$base\\files\\late.txt").view_of())?
+            let emptied = empty_bin(place, [after.bin[0].id.clone()], progress, stopping)?
+            assert emptied.len() == 1 && emptied[0].count == 1 && emptied[0].bytes == 4 && emptied[0].stayed == ""
+            assert !is_at("$bin\\$$Rfilm.mov") && !is_at("$bin\\$$Ifilm.mov") && is_at("$bin\\$$Rlate")
+            let last = free_report(place, progress)
+            assert last.bin.len() == 1 && last.bin[0].name == "late.txt" && last.gone[0].name == "Recycle Bin"
+        }
+    } }
+}
