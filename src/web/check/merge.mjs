@@ -261,6 +261,26 @@ for (const known of [true, false]) {
     own.stays(quiet, "did not say where its work is", "--no-merge")
     own.close()
   })
+  story(`shared: what others brought to main is not the work of the agent, ${said}`, () => {
+    const own = sharing(`bight${mark}`, `B${mark}`, known)
+    const other = (name) => { own.git("checkout", "-qb", name); own.write(own.root, `${name}.txt`, "other\n"); own.git("checkout", "-q", "main"); own.git("merge", "-q", "--no-ff", name) }
+    // The agent works in a branch that it does not say, and no check has passed on it.
+    const lost = (key, number, chat, branch, why) => {
+      own.write(own.tree(branch), `${key}.txt`, "mine\n"); own.report(own.root, chat, key, number)
+      same(own.branch(key, number), "main", "it recorded main"); own.stays(key, why, `vstack attempt update ${key}-${number} --branch`, "--no-merge")
+      own.ok("attempt", "update", `${key}-${number}`, "--branch", branch, "--add-commit", own.git("rev-parse", branch)); own.lands(key, branch)
+    }
+    const repair = (name, arrives, why) => {
+      const key = own.add(name), chat = own.hand(key, "A1", ["--worktree"]), kept = own.tree(`feat/${name}`); own.write(kept, `${name}.txt`, "1\n"); own.report(kept, chat, key, "A1")
+      own.ok("task", "reject", key, "--comment", "more"); const second = own.hand(key, "A2"); arrives(`feat/${name}`); lost(key, "A2", second, `fix/${name}`, why)
+    }
+    repair("joined", (first) => own.git("merge", "-q", "--no-ff", first), "did not say where its work is")
+    repair("forward", (first) => own.git("merge", "-q", "--ff-only", first), "did not say where its work is")
+    repair("waiting", () => other("one"), "on feat/waiting is not in main")
+    const only = own.add("only"), chat = own.hand(only, "A1"); other("two"); lost(only, "A1", chat, "fix/only", "did not say where its work is")
+    const main = own.add("main"), on = own.hand(main, "A1"); other("three"); own.write(own.root, "main.txt", "1\n"); own.report(own.root, on, main, "A1")
+    has(own.ok("merge", main, "--said", "vale"), "is DONE", "already"); own.close()
+  })
 }
 story("shared: a yes alone closes nothing whose place nobody said", () => {
   const own = sharing("cape", "CP", true)
