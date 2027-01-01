@@ -36,6 +36,9 @@ priv struct Choice {
     head: vstack.page.inbox_parts.Flow
     label: f32
     label_h: f32
+    name: str
+    detail_name: str
+    why_name: str
     h: f32
 }
 
@@ -67,14 +70,20 @@ priv fn chip_width(id: str, sp: vstack.kit.theme.Space) -> f32 { vstack.kit.mark
 
 priv fn words(text: str, face: u8) -> f32 { vstack.kit.metrics.width(text, TEXT.size, face) }
 
-priv fn choice(option: vstack.contracts.QuestionOptionView, why: Option<str>, room: f32, sp: vstack.kit.theme.Space) -> Choice {
-    let label = words(option.label, MEDIUM).min(room)
-    let label_h = vstack.kit.prose.height(option.label, TEXT, MEDIUM, label)
-    let sizes: Vec<(f32, f32)> = [(label, label_h)]
+priv fn choice(s: vstack.page.State, option: vstack.contracts.QuestionOptionView, why: Option<str>, room: f32, sp: vstack.kit.theme.Space) -> Choice {
+    let voice = vstack.page.paper.Voice { kind: TEXT, face: MEDIUM, links: false }
+    let at_room = vstack.page.paper.said(s, option.label, room, voice, sp)
+    let natural = at_room.widest().ceil()
+    let label = if at_room.long() <= 1u64 && natural <= room { natural.max(0.0) } else { room }
+    let label_sheet = if label == room { at_room } else { vstack.page.paper.said(s, option.label, label, voice, sp) }
+    let sizes: Vec<(f32, f32)> = [(label, label_sheet.height())]
     if why is .Some(_) { sizes.push((vstack.kit.marks.pill_width(RECOMMENDED, false, sp), PILL)) }
     let head = vstack.page.inbox_parts.Flow.of(sizes, sp.inline, sp.inline, room)
-    let under = vstack.page.inbox_parts.stacked([head.h, vstack.kit.prose.height(option.detail ?? "", TEXT, REGULAR, room), vstack.kit.prose.height(why ?? "", TEXT, REGULAR, room)], sp.inline)
-    Choice { head, label, label_h, h: under + 2.0 * (sp.item_pad_y + 1.0) }
+    let rest = vstack.page.paper.Voice { kind: TEXT, face: REGULAR, links: false }
+    let detail = vstack.page.paper.said(s, option.detail ?? "", room, rest, sp)
+    let reason = vstack.page.paper.said(s, why ?? "", room, rest, sp)
+    let under = vstack.page.inbox_parts.stacked([head.h, detail.height(), reason.height()], sp.inline)
+    Choice { head, label, label_h: label_sheet.height(), name: label_sheet.plain(), detail_name: detail.plain(), why_name: reason.plain(), h: under + 2.0 * (sp.item_pad_y + 1.0) }
 }
 
 /// Why the option is recommended; empty when it is and nobody said why.
@@ -93,8 +102,10 @@ priv fn context_of(question: vstack.contracts.QuestionView) -> str { vstack.doma
 
 /// The card of `question`, `w` wide.
 pub fn plan(s: vstack.page.State, question: vstack.contracts.QuestionView, coordinator: str, w: f32, sp: vstack.kit.theme.Space, kind: vstack.kit.theme.Type) -> Card {
-    let draft = s.inbox.drafts.get(question.id)
-    let view = vstack.view.QuestionCard.of(question, coordinator, draft, s.now_ms)
+    let own = question.clone()
+    own.title = vstack.domain.plain_line(question.title)
+    let draft = s.inbox.drafts.get(own.id)
+    let view = vstack.view.QuestionCard.of(own.clone(), coordinator, draft, s.now_ms)
     let room = w - 2.0 * (sp.surface_pad + 1.0)
     let chip_sizes: Vec<(f32, f32)> = [(chip_width(id, sp), PILL) for id in view.blocks]
     let chips = vstack.page.inbox_parts.Flow.of(chip_sizes, sp.items, sp.items, room)
@@ -105,26 +116,28 @@ pub fn plan(s: vstack.page.State, question: vstack.contracts.QuestionView, coord
         meta.push((chips_w, chips.h))
     }
     meta.push((words(view.asked, REGULAR), TEXT.line))
-    let open = s.inbox.open.contains(question.id)
+    let open = s.inbox.open.contains(own.id)
+    let text = context_of(own)
+    let sheet = vstack.page.paper.said(s, text, room, vstack.page.paper.Voice { kind: TEXT, face: REGULAR }, sp)
     // One line more is not worth the press that shows it.
-    let folds = view.folds && vstack.kit.metrics.lines(context_of(question), TEXT.size, REGULAR, room).len() > CONTEXT_LINES + 1u64
-    let context = vstack.page.inbox_parts.clamped_height(context_of(question), room, if folds && !open { CONTEXT_LINES } else { ALL })
-        + (if folds { sp.inline + TEXT.line } else { 0.0 })
-    let thumbs: Vec<(f32, f32)> = [(THUMB_W, THUMB_H + sp.inline + META.line) for _ in question.pictures]
+    let folds = view.folds && sheet.long() > CONTEXT_LINES + 1u64
+    if folds && !open { sheet.cut(CONTEXT_LINES) }
+    let context = sheet.height() + (if folds { sp.inline + TEXT.line } else { 0.0 })
+    let thumbs: Vec<(f32, f32)> = [(THUMB_W, THUMB_H + sp.inline + META.line) for _ in own.pictures]
     let inner = room - 2.0 * (sp.item_pad_x + 1.0) - RADIO - sp.items
     let pill = (vstack.kit.marks.pill_width(view.ready ?? "", false, sp) + CHECK + sp.inline).min(room)
     let card = Card {
-        question: question.clone(), coordinator: "$coordinator", picked: match draft { .Some(own) => own.option.clone(), .None => .None }
-        open, folds, refusal: s.inbox.own.refusal(question.id), live: s.inbox.live, view: move view
+        question: own.clone(), coordinator: "$coordinator", picked: match draft { .Some(own) => own.option.clone(), .None => .None }
+        open, folds, refusal: s.inbox.own.refusal(own.id), live: s.inbox.live, view: move view
         plan: Plan {
-            room, title: vstack.kit.prose.height(question.title, title_type(sp), vstack.kit.metrics.SEMIBOLD, room)
+            room, title: vstack.kit.prose.height(own.title, title_type(sp), vstack.kit.metrics.SEMIBOLD, room)
             meta: vstack.page.inbox_parts.Flow.of(meta, sp.inline, sp.inline, room), chips, chips_w, context, pictures: vstack.page.inbox_parts.Flow.of(thumbs, sp.items, sp.items, room), choices: [], field: 0.0, refusal: 0.0
             ready: vstack.page.inbox_parts.Flow { spots: [], h: 0.0 }, pill, h: 0.0
         }
     }
-    for option in question.options { card.plan.choices.push(choice(option, why(question, card.view, option.id), inner, sp)) }
+    for option in own.options { card.plan.choices.push(choice(s, option, why(own, card.view, option.id), inner, sp)) }
     card.plan.field = vstack.page.area.height(s, spec(card, sp, room), sp, kind)
-    card.plan.refusal = vstack.kit.prose.height(card.refusal ?? "", TEXT, REGULAR, room)
+    card.plan.refusal = vstack.page.paper.said(s, card.refusal ?? "", room, vstack.page.paper.Voice { kind: TEXT, face: REGULAR }, sp).height()
     if card.view.ready is .Some(_) {
         card.plan.ready = vstack.page.inbox_parts.Flow.of([(pill, PILL), (vstack.page.inbox_parts.button_width(CLEAR, sp, false), sp.control_small)], sp.items, sp.items, room)
     }
@@ -179,9 +192,12 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, c: Card, g: v
             meta(mut v, c, g, t)
             if p.context > 0.0 { context(mut v, s, c, context_of(c.question), g, t) }
             if !c.question.pictures.is_empty() { pictures(mut v, s, c, g, t) }
-            if !p.choices.is_empty() { options(mut v, c, card, g, top, t) }
+            if !p.choices.is_empty() { options(mut v, s, c, card, g, top, t) }
             field(mut v, s, c, card, g, top, move next, t, kind)
-            if c.refusal is .Some(text) { vstack.page.places.prose(mut v, s, "refusal", text, TEXT, REGULAR, t.tint(.Destructive).solid, p.room, moving, c.question.id) }
+            if c.refusal is .Some(text) {
+                let sheet = vstack.page.paper.said(s, text, p.room, vstack.page.paper.Voice { kind: TEXT, face: REGULAR, ink: .Some(t.tint(.Destructive).solid) }, sp)
+                vstack.page.paper.show(mut v, s, "refusal", sheet, moving, t.stat, c.question.id)
+            }
             if c.view.ready is .Some(text) { ready(mut v, c, text, card, g, t) }
         }
     }
@@ -218,8 +234,10 @@ priv fn chips(mut v: ui.View<vstack.page.Msg>, c: Card, t: vstack.kit.theme.Them
 
 priv fn context(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, c: Card, text: str, g: vstack.page.inbox_parts.Sight, t: vstack.kit.theme.Theme) {
     let p = c.plan
+    let sheet = vstack.page.paper.said(s, text, p.room, vstack.page.paper.Voice { kind: TEXT, face: REGULAR }, t.space)
+    if c.folds && !c.open { sheet.cut(CONTEXT_LINES) }
     v.col("context", ui.Box { w: .Fixed(p.room), h: .Fixed(p.context), gap: t.space.inline }) { mut v =>
-        vstack.page.places.prose(mut v, s, "text", text, TEXT, REGULAR, t.ink, p.room, t.scrolling(g.place), c.question.id, if c.folds && !c.open { CONTEXT_LINES } else { ALL })
+        vstack.page.paper.show(mut v, s, "text", sheet, t.scrolling(g.place), t.stat, c.question.id)
         if c.folds {
             let word = if c.open { "Show less" } else { "Show all" }
             vstack.page.inbox_parts.link(mut v, g, "more", "$word: ${c.question.title}", word, p.room, t.stat, t, .Inbox(.Unfold("${c.question.id}")), if c.open { ui.EXPANDED } else { 0u8 })
@@ -262,13 +280,13 @@ priv fn field_top(c: Card, top: f32, sp: vstack.kit.theme.Space) -> f32 {
     top + c.plan.h - sp.surface_pad - 1.0 - vstack.page.inbox_parts.stacked([c.plan.field, c.plan.refusal, c.plan.ready.h], sp.items)
 }
 
-priv fn options(mut v: ui.View<vstack.page.Msg>, c: Card, card: ui.Id, g: vstack.page.inbox_parts.Sight, top: f32, t: vstack.kit.theme.Theme) {
+priv fn options(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, c: Card, card: ui.Id, g: vstack.page.inbox_parts.Sight, top: f32, t: vstack.kit.theme.Theme) {
     let at = field_top(c, top, t.space)
     let next = vstack.page.Msg.Piece(.Land("${g.area.name}", g.reveal(at, at + c.plan.field), field_id(card, c.question.id)))
     v.col("options", ui.Box { w: .Fixed(c.plan.room), h: .Hug, gap: t.space.items }) { mut v =>
         v.describe(0u8, "Answer to ${c.question.title}")
         let group = v.scope_id()
-        for i in 0..c.question.options.len() { option(mut v, c, i, group, g, next, t) }
+        for i in 0..c.question.options.len() { option(mut v, s, c, i, group, g, next, t) }
     }
 }
 
@@ -276,7 +294,7 @@ priv fn Card.is_picked(c: Card, at: u64) -> bool { c.picked is .Some(own) && own
 
 priv fn pick(c: Card, at: u64) -> vstack.page.Msg { .Inbox(.Pick("${c.question.id}", "${c.question.options[at].id}")) }
 
-priv fn option(mut v: ui.View<vstack.page.Msg>, c: Card, at: u64, group: ui.Id, g: vstack.page.inbox_parts.Sight, leave: vstack.page.Msg, t: vstack.kit.theme.Theme) {
+priv fn option(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, c: Card, at: u64, group: ui.Id, g: vstack.page.inbox_parts.Sight, leave: vstack.page.Msg, t: vstack.kit.theme.Theme) {
     let own = c.question.options[at].clone()
     let h = c.plan.choices[at].h
     let picked = c.is_picked(at)
@@ -285,20 +303,22 @@ priv fn option(mut v: ui.View<vstack.page.Msg>, c: Card, at: u64, group: ui.Id, 
     if !c.live { skin.fill = dimmed(skin.fill, false, t); skin = skin.still() }
     if !c.live {
         v.stack("item$at", ui.Box { w: .Fill, h: .Fixed(h), style: v.style(skin.style()) }) { mut v =>
-            v.text_box("name", own.label, .Fill, .Fill, v.style(vstack.kit.controls.ink_style(1.0, REGULAR, ui.Color.clear())))
+            v.text_box("name", c.plan.choices[at].name, .Fill, .Fill, v.style(vstack.kit.controls.ink_style(1.0, REGULAR, ui.Color.clear())))
             v.describe(ui.DISABLED | ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }), "")
-            face(mut v, c, at, t)
+            face(mut v, s, c, at, skin.fill, t)
         }
         return
     }
     let last = c.question.options.len() - 1u64
     let about: Vec<str> = []
     if why(c.question, c.view, own.id) is .Some(_) { about.push("$RECOMMENDED") }
-    if own.detail is .Some(text) { about.push("$text") }
-    if why(c.question, c.view, own.id) is .Some(text) { if text != "" { about.push("$text") } }
+    let detail_name = c.plan.choices[at].detail_name.clone()
+    if detail_name != "" { about.push(move detail_name) }
+    let why_name = c.plan.choices[at].why_name.clone()
+    if why_name != "" { about.push(move why_name) }
     v.stack("item$at", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
         let over = v.hover_within(v.scope_id())
-        v.button_box("hit", own.label, .Fill, .Fill, v.style(skin.style()), pick(c, at))
+        v.button_box("hit", c.plan.choices[at].name, .Fill, .Fill, v.style(skin.style()), pick(c, at))
         v.describe(ui.SELECTABLE | (if picked { ui.SELECTED } else { 0u8 }), std.text.join(about, ". "))
         let next = if at == last { 0u64 } else { at + 1u64 }
         let before = if at == 0u64 { last } else { at - 1u64 }
@@ -307,17 +327,17 @@ priv fn option(mut v: ui.View<vstack.page.Msg>, c: Card, at: u64, group: ui.Id, 
         }
         v.on_key(.Tab, ui.Mods {}, leave.clone())
         v.on_input { move event => g.heed(over, event) }
-        face(mut v, c, at, t)
+        face(mut v, s, c, at, skin.fill, t)
     }
 }
 
-priv fn face(mut v: ui.View<vstack.page.Msg>, c: Card, at: u64, t: vstack.kit.theme.Theme) {
+priv fn face(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, c: Card, at: u64, base: ui.Color, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let pad = v.style(ui.Style { pad: ui.Insets { left: sp.item_pad_x + 1.0, right: sp.item_pad_x + 1.0, top: sp.item_pad_y + 1.0, bottom: sp.item_pad_y + 1.0 } })
     v.row("face", ui.Box { w: .Fill, h: .Fill, gap: sp.items, style: pad }) { mut v =>
         v.decorative()
         radio(mut v, c.is_picked(at), c.live, t)
-        said(mut v, c, at, t)
+        said(mut v, s, c, at, base, t)
     }
 }
 
@@ -336,22 +356,36 @@ priv const RADIO_LIFT: f32 = 2.0
 
 priv fn dimmed(ink: ui.Color, live: bool, t: vstack.kit.theme.Theme) -> ui.Color { if live { ink } else { vstack.kit.theme.over(t.stat, ink, DIM) } }
 
-priv fn said(mut v: ui.View<vstack.page.Msg>, c: Card, at: u64, t: vstack.kit.theme.Theme) {
+priv fn said(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, c: Card, at: u64, base: ui.Color, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let own = c.question.options[at].clone()
     let p = c.plan.choices[at]
     let room = c.plan.room - 2.0 * (sp.item_pad_x + 1.0) - RADIO - sp.items
     let quiet = dimmed(if c.is_picked(at) { t.ink } else { t.quiet }, c.live, t)
+    let label_ink = dimmed(t.ink, c.live, t)
     let reason = why(c.question, c.view, own.id)
+    let label = vstack.page.paper.said(s, own.label, p.label, vstack.page.paper.Voice { kind: TEXT, face: MEDIUM, ink: .Some(label_ink), links: false }, sp)
     v.col("said", ui.Box { w: .Fixed(room), h: .Hug, gap: sp.inline }) { mut v =>
-        v.stack("head", ui.Box { w: .Fixed(room), h: .Fixed(p.head.h) }) { mut v =>
-            vstack.page.inbox_parts.place(mut v, "label", p.head.spots[0]) { mut v => vstack.kit.prose.draw(mut v, "text", own.label, TEXT, MEDIUM, dimmed(t.ink, c.live, t), p.label) }
-            if reason is .Some(_) {
-                vstack.page.inbox_parts.place(mut v, "mark", p.head.spots[1]) { mut v => recommended(mut v, c.live, t) }
+        if p.head.h > 0.0 {
+            v.stack("head", ui.Box { w: .Fixed(room), h: .Fixed(p.head.h) }) { mut v =>
+                vstack.page.inbox_parts.place(mut v, "label", p.head.spots[0]) { mut v => vstack.page.paper.show(mut v, s, "text", label, t, base) }
+                if reason is .Some(_) {
+                    vstack.page.inbox_parts.place(mut v, "mark", p.head.spots[1]) { mut v => recommended(mut v, c.live, t) }
+                }
             }
         }
-        if own.detail is .Some(text) { vstack.kit.prose.draw(mut v, "detail", text, TEXT, REGULAR, quiet, room) }
-        if reason is .Some(text) { if text != "" { vstack.kit.prose.draw(mut v, "why", text, TEXT, REGULAR, quiet, room) } }
+        if own.detail is .Some(text) {
+            if text != "" {
+                let sheet = vstack.page.paper.said(s, text, room, vstack.page.paper.Voice { kind: TEXT, face: REGULAR, ink: .Some(quiet), links: false }, sp)
+                vstack.page.paper.show(mut v, s, "detail", sheet, t, base)
+            }
+        }
+        if reason is .Some(text) {
+            if text != "" {
+                let sheet = vstack.page.paper.said(s, text, room, vstack.page.paper.Voice { kind: TEXT, face: REGULAR, ink: .Some(quiet), links: false }, sp)
+                vstack.page.paper.show(mut v, s, "why", sheet, t, base)
+            }
+        }
     }
 }
 

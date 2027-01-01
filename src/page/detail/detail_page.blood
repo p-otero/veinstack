@@ -16,15 +16,6 @@ pub fn views_height(sp: vstack.kit.theme.Space, compact: bool) -> f32 {
     if compact { vstack.page.tabs.Size.across(sp, 0.0).h + sp.items } else { sp.control + 2.0 * sp.items + 1.0 }
 }
 
-/// Whether a file of the changes has the whole of a narrow page.
-priv fn is_alone(s: vstack.page.State, compact: bool) -> bool { compact && s.detail.tab is .Changes && s.detail.file != "" }
-
-/// What the buttons under the thumb take of a window `w` wide.
-pub fn foot_height(s: vstack.page.State, sp: vstack.kit.theme.Space, w: f32) -> f32 {
-    let compact = vstack.page.detail.compact_at(s, w)
-    if compact && vstack.page.detail_bar.decides(s) || is_alone(s, compact) { vstack.kit.bars.foot_height(sp) } else { 0.0 }
-}
-
 /// Draws the page of the task in view, `w` wide.
 pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32) {
     let sp = t.space
@@ -34,35 +25,25 @@ pub fn draw(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit
     let .Some(at) = vstack.page.detail.index_of(s, s.detail.task) else { absent(mut v, s, t, w, left); return }
     let .Some(board) = s.board else { return }
     if vstack.page.model.is_brief(board.tasks[at]) { absent(mut v, s, t, w, left); return }
-    let alone = is_alone(s, compact)
+    let alone = vstack.page.detail_foot.is_alone(s, compact)
     if !alone {
         views(mut v, s, t, w, compact)
         left -= views_height(sp, compact)
     }
-    let foot = foot_height(s, sp, v.width())
+    let foot = vstack.page.detail_foot.height(s, sp, v.width())
     left -= foot
     v.row("panes", ui.Box { w: .Fixed(w), h: .Fixed(left) }) { mut v =>
         match s.detail.tab {
             .Review => review(mut v, s, board.tasks[at], t, w, left, compact),
             .Try => trial(mut v, s, board.tasks[at], t, ui.Rect { x: v.width() - w, y: v.height() - t.strip - left - foot - vstack.page.batch.room(s, sp), w, h: left }, compact),
             .Changes => vstack.page.detail_changes.draw(mut v, s, t, w, left, compact),
-            .Details => details(mut v, s, board.tasks[at], t, w, left),
+            .Details => pane(mut v, s, panes(s, board.tasks[at], t, w, left, compact)[0], t),
         }
     }
     if foot > 0.0 {
         vstack.kit.controls.gap_h(mut v, "decisions", vstack.page.batch.room(s, sp))
-        vstack.kit.bars.foot(mut v, "decision", t) { mut v => under_thumb(mut v, s, t, w, alone) }
+        vstack.page.detail_foot.draw(mut v, s, t, w)
     }
-}
-
-priv fn under_thumb(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme, w: f32, alone: bool) {
-    let sp = t.space
-    let decides = vstack.page.detail_bar.decides(s)
-    let count = (if alone { 1u64 } else { 0u64 }) + (if decides { 2u64 } else { 0u64 })
-    let share = vstack.kit.bars.foot_share(w, count, sp)
-    let h = sp.pressed(sp.control)
-    if alone { vstack.kit.bars.button(mut v, "viewed", "Viewed", "Viewed", vstack.kit.icon.CHECK, share, h, .Plain, t, t.page, vstack.page.Msg.Detail(.Seen), .Some(vstack.page.detail_changes.is_seen(s))) }
-    if decides { vstack.page.detail_bar.decision(mut v, s, t, .Some(share), h) }
 }
 
 /// The views of a task.
@@ -101,14 +82,8 @@ priv fn views_line(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vst
     let sp = t.space
     vstack.page.tabs.draw(mut v, "tabs", "Views of ${s.detail.task}", vstack.page.tabs.Size.of(sp), t, t.page, list)
     v.spacer("rest", .Fill, .Fixed(1.0))
-    let here = !vstack.page.detail_bar.plan(s, w, t).decision && vstack.page.detail_bar.decides(s)
-    let taken = vstack.page.controls.segmented_width(list, sp) + 2.0 * sp.section + (if here { 200.0 } else { 0.0 })
-    let left = w - taken - sp.section
+    let left = w - vstack.page.controls.segmented_width(list, sp) - 3.0 * sp.section
     if vstack.page.notes.active(s) && (s.detail.tab is .Review || s.detail.tab is .Changes) { noting(mut v, t, left) } else { branch(mut v, s, t, left) }
-    if here {
-        vstack.kit.controls.gap_w(mut v, "gap", sp.group)
-        vstack.page.detail_bar.decision(mut v, s, t, .None, sp.control)
-    }
 }
 
 priv const NOTING: str = "Annotate mode active · Click any check, visual, or diff line to pin a note · Press A or Esc"
@@ -227,29 +202,147 @@ priv fn sheet(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, p: Pane, wi
 
 pub fn side_width(w: f32) -> f32 { SIDE.min((w * 0.38).round()) }
 
+/// The least that each side of Review keeps, but in a page where the left begins with less.
+priv const LEAST_SIDE: f32 = 320.0
+priv const LEAST_REST: f32 = 360.0
+/// What takes the pointer around the line between them, and how much of it is on each side of the line.
+priv const GRIP: f32 = 9.0
+pub const AROUND: f32 = 4.0
+/// How far an arrow moves that line.
+priv const STEP: f32 = 24.0
+
+priv fn least_side(w: f32) -> f32 { LEAST_SIDE.min(side_width(w)) }
+
+priv fn most_side(w: f32) -> f32 { (w - LEAST_REST).max(least_side(w)) }
+
+/// How wide the left of Review is in a page `w` wide: as the person left it, while both sides have room.
+pub fn review_width(s: vstack.page.State, w: f32) -> f32 { (s.detail.side ?? side_width(w)).min(most_side(w)).max(least_side(w)).round() }
+
+pub fn grip_id() -> ui.Id { vstack.page.detail.panes_id().child("grip").child("hit") }
+
+/// The shape of the pointer at a point of a window `w` by `h` that is over the line between the sides of Review, or that moves it.
+pub fn pointer(s: vstack.page.State, w: f32, h: f32, x: f32, y: f32) -> Option<ui.PointerCursor> {
+    if !(s.overlay is .None) || !(s.detail.tab is .Review) || vstack.page.detail.compact_at(s, w) { return .None }
+    let .Some(at) = vstack.page.detail.index_of(s, s.detail.task) else { return .None }
+    let .Some(board) = s.board else { return .None }
+    if vstack.page.model.is_brief(board.tasks[at]) { return .None }
+    if s.detail.grabbed is .Some(_) { return .Some(.ResizeEW) }
+    let t = s.theme_in(w)
+    let page = if vstack.page.detail.sidebar_at(s, w) { vstack.page.sidebar_width(s, t.space) } else { 0.0 }
+    let left = page + review_width(s, w - page) - 1.0 - AROUND
+    let top = vstack.page.detail_bar.height(t.space, false) + views_height(t.space, false)
+    let low = h - t.strip - vstack.page.detail_foot.height(s, t.space, w) - vstack.page.batch.room(s, t.space)
+    if x >= left && x < left + GRIP && y >= top && y < low { .Some(.ResizeEW) } else { .None }
+}
+
+priv fn pulled(event: ui.DragEvent, side: f32, from: f32, w: f32) -> Option<vstack.page.Msg> {
+    match event.kind {
+        .Start => .Some(.Detail(.Grab(side))),
+        .Move => .Some(.Detail(.Widen((from + event.x - event.start_x).min(most_side(w)).max(least_side(w)).round()))),
+        .End | .Cancel => .Some(.Detail(.LetGo)),
+    }
+}
+
+/// The line between both sides of Review, which the pointer and the arrows move. Enter puts it back where it began.
+priv fn grip(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, w: f32, h: f32, t: vstack.kit.theme.Theme) {
+    let side = review_width(s, w)
+    let from = s.detail.grabbed ?? side
+    let head = vstack.page.detail_review.turn_height(s, t.space)
+    v.stack("grip", ui.Box { w: .Fixed(GRIP), h: .Fixed(h) }) { mut v =>
+        let near = s.detail.grabbed is .Some(_) || v.hover_within(v.scope_id())
+        // A press that moves nothing leaves it where it is.
+        v.button_box("hit", "Width of the left side. Arrows move it, Enter puts it back", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: AROUND }), .Detail(.LetGo))
+        v.describe_range(side, least_side(w), most_side(w), true, true)
+        for (key, by) in [(ui.KeyIn.Left, -STEP), (ui.KeyIn.Right, STEP)] {
+            v.on_key(key, ui.Mods {}, .All([.Detail(.Widen((side + by).min(most_side(w)).max(least_side(w)))), .Detail(.LetGo)]))
+        }
+        v.on_key(.Enter, ui.Mods {}, .Detail(.Rest))
+        v.on_drag { event => pulled(event, side, from, w) }
+        if head > 0.0 {
+            // The line under the head reaches the one between the sides.
+            v.col("head-edge", ui.Box { w: .Fixed(AROUND), h: .Fixed(head), justify: .End }) { mut v => vstack.kit.bars.rule(mut v, "rule", t.edge) }
+            v.decorative()
+        }
+        v.row("line", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.rect("edge", ui.Box { w: .Fixed(if near { 3.0 } else { 1.0 }), h: .Fill, style: v.style(ui.Style { bg: .Some(if near { t.quiet } else { t.edge }) }) })
+            v.decorative()
+        }
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed(5.0), h: .Fixed(36.0), style: v.style(ui.Style { bg: .Some(if near { t.ink } else { vstack.kit.theme.over(t.page, t.quiet, 0.6) }), radius: 2.5 }) })
+            v.decorative()
+        }
+    }
+}
+
+/// What the view of a task shows in areas that scroll, from left to right.
+priv fn panes(s: vstack.page.State, task: vstack.contracts.TaskView, t: vstack.kit.theme.Theme, w: f32, h: f32, compact: bool) -> Vec<Pane> {
+    let sp = t.space
+    let out: Vec<Pane> = []
+    if s.detail.tab is .Details {
+        let pad = if compact { sp.group } else { sp.section }
+        let own = vstack.page.detail_sheet.Sheet {}
+        let at = vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: (w - 2.0 * pad).min(WIDEST) }
+        let y = vstack.page.detail_head.build(mut own, s, task, at, t, t.page) + sp.section
+        own.rule("head-edge", at.x, y, at.w, 1.0, t.edge)
+        y += 1.0 + sp.section
+        y += vstack.page.detail_body.build(mut own, s, task, at.down(y), t, t.page)
+        let inner = y.max(own.least)
+        out.push(Pane { name: "${vstack.page.detail.AREA}", label: "Details of ${task.id}", sheet: move own, inner, w, h, pad })
+        return move out
+    }
+    if !(s.detail.tab is .Review) { return move out }
+    let left = vstack.page.detail_sheet.Sheet {}
+    if compact {
+        let inner = vstack.page.detail_review.list(mut left, s, task, vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: w - 2.0 * sp.group }, t, true)
+        out.push(Pane { name: "${vstack.page.detail.AREA}", label: "Review of ${task.id}", sheet: move left, inner, w, h, pad: sp.group })
+        return move out
+    }
+    let side = review_width(s, w)
+    let own = side - 1.0 - AROUND
+    let slot = vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: own - 2.0 * sp.section }
+    let low = h - vstack.page.detail_review.turn_height(s, sp)
+    if s.detail.answer && vstack.page.detail_review.turns(s) {
+        let tall = vstack.page.detail_review.answer(mut left, s, slot, t)
+        out.push(Pane { name: "${vstack.page.detail.REPLY}", label: "Reply on ${task.id}", sheet: move left, inner: tall, w: own, h: low, pad: sp.section })
+    } else {
+        let tall = vstack.page.detail_review.list(mut left, s, task, slot, t, false)
+        out.push(Pane { name: "${vstack.page.detail.CHECKS}", label: "Review of ${task.id}", sheet: move left, inner: tall, w: own, h: low, pad: sp.section })
+    }
+    if vstack.page.reader.named_beside(s) is .Some(_) { return move out }
+    let room = w - side - AROUND
+    let right = vstack.page.detail_sheet.Sheet {}
+    let deep = vstack.page.detail_review.proof(mut right, s, task, vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: room - 2.0 * sp.section }, t)
+    out.push(Pane { name: "${vstack.page.detail.AREA}", label: "What there is to see", sheet: move right, inner: deep, w: room, h, pad: sp.section })
+    move out
+}
+
+/// What the task in view shows, as the next frame will.
+pub fn sheets(s: vstack.page.State) -> Vec<vstack.page.detail_sheet.Sheet> {
+    let .Some(at) = vstack.page.detail.index_of(s, s.detail.task) else { return [] }
+    let .Some(board) = s.board else { return [] }
+    if s.width <= 0.0 || vstack.page.model.is_brief(board.tasks[at]) { return [] }
+    let t = s.theme()
+    let w = s.width - (if vstack.page.detail.sidebar_at(s, s.width) { vstack.page.sidebar_width(s, t.space) } else { 0.0 })
+    let out: Vec<vstack.page.detail_sheet.Sheet> = []
+    for own in move panes(s, board.tasks[at], t, w, 0.0, vstack.page.detail.is_compact(s)) { out.push(move own.sheet) }
+    move out
+}
+
 priv fn review(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, task: vstack.contracts.TaskView, t: vstack.kit.theme.Theme, w: f32, h: f32, compact: bool) {
     let sp = t.space
-    if compact {
-        let own = vstack.page.detail_sheet.Sheet {}
-        let at = vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: w - 2.0 * sp.group }
-        let inner = vstack.page.detail_review.list(mut own, s, task, at, t, true)
-        pane(mut v, s, Pane { name: "${vstack.page.detail.AREA}", label: "Review of ${task.id}", sheet: move own, inner, w, h, pad: sp.group }, t)
-        return
+    let list = panes(s, task, t, w, h, compact)
+    if compact { pane(mut v, s, list[0], t); return }
+    v.col("left", ui.Box { w: .Fixed(list[0].w), h: .Fixed(h) }) { mut v =>
+        if vstack.page.detail_review.turns(s) { vstack.page.detail_review.turn_head(mut v, s, task, t, list[0].w) }
+        pane(mut v, s, list[0], t)
     }
-    let side = side_width(w)
-    let left = vstack.page.detail_sheet.Sheet {}
-    let tall = vstack.page.detail_review.list(mut left, s, task, vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: side - 1.0 - 2.0 * sp.section }, t, false)
-    pane(mut v, s, Pane { name: "${vstack.page.detail.CHECKS}", label: "Review of ${task.id}", sheet: move left, inner: tall, w: side - 1.0, h, pad: sp.section }, t)
-    v.rect("side-edge", ui.Box { w: .Fixed(1.0), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(t.edge) }) })
-    v.decorative()
-    let room = w - side
-    if vstack.page.reader.named_beside(s) is .Some(_) {
+    grip(mut v, s, w, h, t)
+    let room = w - review_width(s, w) - AROUND
+    if list.len() < 2u64 {
         v.stack("beside", ui.Box { w: .Fixed(room), h: .Fixed(h), pad: ui.Insets.all(sp.surface_pad) }) { mut v => vstack.page.reader.pane(mut v, s, room - 2.0 * sp.surface_pad, h - 2.0 * sp.surface_pad, t) }
         return
     }
-    let right = vstack.page.detail_sheet.Sheet {}
-    let deep = vstack.page.detail_review.proof(mut right, s, task, vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: room - 2.0 * sp.section }, t)
-    pane(mut v, s, Pane { name: "${vstack.page.detail.AREA}", label: "What there is to see", sheet: move right, inner: deep, w: room, h, pad: sp.section }, t)
+    pane(mut v, s, list[1], t)
 }
 
 /// The app of the branch, beside what there is to check while it runs.
@@ -259,22 +352,10 @@ priv fn trial(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, task: vstac
     let side = side_width(at.w)
     let left = vstack.page.detail_sheet.Sheet {}
     let tall = vstack.page.trial_parts.checks(mut left, task, vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: side - 1.0 - 2.0 * sp.section }, t, true)
-    pane(mut v, s, Pane { name: "${vstack.page.detail.CHECKS}", label: "What to check of ${task.id}", sheet: move left, inner: tall, w: side - 1.0, h: at.h, pad: sp.section }, t)
+    v.col("left", ui.Box { w: .Fixed(side - 1.0), h: .Fixed(at.h) }) { mut v => pane(mut v, s, Pane { name: "${vstack.page.detail.CHECKS}", label: "What to check of ${task.id}", sheet: left, inner: tall, w: side - 1.0, h: at.h, pad: sp.section }, t) }
     v.rect("side-edge", ui.Box { w: .Fixed(1.0), h: .Fixed(at.h), style: v.style(ui.Style { bg: .Some(t.edge) }) })
     v.decorative()
     vstack.page.trial_page.draw(mut v, s, .Some(task.clone()), t, ui.Rect { x: at.x + side, y: at.y, w: at.w - side, h: at.h }, compact)
-}
-
-priv fn details(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, task: vstack.contracts.TaskView, t: vstack.kit.theme.Theme, w: f32, h: f32) {
-    let sp = t.space
-    let pad = if vstack.page.detail.compact_at(s, v.width()) { sp.group } else { sp.section }
-    let own = vstack.page.detail_sheet.Sheet {}
-    let at = vstack.page.detail_sheet.Slot { x: 0.0, y: 0.0, w: (w - 2.0 * pad).min(WIDEST) }
-    let y = vstack.page.detail_head.build(mut own, s, task, at, t, t.page) + sp.section
-    own.rule("head-edge", at.x, y, at.w, 1.0, t.edge)
-    y += 1.0 + sp.section
-    y += vstack.page.detail_body.build(mut own, s, task, at.down(y), t, t.page)
-    pane(mut v, s, Pane { name: "${vstack.page.detail.AREA}", label: "Details of ${task.id}", sheet: move own, inner: y.max(own.least), w, h, pad }, t)
 }
 
 /// A task that is not on the board, or a board that is still to come.

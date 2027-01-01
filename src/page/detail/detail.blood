@@ -183,6 +183,13 @@ pub struct State {
     /// The task in view, or none while the screens are.
     pub task: str = ""
     pub tab: Tab = .Review
+    /// Whether the left of a wide Review has the reply of the agent, in place of the summary.
+    pub answer: bool = false
+    /// How wide the person left that side, and how wide it was when the pointer took its edge.
+    pub side: Option<f32> = .None
+    pub grabbed: Option<f32> = .None
+    /// Which reply of the task is the one in view.
+    heard: str = ""
     /// The criterion that is open in Review, counted from 1.
     pub check: Option<u64> = .None
     /// The file of Changes that takes a narrow page by itself.
@@ -192,6 +199,8 @@ pub struct State {
     pub viewer: Option<Viewer> = .None
     /// The attachment that is being read.
     pub paper: Option<vstack.page.reader.Paper> = .None
+    /// The reply of the agent, while it is read over the page.
+    pub reply: Option<vstack.page.reader.Paper> = .None
     /// The file of this computer that is being read in front of it, from any screen whose texts name one.
     pub named: Option<vstack.page.reader.Paper> = .None
     pub confirm: Option<Confirm> = .None
@@ -200,6 +209,7 @@ pub struct State {
     pub sizes: Vec<vstack.page.detail_files.Size> = []
     pub sorting: vstack.page.detail_sorting.State = vstack.page.detail_sorting.State {}
     pub notes: vstack.page.notes.State = vstack.page.notes.State {}
+    pub said: vstack.page.detail_said.State = vstack.page.detail_said.State {}
     /// The task the page was opened with, and what it was opened from: the keyboard goes back there.
     first: str = ""
     opener: ui.Id = ui.Id.none()
@@ -224,6 +234,15 @@ pub enum Msg {
     /// One step back: from a file or a criterion that takes a narrow page to its list, and from there out of the task.
     Back
     Tab(Tab)
+    /// Turns the left of a wide Review to the reply of the agent, or back to the summary.
+    Answer(bool)
+    /// Reads the reply over the page, and then goes back to a node.
+    Reply(ui.Id)
+    /// The edge of that side: taken when it was so wide, moved, let go, and put back where it began.
+    Grab(f32)
+    Widen(f32)
+    LetGo
+    Rest
     Check(Option<u64>)
     /// Shows one file by itself, or the list again when it is empty.
     File(str)
@@ -292,6 +311,7 @@ pub enum Msg {
 /// The areas that scroll: what the tab in view shows, what stands beside it, the files of a narrow page and the picture of the viewer.
 pub const AREA: str = "task-detail"
 pub const CHECKS: str = "task-checks"
+pub const REPLY: str = "task-reply"
 pub const FILES: str = "task-files"
 pub const VIEWER: str = "task-viewer"
 
@@ -305,6 +325,29 @@ pub fn is_quiet(msg: Msg) -> bool {
 
 /// Whether the board under the page stays as it was: only the answers to what a card asks change it.
 pub fn is_apart(msg: Msg) -> bool { !(msg is .Answered(_, _, _) || msg is .Channel(_) || msg is .Confirm) }
+
+/// How wide the person left the left of Review, in points.
+pub const SIDE_KEY: str = "vstack-board.review-side"
+
+/// Takes back the width of an earlier visit.
+pub fn restore_side(mut s: vstack.page.State, value: str) {
+    let kept: Option<f64> = try std.num.parse_f64(value)
+    s.detail.side = if kept is .Some(own) && own > 0.0 && own < 100000.0 { .Some(own.to_f32()) } else { .None }
+}
+
+priv fn keep_side(mut s: vstack.page.State) {
+    let value = if s.detail.side is .Some(own) { "${own.round().to_i64()}" } else { "" }
+    s.asks.push(.Keep { key: "$SIDE_KEY", value: move value })
+}
+
+/// A reply that was not there is read from its start.
+priv fn hear(mut s: vstack.page.State) {
+    let now = ""
+    if index_of(s, s.detail.task) is .Some(at) && s.board is .Some(board) && board.tasks[at].handover is .Some(own) { now = "${own.attempt} ${own.at}" }
+    if now == s.detail.heard { return }
+    s.detail.heard = move now
+    s.pieces.scroll(REPLY, vstack.kit.scroller.Offset {})
+}
 
 /// Narrower than this the page shows one thing at a time.
 priv const LEAST: f32 = 720.0
@@ -415,7 +458,7 @@ pub fn page_id() -> ui.Id { ui.key("vstack").child("shell").child("column") }
 pub fn panes_id() -> ui.Id { page_id().child("panes") }
 
 /// Where the pieces of the area called `name` hang from.
-pub fn home_of(name: str) -> ui.Id { panes_id().child(name).child("down").child("across").child("content").child("sheet") }
+pub fn home_of(name: str) -> ui.Id { (if name == CHECKS || name == REPLY { panes_id().child("left") } else { panes_id() }).child(name).child("down").child("across").child("content").child("sheet") }
 
 pub fn body_home() -> ui.Id { home_of(AREA) }
 
@@ -496,10 +539,12 @@ pub fn open(mut s: vstack.page.State, move id: str, opener: ui.Id, mut cmds: ui.
         s.detail.sought = ""
         s.detail.early = false
         s.detail.open = []
+        s.detail.answer = false
         vstack.page.notes.left(mut s)
-        for name in [AREA, CHECKS, FILES] { s.pieces.scroll(name, vstack.kit.scroller.Offset {}) }
+        for name in [AREA, CHECKS, REPLY, FILES] { s.pieces.scroll(name, vstack.kit.scroller.Offset {}) }
     }
     complete(mut s)
+    hear(mut s)
     look_at_branch(mut s, mut cmds)
     cmds.focus(landing(s))
 }
@@ -658,8 +703,8 @@ pub fn loaded(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) -> b
     let came = here && !s.detail.seen
     s.detail.seen = here
     if came && s.overlay is .None { cmds.focus(landing(s)) }
-    if s.overlay is .Note && !vstack.page.notes.offered(s) { vstack.page.close(mut s, mut cmds) }
-    if !gone { complete(mut s); vstack.page.changes.placed(mut s); vstack.page.detail_sorting.look(mut s) }
+    if (s.overlay is .Note || s.overlay is .Notes) && !vstack.page.notes.offered(s) { vstack.page.close(mut s, mut cmds) }
+    if !gone { hear(mut s); complete(mut s); vstack.page.changes.placed(mut s); vstack.page.detail_sorting.look(mut s) }
     gone
 }
 
@@ -778,6 +823,12 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Leave => leave(mut s, mut cmds),
         .Back => step_back(mut s, mut cmds),
         .Tab(tab) => turn_to(mut s, tab, mut cmds),
+        .Answer(on) => s.detail.answer = on,
+        .Reply(opener) => vstack.page.reader.read_reply(mut s, opener, mut cmds),
+        .Grab(from) => s.detail.grabbed = .Some(from),
+        .Widen(to) => s.detail.side = .Some(to),
+        .LetGo => { s.detail.grabbed = .None; keep_side(mut s) }
+        .Rest => { s.detail.side = .None; keep_side(mut s) }
         .Check(check) => s.detail.check = check,
         .File(path) => vstack.page.detail_changes.show_file(mut s, move path, mut cmds),
         .Seek(text) => {

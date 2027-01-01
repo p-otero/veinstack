@@ -183,6 +183,8 @@ La página está en `src/page/detail`: `detail_page` pone la barra, las pestaña
   entero dentro de lo que ya se mueve, y `cut` lo deja en unas líneas sin partir ninguna marca. Un texto de `said` se pone otra vez
   cuando `places` sabe de más rutas. Cada párrafo, título o celda es un solo texto para un lector de pantalla, y
   `web/page/text.js` le dice además el nivel de cada título y qué textos son una lista.
+- `detail_said` guarda ya puestos los textos de agente de Review y Details: `State.on` los pone tras cada mensaje y dibujar solo los
+  busca. Donde no caben marcas (nombres, globos de ayuda, el texto de una imagen) van por `detail_said.plain`.
 - El chat de la tarea está en su barra, en todas las pestañas (`detail_threads`), con el icono de T3 Code. La flecha enseña todos
   los que trabajaron en ella, cada uno con el icono de su proveedor.
 
@@ -574,11 +576,18 @@ nombre completo y el enlace, en una sola orden (`src/work/inbox/tells.blood` y `
   y que no es la persona ni le da permiso para nada.
 - **Va con los demás mensajes del tablero** (`coordinator_messages`): espera con T3 Code cerrado, entra en el primer mensaje si el otro chat
   va a empezar limpio y se busca en el chat antes de cada intento. Las mismas palabras al mismo proyecto en una hora son el mismo mensaje.
-- **Sin coordinador, o con su chat archivado o borrado, lo dice** y no deja nada pendiente. Tampoco si T3 Code lo rechaza.
+- **Sin coordinador, o con su chat archivado o borrado, se abre uno** en la misma orden (`openings.blood`), con el modelo que T3 Code tenga
+  por defecto. Gasta cuota, y la respuesta lo dice. El chat queda anotado como coordinador y su primer mensaje le pide que ejecute
+  `vstack coordinate` y le da el aviso.
+- **Se abre uno solo.** El aviso espera sin chat (`TO_OPEN`) y solo lo abre el más antiguo de los que esperan; los demás van detrás, al mismo.
+  Si no se sabe si se abrió, se busca el aviso en todos los chats de T3 Code antes de repetir, y los demás no abren otro mientras tanto. Si
+  alguien empieza a coordinar mientras se abre, se queda con el proyecto.
+- **Si T3 Code no conoce la carpeta**, prueba con los otros repositorios del proyecto. Si no conoce ninguno, o rechaza el mensaje, lo dice, no
+  deja nada pendiente y no reintenta. Nunca añade proyectos a T3 Code.
 - `vstack coordinator withdraw <APP-M3>` retira el que espera, y `vstack coordinator told` enseña los últimos, de ida y de vuelta.
 - **Se contesta sin escribir ningún nombre**: `vstack coordinator answer <APP-M3> --text "…"`, la orden que trae el propio mensaje. Va a quien
-  coordine en ese momento el proyecto que preguntó, por la misma cola. Cada mensaje tiene una respuesta, y **a una respuesta no se contesta**,
-  para que dos coordinadores no se queden hablando solos.
+  coordine en ese momento el proyecto que preguntó, por la misma cola, y si nadie lo coordina se abre uno igual. Cada mensaje tiene una
+  respuesta, y **a una respuesta no se contesta**, para que dos coordinadores no se queden hablando solos.
 - **Con `--answer` se recuerda hasta que se conteste**: `vstack coordinate` dice a uno qué debe y al otro qué espera, también en el primer
   mensaje de un chat que empieza limpio. `withdraw` de uno que ya llegó deja de esperar su respuesta.
 - **El tablero solo enseña lo importante que pide la persona** (P), con `--important`: en «Inbox», bajo sus preguntas y en los dos proyectos,
@@ -638,6 +647,16 @@ Un repositorio es de un solo proyecto, y uno registrado aparte sigue siendo suyo
   backlog y filtro; Git los da con su nombre, si son de fuera (`outside`) y si ya no están (`missing`), y el elegido va junto al título.
 - `vstack.page.changes` guarda una `Part` por repositorio de la tarea abierta. Cada una se lee aparte: si una falla, se dice encima de los
   cambios de las demás. Una nota en una línea dice `repositorio: ruta`, porque dos repositorios pueden tener la misma ruta.
+
+## Los ajustes
+
+La ruedita al pie de la barra lateral, y del cajón en el móvil, abre «Settings» (`src/page/settings`): la lista de apartados, por grupos, y al
+lado el elegido. Donde no caben los dos, primero la lista y luego el apartado, que tiene su dirección (`tab`).
+
+Un apartado nuevo es una variante de `settings.Part`, su sitio en `groups`, sus textos en `about` y lo que se ajusta en
+`settings_page.settings_of`. La lista, el móvil, la dirección y el teclado salen de ahí. El primero, «Appearance», tiene los colores,
+la densidad y las esquinas: se guardan en cada aparato con `Ask.Keep`, no en el servidor, así que la pantalla no necesita el
+tablero y se abre también mientras no carga.
 
 ## Las políticas y los modelos
 
