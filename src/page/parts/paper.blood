@@ -354,11 +354,18 @@ priv fn aimed(mut out: Sheet, words: Vec<vstack.view.MarkWords>, places: Map<str
         if word.href is .Some(href) {
             let last = own.words.len()
             // The words of one link may be set in several ways.
+            let task = href.starts_with(TASK)
             let goal = if last > 0u64 && own.words[last - 1u64].href == word.href && own.goals[last - 1u64] is .Some(at) { at } else {
-                out.goals.push(Goal { name: "", to: .Web("$href") })
+                if task {
+                    let slash = href.find("/") ?? href.len()
+                    let found = vstack.page.places.Found { from: 0u64, to: 0u64, place: "${href[TASK.len..slash]}", task: .Some("${href[slash + 1u64..]}") }
+                    out.goals.push(Goal { name: "${found.act()}: ${found.place}", to: .Place(move found) })
+                } else {
+                    out.goals.push(Goal { name: "", to: .Web("$href") })
+                }
                 out.goals.len() - 1u64
             }
-            out.goals[goal].name.push(word.text)
+            if !task { out.goals[goal].name.push(word.text) }
             own.words.push(word.clone())
             own.goals.push(.Some(goal))
             continue
@@ -589,6 +596,8 @@ pub struct Voice {
     pub face: u8 = REGULAR
     pub ink: Option<ui.Color> = .None
     pub links: bool = true
+    /// The tasks it names open, and a link of one shows its key.
+    pub tasks: bool = false
 }
 
 /// What an agent said, from the left of a box `w` wide and with no air around. The files and folders it names lead there
@@ -597,11 +606,60 @@ pub fn said(s: vstack.page.State, text: str, w: f32, voice: Voice, sp: vstack.ki
     let out = Sheet { w, kind: sp.dense(), ink: voice.ink }
     let heights: Vec<f32> = []
     let parts = vstack.view.markdown(text, .Said)
+    if voice.tasks { parts = [name_tasks(s, own, voice.links) for own in parts] }
     let places: Map<str, Vec<vstack.page.places.Found>> = Map.new()
     if voice.links { for own in parts { find_places(s, own, mut places) } }
     let style = Style { body: Dress { kind: voice.kind, face: voice.face }, headings: SAID, air: (20.0, 20.0, 6.0, 10.0) }
     put_parts(mut out, mut heights, parts, places, voice.links, 0.0, w, style, sp)
     laid(mut out, heights)
+    move out
+}
+
+priv fn name_tasks(s: vstack.page.State, own: vstack.view.MarkPart, links: bool) -> vstack.view.MarkPart {
+    let block: vstack.view.MarkBlock = match own.block {
+        .Heading { level, words } => .Heading { level, words: tasks_in(s, words, links) },
+        .Para(words) => .Para(tasks_in(s, words, links)),
+        .Table { heads, sides, rows } => {
+            let named: Vec<Vec<vstack.view.MarkWords>> = [tasks_in(s, cell, links) for cell in heads]
+            let lines: Vec<Vec<Vec<vstack.view.MarkWords>>> = []
+            for row in rows {
+                let line: Vec<Vec<vstack.view.MarkWords>> = [tasks_in(s, cell, links) for cell in row]
+                lines.push(move line)
+            }
+            .Table { heads: move named, sides: sides.clone(), rows: move lines }
+        }
+        .Code { .. } | .Rule => own.block.clone(),
+    }
+    vstack.view.MarkPart { block: move block, ..own.clone() }
+}
+
+/// Where the words of a task lead: nowhere for one that cannot be opened.
+priv fn task_href(s: vstack.page.State, key: str, tab: str, links: bool) -> Option<str> {
+    if links && vstack.page.places.has_task(s, key) { .Some("$TASK$key/$tab") } else { .None }
+}
+
+/// Not an address of the web, which is all that Markdown leads to.
+priv const TASK: str = "task:"
+
+/// The words with each task that they name apart, with its key where its link was.
+priv fn tasks_in(s: vstack.page.State, words: Vec<vstack.view.MarkWords>, links: bool) -> Vec<vstack.view.MarkWords> {
+    let out: Vec<vstack.view.MarkWords> = []
+    for word in words {
+        if word.href is .Some(href) {
+            let .Some(own) = vstack.view.task_address(href) else { out.push(word.clone()); continue }
+            let text = if word.text == href { own.key.clone() } else { word.text.clone() }
+            out.push(vstack.view.MarkWords { text, href: task_href(s, own.key, own.tab, links), ..word.clone() })
+            continue
+        }
+        let (shown, named) = vstack.view.tasks_named(word.text)
+        let at: u64 = 0u64
+        for own in named {
+            if own.from > at { out.push(vstack.view.MarkWords { text: "${shown[at..own.from]}", ..word.clone() }) }
+            out.push(vstack.view.MarkWords { text: "${shown[own.from..own.to]}", href: task_href(s, own.key, own.tab, links), ..word.clone() })
+            at = own.to
+        }
+        if at < shown.len() { out.push(vstack.view.MarkWords { text: "${shown[at..]}", ..word.clone() }) }
+    }
     move out
 }
 
