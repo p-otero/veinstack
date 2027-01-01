@@ -1,0 +1,107 @@
+namespace vstack.disk
+
+priv fn cut(text: str) -> str { let own = command_of(text); "${own.program} | ${own.words}" }
+
+test "what an installer registered is cut where Windows cuts it" {
+    assert cut(r##""C:\Program Files\Kite\unins000.exe""##) == r"C:\Program Files\Kite\unins000.exe | "
+    assert cut(r##""C:\Program Files\Kite\setup.exe" --uninstall --level="all""##) == r##"C:\Program Files\Kite\setup.exe | --uninstall --level="all""##
+    assert cut(r"C:\Program Files\Kite\Uninstall.exe") == r"C:\Program Files\Kite\Uninstall.exe | "
+    assert cut(r"C:\Users\sam\App Data\kite\Update.EXE --uninstall") == r"C:\Users\sam\App Data\kite\Update.EXE | --uninstall"
+    assert cut("winget uninstall --product-code kite.exe") == "winget | uninstall --product-code kite.exe"
+    assert cut("") == " | "
+    // A package is asked to go, whatever it registered: what changes it may begin to repair itself.
+    assert uninstaller_of("{11}", "MsiExec.exe /I{11}", true) == Command { program: "msiexec.exe", words: "/X{11}" }
+    assert uninstaller_of("{11}", "C:\\kite\\setup.exe /u", false) == Command { program: "C:\\kite\\setup.exe", words: "/u" }
+}
+
+priv fn manifest(app: str, name: str, more: str) -> str { "\"AppState\"\n{\n\t\"appid\"\t\t\"$app\"\n\t\"name\"\t\t\"$name\"\n$more\n\t\"UserConfig\"\n\t{\n\t\t\"name\"\t\t\"inner\"\n\t\t\"SizeOnDisk\"\t\t\"5\"\n\t}\n}\n" }
+
+/// Windows with those programs and that Steam, where opening one only writes down what it was told.
+priv layer Shelf(steam: str, log: str): DiskSystem needs { DiskSystem, std.sys.Fs } {
+    fn steam() -> Option<str> { if steam.is_empty() { .None } else { .Some(steam.clone()) } }
+    fn installed() -> Vec<Installed> {
+        [
+            Installed { key: "machine\\Kite", name: "Kite", bytes: .Some(900), uninstall: Command { program: "C:\\kite\\unins000.exe", words: "" } }
+            Installed { key: "user\\Anchor", name: "Anchor", bytes: .None, uninstall: Command { program: "C:\\anchor\\u.exe", words: "/u" } }
+            Installed { key: "machine\\Steam App 70", name: "Night Courier", bytes: .None, uninstall: Command { program: "C:\\steam\\steam.exe", words: "steam://uninstall/70" } }
+        ]
+    }
+    fn start(command: Command) -> bool {
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(log, std.bytes.of_str("${command.program} ${command.words}").view_of())
+        command.program != "C:\\anchor\\u.exe"
+    }
+    ..
+}
+
+priv fn shown(own: Option<i64>) -> str { if own is .Some(value) { "$value" } else { "—" } }
+
+priv fn refused(said: Result<vstack.contracts.DiskProgram, DiskError>) -> str { match said { .Ok(own) => own.name.clone(), .Err(e) => e.message.clone() } }
+
+priv fn told_programs() -> str needs { DiskSystem, std.sys.Fs } {
+    std.text.join(["${one.program.name} ${shown(one.program.bytes)} ${shown(one.program.used_at)}" for one in removable()], "\n")
+}
+
+test "games say when they were last played, what nobody knows is not a zero, and only an uninstaller is opened" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsprograms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let (steam, other, log) = ("$base\\steam", "$base\\more games", "$base\\opened.txt")
+        put("$steam\\steamapps\\libraryfolders.vdf", "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"${steam.replace("\\", "\\\\")}\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"${other.replace("\\", "\\\\")}\"\n\t}\n}\n")?
+        put("$steam\\steamapps\\appmanifest_10.acf", manifest("10", "Winds of \\\"Harbour\\\"", "\t\"LastPlayed\"\t\t\"1700000000\"\n\t\"SizeOnDisk\"\t\t\"5000\""))?
+        // Never played, or Steam does not say.
+        put("$steam\\steamapps\\appmanifest_20.acf", manifest("20", "Old Signal", "\t\"LastPlayed\"\t\t\"0\"\n\t\"SizeOnDisk\"\t\t\"0\""))?
+        put("$other\\steamapps\\appmanifest_30.acf", manifest("30", "Marée", "\t\"SizeOnDisk\"\t\t\"7000\""))?
+        put("$steam\\steamapps\\appmanifest_228980.acf", manifest("228980", "Steamworks Common Redistributables", "\t\"SizeOnDisk\"\t\t\"9000\""))?
+        put("$steam\\steamapps\\appmanifest_40.acf", manifest("40 -silent", "Not a number", ""))?
+        put("$steam\\steamapps\\appmanifest_50.acf", "half a fi")?
+        put("$steam\\steamapps\\common\\Winds\\game.pak", "x")?
+        provide { Shelf(steam, log) } {
+            // The game 70 is no longer there: Steam forgot to take it from the list of Windows.
+            assert told_programs() == "Marée 7000 —\nWinds of \"Harbour\" 5000 1700000000000\nKite 900 —\nAnchor — —\nOld Signal — —"
+            let all = removable()
+            assert open_uninstaller(all[1].program.id)?.name == "Winds of \"Harbour\""
+            assert std.sys.Fs.read_text(log)? == "$steam\\steam.exe steam://uninstall/10"
+            let _ = open_uninstaller(all[2].program.id)?
+            assert std.sys.Fs.read_text(log)? == "C:\\kite\\unins000.exe "
+            assert refused(try open_uninstaller(all[3].program.id)) == "Windows did not open the uninstaller of Anchor"
+            assert refused(try open_uninstaller("C:\\kite\\unins000.exe")) == "it is no longer installed"
+            open_windows_storage()?
+            assert std.sys.Fs.read_text(log)? == "ms-settings:storagesense "
+            assert is_here("$steam\\steamapps\\common\\Winds\\game.pak") && is_here("$steam\\steamapps\\appmanifest_10.acf")
+        }
+        // Without Steam, what Windows lists is all there is.
+        provide { Shelf("", log) } { assert told_programs() == "Kite 900 —\nAnchor — —\nNight Courier — —" }
+    } }
+}
+
+test "what Windows leaves is measured only where it can be" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsprograms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        put("$base\\Windows\\SoftwareDistribution\\Download\\a\\b.cab", heavy())?
+        let first = [one.bytes ?? -1 for one in windows_remains("$base\\Windows")]
+        assert first[0] >= HEAVY.to_i64() && first[1] == -1 && first[2] == 0
+        put("$base\\Windows.old\\Users\\a.txt", heavy())?
+        assert (windows_remains("$base\\Windows")[2].bytes ?? 0) >= HEAVY.to_i64()
+        assert windows_remains("").is_empty()
+    } }
+}
+
+test "Windows opens a program with what it is told, and says when there is none" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsprograms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let mark = "$base\\with space.txt"
+        assert DiskSystem.start(command_of("C:\\Windows\\System32\\cmd.exe /c echo done> \"$mark\""))
+        for _ in 0u64..100 { if is_here(mark) { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        assert is_here(mark)
+        assert !DiskSystem.start(Command { program: "$base\\no-such.exe", words: "" })
+        // The list of this computer is read as it is: each one has a name of its own and something to open.
+        let all = DiskSystem.installed()
+        for own in all { assert !own.name.is_empty() && !own.uninstall.program.is_empty() && own.bytes != .Some(0) }
+        for at in 0..all.len() { for other in at + 1..all.len() { assert id_of(all[at].key) != id_of(all[other].key) } }
+    } }
+}

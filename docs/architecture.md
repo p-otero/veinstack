@@ -757,7 +757,8 @@ Lo que no sabe:
 ### Liberar lo seguro
 
 «Free up space» en la pantalla «Disk», `vstack disk free` y `vstack disk delete` ofrecen lo que se puede borrar sin perder
-nada: copias que dejaron los agentes, compilaciones y paquetes de una copia o de un proyecto, cachés de paquetes y Temp.
+nada: copias que dejaron los agentes, compilaciones y paquetes de una copia o de un proyecto, cachés de paquetes, cachés
+de aplicaciones y Temp.
 Lo mira `vstack.boarddata` (`free/`) con lo que sabe de carpetas `vstack.disk` (`free/`) y lo que git dice de una copia
 (`vstack.git`, `losses`), leído de sus ficheros, sin `git.exe`.
 
@@ -780,6 +781,18 @@ volver a preguntar con el nombre nuevo y, solo entonces, borrar. Un enlace o una
 se opone después del cambio de nombre, recupera el suyo y se dice por qué. Si el PC se apaga a medias, el diario
 `going.jsonl` sabe qué era y la próxima vez sale como «a medio borrar».
 
+**Aplicaciones** (`free/apps.blood`): Chrome, Edge, Discord, VS Code y los shaders de DirectX y NVIDIA. De cada una solo
+se conocen las carpetas que rehace sola, por su nombre: contraseñas, historial, sesiones y datos de páginas no están en la
+lista. Una aplicación es un grupo entero, y se queda mientras haya un programa con su nombre en marcha. Los shaders se
+quedan mientras corra un juego de Steam. Como todo lo demás, se vuelve a preguntar antes y después del cambio de nombre.
+
+**Lo que tiene su propia herramienta no se marca ni lo borra VeinStack** (`disk/tools/programs.blood`): los programas del
+registro de Windows, los juegos de Steam con su último uso (`LastPlayed` de su `appmanifest`) y lo que deja Windows
+Update. `GET /api/disk/tools` lo lee al abrir la pantalla; `vstack disk programs` lo dice en la consola.
+`POST /api/disk/tools/uninstall` recibe un identificador, vuelve a leer la lista y abre el desinstalador que Windows tiene
+apuntado, nunca una orden que llegue de fuera. Solo desde este PC: a un móvil contesta 403. La página pregunta antes,
+porque algunos desinstaladores empiezan a borrar nada más abrirse.
+
 En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos; `free-asked.json`, lo que pide un agente;
 `freed.jsonl`, lo borrado con lo que lo devuelve (para una copia, su `git worktree add` completo), que se ve en
 «What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
@@ -791,6 +804,9 @@ Lo que no sabe:
   al borrar: entonces Windows se niega y la carpeta se queda.
 - pnpm enlaza el mismo fichero en varios sitios. Borrar uno de ellos libera menos de lo que dice la pantalla.
 - Lo que ocupa una copia que se queda solo se sabe con el disco vigilado.
+- El último uso de un programa que no es de Steam, y el tamaño de los que no lo dejan escrito en el registro: «—».
+- Lo que ocupa `WinSxS`, que solo mide un administrador. Los juegos de Epic y las aplicaciones de la Microsoft Store no
+  salen.
 
 ## Cambios grandes
 

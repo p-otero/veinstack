@@ -48,7 +48,7 @@ priv fn act(msg: vstack.page.disk_free.Msg) -> vstack.page.Msg { .Disk(.Free(msg
 
 /// The pieces of a page one under another, each with its height.
 @derive(Eq, Show, Copy)
-priv enum Piece { Looking, Failed, Wrong, Asked, Result, First, Shelves, Name, About, List, Empty, Eye(u64), Stays, Copies, Gone }
+priv enum Piece { Looking, Failed, Wrong, Asked, Result, First, Shelves, Name, About, List, Empty, Eye(u64), Stays, Copies, Programs, Remains, ToWindows, Gone }
 
 priv fn is_wide(w: f32, sp: vstack.kit.theme.Space) -> bool { w - 2.0 * sp.surface_pad >= WIDE }
 
@@ -153,6 +153,19 @@ priv fn result(s: vstack.page.State) -> Option<Notice> {
     })
 }
 
+/// Whether it is known without looking at what can go.
+priv fn is_known(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>) -> bool { if part is .Some(own) { own is .Gone || vstack.page.disk_free.is_tool(own) } else { false } }
+
+/// Whether the tools of this computer can be opened from here. It is taken for a yes until the server says.
+priv fn opens(s: vstack.page.State) -> bool { if s.disk.free.tools is .Some(own) { own.opens } else { true } }
+
+priv fn empty_text(s: vstack.page.State, part: vstack.page.disk_free.Part) -> str {
+    if part is .Gone { return "Nothing yet" }
+    if !vstack.page.disk_free.is_tool(part) { return "Nothing here can go now" }
+    if s.disk.free.tools is .Some(_) { return "No program says how to uninstall it" }
+    if s.disk.free.tools_error is .Some(why) { vstack.page.env_words.sentence(why) } else { "Reading what is installed…" }
+}
+
 priv fn pieces(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, w: f32, wide: bool, t: vstack.kit.theme.Theme) -> Vec<(Piece, f32)> {
     let sp = t.space
     let out: Vec<(Piece, f32)> = []
@@ -164,12 +177,19 @@ priv fn pieces(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, w
     }
     if asked(s) is .Some(notice) { out.push((.Asked, notice.height(w, wide, sp))) }
     if result(s) is .Some(notice) { out.push((.Result, notice.height(w, wide, sp))) }
-    if own.looked_at is .None && part != .Some(.Gone) { if own.doing is .Some(_) { out.push((.First, 220.0)) }; if wide || own.gone.is_empty() { return out } }
+    if own.looked_at is .None && !is_known(s, part) { if own.doing is .Some(_) { out.push((.First, 220.0)) }; if wide && !is_known(s, part) || shelf_rows(s).is_empty() { return out } }
     if own.looked_at is .Some(_) && own.doing is .Some(doing) { if !doing.deleting { out.push((.Looking, TEXT.line)) } }
     let .Some(now) = part else { out.push((.Shelves, shelves_height(s, false))); return out }
     if wide { out.push((.Name, sp.title_small.line)) }
-    out.push((.About, vstack.kit.prose.height(vstack.page.disk_free_words.about(now), TEXT, REGULAR, w)))
+    out.push((.About, vstack.kit.prose.height(vstack.page.disk_free_words.about(now, opens(s)), TEXT, REGULAR, w)))
     if now is .Gone { out.push(if own.gone.is_empty() { (.Empty, 80.0) } else { (.Gone, vstack.kit.lists.height([gone_height(one, w, wide) for one in own.gone], 0.0)) }); return out }
+    if vstack.page.disk_free.is_tool(now) {
+        let .Some(tools) = s.disk.free.tools else { out.push((.Empty, 80.0)); return out }
+        if now is .Programs { out.push(if tools.programs.is_empty() { (.Empty, 80.0) } else { (.Programs, programs_height(tools)) }); return out }
+        out.push((.Remains, remains_height(tools)))
+        if tools.opens { out.push((.ToWindows, sp.pressed(sp.control))) }
+        return out
+    }
     let things = shown_things(own, now)
     if !things.is_empty() { out.push((.List, vstack.kit.lists.height([thing_height(one, w, wide) for one in things], 0.0))) } else if own.failed is .None { out.push((.Empty, 80.0)) }
     if now is .Agents { let looks = eyes(own); for i in 0..looks.len() { out.push((.Eye(i), eye_height(looks[i], w))) } }
@@ -201,12 +221,15 @@ priv fn column(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: Opti
         let .Some(now) = part else { continue }
         match piece {
             .Name => vstack.kit.controls.line(mut v, "name", vstack.page.disk_free_words.name(now), sp.title_small.size, vstack.kit.metrics.SEMIBOLD, t.ink, sp.title_small.line),
-            .About => vstack.kit.prose.draw(mut v, "about", vstack.page.disk_free_words.about(now), TEXT, REGULAR, t.quiet, w),
+            .About => vstack.kit.prose.draw(mut v, "about", vstack.page.disk_free_words.about(now, opens(s)), TEXT, REGULAR, t.quiet, w),
             .List => things(mut v, s, shown_things(own, now), t, w, h, wide),
-            .Empty => v.col("empty", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => say(mut v, "text", if now is .Gone { "Nothing yet" } else { "Nothing here can go now" }, TEXT, REGULAR, t.quiet) },
+            .Empty => v.col("empty", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => say(mut v, "text", empty_text(s, now), TEXT, REGULAR, t.quiet) },
             .Eye(i) => eye(mut v, i, eyes(own)[i], t, w, h),
             .Stays => stays(mut v, s, now, kept_of(own, now), t, w, h, wide),
             .Copies => copies(mut v, own, t, w, h),
+            .Programs => if s.disk.free.tools is .Some(tools) { programs(mut v, s, tools, t, w, h, wide) },
+            .Remains => if s.disk.free.tools is .Some(tools) { remains(mut v, tools, t, w, h) },
+            .ToWindows => to_windows(mut v, t, w, h),
             .Gone => gone(mut v, s, own, t, w, h, wide),
             _ => {},
         }
@@ -234,18 +257,23 @@ priv fn looking(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.FreeRepor
 // ---------------------------------------------------------------- the groups
 
 /// Each group with what it frees, or how many it has.
-priv fn shelf_rows(own: vstack.contracts.FreeReport) -> Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> {
-    let safe: Vec<(vstack.page.disk_free.Part, str)> = [(part, vstack.page.disk_words.size(vstack.page.disk_free.sum(vstack.page.disk_free.things_of(own, part)))) for part in [vstack.page.disk_free.Part.Temp, .Agents, .Packages]]
+priv fn shelf_rows(s: vstack.page.State) -> Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> {
+    let .Some(own) = s.disk.free.report else { return [] }
+    let safe: Vec<(vstack.page.disk_free.Part, str)> = [(part, vstack.page.disk_words.size(vstack.page.disk_free.sum(vstack.page.disk_free.things_of(own, part)))) for part in vstack.page.disk_free.SAFE]
     let out: Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> = []
     if own.looked_at is .Some(_) { out.push(("Safe to delete", vstack.page.disk_words.size(vstack.page.disk_free.sum(own.things)), move safe)) }
+    if s.disk.free.tools is .Some(tools) {
+        let programs = vstack.page.disk_free_words.known_sum([one.bytes for one in tools.programs])
+        let left = vstack.page.disk_free_words.known_sum([one.bytes for one in tools.windows])
+        out.push(("With its own tool", "", [(.Programs, vstack.page.disk_free_words.known_size(programs)), (.Update, vstack.page.disk_free_words.known_size(left))]))
+    }
     if !own.gone.is_empty() { out.push(("Already gone", "", [(.Gone, "")])) }
     move out
 }
 
 priv fn shelves_height(s: vstack.page.State, picks: bool) -> f32 {
-    let .Some(own) = s.disk.free.report else { return 0.0 }
     let h: f32 = 0.0
-    for (_, _, rows) in shelf_rows(own) {
+    for (_, _, rows) in shelf_rows(s) {
         let count = rows.len()
         h += HEAD + 14.0 + 4.0 + (if picks { count.to_f32() * (GROUP + 4.0) - 4.0 } else { vstack.kit.lists.height([N_GROUP for _ in 0u64..count], 0.0) })
     }
@@ -253,9 +281,8 @@ priv fn shelves_height(s: vstack.page.State, picks: bool) -> f32 {
 }
 
 priv fn shelves(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, picked: Option<vstack.page.disk_free.Part>, t: vstack.kit.theme.Theme, w: f32, picks: bool) {
-    let .Some(own) = s.disk.free.report else { return }
     let pad = if picks { t.space.item_pad_x } else { 0.0 }
-    for (name, size, rows) in shelf_rows(own) {
+    for (name, size, rows) in shelf_rows(s) {
         v.col(name, ui.Box { w: .Fixed(w), h: .Hug, gap: 4.0 }) { mut v =>
             v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD), align: .Center }) { mut v =>
                 vstack.kit.controls.gap_w(mut v, "lead", pad)
@@ -304,7 +331,7 @@ priv fn narrow_group(mut v: ui.View<vstack.page.Msg>, i: u64, part: vstack.page.
 
 // ---------------------------------------------------------------- what can go
 
-priv fn narrow_words(own: vstack.contracts.FreeThing) -> str { "${own.why}. ${vstack.page.disk_free_words.returns(own.back)}" }
+priv fn narrow_words(own: vstack.contracts.FreeThing) -> str { "${if own.group is .Apps { "${own.place}. " } else { "" }}${own.why}. ${vstack.page.disk_free_words.returns(own.group, own.back)}" }
 
 priv fn thing_height(own: vstack.contracts.FreeThing, w: f32, wide: bool) -> f32 {
     if wide { return LINE }
@@ -335,7 +362,7 @@ priv fn thing(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.FreeThing, 
     }
     v.col("why", ui.Box { w: .Fixed(mid), h: .Hug }) { mut v =>
         say_in(mut v, "text", own.why, TEXT, REGULAR, t.ink, mid - 12.0)
-        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.back), SMALL, REGULAR, t.quiet, mid - 12.0)
+        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.group, own.back), SMALL, REGULAR, t.quiet, mid - 12.0)
     }
     vstack.page.disk_parts.say_right(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink, SIZE)
 }
@@ -607,8 +634,10 @@ priv const ASKED: f32 = 52.0
 
 /// Asks once more with everything that goes in sight, over the page.
 pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
+    if !s.disk.free.open { return }
+    if s.disk.free.removing is .Some(own) { uninstall_dialog(mut v, s, own, t); return }
     let list = s.disk.free.marked_things()
-    if !s.disk.free.open || list.is_empty() { return }
+    if list.is_empty() { return }
     let w = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, t.space)
     let tall = vstack.kit.lists.height([ASKED for _ in list], 0.0)
     vstack.page.dialog.draw(mut v, vstack.page.dialog.Frame {
@@ -625,7 +654,7 @@ pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.k
                     let room = w - EDGES - MARGIN - SIZE - 8.0
                     v.col("words", ui.Box { w: .Fixed(room + 8.0), h: .Hug }) { mut v =>
                         say_in(mut v, "name", own.name, TEXT, MEDIUM, t.ink, room)
-                        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.back), SMALL, REGULAR, t.quiet, room)
+                        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.group, own.back), SMALL, REGULAR, t.quiet, room)
                     }
                     vstack.page.disk_parts.say_right(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink, SIZE)
                 }

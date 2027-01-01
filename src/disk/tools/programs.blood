@@ -1,0 +1,174 @@
+/// What goes only with a tool of its own: programs, the games of Steam and what the updates of Windows leave. Nothing of
+/// it is deleted here: it is told, and its own tool is opened.
+namespace vstack.disk
+
+/// The parts that Steam shares between games. It is not a game, and Steam brings it again.
+priv const SHARED_BY_STEAM: str = "228980"
+priv const STEAM_ENTRY: str = "Steam App "
+
+/// A program and how its uninstaller is opened.
+@derive(Eq, Show)
+pub struct Removable {
+    pub program: vstack.contracts.DiskProgram,
+    pub uninstall: Command,
+}
+
+/// Cuts what an installer registered into its program and what it is told. Windows lets a path with spaces go without
+/// quotes, so the program ends at its `.exe`.
+pub fn command_of(text: str) -> Command {
+    let own = text.trim().clone()
+    if own.starts_with("\"") {
+        let end = own.find_from("\"", 1) ?? own.len()
+        return Command { program: own[1..end].clone(), words: own[std.num.min(end + 1, own.len())..].trim().clone() }
+    }
+    let end = own.find(" ") ?? own.len()
+    if own.len() > 2 && own.byte(1) == ':' {
+        let named: Option<u64> = try std.text.ascii_lower_str(own).find(".exe ")
+        end = if named is .Some(at) { at + 4 } else { own.len() }
+    }
+    Command { program: own[..end].clone(), words: own[end..].trim().clone() }
+}
+
+/// What takes a program away. The packages of Windows Installer often register what changes them, and some would repair
+/// themselves at once: `/X` is the one that asks whether to take it away.
+priv fn uninstaller_of(key: str, text: str, is_package: bool) -> Command {
+    if is_package && key.starts_with("{") && key.ends_with("}") { return Command { program: "msiexec.exe", words: "/X$key" } }
+    command_of(text)
+}
+
+/// A pair of a file of Steam, by how deep it is.
+priv struct Pair { depth: u64, name: str, value: str }
+
+/// The pairs of a file of Steam: texts between quotes, and what is inside each one between braces.
+priv fn pairs_of(text: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let raw = std.bytes.of_str(text)
+    let (at, depth) = (0u64, 0u64)
+    let name: Option<str> = .None
+    while at < raw.len() {
+        let c = raw[at]
+        at += 1
+        if c == '{' { depth += 1; name = .None; continue }
+        if c == '}' { if depth > 0 { depth -= 1 }; name = .None; continue }
+        if c != '"' { continue }
+        let word: Vec<u8> = []
+        while at < raw.len() && raw[at] != '"' {
+            if raw[at] == '\\' && at + 1 < raw.len() { at += 1 }
+            word.push(raw[at])
+            at += 1
+        }
+        at += 1
+        let said = std.text.from_utf8_lossy(word.view_of())
+        if name.clone() is .Some(own) { out.push(Pair { depth, name: std.text.ascii_lower_str(own), value: said }); name = .None } else { name = .Some(said) }
+    }
+    out
+}
+
+priv fn value_of(pairs: Vec<Pair>, name: str) -> str {
+    for own in pairs { if own.depth == 1 && own.name == name { return own.value.clone() } }
+    ""
+}
+
+priv fn number_of(text: str) -> Option<i64> {
+    let read: Option<i64> = try std.num.parse_i64(text)
+    let value = read ?? return .None
+    if value > 0 { .Some(value) } else { .None }
+}
+
+priv fn read_pairs(path: str) -> Option<Vec<Pair>> needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = read else { return .None }
+    .Some(pairs_of(std.text.from_utf8_lossy(bytes.view_of())))
+}
+
+/// Every folder where Steam installs, on any disk.
+priv fn steam_libraries(steam: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [plain(steam)]
+    let .Some(pairs) = read_pairs(part(steam, "steamapps\\libraryfolders.vdf")) else { return out }
+    for own in pairs {
+        if own.name != "path" || own.value.is_empty() { continue }
+        let folder = plain(own.value)
+        if !out.any({ one => same_name(one, folder) }) { out.push(folder) }
+    }
+    out
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    for at in 0..text.len() { if text.byte(at) < '0' || text.byte(at) > '9' { return false } }
+    !text.is_empty()
+}
+
+/// The games that Steam has installed, by the file that it keeps of each one.
+pub fn steam_games(steam: str) -> Vec<Removable> needs { std.sys.Fs } {
+    let out: Vec<Removable> = []
+    for library in steam_libraries(steam) {
+        let folder = part(library, "steamapps")
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        for entry in listed ?? [] {
+            if !entry.name.starts_with("appmanifest_") || !entry.name.ends_with(".acf") { continue }
+            let .Some(pairs) = read_pairs(part(folder, entry.name)) else { continue }
+            let (app, name) = (value_of(pairs, "appid"), value_of(pairs, "name"))
+            // The number goes in a command.
+            if !is_all_digits(app) || app == SHARED_BY_STEAM || name.is_empty() { continue }
+            let used_at: Option<i64> = if number_of(value_of(pairs, "lastplayed")) is .Some(seconds) { .Some(seconds * 1000) } else { .None }
+            out.push(Removable {
+                program: vstack.contracts.DiskProgram { id: id_of("steam\\$app"), is: .Steam, name, bytes: number_of(value_of(pairs, "sizeondisk")), used_at }
+                uninstall: Command { program: part(steam, "steam.exe"), words: "steam://uninstall/$app" }
+            })
+        }
+    }
+    out
+}
+
+/// Every program and game, the biggest first.
+pub fn removable() -> Vec<Removable> needs { DiskSystem, std.sys.Fs } {
+    let steam = DiskSystem.steam()
+    let out: Vec<Removable> = if steam is .Some(folder) { steam_games(folder) } else { [] }
+    for own in DiskSystem.installed() {
+        // Steam writes its games in that list too, and leaves there some that are gone.
+        if steam is .Some(_) && split_path(own.key).1.starts_with(STEAM_ENTRY) { continue }
+        let bytes: Option<i64> = if own.bytes is .Some(size) { .Some(size.to_i64()) } else { .None }
+        out.push(Removable { program: vstack.contracts.DiskProgram { id: id_of(own.key), is: .Program, name: own.name.clone(), bytes, used_at: .None }, uninstall: own.uninstall.clone() })
+    }
+    out.sort_by({ a, b =>
+        let (one, other) = (a.program.bytes ?? -1, b.program.bytes ?? -1)
+        if one > other { .Less } else if one < other { .Greater } else { std.text.ascii_lower_str(a.program.name).cmp(std.text.ascii_lower_str(b.program.name)) }
+    })
+    out
+}
+
+/// Opens the uninstaller of a program, which asks the person by itself or begins at once. Only what is in the list now
+/// is opened, by its id.
+pub fn open_uninstaller(id: str) -> vstack.contracts.DiskProgram needs { DiskSystem, std.sys.Fs } fails { DiskError } {
+    for own in removable() {
+        if own.program.id != id { continue }
+        if !DiskSystem.start(own.uninstall) { fail DiskError { message: "Windows did not open the uninstaller of ${own.program.name}" } }
+        return own.program.clone()
+    }
+    fail DiskError { message: "it is no longer installed" }
+}
+
+/// Opens the page of the settings of Windows that cleans what its updates leave.
+pub fn open_windows_storage() needs { DiskSystem } fails { DiskError } {
+    if !DiskSystem.start(Command { program: "ms-settings:storagesense", words: "" }) { fail DiskError { message: "Windows did not open its storage settings" } }
+}
+
+/// What a folder takes: 0 when there is none, and none when it cannot all be read.
+priv fn measured(folder: str) -> Option<i64> needs { DiskSystem } {
+    let there: Option<Option<Thing>> = try thing_at(folder)
+    let .Some(found) = there else { return .None }
+    if found is .None { return .Some(0) }
+    let nothing: Option<str> = .Some("")
+    let all: Option<Weighed> = try weigh(folder, mut nothing)
+    if all is .Some(own) { .Some(own.bytes.to_i64()) } else { .None }
+}
+
+/// What the updates of Windows leave, with what can be measured without being an administrator.
+pub fn windows_remains(windows: str) -> Vec<vstack.contracts.WindowsRemains> needs { DiskSystem } {
+    if windows.is_empty() { return [] }
+    [
+        vstack.contracts.WindowsRemains { is: .Downloads, bytes: measured(part(windows, "SoftwareDistribution\\Download")) }
+        vstack.contracts.WindowsRemains { is: .Parts, bytes: .None }
+        vstack.contracts.WindowsRemains { is: .Previous, bytes: measured("${split_path(plain(windows)).0}\\Windows.old") }
+    ]
+}
