@@ -1,0 +1,211 @@
+/// Git in Settings: what it shows, how a list finds one of many, and what each change says to the server.
+namespace vstack.page.tests
+
+priv const NAMES: [str; 24] = [
+    "Atlas", "Birch", "Cobalt", "Delta", "Ember", "Fjord", "Grove", "Harbour", "Inlet", "Juniper", "Kestrel", "Lumen",
+    "Maple", "Nectar", "Orchid", "Pine", "Quartz", "Reed", "Sable", "Tundra", "Umber", "Violet", "Willow", "Zephyr",
+]
+
+priv fn git_project(name: str) -> vstack.contracts.ProjectGitView {
+    vstack.contracts.ProjectGitView {
+        prefix: vstack.domain.js_upper(name[0u64..2u64]), name: "$name", merge: .Pr, chosen: false, repository: .Some("acme/${vstack.domain.js_lower(name)}"), reach: .Some(.Public)
+        account: .Some("acme"), asks: false, allowed: .Some(vstack.contracts.PushAllowed { repository: "acme/$name", reach: .Public, said: "In Settings", at: "2026-03-02T10:00:00.000Z" }), writes: .Some(true), commits: .None, held: false
+    }
+}
+
+priv fn git_view() -> vstack.contracts.GitView {
+    let projects = [git_project(name) for name in NAMES]
+    projects[0].asks = true
+    projects[0].allowed = .None
+    projects[0].reach = .Some(.Private)
+    projects[0].repository = .Some("acme-labs/atlas")
+    projects[0].account = .Some("acme-labs")
+    projects[3].merge = .Local
+    projects[3].allowed = .None
+    vstack.contracts.GitView {
+        common: vstack.contracts.CommonGitView { open: .Review, commits: .Merge, hours: vstack.contracts.LocalHours { on: true }, until: .Some("18:00") }
+        accounts: ["acme", "acme-labs"], projects
+    }
+}
+
+priv fn Desk.git_settings(width: f32, view: vstack.contracts.GitView) -> Desk {
+    let d = Desk.open(width, 900.0)
+    d.send(.Settings(.Git(.Of("LU"))))
+    d.send(.Go(.Settings))
+    let _ = d.asked_calls()
+    d.send(.Settings(.Show(.Git)))
+    let (key, path, _) = d.only_call()
+    assert path == "/api/settings/git"
+    d.send(.Answered(key, 200, std.json.encode(view)))
+    move d
+}
+
+priv fn Desk.opens(d: Desk, list: vstack.page.settings_git.List) -> ui.Id { vstack.page.settings_page.list_ids(d.s, list).0 }
+
+priv fn Desk.part(d: Desk) -> ui.Id { (if vstack.page.settings_page.is_compact(d.s) { content().child("main").child("down").child("page") } else { content().child("main").child("down").child("page").child("body") }).child("part") }
+
+priv fn Desk.chosen(d: Desk, section: str, setting: str, name: str) -> ui.Id {
+    vstack.page.settings_page.setting_id(d.s, section, setting).child("choices").child("line").index(0u64).child(name).child("hit")
+}
+
+test "the list of projects finds one of many, and is as tall with all of them" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.git_settings(width, git_view())
+        assert d.name(d.opens(.Project)) == "Project: Lumen"
+        assert d.words().contains("GitHub, acme/lumen, public.")
+        d.press_id(d.opens(.Project))
+        let scope = vstack.page.settings_page.setting_id(d.s, "One project", "Project")
+        let field = vstack.kit.finder.field_id(scope, "Project")
+        assert d.w.focused() == field && d.in_sight(field)
+        assert d.words().contains("Find one of 24")
+        // The one in view is there from the start, which is past the first six.
+        let lumen = vstack.kit.finder.option_id(scope, "Project", 11u64)
+        assert d.in_sight(lumen) && d.name(lumen) == "Lumen, acme"
+        d.act(.Commit { text: "AT" })
+        assert d.name(vstack.kit.finder.option_id(scope, "Project", 0u64)) == "Atlas, Needs your OK"
+        assert d.w.rect_of(lumen) is .None
+        d.key(.Enter, ui.Mods {})
+        assert d.s.overlay is .None && d.w.focused() == d.opens(.Project)
+        assert d.name(d.opens(.Project)) == "Project: Atlas"
+        assert d.asked_calls().is_empty()
+        d.press_id(d.opens(.Project))
+        d.key(.Down, ui.Mods {})
+        d.key(.Down, ui.Mods {})
+        d.key(.Down, ui.Mods {})
+        d.key(.Enter, ui.Mods {})
+        assert d.name(d.opens(.Project)) == "Project: Delta"
+        d.press_id(d.opens(.Project))
+        d.key(.Escape, ui.Mods {})
+        assert d.s.overlay is .None && d.w.focused() == d.opens(.Project)
+    }
+}
+
+test "a project that needs the OK of the person says where its work goes, and one press gives it" {
+    let d = Desk.git_settings(1440.0, git_view())
+    d.send(.Settings(.Git(.Of("AT"))))
+    assert d.words().contains("Work in review will go to acme-labs/atlas before you approve it. Until then nothing is pushed.")
+    // What is already chosen is not a yes.
+    assert d.click(d.chosen("One project", "Merge in", "A pull request"))
+    assert d.asked_calls().is_empty()
+    assert d.click(vstack.page.settings_page.setting_id(d.s, "One project", "It needs your OK").child("press").child("hit"))
+    let (key, path, body) = d.only_call()
+    assert path == "/api/settings/git/change" && body == r##"{"project":"AT","merge":"pr"}"##
+    assert !d.words().contains("It needs your OK")
+    d.send(.Answered(key, 409, r##"{"error":"Atlas is read only"}"##))
+    assert d.words().contains("It needs your OK")
+    assert d.s.take_asks() == [vstack.page.Ask.Say("Not saved. Atlas is read only.")]
+}
+
+test "one project goes on this computer, and says that nothing goes out" {
+    let d = Desk.git_settings(1440.0, git_view())
+    assert d.click(d.chosen("One project", "Merge in", "This computer"))
+    let (_, _, body) = d.only_call()
+    assert body == r##"{"project":"LU","merge":"local"}"##
+    assert d.words().contains("On this computer, and nothing goes out. With a pull request the work goes to acme/lumen, which anybody can see, as soon as it is in review.")
+    assert d.w.rect_of(d.opens(.Account)) is .None
+}
+
+test "the account is one of those of this computer" {
+    let d = Desk.git_settings(1440.0, git_view())
+    assert d.name(d.opens(.Account)) == "Account: acme"
+    d.press_id(d.opens(.Account))
+    d.key(.Down, ui.Mods {})
+    d.key(.Enter, ui.Mods {})
+    let (_, _, body) = d.only_call()
+    assert body == r##"{"project":"LU","account":"acme-labs"}"##
+    assert d.name(d.opens(.Account)) == "Account: acme-labs" && d.w.focused() == d.opens(.Account)
+}
+
+test "what is the same in every project changes without naming one" {
+    let d = Desk.git_settings(1440.0, git_view())
+    assert d.words().contains("Inside them nothing goes to a public repository. Now: until 18:00.")
+    assert d.click(d.chosen("All projects", "Open the pull request", "On approval"))
+    assert d.only_call().2 == r##"{"open":"approval"}"##
+    assert d.click(d.chosen("All projects", "Commits", "Squash"))
+    assert d.only_call().2 == r##"{"commits":"squash"}"##
+    let friday = vstack.page.settings_page.setting_id(d.s, "All projects", "Days").child("days").child("Fr").child("hit")
+    assert d.name(friday) == "Friday"
+    assert d.click(friday)
+    assert d.only_call().2 == r##"{"localHours":{"on":true,"days":["mon","tue","wed","thu"],"from":"08:00","to":"18:00"}}"##
+    // An hour that no list has is written.
+    d.press_id(d.opens(.From))
+    d.act(.Commit { text: "7:45" })
+    d.key(.Enter, ui.Mods {})
+    assert d.only_call().2 == r##"{"localHours":{"on":true,"days":["mon","tue","wed","thu"],"from":"07:45","to":"18:00"}}"##
+    assert d.click(d.chosen("All projects", "Local hours", "Off"))
+    assert d.only_call().2.contains("\"on\":false")
+    assert d.w.rect_of(friday) is .None && !d.words().contains("Now: until 18:00.")
+}
+
+test "the last of the days stays" {
+    let view = git_view()
+    view.common.hours.days = [.Saturday]
+    let d = Desk.git_settings(1440.0, view)
+    d.send(.Settings(.Git(.Day(.Saturday))))
+    assert d.s.take_asks() == [vstack.page.Ask.Say("One day has to stay. Local hours go off in their own row.")]
+}
+
+test "a change that somebody else makes comes by itself while Git is in view" {
+    let d = Desk.git_settings(1440.0, git_view())
+    d.send(.Seen(true))
+    let all = d.asked_calls()
+    assert all.any({ call => call.1 == "/api/settings/git" })
+    let next = git_view()
+    next.common.open = .Approval
+    d.send(.Answered("settings:read", 200, std.json.encode(next)))
+    assert d.words().contains("On approval, nothing goes out before your yes.")
+    d.send(.Go(.Inbox))
+    let _ = d.asked_calls()
+    d.send(.Seen(true))
+    assert !d.asked_calls().any({ call => call.1 == "/api/settings/git" })
+}
+
+test "everything of Git is inside its card at every width, and so is the page around an open list" {
+    for width in [320.0f32, 390.0f32, 768.0f32, 1100.0f32, 1440.0f32] {
+        for density in [vstack.page.Density.Comfortable, .Compact] {
+            for touch in [false, true] {
+                let d = Desk.git_settings(width, git_view())
+                d.s.touch = touch
+                d.send(.Pack(density))
+                for (section, last) in [("One project", "Account"), ("All projects", "Hours")] {
+                    let card = d.part().child(section).child("card")
+                    let .Some(around) = d.w.rect_of(card) else { assert false; return }
+                    let .Some(own) = d.w.rect_of(card.child(last)) else { assert false; return }
+                    assert around.x + around.w <= width && own.x + own.w <= around.x + around.w - 1.0
+                    let left = around.y + around.h - own.y - own.h
+                    assert left >= 8.0 && left < 40.0
+                }
+                d.send(.Focus(d.opens(.Until)))
+                d.send(.Settings(.Git(.Turn(.Until))))
+                let menu = vstack.page.settings_page.setting_id(d.s, "All projects", "Hours").child("times").child("Until").child("drop").child("down").child("menu")
+                let .Some(list) = d.w.rect_of(menu) else { assert false; return }
+                let .Some(part) = d.w.rect_of(d.part()) else { assert false; return }
+                assert list.x >= 0.0 && list.x + list.w <= width && list.y + list.h <= part.y + part.h + 1.0
+            }
+        }
+    }
+}
+
+test "Git says why it is not there: nobody answers, or it is a picture" {
+    let d = Desk.open(1440.0, 900.0)
+    d.send(.Go(.Settings))
+    d.send(.Settings(.Show(.Git)))
+    assert d.words().contains("Reading how Git works here…")
+    d.send(.Answered("settings:read", 0, "nobody answers"))
+    assert d.words().contains("Could not load how Git works here")
+    let picture = Desk.open(1440.0, 900.0)
+    picture.s.freeze()
+    let _ = picture.s.take_asks()
+    picture.send(.Go(.Settings))
+    picture.send(.Settings(.Show(.Git)))
+    assert picture.words().contains("This is a picture of the board. Git is set where VeinStack runs.") && picture.asked_calls().is_empty()
+}
+
+test "a repository that says who can write in it and how it joins is heard" {
+    let view = git_view()
+    view.projects[11].writes = .Some(false)
+    view.projects[11].commits = .Some(.Squash)
+    let d = Desk.git_settings(390.0, view)
+    assert d.words().contains("acme cannot push to acme/lumen. Pick another, or ask there for the right to do it.")
+    assert d.words().contains("It squashes them, which is what the repository lets. You let it out here on Mar 2, 2026.")
+}

@@ -103,6 +103,8 @@ struct ProjectBoard {
     subtasks: Map<str, Vec<vstack.contracts.OpenSubtaskView>>,
     /// The tasks whose work is not where their state says, by key.
     gaps: Map<str, vstack.contracts.MergeGapView>,
+    /// The request of each task that has one, by key.
+    pulls: Map<str, vstack.contracts.PullView>,
     /// By task key.
     notices: Map<str, vstack.contracts.TaskNoticeView>,
     /// Task places by key.
@@ -171,7 +173,17 @@ priv fn latest_notice_views(project_id: str) -> Map<str, vstack.contracts.TaskNo
     out
 }
 
-fn project_board(project: vstack.contracts.Project, records: ProjectRecords, home: str, t3_state: str, now_ms: i64) -> ProjectBoard needs { vstack.store.Store, vstack.work.T3State, Located } fails { vstack.contracts.VstackError } {
+/// The requests of a project, and where they go.
+priv fn pull_views(project: vstack.contracts.Project, home: str) -> Map<str, vstack.contracts.PullView> needs { vstack.store.Store, vstack.sources.Git, Located, std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let out: Map<str, vstack.contracts.PullView> = Map.new()
+    let kept = vstack.store.pulls_of_project(project.id)?
+    if kept.is_empty() { return out }
+    let ways = provide { LocatedGit(project.root_path) } { vstack.work.git_ways(home, project, vstack.work.common_ways(home))? }
+    for (key, pull) in kept.entries() { out.insert(key.clone(), ways.pull_view(pull)) }
+    out
+}
+
+fn project_board(project: vstack.contracts.Project, records: ProjectRecords, home: str, t3_state: str, now_ms: i64) -> ProjectBoard needs { vstack.store.Store, vstack.work.T3State, vstack.sources.Git, Located, std.sys.Fs } fails { vstack.contracts.VstackError } {
     let repositories = vstack.work.repositories_of(project)?
     let places: Map<str, u64> = Map.new()
     for at in 0..records.records.tasks.len() { places.insert(records.records.tasks[at].key.clone(), at) }
@@ -198,6 +210,7 @@ fn project_board(project: vstack.contracts.Project, records: ProjectRecords, hom
         unapprovable,
         subtasks,
         gaps,
+        pulls: pull_views(project, home)?,
         verdicts: liveness_verdicts(project.id, t3_state, now_ms)?,
         notices: latest_notice_views(project.id)?,
         places,
@@ -227,7 +240,7 @@ struct TaskCode {
 }
 
 priv fn recorded_code(attempt: vstack.contracts.Attempt) -> AttemptCode {
-    AttemptCode { branch: attempt.branch.clone(), commits: attempt.commits.clone(), pr_url: attempt.pr_url.clone() ?? .None }
+    AttemptCode { branch: attempt.branch.clone(), commits: attempt.commits.clone(), pr_url: attempt.pr_url.clone() ?? .None, target: attempt.target_branch.clone() }
 }
 
 /// The stages of the settings are of the main repository; any other has the branch they say for it.
@@ -387,6 +400,12 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         let other = records.records.tasks[place]
         depends_on.push(vstack.contracts.TaskDependencyView { id: other.key.clone(), title: .Some(vstack.domain.plain_line(other.title)), status: other.status })
     }
+    let links = code.evidence.links.clone()
+    let pull = board.pulls.lookup(task.key)
+    if pull is .Some(own) && own.url is .Some(href) && !links.any({ one => one.href == href }) {
+        let state: vstack.contracts.TaskLinkState = match own.state { .Merged => .Merged, .Closed => .Closed, _ => .Open }
+        links.push(vstack.contracts.TaskLink { kind: .PullRequest, href: href.clone(), label: "#${own.number ?? 0}", state: .Some(state) })
+    }
     let design = task.kind is .Design
     let labels: Vec<str> = []
     if task.ui { labels.push("UI") }
@@ -415,7 +434,8 @@ fn task_view(board: ProjectBoard, records: ProjectRecords, at: u64, code: TaskCo
         acceptedFirstPass: task.accepted_first_pass,
         labels: if labels.is_empty() { .None } else { .Some(labels) },
         attachments: if attachments.is_empty() { .None } else { .Some(attachments) },
-        links: if code.evidence.links.is_empty() { .None } else { .Some(code.evidence.links.clone()) },
+        links: if links.is_empty() { .None } else { .Some(links) },
+        pull,
         location: code.evidence.location.clone(),
         handover,
         place,

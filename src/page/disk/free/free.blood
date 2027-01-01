@@ -2,12 +2,12 @@
 /// Nothing comes marked, and nothing goes before the person has seen it listed and said yes.
 namespace vstack.page.disk_free
 
-/// What is in view of it: one of the groups, or what was deleted.
+/// What is in view of it: one of the groups, what goes only with its own tool, or what was deleted.
 @derive(Copy, Eq, Show)
-pub enum Part { Temp, Agents, Packages, Huge, Bin, Gone }
+pub enum Part { Temp, Agents, Packages, Apps, Huge, Bin, Programs, Update, Gone }
 
 /// The word of each one in an address.
-pub const PARTS: [(Part, str); 6] = [(.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Huge, "free-huge"), (.Bin, "free-bin"), (.Gone, "free-deleted")]
+pub const PARTS: [(Part, str); 9] = [(.Temp, "free-temp"), (.Agents, "free-agents"), (.Packages, "free-packages"), (.Apps, "free-apps"), (.Huge, "free-huge"), (.Bin, "free-bin"), (.Programs, "free-programs"), (.Update, "free-windows"), (.Gone, "free-deleted")]
 pub const WORD: str = "free"
 
 /// What is confirmed: deleting what is safe, moving huge files to the bin or emptying it.
@@ -29,6 +29,14 @@ pub struct State {
     /// What was confirmed is on its way to the server.
     pub sending: bool = false
     pub wrong: str = ""
+    /// Programs and what Windows leaves, none until they are read.
+    pub tools: Option<vstack.contracts.DiskTools> = .None
+    /// Why they could not be.
+    pub tools_error: Option<str> = .None
+    /// The program whose uninstaller is asked about.
+    pub removing: Option<vstack.contracts.DiskProgram> = .None
+    /// The program whose uninstaller was opened last.
+    pub opened: str = ""
     /// What went the last time is said until the person has seen it.
     pub told: bool = false
     going: bool = false
@@ -58,17 +66,29 @@ pub enum Msg {
     MarkAsked
     Unask
     Seen
+    /// Asks about the uninstaller of a program, from that button.
+    Uninstall(str, ui.Id)
+    OpenUninstaller
+    /// Opens the settings of Windows that clean what it leaves.
+    OpenWindows
     Poll(u64)
 }
 
 pub const PAGE: str = "disk-free"
 priv const API: str = "/api/disk/free"
+priv const TOOLS_API: str = "/api/disk/tools"
 priv const POLL_MS: i64 = 15_000
 priv const BUSY_MS: i64 = 1_000
 
 pub fn is_quiet(msg: Msg) -> bool { msg is .Poll(_) || msg is .Read }
 
-pub fn part_of(group: vstack.contracts.FreeGroup) -> Part { match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages, .Huge => .Huge, .Bin => .Bin } }
+pub fn part_of(group: vstack.contracts.FreeGroup) -> Part { match group { .Temp => .Temp, .Agents => .Agents, .Packages => .Packages, .Apps => .Apps, .Huge => .Huge, .Bin => .Bin } }
+
+/// The groups of what is safe to delete.
+pub const SAFE: [Part; 4] = [.Temp, .Agents, .Packages, .Apps]
+
+/// Whether it goes only with its own tool.
+pub fn is_tool(part: Part) -> bool { part is .Programs | .Update }
 
 pub fn things_of(own: vstack.contracts.FreeReport, part: Part) -> Vec<vstack.contracts.FreeThing> {
     match part {
@@ -89,7 +109,7 @@ pub fn State.part_now(f: State, wide: bool) -> Option<Part> {
     if !wide || f.part is .Some(_) { return f.part }
     let best = Part.Agents
     let bytes: i64 = 0
-    if f.report is .Some(own) { for part in [Part.Temp, Part.Agents, Part.Packages] { let own_bytes = sum(things_of(own, part)); if own_bytes > bytes { best = part; bytes = own_bytes } } }
+    if f.report is .Some(own) { for part in SAFE { let own_bytes = sum(things_of(own, part)); if own_bytes > bytes { best = part; bytes = own_bytes } } }
     .Some(best)
 }
 
@@ -104,7 +124,7 @@ pub fn State.marked_huge(f: State) -> Vec<vstack.contracts.FreeThing> { if f.rep
 pub fn State.is_moving(f: State, part: Option<Part>) -> bool {
     match part {
         .Some(.Huge) => true,
-        .Some(.Temp) | .Some(.Agents) | .Some(.Packages) => false,
+        .Some(.Temp) | .Some(.Agents) | .Some(.Packages) | .Some(.Apps) => false,
         _ => f.marked_things().is_empty() && !f.marked_huge().is_empty(),
     }
 }
@@ -152,6 +172,8 @@ priv fn read(mut s: vstack.page.State) {
     s.asks.push(.Call { key: "disk:free:read:${s.disk.free.ask}", method: "GET", path: "$API", body: "" })
 }
 
+priv fn read_tools(mut s: vstack.page.State) { s.asks.push(.Call { key: "disk:free:tools", method: "GET", path: "$TOOLS_API", body: "" }) }
+
 priv fn arm(mut s: vstack.page.State, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let busy = if s.disk.free.report is .Some(own) { own.doing is .Some(_) } else { false }
     s.disk.free.turn += 1u64
@@ -163,8 +185,10 @@ priv fn open(mut s: vstack.page.State) {
     s.disk.free.open = true
     s.disk.free.wrong = ""
     s.disk.free.unfolded = false
+    s.disk.free.opened = ""
     s.pieces.scroll(PAGE, vstack.kit.scroller.Offset {})
     read(mut s)
+    read_tools(mut s)
 }
 
 /// What is of this report: marks of what is no longer there go, and the end of a deletion is said.
@@ -177,23 +201,42 @@ priv fn learn(mut s: vstack.page.State, own: vstack.contracts.FreeReport) {
     if own.failed is .None { s.disk.free.told = true; s.asks.push(.Say(vstack.page.disk_free_words.result_title(own))) }
 }
 
-/// Opens the dialog that asks, with its first button under the finger.
-priv fn ask(mut s: vstack.page.State, opener: ui.Id, what: Act, mut cmds: ui.Cmds<vstack.page.Msg>) {
+/// Asks about what is marked or what is in the bin.
+priv fn ask_about(mut s: vstack.page.State, opener: ui.Id, what: Act, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let was = s.disk.free.asking
     s.disk.free.asking = what
     if s.disk.free.asked_things().is_empty() || !(s.overlay is .None) { s.disk.free.asking = was; return }
-    s.disk.free.wrong = ""
-    s.opener = opener
-    s.overlay = .Screen
-    s.pieces.first = vstack.page.dialog.button_id("Cancel")
-    s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
-    cmds.focus(vstack.page.dialog.button_id("Cancel"))
+    s.disk.free.removing = .None
+    ask(mut s, opener, mut cmds)
+}
+
+/// Programs and what Windows leaves, or what came of opening one of their tools.
+priv fn answered_tools(mut s: vstack.page.State, what: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    let got = vstack.page.project.fetched<vstack.contracts.DiskTools>(.None, status, body)
+    if what == "tools" {
+        s.disk.free.tools_error = got.error.clone()
+        if got.data is .Some(own) { s.disk.free.tools = .Some(own.clone()) }
+        return
+    }
+    s.disk.free.sending = false
+    let .Some(own) = got.data else {
+        s.disk.free.wrong = got.error.clone() ?? ""
+        s.asks.push(.Say(s.disk.free.wrong.clone()))
+        return
+    }
+    s.disk.free.tools = .Some(own.clone())
+    if what != "uninstall" { return }
+    let .Some(program) = s.disk.free.removing.clone() else { return }
+    s.disk.free.opened = program.id.clone()
+    s.asks.push(.Say("The uninstaller of ${program.name} was opened"))
+    if s.overlay is .Screen && s.screen is .Disk { vstack.page.close(mut s, mut cmds) }
 }
 
 /// The answer to one of these, by the key of its call.
 pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut cmds: ui.Cmds<vstack.page.Msg>) {
     let cut = key.find(":") ?? key.len()
     let (what, ask) = (key[..cut].clone(), key[std.num.min(cut + 1u64, key.len())..].clone())
+    if what == "tools" || what == "uninstall" || what == "windows" { answered_tools(mut s, what, status, body, mut cmds); return }
     let got = vstack.page.project.fetched<vstack.contracts.FreeReport>(.None, status, body)
     if what == "read" {
         if ask != "${s.disk.free.ask}" { return }
@@ -223,6 +266,16 @@ pub fn answered(mut s: vstack.page.State, key: str, status: i64, body: str, mut 
     if s.disk.free.open { arm(mut s, mut cmds) }
 }
 
+/// Puts a question over the page, with the keyboard on the button that does nothing.
+priv fn ask(mut s: vstack.page.State, opener: ui.Id, mut cmds: ui.Cmds<vstack.page.Msg>) {
+    s.disk.free.wrong = ""
+    s.opener = opener
+    s.overlay = .Screen
+    s.pieces.first = vstack.page.dialog.button_id("Cancel")
+    s.pieces.scroll(vstack.page.dialog.NAME, vstack.kit.scroller.Offset {})
+    cmds.focus(vstack.page.dialog.button_id("Cancel"))
+}
+
 pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page.Msg>) {
     match move msg {
         .Open => { s.disk.free.part = .None; open(mut s) }
@@ -246,14 +299,33 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         }
         .Unmark => s.disk.free.marked = [],
         .Fold => s.disk.free.unfolded = !s.disk.free.unfolded,
-        .Again => call(mut s, "look", "look", "{}"),
+        .Again => { call(mut s, "look", "look", "{}"); read_tools(mut s) }
         .Read => if s.disk.free.open { read(mut s) },
-        .Ask(opener) => ask(mut s, opener, .Delete, mut cmds),
-        .AskMove(opener) => ask(mut s, opener, .Move, mut cmds),
-        .AskEmpty(opener) => ask(mut s, opener, .Empty, mut cmds),
+        .Ask(opener) => ask_about(mut s, opener, .Delete, mut cmds),
+        .AskMove(opener) => ask_about(mut s, opener, .Move, mut cmds),
+        .AskEmpty(opener) => ask_about(mut s, opener, .Empty, mut cmds),
+        .Uninstall(id, opener) => {
+            let .Some(own) = s.disk.free.tools else { return }
+            if !(s.overlay is .None) || !own.opens { return }
+            let .Some(at) = own.programs.find_index({ one => one.id == id }) else { return }
+            s.disk.free.removing = .Some(own.programs[at].clone())
+            ask(mut s, opener, mut cmds)
+        }
+        .OpenUninstaller => {
+            let .Some(own) = s.disk.free.removing else { return }
+            if s.disk.free.sending || !(s.overlay is .Screen) { return }
+            let body = "{\"id\":${std.json.encode(own.id)}}"
+            s.disk.free.sending = true
+            s.disk.free.wrong = ""
+            s.asks.push(.Call { key: "disk:free:uninstall", method: "POST", path: "$TOOLS_API/uninstall", body })
+        }
+        .OpenWindows => {
+            s.disk.free.wrong = ""
+            s.asks.push(.Call { key: "disk:free:windows", method: "POST", path: "$TOOLS_API/storage", body: "{}" })
+        }
         .Confirm => {
             let ids: Vec<str> = [one.id.clone() for one in s.disk.free.asked_things()]
-            if s.disk.free.sending || ids.is_empty() || !(s.overlay is .Screen) { return }
+            if s.disk.free.sending || ids.is_empty() || s.disk.free.removing is .Some(_) || !(s.overlay is .Screen) { return }
             s.disk.free.sending = true
             s.disk.free.wrong = ""
             let way = match s.disk.free.asking { .Delete => "delete", .Move => "bin", .Empty => "empty" }
@@ -268,7 +340,10 @@ pub fn on(mut s: vstack.page.State, move msg: Msg, mut cmds: ui.Cmds<vstack.page
         .Seen => s.disk.free.told = false,
         .Poll(turn) => {
             if turn != s.disk.free.turn || !s.disk.free.open || !(s.screen is .Disk) { return }
-            if s.hidden || s.detail.task != "" { arm(mut s, mut cmds) } else { read(mut s) }
+            if s.hidden || s.detail.task != "" { arm(mut s, mut cmds); return }
+            read(mut s)
+            // An uninstaller that was opened may have ended.
+            if s.disk.free.part is .Some(part) && is_tool(part) { read_tools(mut s) }
         }
     }
 }

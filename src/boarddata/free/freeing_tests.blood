@@ -262,3 +262,111 @@ test "a build goes from a copy that stays, and only while git ignores it and nob
         }
     } }
 }
+
+test "somebody who wants to delete in another process makes a look leave, and one look does for everybody" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows, Later(THREE_DAYS) } {
+        let dir = std.r#test.TempDir.with_prefix("vsfreeing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), ["free"], [])?
+        let home = own.place.home.clone()
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let _ = new_project(own.repo)?
+                // Nobody has looked: it is not known, and asking leaves no file behind.
+                let never = free_report(own.place, progress)
+                assert never.looked_at is .None && never.doing is .None && !is_at(home)
+                assert look_needed(home, never, false) is .Some(_)
+
+                // Another process waits to delete, so this look ends and keeps nothing.
+                let wanted = take_within(home, WANTED, 0, "taken")?
+                let left = said(try look_for_free(own.place, progress, stopping))
+                let second = said(try delete_free(own.place, ["any"], progress, stopping))
+                std.sys.Fs.Lock.release(move wanted)
+                assert left == "accepted" && free_report(own.place, progress).looked_at is .None
+                assert second == "free_busy: something is already being deleted; wait until it ends"
+
+                look_for_free(own.place, progress, stopping)?
+                let first = free_report(own.place, progress)
+                assert id_named(first, "free") != "none" && first.doing is .None
+                let at = first.looked_at ?? 0
+                assert look_needed(home, first, false) is .None && look_needed(home, first, true) is .Some(_)
+                // Who started late finds what somebody else has just looked at.
+                look_for_free(own.place, progress, stopping, .Some(at))?
+                assert free_report(own.place, progress).looked_at == .Some(at)
+                look_for_free(own.place, progress, stopping, .Some(at + 1))?
+                assert (free_report(own.place, progress).looked_at ?? 0) > at
+
+                // While another process looks everybody sees how far it is, and nobody starts another.
+                let far = vstack.contracts.FreeDoing { deleting: false, done: 3, total: 9, name: "quay" }
+                write_free(home, DOING, far)?
+                let turn = take_within(home, TURN, 0, "taken")?
+                let meanwhile = free_report(own.place, progress)
+                let another = said(try look_for_free(own.place, progress, stopping))
+                let needed = look_needed(home, meanwhile, true)
+                std.sys.Fs.Lock.release(move turn)
+                assert meanwhile.doing == .Some(far) && meanwhile.things == first.things
+                assert needed is .None && another.starts_with("free_busy: ")
+                assert free_report(own.place, progress).doing is .None
+            }
+        }
+    } }
+}
+
+/// Only the programs of a test, so that the browser of whoever runs it does not count. This one is always there.
+priv layer Alone(base: str): vstack.disk.DiskSystem needs { vstack.disk.DiskSystem } {
+    fn programs() -> Vec<str> {
+        let out: Vec<str> = ["C:\\Windows\\explorer.exe"]
+        for program in vstack.disk.DiskSystem.programs() { if vstack.disk.is_within(base, program) { out.push(program.clone()) } }
+        out
+    }
+    ..
+}
+
+test "the cache of a browser stays while it is open, also when it was opened after it was offered" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent, vstack.disk.WindowsDisk, vstack.board.WindowsProcesses } { provide { vstack.disk.DiskSystem.Windows } {
+        let dir = std.r#test.TempDir.with_prefix("vsfreeing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = bench(windows_path(dir.path()), [], [])?
+        let data = "${own.place.homes.local}\\Google\\Chrome\\User Data"
+        let (cache, history) = ("$data\\Default\\Cache\\Cache_Data\\f_1", "$data\\Default\\History")
+        write_in(cache, "cache".repeat(4000))?
+        write_in(history, "history")?
+        let browser = "${own.base}\\apps\\chrome.exe"
+        std.sys.Fs.make_dir_all("${own.base}\\apps")?
+        let _ = std.sys.Fs.copy_file("C:\\Windows\\System32\\PING.EXE", browser)?
+        let progress = Progress.new()
+        defer Progress.release(move progress)
+        let stopping = still_open()
+        defer std.sync.Channel.release(move stopping)
+        provide { Alone(own.base), vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m") } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: "unused" }) } {
+                let _ = new_project(own.repo)?
+                look_for_free(own.place, progress, stopping)?
+                assert id_named(free_report(own.place, progress), "Chrome") == "app-chrome"
+                let command = std.sys.command(browser)
+                command.args = ["-n", "900", "127.0.0.1"]
+                let running = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+                let offered: Result<Vec<vstack.contracts.FreeGone>, vstack.contracts.VstackError> = try delete_free(own.place, ["app-chrome"], progress, stopping)
+                let looked: Result<(), vstack.contracts.VstackError> = try look_for_free(own.place, progress, stopping)
+                let open = free_report(own.place, progress)
+                std.sys.IoChild.abort(move running)
+                looked?
+                let stayed = offered?
+                assert stayed.len() == 1 && stayed[0].stayed == "somebody is using it now" && stayed[0].bytes == 0
+                assert is_at(cache) && is_at(history)
+                assert id_named(open, "Chrome") == "none"
+                assert [one.names.clone() for one in open.kept if one.group is .Apps] == [["Chrome"]]
+                // Closed, it goes, and only its cache.
+                for _ in 0u64..50 { if vstack.disk.DiskSystem.programs().len() == 1 { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+                look_for_free(own.place, progress, stopping)?
+                let done = delete_free(own.place, ["app-chrome"], progress, stopping)?
+                assert done[0].stayed == "" && done[0].bytes > 0 && done[0].back == "as you browse"
+                assert !is_at("$data\\Default\\Cache") && is_at(history)
+            }
+        }
+    } }
+}

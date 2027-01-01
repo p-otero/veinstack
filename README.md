@@ -64,8 +64,9 @@ Finished work waits for you with what its agent advises, what proves each check 
   sees the need.
 - **`vstack check`**: before a merge, joins the finished branches in a copy and runs your tests over the result, outside the
   chat and without touching any branch. The Meta thread gets one line: passed, or what failed.
-- **`vstack merge`**: with your yes and a check that passed, joins the task to the main branch of your PC and closes it. It
-  never pushes. A conflict goes back by itself to the agent that did the task.
+- **`vstack merge`**: with your yes and a check that passed, joins the task to the branch it came from and closes it, with a
+  pull request or only on your PC: you choose it for each project in **Settings, Git**. A pull request is not merged while a
+  check of its is missing. A conflict goes back by itself to the agent that did the task.
 - **Done means merged**: an approved task waits as *Approved, to merge* and is done by itself once its work is in the branch
   you chose for the project, however it got there: a merge, a rebase or a squash. The board says which tasks do not match.
 
@@ -189,7 +190,17 @@ check:
 vstack check feat/health feat/home
 ```
 
-Once it passes and you have approved them, `vstack merge OR-004 OR-005` joins both to your local main branch.
+Once it passes and you have approved them, `vstack merge OR-004 OR-005` joins both to your main branch.
+
+### With pull requests
+
+A project whose repository is on GitHub can send its work there. It needs [`gh`](https://cli.github.com) with your account signed
+in, and your OK once for each project, in **Settings, Git** or telling the Meta thread. Until you give it, nothing leaves your PC.
+
+- The pull request of a task opens by itself when the task gets to review, or when you approve it if you prefer.
+- **Local hours**: the days and hours in which nothing goes to a public repository. What you merge meanwhile stays on your PC and
+  goes up afterwards in one pull request.
+- `vstack git` says how each project goes, and `vstack git set` changes it.
 
 ### Where finished work goes
 

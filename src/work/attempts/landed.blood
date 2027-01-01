@@ -178,17 +178,49 @@ priv fn together(all: Repositories, landings: Vec<Landing>) -> Verdict needs { s
 pub struct Trunks {
     pub all: Repositories,
     pub config: vstack.sources.ResolvedProjectConfig,
-    pub views: Vec<RepositoryView>,
+    /// By the repository and the branch they are about.
+    pub views: Vec<(str, RepositoryView)>,
 }
 
 pub fn trunks_of(all: Repositories, config: vstack.sources.ResolvedProjectConfig) -> Trunks { Trunks { all: all.clone(), config: config.clone(), views: [] } }
 
-/// The view of a repository, read the first time that somebody asks for it.
-pub fn view_at(mut trunks: Trunks, root: str) -> RepositoryView needs { vstack.sources.Git, std.sys.Fs } {
-    let key = vstack.sources.path_key(root)
-    for own in trunks.views { if vstack.sources.path_key(own.root) == key { return own.clone() } }
-    let view = view_of(root, configured_branch(trunks.all, trunks.config, root))
-    trunks.views.push(view.clone())
+/// The branch of the main repository where the work of a task came from, as whoever wrote it last says; none for the one
+/// of the project.
+pub fn target_of(attempts: Vec<vstack.contracts.Attempt>) -> Option<str> {
+    for i in 0..attempts.len() {
+        let attempt = attempts[attempts.len() - 1 - i].clone()
+        if attempt.kind.is_writing() && !(attempt.kind is .Integration) && attempt.target_branch is .Some(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The same in `root`, which only the main repository has.
+priv fn origin_of(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, root: str) -> Option<str> needs { std.sys.Fs } { if all.is_main(root) { target_of(attempts) } else { .None } }
+
+/// The branch where the work of `attempts` goes in `root`, as they or the project say; none when nobody does.
+pub fn finished_in(all: Repositories, attempts: Vec<vstack.contracts.Attempt>, config: Option<vstack.sources.ResolvedProjectConfig>, root: str) -> Option<str> needs { std.sys.Fs } {
+    let origin = origin_of(all, attempts, root)
+    if origin is .Some(_) { return origin }
+    let .Some(own) = config else { return .None }
+    configured_branch(all, own, root)
+}
+
+/// The view of a repository for the work of a task, read the first time that somebody asks for it. A branch it came from
+/// that is no longer anywhere was merged into that of the project.
+pub fn view_at(mut trunks: Trunks, root: str, attempts: Vec<vstack.contracts.Attempt>) -> RepositoryView needs { vstack.sources.Git, std.sys.Fs } {
+    let target = origin_of(trunks.all, attempts, root)
+    if target is .Some(_) {
+        let own = kept_view(mut trunks, root, target)
+        if !own.tips.is_empty() { return own }
+    }
+    kept_view(mut trunks, root, configured_branch(trunks.all, trunks.config, root))
+}
+
+priv fn kept_view(mut trunks: Trunks, root: str, branch: Option<str>) -> RepositoryView needs { vstack.sources.Git, std.sys.Fs } {
+    let key = "${vstack.sources.path_key(root)}@${branch ?? ""}"
+    for (own, view) in trunks.views { if own == key { return view.clone() } }
+    let view = view_of(root, branch)
+    trunks.views.push((key, view.clone()))
     view
 }
 
@@ -198,7 +230,7 @@ pub fn verdict(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<vs
     let all = trunks.all.clone()
     let out: Vec<Landing> = []
     let told = [own.key.clone() for own in attempts if !own.commits.is_empty() || own.other_repositories.any({ other => !other.commits.is_empty() })]
-    for own in work_by_repository(all, attempts) { out.push(landing_in(view_at(mut trunks, own.root), own.attempts, told)) }
+    for own in work_by_repository(all, attempts) { out.push(landing_in(view_at(mut trunks, own.root, attempts), own.attempts, told)) }
     together(all, out)
 }
 
@@ -207,7 +239,7 @@ pub fn mark_of(mut trunks: Trunks, attempts: Vec<vstack.contracts.Attempt>) -> s
     let all = trunks.all.clone()
     let parts: Vec<str> = []
     for own in work_by_repository(all, attempts) {
-        let view = view_at(mut trunks, own.root)
+        let view = view_at(mut trunks, own.root, attempts)
         parts.push("${view.trunk ?? ""}@${std.text.join(view.tips, ",")}")
         for attempt in own.attempts {
             if !attempt.kind.is_writing() { continue }
@@ -224,7 +256,7 @@ pub fn landings(mut trunks: Trunks, task: vstack.contracts.Task, attempts: Vec<v
     let out = verdict(mut trunks, task, attempts).landings.clone()
     for own in mut out {
         let .Some(head) = own.commit.clone() else { continue }
-        for branch in view_at(mut trunks, own.root).branches {
+        for branch in view_at(mut trunks, own.root, attempts).branches {
             if branch.on_origin && own.trunk == .Some(branch.name.clone()) { own.pushed = .Some(vstack.sources.is_landed(own.root, branch.sha, head)) }
         }
     }

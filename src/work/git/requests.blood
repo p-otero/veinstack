@@ -1,0 +1,120 @@
+/// The request that takes the work of a task to its branch in the server: one for each task, found before it is opened, and never
+/// with more than what was delivered.
+namespace vstack.work
+
+/// What is taken to the server: the last commit that was delivered, and the branch it is on.
+pub struct Parcel {
+    pub key: str,
+    pub branch: str,
+    pub sha: str,
+    /// The branch it goes to.
+    pub base: str,
+    /// The request that is known to be of it.
+    pub number: Option<i64> = .None,
+    pub title: str,
+}
+
+/// A request that has exactly what was delivered.
+pub struct Requested {
+    pub pull: vstack.sources.HubPull,
+    /// vstack opened it now.
+    pub opened: bool = false,
+    /// Something went up now, so its checks may not be there yet.
+    pub pushed: bool = false,
+}
+
+priv fn request_refused(code: str, message: str) -> vstack.contracts.VstackError { vstack_error(code, message) }
+
+/// Only one process at a time takes work of a project out of this computer; none when another does.
+pub fn request_lock(home: str, prefix: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    try {
+        let folder = std.path.join_in(std.path.host_flavor(), home, "sending")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.try_lock_path(std.path.join_in(std.path.host_flavor(), folder, prefix))?
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The commits that the branch `base` has here, `sha` comes from and the server does not have: they would go with it.
+pub fn waiting_below(root: str, base: str, there: str, sha: str) -> Vec<str> needs { vstack.sources.Git } {
+    let .Some(here) = resolve_commit(root, "refs/heads/$base") else { return [] }
+    let .Some(from) = vstack.sources.Git.text_or_none(root, ["merge-base", here, sha.clone()]) else { return [] }
+    commits_between(root, there, from)
+}
+
+/// The commits that are in `to` and not in `from`, the oldest first.
+pub fn commits_between(root: str, from: str, to: str) -> Vec<str> needs { vstack.sources.Git } {
+    [own.clone() for own in std.text.split(vstack.sources.Git.text_or_none(root, ["rev-list", "--reverse", "--max-count=1000", to.clone(), "^$from"]) ?? "", "\n") if !own.is_empty()]
+}
+
+priv fn short_list(shas: Vec<str>) -> str {
+    let said: Vec<str> = [shas[i][..7].clone() for i in 0..std.num.min(shas.len(), 5)]
+    "${std.text.join(said, ", ")}${if shas.len() > 5 { " and ${shas.len() - 5} more" } else { "" }}"
+}
+
+priv fn numbers_of(pulls: Vec<vstack.sources.HubPull>) -> str { std.text.join(["#${own.number}" for own in pulls], ", ") }
+
+/// One that was merged before this work was done took something else.
+priv fn is_of_before(root: str, pull: vstack.sources.HubPull, parcel: Parcel) -> bool needs { vstack.sources.Git } {
+    pull.state is .Merged && pull.sha != parcel.sha && !contains(root, parcel.sha, pull.sha)
+}
+
+/// The request of a parcel as the server has it; none when it has to be opened.
+priv fn find_request(ways: GitWays, repository: str, parcel: Parcel) -> Option<vstack.sources.HubPull> needs { vstack.sources.Git, vstack.sources.Hub } fails { vstack.contracts.VstackError } {
+    if parcel.number is .Some(number) {
+        let own = vstack.sources.read_pull(repository, ways.account, number)?
+        if own.fork { fail request_refused("other_request", "PR #$number comes from a copy of $repository of somebody else, so it is not the one of ${parcel.key}") }
+        if !is_of_before(ways.project.root_path, own, parcel) { return .Some(own) }
+    }
+    let all = vstack.sources.find_pulls(repository, ways.account, parcel.branch)?
+    let open = all.filter({ own => own.state is .Open | .Draft })
+    if open.len() > 1 { fail request_refused("several_requests", "${parcel.branch} has several PRs open (${numbers_of(open)}); say which one: vstack merge ${parcel.key} --pr <number>") }
+    if open.len() == 1 { return .Some(open[0].clone()) }
+    if all.is_empty() || is_of_before(ways.project.root_path, all[0], parcel) { return .None }
+    .Some(all[0].clone())
+}
+
+/// Leaves the request of a parcel open and with its last commit. Nothing is ever forced: what the server has and nobody
+/// delivered stops it.
+pub fn ensure_request(ways: GitWays, parcel: Parcel) -> Requested needs { vstack.sources.Git, vstack.sources.Hub } fails { vstack.contracts.VstackError } {
+    let root = ways.project.root_path.clone()
+    let .Some(repository) = ways.repository else { fail request_refused("no_repository", "${ways.project.name} has no repository on GitHub") }
+    let .Some(pull) = find_request(ways, repository, parcel)? else {
+        vstack.sources.push_commit(root, repository, ways.account, parcel.sha, parcel.branch)?
+        return Requested { pull: vstack.sources.open_pull(repository, ways.account, parcel.base, parcel.branch, parcel.title)?, opened: true, pushed: true }
+    }
+    if pull.base != parcel.base { fail request_refused("other_base", "PR #${pull.number} goes to ${pull.base} and ${parcel.key} goes to ${parcel.base}; change it on GitHub, or say where it goes with --into ${pull.base}") }
+    if pull.state is .Merged { return Requested { pull } }
+    if pull.state is .Closed { fail request_refused("request_closed", "somebody closed PR #${pull.number} without merging it; open it again on GitHub") }
+    if pull.sha == parcel.sha { return Requested { pull } }
+    if resolve_commit(root, pull.sha) is .None { let _ = vstack.sources.fetch_branch(root, repository, ways.account, pull.branch)? }
+    if !contains(root, pull.sha, parcel.sha) {
+        fail request_refused("not_delivered", "PR #${pull.number} has commits that nobody delivered (${short_list(commits_between(root, parcel.sha, pull.sha))}); whoever wrote them delivers them, or they go out of it")
+    }
+    vstack.sources.push_commit(root, repository, ways.account, parcel.sha, pull.branch)?
+    // GitHub may take a moment to see it: what it says of its checks is of the commit before.
+    Requested { pull: vstack.sources.HubPull { sha: parcel.sha.clone(), checks: [], ..pull }, pushed: true }
+}
+
+priv fn state_word(state: vstack.contracts.PullCheckState) -> str { match state { .Passed => "passed", .Running => "running", .Failed => "failed" } }
+
+/// The checks that have not passed, each with how it is.
+pub fn missing_checks(checks: Vec<vstack.contracts.PullCheck>) -> Vec<str> { ["${own.name} (${state_word(own.state)})" for own in checks if !(own.state is .Passed)] }
+
+/// How a request is, to keep it.
+pub fn pull_record(done: Requested, before: Option<vstack.store.Pull>, now: str) -> vstack.store.Pull {
+    let pull = done.pull.clone()
+    let had = before ?? vstack.store.Pull { state: .Open }
+    let same = had.sha == .Some(pull.sha.clone())
+    let state: vstack.contracts.PullState = match pull.state { .Merged => .Merged, .Closed => .Closed, _ => .Open }
+    let detail = match pull.state {
+        .Draft => "It is a draft on GitHub",
+        .Merged => "",
+        .Closed => "Somebody closed it without merging",
+        .Open => if pull.clashes { "It clashes with ${pull.base}" } else { pull.wants.clone() ?? "" },
+    }
+    vstack.store.Pull {
+        state, detail, number: .Some(pull.number), url: .Some(pull.url.clone()), base: .Some(pull.base.clone()), branch: .Some(pull.branch.clone()), sha: .Some(pull.sha.clone()),
+        opened: done.opened || had.opened, checks: pull.checks.clone(),
+        pushed_at: if done.pushed || !same { .Some(now.clone()) } else { had.pushed_at.clone() }, told: had.told.clone(),
+    }
+}
