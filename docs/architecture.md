@@ -406,7 +406,7 @@ versión de VeinStack que no conozca `check:` rechaza el archivo entero, así qu
 ### Juntar una tarea
 
 `vstack merge OR-004 [OR-005…] [--said "<lo que dijo la persona>"]` lleva cada tarea a la rama principal de este PC, la marca DONE y
-contesta una línea por tarea. Nunca sube nada.
+contesta una línea por tarea. Si el proyecto va con PR, la junta en GitHub ([abajo](#juntar-con-pr)); si no, no sube nada.
 
 - **El sí de la persona** es su aprobación en el tablero, o lo que dijo en el chat. Deja de valer si la devuelve, si se reabre o
   si alguien vuelve a escribir en ella (`merge_task.blood`).
@@ -426,6 +426,28 @@ contesta una línea por tarea. Nunca sube nada.
   inicio del intento pasó sobre una rama que sigue fuera y no es de otra tarea, o cuando el intento no apuntó trabajo y ese commit
   es anterior a él. Dice la rama y cómo apuntarla.
 - Solo conoce el repositorio principal del proyecto, como `vstack check`.
+
+### Juntar con PR
+
+Cada proyecto va con PR o solo en este PC. Lo que depende de su repositorio (`git:` de `projects/<PREFIJO>.yaml`) son la forma, la
+cuenta y el permiso; lo que depende de cómo trabaja la persona (`git:` de `config.yaml`) vale para todos: cuándo se abre la PR, cómo
+entran los commits y el horario local. Se cambia en Ajustes, con `vstack git set` o por MCP, y es el mismo código (`change_ways.blood`).
+
+- **Sin el permiso de la persona no sale nada**, aunque el proyecto esté en GitHub. El permiso es para un repositorio y para quien lo
+  veía ese día: si cambia de dirección o pasa a público, se vuelve a pedir. Un repositorio que aún no ha contestado cuenta como público.
+- **El horario local solo frena lo público** (`local_hours.blood`). Un tramo que acaba antes de empezar acaba al día siguiente.
+  Dentro de él, `vstack merge` junta en este PC, guarda qué subir (`uploads`) y lo dice; al acabar sube todo junto en una PR desde
+  `vstack/pending-<rama>`, que junta `vstack merge --pending`. Mientras espera, las PR de las demás tareas esperan detrás, porque
+  llevarían dentro esos commits.
+- **La PR la abre y la mira `vstack serve`** cada 15 segundos (`going_out.blood`), con un candado por proyecto que `vstack merge`
+  también toma. Sube solo el commit que se entregó, nunca lo que el agente tenga a medias. Una reparación va a la misma PR, y la de
+  una tarea cancelada se cierra si la abrió VeinStack. Lo que dice GitHub queda en `pulls`.
+- **`vstack merge` se niega** si falta el sí, si la PR es un borrador, si choca o si falta una comprobación, y las nombra. Una que no
+  ha contestado cuenta como que falta. El sí se guarda. Después trae la rama a este PC (`catch_up`), sin escribir sobre nada sin commit.
+- **La cuenta es la del proyecto y nunca cambia la que `gh` tiene activa**: cada orden lleva su propio token (`github.blood`), que no
+  se escribe en ningún sitio. Con `VSTACK_OFFLINE` no se llama a GitHub, y `VSTACK_GH` pone otro programa en su lugar: así lo prueba
+  `src/web/check/requests.mjs`, con un GitHub inventado cuyos repositorios son carpetas.
+- **Solo el repositorio principal**, y solo GitHub. GitLab cabe como otro `GitProvider`.
 
 ### Aprobada no es DONE
 
@@ -801,8 +823,8 @@ motor; quien vigila es siempre `vstack serve`.
 llevan un triángulo en «Disk», y en el móvil también en el botón del menú. La página pregunta a `/api/disk/low` cada
 30 segundos y al volver a verse. Se dice en voz alta una vez, y otra solo después de haber recuperado 10 GB.
 
-**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora (`--warn-drop <GB>`, 0 para nunca) aunque quede de sobra; entonces
-no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
+**Baja deprisa.** Lo mismo si se pierden 20 GB en una hora, o si al ritmo de esa hora se acaba en menos de 6 h
+(`--warn-drop <GB>`, 0 para ninguna de las dos), aunque quede de sobra; entonces no habla del límite. Compara con el historial, así que solo se sabe con la vigilancia encendida. Si además queda poco, se
 dice que queda poco, y se vuelve a decir en voz alta.
 
 - Lo libre se pregunta a Windows, así que avisa aunque nadie vigile el disco. Entonces no sabe qué carpeta creció. Un
@@ -814,12 +836,15 @@ dice que queda poco, y se vuelve a decir en voz alta.
   puede reconocer por la carpeta. El motor no sabe nada de tareas.
 - `vstack disk` y `vstack status` dicen lo mismo en una línea, y `vstack disk --json` en `low`; por MCP, con las mismas órdenes.
 
-**Qué más se hace** lo elige la persona con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
+La persona cambia las tres cosas en la pantalla, con «Warnings» (`POST /api/disk/warnings`, los mismos ficheros que las
+órdenes, así que `vstack disk watch` dice lo mismo), y la franja del aviso lleva a «Free up space».
+
+**Qué más se hace** lo elige la persona, ahí o con `vstack disk watch --when-low`: `notice`, lo de fábrica, solo avisa; `coordinator`
 escribe al chat que coordina el proyecto dueño de la carpeta; `thread` abre un chat de T3 Code que lo mira. A los dos se les
 pide que no borren, muevan ni paren nada.
 
 - Lo hace `vstack serve`, que mira cada minuto. Una vez por aviso, y otra si pasa de bajar deprisa a quedar poco. Vuelve a ser
-  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido.
+  noticia con 10 GB por encima del límite, o cuando lo perdido en una hora baja de la mitad de lo elegido y faltan más de 12 h para que se acabe.
 - Lo hecho está en `~/.veinstack/disk/reacted.json`, escrito antes de enviar: ni un reinicio ni un corte repiten un mensaje.
   Con T3 Code cerrado prueba cada 5 minutos mientras dure el aviso. Un chat que quizá se abrió no se abre otra vez.
 - La dueña es la del intento que trabaja en la carpeta, o la que la tiene en su repositorio o en un worktree. Si no es de ninguna,
@@ -842,7 +867,8 @@ Lo que no sabe:
 ### Liberar lo seguro
 
 «Free up space» en la pantalla «Disk», `vstack disk free` y `vstack disk delete` ofrecen lo que se puede borrar sin perder
-nada: copias que dejaron los agentes, compilaciones y paquetes de una copia o de un proyecto, cachés de paquetes y Temp.
+nada: copias que dejaron los agentes, compilaciones y paquetes de una copia o de un proyecto, cachés de paquetes, cachés
+de aplicaciones y Temp.
 Lo mira `vstack.boarddata` (`free/`) con lo que sabe de carpetas `vstack.disk` (`free/`) y lo que git dice de una copia
 (`vstack.git`, `losses`), leído de sus ficheros, sin `git.exe`.
 
@@ -865,10 +891,36 @@ volver a preguntar con el nombre nuevo y, solo entonces, borrar. Un enlace o una
 se opone después del cambio de nombre, recupera el suyo y se dice por qué. Si el PC se apaga a medias, el diario
 `going.jsonl` sabe qué era y la próxima vez sale como «a medio borrar».
 
+**Aplicaciones** (`free/apps.blood`): Chrome, Edge, Discord, VS Code y los shaders de DirectX y NVIDIA. De cada una solo
+se conocen las carpetas que rehace sola, por su nombre: contraseñas, historial, sesiones y datos de páginas no están en la
+lista. Una aplicación es un grupo entero, y se queda mientras haya un programa con su nombre en marcha. Los shaders se
+quedan mientras corra un juego de Steam. Como todo lo demás, se vuelve a preguntar antes y después del cambio de nombre.
+
+**Lo que tiene su propia herramienta no se marca ni lo borra VeinStack** (`disk/tools/programs.blood`): los programas del
+registro de Windows, los juegos de Steam con su último uso (`LastPlayed` de su `appmanifest`) y lo que deja Windows
+Update. `GET /api/disk/tools` lo lee al abrir la pantalla; `vstack disk programs` lo dice en la consola.
+`POST /api/disk/tools/uninstall` recibe un identificador, vuelve a leer la lista y abre el desinstalador que Windows tiene
+apuntado, nunca una orden que llegue de fuera. Solo desde este PC: a un móvil contesta 403. La página pregunta antes,
+porque algunos desinstaladores empiezan a borrar nada más abrirse.
+
 En `~/.veinstack/disk`: `free.json` es lo que se encontró, que vale 15 minutos; `free-asked.json`, lo que pide un agente;
 `freed.jsonl`, lo borrado con lo que lo devuelve (para una copia, su `git worktree add` completo), que se ve en
 «What was deleted» y con `vstack disk deleted`. Las ramas no se tocan. Va una cosa detrás de otra y un solo proceso a la
 vez.
+
+**Contestar nunca espera a un repaso.** `vstack disk free`, también por MCP, dice la última lista y de cuándo es. Si tiene
+más de 15 minutos, no la hay o se pide `--again`, arranca el repaso en otro proceso, fuera del grupo con el que T3 Code
+cierra a un agente, y cortar a quien pregunta no lo corta. El tablero lo hace en su propio proceso. Todos comparten los
+ficheros de `~/.veinstack/disk`:
+
+- quien repasa o borra tiene el cerrojo `free`, así que hay un solo repaso para todos. Windows lo suelta si el proceso
+  muere: la lista de antes sigue y la siguiente pregunta arranca otro;
+- `free-doing.json` dice por dónde va, y solo vale mientras ese cerrojo está cogido;
+- quien va a borrar coge antes `free-wanted`. El repaso lo mira cada cuarto de segundo, también dentro de una carpeta
+  grande, y se va sin escribir nada.
+
+Un corte en el primer segundo, antes de que Windows cree el proceso, puede dejar el repaso sin empezar; lo arranca la
+siguiente pregunta.
 
 Lo que no sabe:
 
@@ -876,6 +928,24 @@ Lo que no sabe:
   al borrar: entonces Windows se niega y la carpeta se queda.
 - pnpm enlaza el mismo fichero en varios sitios. Borrar uno de ellos libera menos de lo que dice la pantalla.
 - Lo que ocupa una copia que se queda solo se sabe con el disco vigilado.
+- El último uso de un programa que no es de Steam, y el tamaño de los que no lo dejan escrito en el registro: «—».
+- Lo que ocupa `WinSxS`, que solo mide un administrador. Los juegos de Epic y las aplicaciones de la Microsoft Store no
+  salen.
+
+### Mirar antes
+
+En «Free up space», bajo «Look first», la persona ve los ficheros de más de 1 GB y lo que hay en la Papelera. VeinStack no
+dice que nada de esto sea seguro, y nada viene marcado.
+
+- **Ficheros enormes.** Se buscan solo en las carpetas cuyos ficheros suman 1 GB según el motor (`disk/free/huge.blood`),
+  así que hace falta que el disco se haya leído. No salen los de Windows y los programas, los de `.git`, los discos de WSL y
+  Docker ni lo privado de VeinStack, T3 Code y `.ssh`.
+- **A la Papelera**, con la función de Windows (`disk/free/bin.blood`). Antes se comprueba que el fichero sea el mismo que
+  se listó y que quepa: si la Papelera del disco está apagada, no le cabe o la ruta pasa de 259, Windows lo borraría para
+  siempre, así que se queda y se dice por qué. Después se comprueba que la Papelera lo tenga.
+- **Vaciarla** es otra confirmación y borra solo lo que se listó, por sus identificadores: lo que llega después se queda.
+- El borrado de «lo seguro» no acepta nada de estos dos grupos, y un agente no puede pedirlos: no salen en
+  `vstack disk free`.
 
 ### Mirar primero
 

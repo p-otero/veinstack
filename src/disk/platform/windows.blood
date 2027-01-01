@@ -46,10 +46,6 @@ priv const EPOCH_TICKS: i64 = 116_444_736_000_000_000
 priv const FIXED_DRIVE: u32 = 3
 priv const TOKEN_QUERY: u32 = 0x8
 priv const TOKEN_USER: i32 = 1
-priv const CURRENT_USER: u64 = 0xffff_ffff_8000_0001
-priv const LOCAL_MACHINE: u64 = 0xffff_ffff_8000_0002
-/// RRF_RT_REG_DWORD.
-priv const ONLY_NUMBERS: u32 = 0x10
 priv const EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion"
 /// FO_DELETE.
 priv const DELETE_OPERATION: u64 = 3
@@ -61,11 +57,6 @@ priv const PRIORITY_IDLE: i32 = -15
 priv const PRIORITY_NORMAL: i32 = 0
 priv const LOOK_AT_PROCESS: u32 = 0x1000
 
-priv const PROGRAMS_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
-priv const PROGRAMS_KEY_32: str = "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
-priv const KEY_READ: u32 = 0x2_0019
-/// RRF_RT_REG_SZ: only a text, also one with names of variables in it.
-priv const ONLY_TEXT: u32 = 0x2
 
 pub shareable extern service WindowsDisk {
     priv fn create(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
@@ -100,12 +91,12 @@ pub shareable extern service WindowsDisk {
     priv fn heap_give(heap: u64, flags: u32, memory: u64) -> i32 = "HeapFree";
     priv fn copy_to(to: u64, @ptr from: [u16], bytes: u64) = "RtlMoveMemory";
     priv fn mount_name(@ptr root: [u16], @ptr mut name: [u16], capacity: u32) -> i32 = "GetVolumeNameForVolumeMountPointW";
-    priv fn number(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u32], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
     priv fn operate(@ptr mut operation: [u64]) -> i32 = "SHFileOperationW";
     priv fn open_key(root: u64, @ptr path: [u16], options: u32, access: u32, @ptr mut key: [u64]) -> i32 = "RegOpenKeyExW";
-    priv fn key_at(key: u64, at: u32, @ptr mut name: [u16], @ptr mut len: [u32], reserved: u64, class: u64, class_len: u64, written: u64) -> i32 = "RegEnumKeyExW";
-    priv fn text_of(key: u64, @ptr inside: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut into: [u16], @ptr mut bytes: [u32]) -> i32 = "RegGetValueW";
     priv fn close_key(key: u64) -> i32 = "RegCloseKey";
+    priv fn key_at(key: u64, at: u32, @ptr mut name: [u16], @ptr mut len: [u32], reserved: u64, class: u64, class_len: u64, written: u64) -> i32 = "RegEnumKeyExW";
+    priv fn value(key: u64, @ptr within: [u16], @ptr name: [u16], kinds: u32, kind: u64, @ptr mut into: [u8], @ptr mut bytes: [u32]) -> i32 = "RegGetValueW";
+    priv fn shell(window: u64, @ptr verb: [u16], @ptr path: [u16], @ptr words: [u16], @ptr folder: [u16], how: i32) -> u64 = "ShellExecuteW";
 }
 
 priv fn wide(text: str) -> Vec<u16> {
@@ -345,40 +336,6 @@ priv fn windows_in_use(folder: str) -> InUse needs { WindowsDisk } {
     InUse { programs: [program.clone() for program in windows_programs() if is_within(folder, program)], held: opens(folder, SHARE_ALL) && !opens(folder, 0) }
 }
 
-priv fn registry_text(key: u64, inside: [u16], name: str) -> str needs { WindowsDisk } {
-    let into: Vec<u16> = Vec.filled(1024, 0u16)
-    let bytes: [u32; 1] = [2048]
-    let value = wide(name)
-    if WindowsDisk.text_of(key, inside, value.view_of(), ONLY_TEXT, 0, mut into[..], mut bytes) != 0 || bytes[0] < 2 { return "" }
-    // With the zero at its end.
-    std.utf16.utf16_to_utf8_lossy(into.view_of()[..bytes[0].to_u64() / 2 - 1])
-}
-
-/// The programs under one key of the registry, which is only read.
-priv fn programs_under(root: u64, path: str, mut out: Vec<Installed>) needs { WindowsDisk } {
-    let key: [u64; 1] = [0]
-    let name = wide(path)
-    if WindowsDisk.open_key(root, name.view_of(), 0, KEY_READ, mut key) != 0 { return }
-    let at = 0u32
-    loop {
-        let inside: Vec<u16> = Vec.filled(256, 0u16)
-        let len: [u32; 1] = [256]
-        if WindowsDisk.key_at(key[0], at, mut inside[..], mut len, 0, 0, 0, 0) != 0 { break }
-        at += 1
-        let program = registry_text(key[0], inside.view_of(), "DisplayName")
-        if !program.is_empty() { out.push(Installed { name: program, folder: registry_text(key[0], inside.view_of(), "InstallLocation").replace("\"", "") }) }
-    }
-    let _ = WindowsDisk.close_key(key[0])
-}
-
-priv fn windows_installed() -> Vec<Installed> needs { WindowsDisk } {
-    let out: Vec<Installed> = []
-    programs_under(CURRENT_USER, PROGRAMS_KEY, mut out)
-    programs_under(LOCAL_MACHINE, PROGRAMS_KEY, mut out)
-    programs_under(LOCAL_MACHINE, PROGRAMS_KEY_32, mut out)
-    out
-}
-
 /// A path that Windows takes as it is, however long.
 priv fn exact(path: str) -> Vec<u16> {
     let own = path.replace("/", "\\")
@@ -468,23 +425,16 @@ priv fn windows_bins() -> Vec<str> needs { WindowsDisk } {
     ["${disk.root}$$Recycle.Bin\\$sid" for disk in windows_disks()]
 }
 
-priv fn number_of(hive: u64, key: str, name: str) -> Option<u32> needs { WindowsDisk } {
-    let data: [u32; 1] = [0]
-    let size: [u32; 1] = [4]
-    if WindowsDisk.number(hive, wide(key).view_of(), wide(name).view_of(), ONLY_NUMBERS, 0, mut data, mut size) != 0 { return .None }
-    .Some(data[0])
-}
-
 priv fn windows_bin_limit(root: str) -> Option<u64> needs { WindowsDisk } {
-    for hive in [CURRENT_USER, LOCAL_MACHINE] { if (number_of(hive, "$EXPLORER\\Policies\\Explorer", "NoRecycleFiles") ?? 0u32) != 0u32 { return .None } }
+    for hive in [CURRENT_USER, LOCAL_MACHINE] { if (number_value(hive, "$EXPLORER\\Policies\\Explorer", "NoRecycleFiles") ?? 0) != 0 { return .None } }
     let volume: [u16; 64] = [0; 64]
     if WindowsDisk.mount_name(wide(root).view_of(), mut volume, 64) == 0 { return .None }
     let named = std.utf16.utf16_to_utf8_lossy(volume[..])
     let from = named.find("{") ?? return .None
     let to = named.find("}") ?? return .None
     let key = "$EXPLORER\\Explorer\\BitBucket\\Volume\\${named[from..to + 1]}"
-    if (number_of(CURRENT_USER, key, "NukeOnDelete") ?? 0u32) != 0u32 { return .None }
-    if number_of(CURRENT_USER, key, "MaxCapacity") is .Some(megabytes) { return .Some(megabytes.to_u64() * 1_048_576) }
+    if (number_value(CURRENT_USER, key, "NukeOnDelete") ?? 0) != 0 { return .None }
+    if number_value(CURRENT_USER, key, "MaxCapacity") is .Some(megabytes) { return .Some(megabytes * 1_048_576) }
     // A disk that nobody has set up takes at least this share of it.
     let space = windows_space(root) ?? return .None
     .Some(space.total / 20)
@@ -518,11 +468,15 @@ pub layer DiskSystem.Windows: DiskSystem needs { WindowsDisk } {
     fn changes(place: Place, since: JournalAt, mut into: Changes) -> JournalAt fails { JournalLost } { windows_changes(place, since, mut into)? }
     fn in_use(folder: str) -> InUse { windows_in_use(folder) }
     fn programs() -> Vec<str> { windows_programs() }
-    fn installed() -> Vec<Installed> { windows_installed() }
     fn things(folder: str) -> Vec<Thing> fails { DiskError } { windows_things(folder)? }
     fn erase(path: str, is: ThingIs) fails { DiskError } { windows_erase(path, is)? }
     fn bins() -> Vec<str> { windows_bins() }
     fn bin_limit(root: str) -> Option<u64> { windows_bin_limit(root) }
     fn to_bin(path: str) fails { DiskError } { windows_to_bin(path)? }
+    fn program_places() -> Vec<ProgramPlace> { windows_program_places() }
+    fn installed() -> Vec<Installed> { windows_installed() }
+    fn steam() -> Option<str> { windows_steam() }
+    fn start(command: Command) -> bool { windows_start(command) }
+    fn is_left() -> bool { false }
     fn step_aside(aside: bool) { let _ = WindowsDisk.priority(WindowsDisk.this_thread(), if aside { PRIORITY_IDLE } else { PRIORITY_NORMAL }) }
 }

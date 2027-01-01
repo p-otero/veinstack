@@ -1,0 +1,102 @@
+/// The programs that Windows can take away, as they registered themselves, and the way to open what takes each one
+/// away. The registry is only read.
+namespace vstack.disk
+
+priv const LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002
+priv const CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+/// KEY_READ, and the same over the part of the registry of the programs of 32 and of 64 bits.
+priv const READ_KEY: u32 = 0x2_0019
+priv const READ_KEY_64: u32 = 0x2_0119
+priv const READ_KEY_32: u32 = 0x2_0219
+priv const TEXT_VALUE: u32 = 0x2
+priv const NUMBER_VALUE: u32 = 0x10
+priv const UNINSTALL: str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+priv const SHOW_NORMAL: i32 = 1
+
+/// Keeps `start` from looking for a program in the folder where vstack happens to run.
+priv fn system_folder(program: str) -> str { if program.len() > 2 && program.byte(1) == ':' { split_path(program).0 } else { r"C:\Windows\System32" } }
+
+priv fn text_value(key: u64, within: str, name: str) -> str needs { WindowsDisk } {
+    let raw: Vec<u8> = Vec.filled(8192, 0u8)
+    let bytes: [u32; 1] = [8192]
+    if WindowsDisk.value(key, wide(within).view_of(), wide(name).view_of(), TEXT_VALUE, 0, mut raw[..], mut bytes) != 0 { return "" }
+    let units = units_of(raw.view_of(), 0, bytes[0].to_u64())
+    let end = units.find_index({ unit => unit == 0 }) ?? units.len()
+    std.utf16.utf16_to_utf8_lossy(units.view_of()[..end]).trim().clone()
+}
+
+priv fn number_value(key: u64, within: str, name: str) -> Option<u64> needs { WindowsDisk } {
+    let raw: [u8; 4] = [0; 4]
+    let bytes: [u32; 1] = [4]
+    if WindowsDisk.value(key, wide(within).view_of(), wide(name).view_of(), NUMBER_VALUE, 0, mut raw, mut bytes) != 0 { return .None }
+    .Some(std.bytes.load_u32_le(raw, 0).to_u64())
+}
+
+/// What one entry of the list says, none for what Windows does not show in its own list either.
+priv fn installed_at(list: u64, place: str, name: str) -> Option<Installed> needs { WindowsDisk } {
+    let shown = text_value(list, name, "DisplayName")
+    let command = text_value(list, name, "UninstallString")
+    if shown.is_empty() || command.is_empty() || number_value(list, name, "SystemComponent") == .Some(1) || number_value(list, name, "NoRemove") == .Some(1) { return .None }
+    // An update of another entry, which is the one to take away.
+    if !text_value(list, name, "ParentKeyName").is_empty() { return .None }
+    let kb = number_value(list, name, "EstimatedSize") ?? 0
+    let is_package = number_value(list, name, "WindowsInstaller") == .Some(1)
+    .Some(Installed { key: "$place\\$name", name: shown, bytes: if kb > 0 { .Some(kb * 1024) } else { .None }, uninstall: uninstaller_of(name, command, is_package) })
+}
+
+/// The list of programs of one part of the registry, open, and the name of each entry; none when it is not there.
+priv fn open_list(root: u64, access: u32) -> Option<(u64, Vec<str>)> needs { WindowsDisk } {
+    let opened: [u64; 1] = [0]
+    if WindowsDisk.open_key(root, wide(UNINSTALL).view_of(), 0, access, mut opened) != 0 { return .None }
+    let out: Vec<str> = []
+    for at in 0u32..8192 {
+        let name: Vec<u16> = Vec.filled(256, 0u16)
+        let len: [u32; 1] = [256]
+        if WindowsDisk.key_at(opened[0], at, mut name[..], mut len, 0, 0, 0, 0) != 0 { break }
+        out.push(std.utf16.utf16_to_utf8_lossy(name.view_of()[..len[0].to_u64()]))
+    }
+    .Some((opened[0], out))
+}
+
+priv fn add_installed(root: u64, access: u32, place: str, mut out: Vec<Installed>) needs { WindowsDisk } {
+    let .Some((list, names)) = open_list(root, access) else { return }
+    for name in names {
+        if installed_at(list, place, name) is .Some(own) {
+            // Some installers write themselves down in two of the lists.
+            if !out.any({ one => one.name == own.name && one.uninstall == own.uninstall }) { out.push(own.clone()) }
+        }
+    }
+    let _ = WindowsDisk.close_key(list)
+}
+
+priv fn windows_program_places() -> Vec<ProgramPlace> needs { WindowsDisk } {
+    let out: Vec<ProgramPlace> = []
+    for (root, access) in [(CURRENT_USER, READ_KEY), (LOCAL_MACHINE, READ_KEY_64), (LOCAL_MACHINE, READ_KEY_32)] {
+        let .Some((list, names)) = open_list(root, access) else { continue }
+        for name in names {
+            let shown = text_value(list, name, "DisplayName")
+            if !shown.is_empty() { out.push(ProgramPlace { name: shown, folder: text_value(list, name, "InstallLocation").replace("\"", "") }) }
+        }
+        let _ = WindowsDisk.close_key(list)
+    }
+    out
+}
+
+priv fn windows_installed() -> Vec<Installed> needs { WindowsDisk } {
+    let out: Vec<Installed> = []
+    add_installed(LOCAL_MACHINE, READ_KEY_64, "machine", mut out)
+    add_installed(LOCAL_MACHINE, READ_KEY_32, "machine32", mut out)
+    add_installed(CURRENT_USER, READ_KEY, "user", mut out)
+    out
+}
+
+priv fn windows_steam() -> Option<str> needs { WindowsDisk } {
+    let own = text_value(CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+    let found = if own.is_empty() { text_value(LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath") } else { own }
+    if found.is_empty() { .None } else { .Some(plain(found)) }
+}
+
+/// Windows asks for an administrator by itself when the program needs one.
+priv fn windows_start(command: Command) -> bool needs { WindowsDisk } {
+    WindowsDisk.shell(0, wide("open").view_of(), wide(command.program).view_of(), wide(command.words).view_of(), wide(system_folder(command.program)).view_of(), SHOW_NORMAL) > 32
+}

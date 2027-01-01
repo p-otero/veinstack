@@ -26,8 +26,24 @@ priv fn free_gone(name: str, gb: i64, back: str, stayed: str) -> vstack.contract
 fn Desk.free(width: f32, report: vstack.contracts.FreeReport) -> Desk {
     let d = Desk.disk(width, disk_report(312))
     assert d.click(if width > 1000.0 { disk_place().child("main").child("side").child("go").child("free").child("hit") } else { disk_place().child("go").child("hit") })
-    d.free_told("/api/disk/free", report)
+    let calls = d.asked_calls()
+    assert [path.clone() for (_, path, _) in calls] == ["/api/disk/free", "/api/disk/tools"]
+    d.send(.Answered(calls[0].0.clone(), 200, std.json.encode(report)))
+    d.send(.Answered(calls[1].0.clone(), 200, std.json.encode(tools(width > 1000.0))))
     move d
+}
+
+/// Two games, one never played as far as Steam knows, a program of no known size and what Windows leaves.
+priv fn tools(opens: bool) -> vstack.contracts.DiskTools {
+    vstack.contracts.DiskTools {
+        programs: [
+            vstack.contracts.DiskProgram { id: "g1", is: .Steam, name: "Night Courier", bytes: .Some(70 * DISK_GB), used_at: .Some(DISK_NOW - 86_400_000 * 3) }
+            vstack.contracts.DiskProgram { id: "g2", is: .Steam, name: "Old Signal", bytes: .Some(20 * DISK_GB), used_at: .None }
+            vstack.contracts.DiskProgram { id: "k1", is: .Program, name: "Kite", bytes: .None, used_at: .None }
+        ]
+        windows: [vstack.contracts.WindowsRemains { is: .Downloads, bytes: .Some(4 * DISK_GB) }, vstack.contracts.WindowsRemains { is: .Parts, bytes: .None }, vstack.contracts.WindowsRemains { is: .Previous, bytes: .Some(0) }]
+        opens
+    }
 }
 
 fn Desk.free_told(mut d: Desk, path: str, report: vstack.contracts.FreeReport) {
@@ -245,4 +261,83 @@ test "an empty bin and a disk that was not read say so, and have nothing to pres
     assert d.words().contains("The Recycle Bin is empty") && d.w.rect_of(free_bar()) is .None
     d.send(.Disk(.Free(.AskEmpty(ui.Id.none()))))
     assert d.s.overlay is .None
+}
+
+priv fn program_button(width: f32, at: u64) -> ui.Id { free_place(width).child("programs").child("row").index(at).child("line").child("uninstall").child("hit") }
+
+test "programs say their last use and their size, and a dash when nobody knows" {
+    for width in [1440.0f32, 390.0f32] {
+        let d = Desk.free(width, free_report())
+        d.send(.Clock(DISK_NOW))
+        d.send(.Disk(.Free(.Part(.Some(.Programs)))))
+        for own in ["Night Courier", "Played 3 days ago", "70 GB", "Old Signal", "20 GB", "Kite", "Program", if width > 1000.0 { "—" } else { "Played —" }] { assert d.words().contains(own) }
+        assert d.w.rect_of(free_row(width, 0u64)) is .None
+        // Nothing of this can be marked.
+        d.send(.Disk(.Free(.Mark("g1"))))
+        assert d.s.disk.free.marked_things().is_empty()
+    }
+}
+
+test "an uninstaller is opened only after it is asked, and once" {
+    let d = Desk.free(1440.0, free_report())
+    d.send(.Disk(.Free(.Part(.Some(.Programs)))))
+    let button = program_button(1440.0, 0u64)
+    assert d.name(button) == "Uninstall Night Courier" && d.click(button)
+    assert d.words().contains("Uninstall Night Courier?") && d.words().contains("This opens Steam, which asks once more")
+    assert d.name(d.w.focused()) == "Cancel" && d.s.take_asks().is_empty()
+    d.send(.Close)
+    d.send(.Disk(.Free(.OpenUninstaller)))
+    assert d.s.take_asks().is_empty()
+    assert d.click(program_button(1440.0, 2u64))
+    assert d.words().contains("Some of them begin at once")
+    // What was marked before does not go with it.
+    d.send(.Disk(.Free(.Mark("a1"))))
+    d.send(.Disk(.Free(.Confirm)))
+    assert d.s.take_asks().is_empty()
+    assert d.click(vstack.page.dialog.button_id(vstack.page.disk_free_words.OPEN_IT))
+    d.send(.Disk(.Free(.OpenUninstaller)))
+    let (key, path, body) = d.only_call()
+    assert path == "/api/disk/tools/uninstall" && body == "{\"id\":\"k1\"}"
+    d.send(.Answered(key, 409, "{\"error\":\"Windows did not open the uninstaller of Kite\",\"code\":\"disk\"}"))
+    assert d.s.overlay is .Screen && d.words().contains("Windows did not open the uninstaller of Kite")
+    let _ = d.s.take_asks()
+    d.send(.Disk(.Free(.OpenUninstaller)))
+    d.send(.Answered(d.only_call().0, 200, std.json.encode(tools(true))))
+    assert d.s.overlay is .None && d.words().contains("Its uninstaller was opened")
+    // Once it ends, the program is no longer in the list.
+    let _ = d.s.take_asks()
+    d.wait(15_100)
+    let calls = d.asked_calls()
+    assert [path.clone() for (_, path, _) in calls] == ["/api/disk/free", "/api/disk/tools"]
+    let left = tools(true)
+    left.programs = [left.programs[0].clone(), left.programs[1].clone()]
+    d.send(.Answered(calls[1].0.clone(), 200, std.json.encode(left)))
+    assert !d.words().contains("Kite")
+}
+
+test "what Windows leaves is opened in Windows, and a phone opens nothing" {
+    let d = Desk.free(1440.0, free_report())
+    d.send(.Disk(.Free(.Part(.Some(.Update)))))
+    for own in ["Updates already downloaded", "4 GB", "Only an administrator can measure them", "There is none on this PC"] { assert d.words().contains(own) }
+    assert d.click(free_place(1440.0).child("windows").child("open").child("hit"))
+    assert d.only_call().1 == "/api/disk/tools/storage"
+    let phone = Desk.free(390.0, free_report())
+    phone.send(.Disk(.Free(.Part(.Some(.Update)))))
+    assert !phone.words().contains("Open in Windows") && phone.words().contains("on the PC")
+    phone.send(.Disk(.Free(.Part(.Some(.Programs)))))
+    assert phone.w.rect_of(program_button(390.0, 0u64)) is .None && !phone.words().contains("Uninstall…")
+    phone.send(.Disk(.Free(.Uninstall("g1", ui.Id.none()))))
+    assert phone.s.overlay is .None
+}
+
+test "an app says that it comes back by itself, and one that is open says to close it" {
+    for width in [1440.0f32, 390.0f32] {
+        let own = free_report()
+        own.things.push(vstack.contracts.FreeThing { id: "app-edge", group: .Apps, name: "Edge", place: "Pages and images", path: "C:\\Users\\sam\\Edge", why: "It is closed", back: "as you browse", bytes: 3 * DISK_GB, count: 2 })
+        own.kept.push(vstack.contracts.FreeKept { group: .Apps, why: .Used, count: 1, bytes: .Some(2 * DISK_GB), names: ["Chrome"] })
+        let d = Desk.free(width, own)
+        d.send(.Disk(.Free(.Part(.Some(.Apps)))))
+        for text in ["Edge", "3 GB", "Comes back as you browse", "Chrome stays, 2 GB", "It is open. Close it and look again."] { assert d.words().contains(text) }
+        assert d.click(free_row(width, 0u64)) && d.s.disk.free.marked == ["app-edge"]
+    }
 }

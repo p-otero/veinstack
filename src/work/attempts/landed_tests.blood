@@ -79,6 +79,37 @@ test "an approved task is done only once its work is in the branch of the projec
     }
 }
 
+test "an approved task that came from another branch closes once it is there, and in the main one when that branch is gone" {
+    provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-epic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { vstack.sqlite.Open(":memory:", vstack.store.connection()), vstack.store.Records.Live("m"), vstack.sources.Git.Direct(vstack.sources.read_only_env()) } {
+            provide { vstack.store.Migrated(vstack.store.Options { home: dir.path().clone() }) } {
+                let own = new_checkout(dir.path())?
+                let _ = git(own.root, ["branch", "epic"])?
+                let project = new_project(own.root)?
+                let all = repositories_of(vstack.store.get_project(project)?)?
+                let usual = settings(.None, [])
+                let (task, plain) = (lamp_task(project, "Light the lamp")?, lamp_task(project, "Fill the lamp")?)
+                let head = commit(own.work, "wick.txt")?
+                let patch = vstack.store.AttemptPatch { worktree: .Some(.Some(own.work.clone())), branch: .Some(.Some("feat/lamp")), add_commits: [head.clone()], target_branch: .Some(.Some("epic")) }
+                let _ = delivered(project, task, .Some(own.base.clone()), patch)?
+                let _ = delivered(project, plain, .Some(own.base.clone()), vstack.store.AttemptPatch { branch: .Some(.Some("feat/lamp")), add_commits: [head.clone()] })?
+                assert accepted_as(all, usual, task)? == "review approved" && accepted_as(all, usual, plain)? == "review approved"
+
+                // In main: it is not where the first one goes, and it is where the other one does.
+                let _ = git(own.root, ["merge", "-q", "feat/lamp"])?
+                assert look_at_landings(all, usual, 10, false)? == [plain.clone()]
+                assert told(all, usual, task)?.verdict.detail == "${head[..7]} on feat/lamp is not in epic"
+                let _ = git(own.root, ["branch", "-f", "epic", "feat/lamp"])?
+                assert look_at_landings(all, usual, 10, false)? == [task.clone()]
+                let _ = git(own.root, ["branch", "-D", "epic"])?
+                assert told(all, usual, task)?.verdict.detail == "${head[..7]} on feat/lamp is in main"
+            }
+        }
+    }
+}
+
 test "a task that is done and not merged, or merged and not done, is told until it is settled" {
     provide { std.sys.Host, vstack.sqlite.Sys, vstack.store.Notice.Silent } {
         let dir = std.r#test.TempDir.with_prefix("vstack-gaps")?

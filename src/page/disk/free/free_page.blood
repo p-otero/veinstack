@@ -57,7 +57,7 @@ priv fn act(msg: vstack.page.disk_free.Msg) -> vstack.page.Msg { .Disk(.Free(msg
 
 /// The pieces of a page one under another, each with its height.
 @derive(Eq, Show, Copy)
-priv enum Piece { Looking, Failed, Wrong, Asked, Result, Lifted, First, Shelves, Name, About, List, Twins(u64), More, Empty, Eye(u64), Stays, Copies, Gone }
+priv enum Piece { Looking, Failed, Wrong, Asked, Result, Lifted, First, Shelves, Name, About, List, Twins(u64), More, Empty, Eye(u64), Stays, Copies, Programs, Remains, ToWindows, Gone }
 
 priv fn is_wide(w: f32, sp: vstack.kit.theme.Space) -> bool { w - 2.0 * sp.surface_pad >= WIDE }
 
@@ -178,6 +178,18 @@ priv fn lifted(s: vstack.page.State, wide: bool) -> Option<Notice> {
     })
 }
 
+/// Whether it is known without looking at what can go.
+priv fn is_known(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>) -> bool { if part is .Some(own) { own is .Gone || vstack.page.disk_free.is_tool(own) } else { false } }
+
+/// Whether the tools of this computer can be opened from here. It is taken for a yes until the server says.
+priv fn opens(s: vstack.page.State) -> bool { if s.disk.free.tools is .Some(own) { own.opens } else { true } }
+
+priv fn empty_text(s: vstack.page.State, part: vstack.page.disk_free.Part, unread: bool) -> str {
+    if !vstack.page.disk_free.is_tool(part) { return vstack.page.disk_free_words.empty(part, unread) }
+    if s.disk.free.tools is .Some(_) { return "No program says how to uninstall it" }
+    if s.disk.free.tools_error is .Some(why) { vstack.page.env_words.sentence(why) } else { "Reading what is installed…" }
+}
+
 priv fn pieces(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, w: f32, wide: bool, t: vstack.kit.theme.Theme) -> Vec<(Piece, f32)> {
     let sp = t.space
     let out: Vec<(Piece, f32)> = []
@@ -190,12 +202,19 @@ priv fn pieces(s: vstack.page.State, part: Option<vstack.page.disk_free.Part>, w
     if asked(s) is .Some(notice) { out.push((.Asked, notice.height(w, wide, sp))) }
     if result(s) is .Some(notice) { out.push((.Result, notice.height(w, wide, sp))) }
     if lifted(s, wide) is .Some(notice) { out.push((.Lifted, notice.height(w, wide, sp))) }
-    if own.looked_at is .None && part != .Some(.Gone) { if own.doing is .Some(_) { out.push((.First, 220.0)) }; if wide || own.gone.is_empty() { return out } }
+    if own.looked_at is .None && !is_known(s, part) { if own.doing is .Some(_) { out.push((.First, 220.0)) }; if wide && !is_known(s, part) || shelf_rows(s).is_empty() { return out } }
     if own.looked_at is .Some(_) && own.doing is .Some(doing) { if !doing.deleting { out.push((.Looking, TEXT.line)) } }
     let .Some(now) = part else { out.push((.Shelves, shelves_height(s, false))); return out }
     if wide { out.push((.Name, sp.title_small.line)) }
-    out.push((.About, vstack.kit.prose.height(vstack.page.disk_free_words.about(now), TEXT, REGULAR, w)))
+    out.push((.About, vstack.kit.prose.height(vstack.page.disk_free_words.about(now, opens(s)), TEXT, REGULAR, w)))
     if now is .Gone { out.push(if own.gone.is_empty() { (.Empty, 80.0) } else { (.Gone, vstack.kit.lists.height([gone_height(one, w, wide) for one in own.gone], 0.0)) }); return out }
+    if vstack.page.disk_free.is_tool(now) {
+        let .Some(tools) = s.disk.free.tools else { out.push((.Empty, 80.0)); return out }
+        if now is .Programs { out.push(if tools.programs.is_empty() { (.Empty, 80.0) } else { (.Programs, programs_height(tools)) }); return out }
+        out.push((.Remains, remains_height(tools)))
+        if tools.opens { out.push((.ToWindows, sp.pressed(sp.control))) }
+        return out
+    }
     let things = shown_things(own, now)
     if now is .Duplicates {
         let groups = vstack.page.disk_free.twins(things)
@@ -239,14 +258,17 @@ priv fn column(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: Opti
         let .Some(now) = part else { continue }
         match piece {
             .Name => vstack.kit.controls.line(mut v, "name", vstack.page.disk_free_words.name(now), sp.title_small.size, vstack.kit.metrics.SEMIBOLD, t.ink, sp.title_small.line),
-            .About => vstack.kit.prose.draw(mut v, "about", vstack.page.disk_free_words.about(now), TEXT, REGULAR, t.quiet, w),
+            .About => vstack.kit.prose.draw(mut v, "about", vstack.page.disk_free_words.about(now, opens(s)), TEXT, REGULAR, t.quiet, w),
             .List => things(mut v, s, shown_things(own, now), t, w, h, wide),
             .Twins(i) => twins(mut v, s, i, vstack.page.disk_free.twins(shown_things(own, now))[i], t, w, wide),
-            .Empty => v.col("empty", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => vstack.kit.prose.draw(mut v, "text", vstack.page.disk_free_words.empty(now, own.huge_unread), TEXT, REGULAR, t.quiet, w) },
+            .Empty => v.col("empty", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => vstack.kit.prose.draw(mut v, "text", empty_text(s, now, own.huge_unread), TEXT, REGULAR, t.quiet, w) },
             .More => say(mut v, "more", "and ${vstack.view.format_count((vstack.page.disk_free.things_of(own, now).len() - shown_things(own, now).len()).to_i64())} more, all of them smaller", SMALL, REGULAR, t.quiet),
             .Eye(i) => eye(mut v, i, eyes(own)[i], own.doing is .Some(_), t, w, h),
             .Stays => stays(mut v, s, now, kept_of(own, now), t, w, h, wide),
             .Copies => copies(mut v, own, t, w, h),
+            .Programs => if s.disk.free.tools is .Some(tools) { programs(mut v, s, tools, t, w, h, wide) },
+            .Remains => if s.disk.free.tools is .Some(tools) { remains(mut v, tools, t, w, h) },
+            .ToWindows => to_windows(mut v, t, w, h),
             .Gone => gone(mut v, s, own, t, w, h, wide),
             _ => {},
         }
@@ -274,8 +296,9 @@ priv fn looking(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.FreeRepor
 // ---------------------------------------------------------------- the groups
 
 /// Each group with what it frees, or how many it has.
-priv fn shelf_rows(own: vstack.contracts.FreeReport) -> Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> {
-    let safe: Vec<(vstack.page.disk_free.Part, str)> = [(part, vstack.page.disk_words.size(vstack.page.disk_free.sum(vstack.page.disk_free.things_of(own, part)))) for part in [vstack.page.disk_free.Part.Temp, .Agents, .Packages]]
+priv fn shelf_rows(s: vstack.page.State) -> Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> {
+    let .Some(own) = s.disk.free.report else { return [] }
+    let safe: Vec<(vstack.page.disk_free.Part, str)> = [(part, vstack.page.disk_words.size(vstack.page.disk_free.sum(vstack.page.disk_free.things_of(own, part)))) for part in vstack.page.disk_free.SAFE]
     let out: Vec<(str, str, Vec<(vstack.page.disk_free.Part, str)>)> = []
     if own.looked_at is .Some(_) { out.push(("Safe to delete", vstack.page.disk_words.size(vstack.page.disk_free.sum(own.things)), move safe)) }
     if own.looked_at is .Some(_) && own.failed is .None {
@@ -288,14 +311,18 @@ priv fn shelf_rows(own: vstack.contracts.FreeReport) -> Vec<(str, str, Vec<(vsta
         }
         out.push(("Look first", vstack.page.disk_words.size(both), move looked))
     }
+    if s.disk.free.tools is .Some(tools) {
+        let programs = vstack.page.disk_free_words.known_sum([one.bytes for one in tools.programs])
+        let left = vstack.page.disk_free_words.known_sum([one.bytes for one in tools.windows])
+        out.push(("With its own tool", "", [(.Programs, vstack.page.disk_free_words.known_size(programs)), (.Update, vstack.page.disk_free_words.known_size(left))]))
+    }
     if !own.gone.is_empty() { out.push(("Already gone", "", [(.Gone, "")])) }
     move out
 }
 
 priv fn shelves_height(s: vstack.page.State, picks: bool) -> f32 {
-    let .Some(own) = s.disk.free.report else { return 0.0 }
     let h: f32 = 0.0
-    for (_, _, rows) in shelf_rows(own) {
+    for (_, _, rows) in shelf_rows(s) {
         let count = rows.len()
         h += HEAD + 14.0 + 4.0 + (if picks { count.to_f32() * (GROUP + 4.0) - 4.0 } else { vstack.kit.lists.height([N_GROUP for _ in 0u64..count], 0.0) })
     }
@@ -303,9 +330,8 @@ priv fn shelves_height(s: vstack.page.State, picks: bool) -> f32 {
 }
 
 priv fn shelves(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, picked: Option<vstack.page.disk_free.Part>, t: vstack.kit.theme.Theme, w: f32, picks: bool) {
-    let .Some(own) = s.disk.free.report else { return }
     let pad = if picks { t.space.item_pad_x } else { 0.0 }
-    for (name, size, rows) in shelf_rows(own) {
+    for (name, size, rows) in shelf_rows(s) {
         v.col(name, ui.Box { w: .Fixed(w), h: .Hug, gap: 4.0 }) { mut v =>
             v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD), align: .Center }) { mut v =>
                 vstack.kit.controls.gap_w(mut v, "lead", pad)
@@ -354,7 +380,7 @@ priv fn narrow_group(mut v: ui.View<vstack.page.Msg>, i: u64, part: vstack.page.
 
 // ---------------------------------------------------------------- what can go
 
-priv fn narrow_words(own: vstack.contracts.FreeThing) -> str { "${own.why}. ${vstack.page.disk_free_words.returns(own.back)}" }
+priv fn narrow_words(own: vstack.contracts.FreeThing) -> str { "${if own.group is .Apps { "${own.place}. " } else { "" }}${own.why}. ${vstack.page.disk_free_words.returns(own.group, own.back)}" }
 
 /// What only has a date to help, and no reason.
 priv fn is_dated(own: vstack.contracts.FreeThing) -> bool { own.group is .Huge || own.group is .Bin }
@@ -399,7 +425,7 @@ priv fn thing(mut v: ui.View<vstack.page.Msg>, own: vstack.contracts.FreeThing, 
     }
     v.col("why", ui.Box { w: .Fixed(mid), h: .Hug }) { mut v =>
         say_in(mut v, "text", own.why, TEXT, REGULAR, t.ink, mid - 12.0)
-        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.back), SMALL, REGULAR, t.quiet, mid - 12.0)
+        say_in(mut v, "back", vstack.page.disk_free_words.returns(own.group, own.back), SMALL, REGULAR, t.quiet, mid - 12.0)
     }
     vstack.page.disk_parts.say_right(mut v, "size", vstack.page.disk_words.size(own.bytes), TEXT, MEDIUM, t.ink, SIZE)
 }
@@ -593,11 +619,11 @@ priv fn stays(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: vstac
     let round = t.shape.surface_at(h)
     if part is .Agents {
         let on = s.disk.free.unfolded
-        let skin = vstack.kit.controls.Skin { fill: t.stat, hover: t.hover(t.stat), edge: .Some(t.edge_on(t.page)), radius: round }
+        let skin = vstack.kit.controls.Skin { fill: t.stat, hover: t.hover(t.stat), edge: t.outline(), radius: round }
         vstack.kit.controls.pressable(mut v, "stays", "$name: $text. ${if on { "Hide them" } else { "Show them" }}", w, h, skin, act(.Fold), 0u8) { mut v => stays_face(mut v, name, text, .Some(on), t, w, wide) }
         return
     }
-    let style = v.style(ui.Style { bg: .Some(t.stat), border_w: 1.0, border: .Some(t.edge_on(t.page)), radius: round })
+    let style = v.style(ui.Style { bg: .Some(t.stat), border_w: t.outline_width(), border: t.outline(), radius: round })
     v.row("stays", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, style }) { mut v => stays_face(mut v, name, text, .None, t, w, wide) }
 }
 
@@ -722,9 +748,9 @@ priv fn Notice.height(n: Notice, w: f32, wide: bool, sp: vstack.kit.theme.Space)
 priv fn Notice.draw(n: Notice, mut v: ui.View<vstack.page.Msg>, key: str, w: f32, h: f32, wide: bool, t: vstack.kit.theme.Theme) {
     let sp = t.space
     let tint = t.tint(n.tone)
-    let fill = vstack.kit.theme.over(t.page, tint.solid, 0.08)
+    let fill = t.alert_on(t.page, n.tone)
     let room = n.room(w, wide, sp)
-    let style = v.style(ui.Style { bg: .Some(fill), border_w: 1.0, border: .Some(tint.edge), radius: t.shape.surface_at(h), pad: ui.Insets { left: MARK, right: NOTICE, top: NOTICE, bottom: NOTICE } })
+    let style = v.style(ui.Style { bg: .Some(fill), border_w: t.outline_width(), border: t.outline_of(n.tone), radius: t.shape.surface_at(h), pad: ui.Insets { left: MARK, right: NOTICE, top: NOTICE, bottom: NOTICE } })
     v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut v =>
         v.col("mark", ui.Box { w: .Fixed(WORDS - MARK), h: .Fixed(TEXT.line), justify: .Center }) { mut v => vstack.kit.controls.glyph(mut v, "icon", n.mark, 16.0, tint.solid) }
         v.col("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
@@ -760,7 +786,7 @@ priv fn marked_bar(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, part: 
             v.col("doing", ui.Box { w: .Fixed(w), h: .Fixed(h - 1.0), justify: .Center, gap: 8.0, style }) { mut v =>
                 let room = w - 2.0 * side
                 say_in(mut v, "text", vstack.page.disk_free_words.doing(doing), TEXT, MEDIUM, t.ink, room)
-                v.row("track", ui.Box { w: .Fixed(room), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(t.muted), radius: 3.0, clip_children: true }) }) { mut v =>
+                v.row("track", ui.Box { w: .Fixed(room), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(t.groove_on(t.stat)), radius: 3.0, clip_children: true }) }) { mut v =>
                     let share = doing.done.to_f32() / std.num.max(doing.total, 1).to_f32()
                     v.rect("done", ui.Box { w: .Fixed((room * share).max(6.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(t.chart(0u64)), radius: 3.0 }) })
                 }
@@ -804,9 +830,10 @@ priv const ASKED: f32 = 52.0
 
 /// Asks once more with everything that goes in sight, over the page.
 pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.kit.theme.Theme) {
-    let all = s.disk.free.asked_things()
     if !s.disk.free.open { return }
+    if s.disk.free.removing is .Some(own) { uninstall_dialog(mut v, s, own, t); return }
     if s.disk.free.asked_copy() is .Some(copy) { lift_dialog(mut v, s, copy, t); return }
+    let all = s.disk.free.asked_things()
     if all.is_empty() { return }
     let list: Vec<vstack.contracts.FreeThing> = [all[i].clone() for i in 0u64..std.num.min(all.len(), MOST_THINGS)]
     let w = vstack.page.dialog.room(v.width(), vstack.page.dialog.MEDIUM, t.space)
@@ -845,7 +872,7 @@ pub fn dialog(mut v: ui.View<vstack.page.Msg>, s: vstack.page.State, t: vstack.k
 
 /// What helps to say yes or no to each one.
 priv fn dialog_text(own: vstack.contracts.FreeThing) -> str {
-    if own.group.is_safe() { return vstack.page.disk_free_words.returns(own.back) }
+    if own.group.is_safe() { return vstack.page.disk_free_words.returns(own.group, own.back) }
     if is_dated(own) || own.group is .Duplicates { return own.place.clone() }
     if own.note == "" { own.why.clone() } else { own.note.clone() }
 }

@@ -1502,6 +1502,7 @@ const CASES = {
       const own = { now: report() }
       const sent = []
       server.rules["/api/disk/free"] = () => [200, own.now]
+      server.rules["/api/disk/tools"] = () => [200, { programs: [], windows: [], opens: !view.touch }]
       server.rules["/api/disk/free/delete"] = async (request) => {
         sent.push(JSON.parse(Buffer.concat(await request.toArray())).ids)
         return [200, (own.now = { ...own.now, doing: { deleting: true, done: 1, total: 2, name: "berths-2f61" } })]
@@ -1652,6 +1653,151 @@ const CASES = {
       own.now = { ...own.now, doing: null, latest: 0, copies: [], kept: own.now.kept.filter((one) => one.group !== "agents"), lifted: { at: Date.now(), name: "quay-film", to: "C:\\Users\\sam\\Moved out of copies\\quay-film", count: 2, free: true } }
       await shows(page, "2 things moved out of quay-film", 4000)
       await shot(page, name("lifted"))
+    }
+  },
+  "huge files go to the bin and the bin is emptied, each after its own question, on a PC and on a phone": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now(), day = 8.64e7
+    const thing = (id, group, name, place, gb, days, why = "") => ({ id, group, name, place, path: `C:\\Users\\sam\\${place}\\${name}`, why, back: "", bytes: Math.round(gb * GB), count: 1, at: now - days * day })
+    const huge = () => [
+      thing("h1", "huge", "model-32b.gguf", "Code\\models", 21.7, 120),
+      thing("h2", "huge", "holiday-2026-raw.mov", "Videos", 14.2, 150),
+      thing("h3", "huge", "windows-image.iso", "Downloads", 7.9, 240),
+      thing("h4", "huge", "screen-recording-12.mp4", "Videos", 6.4, 21),
+    ]
+    const bin = () => [
+      thing("b1", "bin", "old-quay-take.mov", "Videos", 9.1, 3),
+      thing("b2", "bin", "berths-export", "Documents", 6.6, 12, "Folder"),
+      thing("b3", "bin", "phone-backup.zip", "Documents", 0.6, 40),
+    ]
+    const report = () => ({ free: 312 * GB, looked_at: now, doing: null, failed: null, things: [], kept: [], copies: [], asked: [], gone: [], latest: 0, huge: huge(), huge_unread: false, bin: bin() })
+    server.rules["/api/disk"] = () => [200, {
+      disks: [{ name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 1900 * GB, free: 312 * GB, limit: 50 * GB, on: true, running: true, reading: null, failed: null, as_of: Date.now() - 4000,
+      kinds: [231, 88, 139, 74, 48, 420, 222, 94, 279].map((own) => own * GB), folder: { path: "C:\\", from: 0, bytes: 1595 * GB, tiles: [] },
+      lately: "day", then: { at: now - day, free: 330 * GB }, curve: [{ at: now - day, free: 330 * GB }, { at: now, free: 312 * GB }], moved_since: now - day, moved: [], low: null, safe: 0,
+    }]
+    for (const view of [{}, PHONE]) for (const scheme of ["dark", "light"]) {
+      const name = (what) => `${what}-${view.touch ? "phone" : "pc"}-${scheme}`
+      const own = { now: report() }
+      const sent = []
+      server.rules["/api/disk/free"] = () => [200, own.now]
+      for (const way of ["bin", "empty"]) server.rules[`/api/disk/free/${way}`] = async (request) => {
+        sent.push([way, JSON.parse(Buffer.concat(await request.toArray())).ids])
+        return [200, (own.now = { ...own.now, doing: { deleting: true, done: 0, total: 1, name: "windows-image.iso", to_bin: way === "bin" } })]
+      }
+      const page = await open({ query: "?project=TDW&view=disk&tab=free", ...view, before: `localStorage.setItem('vstack-board.color-scheme', '${scheme}')` })
+      await shows(page, "Look first")
+      await shot(page, name("look-groups"))
+      await hit(page, "Huge files, 50.2 GB")
+      await reaches(page, "?project=TDW&view=disk&tab=free-huge")
+      await shows(page, "windows-image.iso")
+      assert(!(await seen(page, "marked")), "nothing comes marked")
+      await shot(page, name("huge"))
+      await hit(page, "Mark windows-image.iso, 7.9 GB")
+      await shows(page, view.touch ? "goes to the Recycle Bin" : "7.9 GB, goes to the Recycle Bin", 1000)
+      await shot(page, name("huge-marked"))
+      await hit(page, "Move to the bin…")
+      await shows(page, "Move 1 file to the Recycle Bin?", 1000)
+      same(await holder(page), "Cancel", "the keyboard is on the one that moves nothing")
+      await page.settle(400)
+      await shot(page, name("huge-confirm"))
+      await hit(page, "Cancel")
+      await sleep(200)
+      same(sent, [], "nothing goes without a yes")
+      await hit(page, "Move to the bin…")
+      await hit(page, "Move to the bin")
+      await shows(page, "Moving 1 of 1 to the Recycle Bin: windows-image.iso", 3000)
+      same(sent, [["bin", ["h3"]]], "what was sent")
+      const gone = { at: now, group: "huge", name: "windows-image.iso", path: huge()[2].path, bytes: huge()[2].bytes, count: 1, back: "", stayed: "" }
+      own.now = { ...report(), huge: huge().filter((one) => one.id !== "h3"), bin: [...bin(), { ...huge()[2], id: "b4", group: "bin", at: now }], gone: [gone], latest: 1 }
+      await shows(page, "1 moved to the Recycle Bin, 7.9 GB", 4000)
+      await shot(page, name("huge-moved"))
+      if (view.touch) await hit(page, "Back to Free up space")
+      await hit(page, "Recycle Bin, 24.2 GB")
+      await reaches(page, "?project=TDW&view=disk&tab=free-bin")
+      await shows(page, "berths-export")
+      await shot(page, name("bin"))
+      await hit(page, "Empty the bin…")
+      await shows(page, "Empty the Recycle Bin?", 1000)
+      same(await holder(page), "Cancel", "the keyboard is on the one that deletes nothing")
+      await page.settle(400)
+      await shot(page, name("bin-confirm"))
+      await hit(page, "Empty the bin")
+      await until("what was sent", () => sent.length === 2, 3000)
+      same(sent[1], ["empty", ["b1", "b2", "b3", "b4"]], "what was seen in it")
+      own.now = { ...report(), huge: huge().filter((one) => one.id !== "h3"), bin: [], gone: [{ at: now, group: "bin", name: "Recycle Bin", path: "", bytes: Math.round(24.2 * GB), count: 4, back: "", stayed: "" }], latest: 1 }
+      await shows(page, "Recycle Bin emptied, 24.2 GB freed", 4000)
+      await shows(page, "The Recycle Bin is empty", 1000)
+      await shot(page, name("bin-emptied"))
+    }
+  },
+  "programs open only their uninstaller, an open browser keeps its cache, and a phone opens nothing": async (open, server, shot) => {
+    const GB = 2 ** 30, now = Date.now(), day = 8.64e7
+    const app = (id, name, place, back, gb, why = "It is closed") => ({ id, group: "apps", name, place, path: `C:\\Harbour\\${name}`, why, back, bytes: Math.round(gb * GB), count: 3 })
+    const game = (id, name, gb, used_at) => ({ id, is: "steam", name, bytes: Math.round(gb * GB), used_at })
+    const program = (id, name, gb) => ({ id, is: "program", name, bytes: gb && Math.round(gb * GB), used_at: null })
+    const report = {
+      free: 312 * GB, looked_at: now, doing: null, failed: null, asked: [], gone: [], latest: 0, copies: [],
+      things: [app("app-shaders", "Graphics card", "Shaders of DirectX and NVIDIA", "with each game, which starts slower once", 4.8, "No Steam game is open"), app("app-edge", "Edge", "Pages and images", "as you browse", 2.9), app("app-discord", "Discord", "Pictures and videos of chats", "as you use it", 1.7)],
+      kept: [{ group: "apps", why: "used", count: 1, bytes: 2 * GB, names: ["Chrome"] }],
+    }
+    const programs = [game("g1", "Winds of Harbor", 226, now - day), game("g2", "Night Courier", 72.1, now - 214 * day), game("g3", "Old Signal", 18.7, null), program("p1", "Graphics driver", 13), program("p2", "Video editor", 6.3), program("p3", "Kite", null)]
+    const windows = [{ is: "downloads", bytes: Math.round(7.1 * GB) }, { is: "parts", bytes: null }, { is: "previous", bytes: 0 }]
+    server.rules["/api/disk"] = () => [200, {
+      disks: [{ name: "C", root: "C:\\" }], disk: "C", root: "C:\\", total: 1900 * GB, free: 312 * GB, limit: 50 * GB, on: true, running: true, reading: null, failed: null, as_of: now,
+      kinds: [500 * GB, 0, 0, 0, 0, 0, 0, 0, 0], folder: { path: "C:\\", from: 0, bytes: 500 * GB, tiles: [{ is: "folder", path: "C:\\Harbour", from: 0, name: "Harbour", bytes: 500 * GB, kinds: [500 * GB, 0, 0, 0, 0, 0, 0, 0, 0], count: 0, inside: [] }] },
+      lately: "day", then: null, curve: [{ at: now, free: 312 * GB }], moved_since: null, moved: [], low: null, safe: 9 * GB,
+    }]
+    server.rules["/api/disk/free"] = () => [200, report]
+    for (const view of [{}, PHONE]) for (const scheme of ["dark", "light"]) {
+      const name = (what) => `${what}-${view.touch ? "phone" : "pc"}-${scheme}`, before = posts(server).length
+      const own = { programs, windows, opens: !view.touch }
+      const sent = []
+      server.rules["/api/disk/tools"] = () => [200, own]
+      server.rules["/api/disk/tools/uninstall"] = async (request) => { sent.push(JSON.parse(Buffer.concat(await request.toArray())).id); return [200, own] }
+      server.rules["/api/disk/tools/storage"] = () => { sent.push("storage"); return [200, own] }
+      const go = (tab) => open({ query: `?project=TDW&view=disk&tab=${tab}`, ...view, before: `localStorage.setItem('vstack-board.color-scheme', '${scheme}')` })
+      const apps = await go("free-apps")
+      await shows(apps, "Chrome stays, 2 GB")
+      await shows(apps, "It is open. Close it and look again.")
+      assert(!(await control(apps, "Mark Chrome, 2 GB")), "an open browser cannot be marked")
+      assert(await control(apps, "Mark Edge, 2.9 GB"), "a closed one can")
+      await shot(apps, name("apps"))
+      if (view.touch) { const groups = await go("free"); await shows(groups, "With its own tool"); await fitsFingers(groups); await shot(groups, name("tool-groups")) }
+      const page = await go("free-programs")
+      await shows(page, "Winds of Harbor")
+      for (const words of ["Played yesterday", "—", "226 GB"]) await shows(page, words, 1000)
+      await shot(page, name("programs"))
+      if (view.touch) {
+        assert(!(await control(page, "Uninstall Winds of Harbor")), "a phone has nothing to open")
+        const update = await go("free-windows")
+        await shows(update, "Updates already downloaded")
+        assert(!(await control(update, "Open the storage settings of Windows")), "nor Windows")
+        await shot(update, name("windows"))
+        same(posts(server).length, before, "a phone asks for nothing")
+        continue
+      }
+      await hit(page, "Uninstall Night Courier")
+      await shows(page, "Uninstall Night Courier?", 1000)
+      same(await holder(page), "Cancel", "the keyboard is on the one that opens nothing")
+      await page.settle(400)
+      await shot(page, name("uninstall"))
+      await hit(page, "Cancel")
+      await sleep(200)
+      same(sent, [], "nothing opens without a yes")
+      await hit(page, "Uninstall Night Courier")
+      await until("the question", () => control(page, "Open its uninstaller"), 1000)
+      await page.settle(300)
+      await hit(page, "Open its uninstaller")
+      await shows(page, "Its uninstaller was opened", 2000)
+      same(sent, ["g2"], "what was sent")
+      await shot(page, name("opened"))
+      await hit(page, "Windows Update, 7.1 GB")
+      await reaches(page, "?project=TDW&view=disk&tab=free-windows")
+      await shows(page, "Only an administrator can measure them")
+      await shot(page, name("windows"))
+      await hit(page, "Open the storage settings of Windows")
+      await until("Windows to be asked", () => sent.length === 2, 2000)
+      same(sent, ["g2", "storage"], "what was sent")
     }
   },
   "space that goes fast is said on a screen and on a phone while there is enough, and leads to the folder": async (open, server, shot) => {

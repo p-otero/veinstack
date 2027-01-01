@@ -5,18 +5,12 @@ namespace vstack.sources
 priv fn busy(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let repo = init("$root/busy")?
     let long = std.text.join(["line $i\n" for i in 0..60], "")
-    put(repo, "src/keep.ts", long)?
-    put(repo, "src/drop.ts", "gone\n")?
-    put(repo, "blob.bin", "a\u{0}b")?
-    let _ = commit(repo, "src/old.ts", long.replace("line 7\n", "line seven\n"))?
-    let _ = git(repo, ["tag", "v1"])?
-    let _ = git(repo, ["switch", "-q", "-c", "side"])?
-    let _ = git(repo, ["mv", "src/old.ts", "src/new name.ts"])?
-    let _ = git(repo, ["rm", "-q", "src/drop.ts"])?
-    let _ = commit(repo, "blob.bin", "a\u{0}c")?
-    let _ = git(repo, ["switch", "-q", "main"])?
-    let _ = commit(repo, "año.md", "sin final")?
-    let _ = git(repo, ["merge", "-q", "--no-ff", "-m", "Merge side", "side"])?
+    let seventh = long.replace("line 7\n", "line seven\n")
+    let first = "${file_of("src/keep.ts", long)}${file_of("src/drop.ts", "gone\n")}${file_of("blob.bin", "a\u{0}b")}${file_of("src/old.ts", seventh)}"
+    let side = "R src/old.ts src/new name.ts\nD src/drop.ts\n${file_of("blob.bin", "a\u{0}c")}"
+    // The merge says what `side` changed, which its tree does not take by itself.
+    import(repo, "${commit_of_stream("main", 1, "Add src/old.ts", "", first)}reset refs/tags/v1\nfrom :1\n\n${commit_of_stream("side", 2, "Add blob.bin", "from :1\n", side)}${commit_of_stream("main", 3, "Add año.md", "from :1\n", file_of("año.md", "sin final"))}${commit_of_stream("main", 4, "Merge side", "from :3\nmerge :2\n", side)}")?
+    let _ = git(repo, ["reset", "-q", "--hard"])?
     let _ = git(repo, ["worktree", "add", "-q", "-b", "Other", "$root/Other tree"])?
     let _ = git(repo, ["pack-refs", "--all"])?
     let _ = git(repo, ["repack", "-q", "-a", "-d"])?
@@ -29,7 +23,7 @@ priv fn busy(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std
     repo
 }
 
-priv fn everything(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+priv fn refs_and_logs(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
     let out = ""
     out.push("${std.json.encode(list_branches(repo, .None, .Some(true))?)}\n")
     out.push("${std.json.encode(list_worktrees(repo)?)}\n")
@@ -39,17 +33,25 @@ priv fn everything(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vsta
         for c in light.commits { assert c.filesChanged is .None && c.insertions is .None && c.deletions is .None }
         out.push("${std.json.encode(light)}\n")
     }
+    out
+}
+
+priv fn commits_and_trees(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+    let out = ""
     for name in ["main", "main~1", "main^2", "v1", "side"] { out.push("${std.json.encode(commit_detail(repo, name)?)}\n") }
-    out.push("${std.json.encode(compare_refs(repo, "v1", "main")?)}\n")
-    out.push("${std.json.encode(compare_refs(repo, "side", "main~1")?)}\n")
-    out.push("${std.json.encode(worktree_changes(repo, repo)?)}\n")
     out.push("${std.json.encode(commit_detail(repo, "main", .First)?)}\n")
     let no_tree = commit_detail(repo, "main", .First, false)?
     assert no_tree.tree.is_empty() && !no_tree.treeTruncated
     out.push("${std.json.encode(no_tree)}\n")
     out.push("${std.json.encode(commit_tree(repo, "main")?)}\n")
+    out
+}
+
+priv fn comparisons(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+    let out = ""
+    out.push("${std.json.encode(compare_refs(repo, "v1", "main")?)}\n")
+    out.push("${std.json.encode(compare_refs(repo, "side", "main~1")?)}\n")
     out.push("${std.json.encode(compare_refs(repo, "v1", "main", .First)?)}\n")
-    out.push("${std.json.encode(worktree_changes(repo, repo, .First)?)}\n")
     let renamed = PatchFiles { paths: ["src/new name.ts"], was: ["src/old.ts"] }
     let commits = diff_command(.Some(resolve_commit(repo, "v1")?), resolve_commit(repo, "main")?)
     for files in [renamed, PatchFiles { paths: ["src/drop.ts", "año.md", "blob.bin"] }, PatchFiles { paths: ["nowhere.txt"] }] {
@@ -58,16 +60,54 @@ priv fn everything(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vsta
     out
 }
 
-test "a repository reads the same with git and without it" {
+priv fn uncommitted(repo: str) -> str needs { Git, std.tasks.Tasks } fails { vstack.contracts.VstackError } {
+    "${std.json.encode(worktree_changes(repo, repo)?)}\n${std.json.encode(worktree_changes(repo, repo, .First)?)}\n"
+}
+
+priv fn same_lines(found: str, expected: str) {
+    let (left, right) = ([line.clone() for line in expected.split("\n")], [line.clone() for line in found.split("\n")])
+    for at in 0..left.len() { assert right[at] == left[at] }
+    assert right.len() == left.len()
+}
+
+// One test for each part, so that none adds up the time of all the processes of git on a busy computer.
+test "a repository reads the same with git and without it: refs and logs" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-both")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let repo = busy(dir.path())?
-        let expected = provide { Git.Installed(read_only_env()) } { everything(repo)? }
-        let found = provide { Git.Direct(read_only_env()) } { everything(repo)? }
-        let (left, right) = ([line.clone() for line in expected.split("\n")], [line.clone() for line in found.split("\n")])
-        for at in 0..left.len() { assert right[at] == left[at] }
-        assert right.len() == left.len()
+        let expected = provide { Git.Installed(read_only_env()) } { refs_and_logs(repo)? }
+        same_lines(provide { Git.Direct(read_only_env()) } { refs_and_logs(repo)? }, expected)
+    }
+}
+
+test "a repository reads the same with git and without it: commits and trees" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-both")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = busy(dir.path())?
+        let expected = provide { Git.Installed(read_only_env()) } { commits_and_trees(repo)? }
+        same_lines(provide { Git.Direct(read_only_env()) } { commits_and_trees(repo)? }, expected)
+    }
+}
+
+test "a repository reads the same with git and without it: comparisons and patches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-both")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = busy(dir.path())?
+        let expected = provide { Git.Installed(read_only_env()) } { comparisons(repo)? }
+        same_lines(provide { Git.Direct(read_only_env()) } { comparisons(repo)? }, expected)
+    }
+}
+
+test "a repository reads the same with git and without it: uncommitted work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vstack-both")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = busy(dir.path())?
+        let expected = provide { Git.Installed(read_only_env()) } { uncommitted(repo)? }
+        same_lines(provide { Git.Direct(read_only_env()) } { uncommitted(repo)? }, expected)
     }
 }
 

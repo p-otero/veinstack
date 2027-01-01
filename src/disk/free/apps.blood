@@ -1,0 +1,174 @@
+/// What apps and browsers keep to open faster. Only the folders of a short list, and only while the app is closed: what
+/// is beside them are passwords, history and sessions.
+namespace vstack.disk
+
+/// What every app made with Chromium keeps, by folder.
+priv const CHROMIUM: [str; 6] = ["Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache"]
+/// What a browser keeps once for all its profiles.
+priv const FOR_ALL: [str; 4] = ["ShaderCache", "GrShaderCache", "GraphiteDawnCache", "GPUPersistentCache"]
+priv const SHADERS: str = "app-shaders"
+
+/// An app, where it keeps what it makes again, and the programs that have it while they run.
+priv struct App {
+    id: str,
+    name: str,
+    about: str,
+    back: str,
+    /// Its own folder.
+    data: str,
+    /// What can go, from that folder.
+    caches: Vec<str>,
+    /// It has a folder for each person who uses it, with the same again.
+    profiles: bool,
+    programs: Vec<str>,
+}
+
+/// A folder of a graphics card whose files are of one game or another.
+priv struct Shaders { maker: str, path: str }
+
+priv fn browser(id: str, name: str, data: str, program: str) -> App {
+    App { id: "$id", name: "$name", about: "Pages and images", back: "as you browse", data: data.clone(), caches: FOR_ALL[..].to_vec(), profiles: true, programs: ["$program"] }
+}
+
+priv fn apps(homes: Homes) -> Vec<App> {
+    let (local, roaming) = (plain(homes.local), plain(homes.roaming))
+    let out: Vec<App> = [
+        browser("app-chrome", "Chrome", "$local\\Google\\Chrome\\User Data", "chrome.exe")
+        browser("app-edge", "Edge", "$local\\Microsoft\\Edge\\User Data", "msedge.exe")
+    ]
+    if roaming.is_empty() { return out }
+    let of_discord: Vec<str> = CHROMIUM[..].to_vec()
+    for name in FOR_ALL { of_discord.push(name.clone()) }
+    out.push(App { id: "app-discord", name: "Discord", about: "Pictures and videos of chats", back: "as you use it", data: "$roaming\\discord", caches: of_discord, profiles: false, programs: ["discord.exe"] })
+    let of_code: Vec<str> = CHROMIUM[..].to_vec()
+    of_code.push("CachedData")
+    of_code.push("CachedExtensionVSIXs")
+    out.push(App { id: "app-vscode", name: "Visual Studio Code", about: "Code it has already read", back: "when it opens", data: "$roaming\\Code", caches: of_code, profiles: false, programs: ["code.exe"] })
+    out
+}
+
+priv fn shaders(homes: Homes) -> Vec<Shaders> {
+    let (local, low) = (plain(homes.local), "${split_path(plain(homes.local)).0}\\LocalLow")
+    [
+        Shaders { maker: "DirectX", path: "$local\\D3DSCache" }
+        Shaders { maker: "NVIDIA", path: "$local\\NVIDIA\\DXCache" }
+        Shaders { maker: "NVIDIA", path: "$local\\NVIDIA\\GLCache" }
+        Shaders { maker: "NVIDIA", path: "$low\\NVIDIA\\PerDriverVersion\\DXCache" }
+        Shaders { maker: "AMD", path: "$local\\AMD\\DxCache" }
+        Shaders { maker: "AMD", path: "$local\\AMD\\DxcCache" }
+        Shaders { maker: "AMD", path: "$local\\AMD\\DX9Cache" }
+        Shaders { maker: "AMD", path: "$local\\AMD\\VkCache" }
+        Shaders { maker: "AMD", path: "$low\\AMD\\DxCache" }
+    ]
+}
+
+priv fn is_profile(name: str) -> bool { name == "Default" || name == "Guest Profile" || name.starts_with("Profile ") }
+
+/// Whether a path is one of those that can go, by its name alone.
+priv fn App.owns(app: App, path: str) -> bool {
+    for name in app.caches { if same_name("${app.data}\\$name", path) { return true } }
+    if !app.profiles { return false }
+    let (profile, cache) = split_path(path)
+    let (data, name) = split_path(profile)
+    same_name(data, app.data) && is_profile(name) && CHROMIUM[..].to_vec().any({ one => same_name(one, cache) })
+}
+
+/// The app is open. A copy of it that somebody else runs, such as a test, counts too: its name is all there is.
+priv fn App.is_open(app: App, users: Users) -> bool {
+    for program in users.programs { if app.programs.contains(std.text.ascii_lower_str(split_path(plain(program)).1)) { return true } }
+    false
+}
+
+priv fn is_playing(users: Users) -> bool { users.programs.any({ program => std.text.ascii_lower_str(plain(program)).contains("\\steamapps\\common\\") }) }
+
+priv fn App.places(app: App) -> Vec<str> needs { DiskSystem } {
+    let out: Vec<str> = []
+    let listed: Option<Vec<Thing>> = try DiskSystem.things(app.data)
+    let .Some(things) = listed else { return out }
+    let within: Vec<str> = []
+    for thing in things {
+        if !(thing.is is .Folder) { continue }
+        let path = part(app.data, thing.name)
+        if app.owns(path) { out.push(path) } else if app.profiles && is_profile(thing.name) { within.push(path) }
+    }
+    for profile in within {
+        let own: Option<Vec<Thing>> = try DiskSystem.things(profile)
+        for thing in own ?? [] { if thing.is is .Folder && app.owns(part(profile, thing.name)) { out.push(part(profile, thing.name)) } }
+    }
+    out
+}
+
+priv fn Looked.keep_named(mut looked: Looked, name: str, why: vstack.contracts.FreeStays, bytes: Option<i64>) {
+    looked.keep(.Apps, why, bytes)
+    for one in mut looked.kept { if one.group is .Apps && one.why == why { one.names.push("$name") } }
+}
+
+priv fn look_at_app(app: App, users: Users, mut looked: Looked) needs { DiskSystem } {
+    let paths = app.places()
+    if paths.is_empty() { return }
+    let sum = 0u64
+    for path in paths {
+        let nothing: Option<str> = .Some("")
+        let own: Option<Weighed> = try weigh(path, mut nothing)
+        // An open app makes and deletes files while they are counted.
+        let .Some(all) = own else { looked.keep_named(app.name, if app.is_open(users) { .Used } else { .Unknown }, .None); return }
+        sum += all.bytes
+    }
+    if sum == 0 { return }
+    if app.is_open(users) || paths.any({ path => users.has(path) }) { looked.keep_named(app.name, .Used, .Some(sum.to_i64())); return }
+    looked.found.push(Found {
+        thing: vstack.contracts.FreeThing { id: app.id.clone(), group: .Apps, name: app.name.clone(), place: app.about.clone(), path: app.data.clone(), why: "It is closed", back: app.back.clone(), bytes: sum.to_i64(), count: paths.len().to_i64() }
+        paths
+    })
+}
+
+/// One by one, because the card of a program that is open has some of them and the rest can go.
+priv fn look_at_shaders(homes: Homes, users: Users, mut looked: Looked) needs { DiskSystem } {
+    let (sum, paths, makers) = (0u64, Vec.new<str>(), Vec.new<str>())
+    for own in shaders(homes) {
+        let listed: Option<Vec<Thing>> = try DiskSystem.things(own.path)
+        for thing in listed ?? [] {
+            if thing.name.starts_with(GOING) || thing.is is .LinkToFile | .LinkToFolder { continue }
+            let path = part(own.path, thing.name)
+            let bytes = thing.bytes
+            if thing.is is .Folder {
+                let nothing: Option<str> = .Some("")
+                let all: Option<Weighed> = try weigh(path, mut nothing)
+                let .Some(inside) = all else { continue }
+                bytes = inside.bytes
+            }
+            if bytes == 0 { continue }
+            sum += bytes
+            paths.push(path)
+            if !makers.contains(own.maker) { makers.push(own.maker.clone()) }
+        }
+    }
+    if paths.is_empty() { return }
+    let name = "Graphics card"
+    if is_playing(users) { looked.keep_named(name, .Used, .Some(sum.to_i64())); return }
+    looked.found.push(Found {
+        thing: vstack.contracts.FreeThing {
+            id: "$SHADERS", group: .Apps, name, place: "Shaders of ${std.text.join(makers, " and ")}", path: plain(homes.local)
+            why: "No Steam game is open", back: "with each game, which starts slower once", bytes: sum.to_i64(), count: paths.len().to_i64()
+        }
+        paths
+    })
+}
+
+/// Adds what each app keeps to open faster, one thing for each.
+pub fn look_at_apps(homes: Homes, users: Users, mut looked: Looked, stopping: std.sync.Channel<bool>) needs { DiskSystem } {
+    for app in apps(homes) {
+        if stopping.is_closed() { return }
+        look_at_app(app, users, mut looked)
+    }
+    if !stopping.is_closed() { look_at_shaders(homes, users, mut looked) }
+}
+
+/// Why something of an app stays after all, none when it can go.
+priv fn app_objection(homes: Homes, path: str, users: Users) -> Option<vstack.contracts.FreeStays> {
+    let own = plain(path)
+    for app in apps(homes) { if app.owns(own) { return if app.is_open(users) { .Some(.Used) } else { .None } } }
+    let folder = split_path(own).0
+    if shaders(homes).any({ one => same_name(one.path, folder) }) { return if is_playing(users) { .Some(.Used) } else { .None } }
+    .Some(.Unknown)
+}

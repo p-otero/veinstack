@@ -1,6 +1,7 @@
 // How the checks act as a person on the page, and how they run.
-import { mkdirSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { launch, until } from "./browser.mjs"
 
 // A check acts as the person, also when an agent runs it: VeinStack tells an agent by the variables of its program.
@@ -9,6 +10,12 @@ for (const name of Object.keys(process.env)) if (/^(CLAUDE|CODEX_|AI_AGENT$|T3CO
 export const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined)
 const shots = option("--shots"), only = option("--only") ?? "", browserName = option("--browser") ?? "chrome"
 if (shots) mkdirSync(shots, { recursive: true })
+/** The cases that failed the last time, a list for each program: several run at once. */
+const FAILED = fileURLToPath(new URL(`../../../dist/failed/${basename(process.argv[1], ".mjs")}.json`, import.meta.url))
+const failedBefore = () => {
+  if (!existsSync(FAILED)) throw Error(`--failed repeats what failed the last time, and ${FAILED} is not there`)
+  return JSON.parse(readFileSync(FAILED, "utf8"))
+}
 
 export const assert = (good, what, seen) => { if (!good) throw Error(`${what}${seen === undefined ? "" : `: ${JSON.stringify(seen)}`}`) }
 export const same = (seen, wanted, what) => assert(JSON.stringify(seen) === JSON.stringify(wanted), `${what}, wanted ${JSON.stringify(wanted)}`, seen)
@@ -45,12 +52,18 @@ export const hit = async (page, name, ms = 3000) => {
   await page.settle(250)
 }
 
-/** Tries `cases` three at a time in one browser; `site` gives each one its page and what else it needs. */
+/**
+ * Tries `cases` three at a time in one browser; `site` gives each one its page and what else it needs. With `--failed`, only
+ * those that failed the last time. It ends as `blood test` does, which is what `vstack check` reads.
+ */
 export const runCases = async (cases, site) => {
+  const again = process.argv.includes("--failed") ? failedBefore() : null
+  const queue = Object.entries(cases).filter(([name]) => name.includes(only) && (!again || again.includes(name))), picked = queue.length
+  rmSync(FAILED, { force: true })
   const browser = await launch(browserName)
   if (!browser) throw Error(`${browserName} is not installed`)
   await browser.send("Browser.getVersion").then(({ product }) => console.log(product))
-  let wrong = 0
+  const wrong = []
   const run = async ([name, body]) => {
     const pages = [], start = Date.now(), { url, extra = [], close } = await site()
     const open = async ({ query = "?project=TDW", at = url, ...options } = {}) => {
@@ -65,15 +78,18 @@ export const runCases = async (cases, site) => {
       same(pages.flatMap((page) => page.errors), [], "errors")
       console.log(`ok   ${name} (${Date.now() - start} ms)`)
     } catch (error) {
-      wrong++
+      wrong.push([name, error.message])
       console.log(`FAIL ${name}: ${error.message}`)
       if (shots && pages.length) await pages.at(-1).shot(join(shots, `fail-${name.replaceAll(" ", "-")}.png`)).catch(() => {})
     }
     for (const page of pages) await page.close().catch(() => {})
     await close?.()
   }
-  const queue = Object.entries(cases).filter(([name]) => name.includes(only))
   await Promise.all(Array.from({ length: 3 }, async () => { while (queue.length) await run(queue.shift()) }))
   await browser.close()
-  process.exit(wrong ? 1 : 0)
+  mkdirSync(dirname(FAILED), { recursive: true })
+  writeFileSync(FAILED, JSON.stringify(wrong.map(([name]) => name)))
+  for (const [name, why] of wrong) console.log(`${name} (depth 0, ${browserName})\n  fail: ${why.split("\n")[0]}`)
+  console.log(`picked=${picked} executed=${picked} passed=${picked - wrong.length} failed=${wrong.length} skipped=0 refused=0`)
+  process.exit(wrong.length ? 1 : 0)
 }

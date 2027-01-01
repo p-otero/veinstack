@@ -98,17 +98,52 @@ priv fn free_place(cli: Cli) -> vstack.boarddata.FreePlace needs { std.sys.Env, 
     vstack.boarddata.FreePlace { home: disk_home(cli), t3_state: vstack.sources.t3_state_path(), homes: vstack.boarddata.homes_here() }
 }
 
-/// `vstack disk free`.
-priv fn disk_free(cli: Cli, a: Args) needs { Work } fails { vstack.contracts.VstackError } {
+/// The options of the two processes that look apart; their value is since when somebody has to have looked.
+priv const LOOK_FLAG: str = "look"
+priv const START_LOOK_FLAG: str = "start-look"
+
+/// Starts the look in a process that outlives this one. Leaving the job in which T3 Code ends an agent takes Windows a
+/// while, so another process waits for it.
+priv fn look_apart(cli: Cli, since: i64) -> bool needs { System } {
+    vstack.board.start_apart(board_caller(cli, .None), ["disk", "free", "--$START_LOOK_FLAG=$since"]) is .Some(_)
+}
+
+/// Looks for everybody who asked. Nobody reads what this process says, so what goes wrong is in the log.
+priv fn look_for_all(place: vstack.boarddata.FreePlace, since: i64, progress: vstack.boarddata.Progress, stopping: std.sync.Channel<bool>) needs { Work, vstack.disk.DiskSystem } {
+    let looked: Result<(), vstack.contracts.VstackError> = try vstack.boarddata.look_for_free(place, progress, stopping, .Some(since))
+    if looked is .Err(e) && e.code != "free_busy" { vstack.board.log_line(place.home, "vstack: disk free: ${e.message}") }
+}
+
+/// `vstack disk free`. It answers what is known and never waits for a look.
+priv fn disk_free(cli: Cli, a: Args) needs { Work } fails { UsageError, vstack.contracts.VstackError } {
+    let place = free_place(cli)
+    if a.has(START_LOOK_FLAG) {
+        let since = at_least(a, START_LOOK_FLAG, 0, 0)?
+        let _ = vstack.board.start_outside(board_caller(cli, .None), place.home, ["disk", "free", "--$LOOK_FLAG=$since"])
+        return
+    }
     let progress = vstack.boarddata.Progress.new()
     defer vstack.boarddata.Progress.release(move progress)
     let stopping = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move stopping)
     provide { vstack.disk.DiskSystem.Windows } {
-        let place = free_place(cli)
-        let own = vstack.boarddata.free_or_look(place, a.flag("again"), progress, stopping)?
+        if a.has(LOOK_FLAG) { look_for_all(place, at_least(a, LOOK_FLAG, 0, 0)?, progress, stopping); return }
+        let own = vstack.boarddata.free_report(place, progress)
+        if vstack.boarddata.look_needed(place.home, own, a.flag("again")) is .Some(since) {
+            if look_apart(cli, since) { own.doing = .Some(vstack.contracts.FreeDoing { deleting: false, done: 0, total: 0, name: "" }) }
+        }
         if a.flag("copies") { own.copies = vstack.boarddata.free_copies(place.home) }
         emit(cli, free_view(own, a.flag("copies")), free_text(own, a.flag("copies"), vstack.board.now_ms()))
+    }
+}
+
+/// `vstack disk programs`. It opens nothing: the person does that from the page.
+priv fn disk_programs(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError } {
+    let a = parse(argv, "disk programs", 0)?
+    let top = at_least(a, "top", MAP_TOP, 1)?.to_u64()
+    provide { vstack.disk.DiskSystem.Windows } {
+        let own = vstack.boarddata.disk_tools(vstack.boarddata.homes_here())
+        emit(cli, ProgramsJson { programs: own.programs.clone(), windows: own.windows.clone() }, programs_text(own, top, vstack.board.now_ms()))
     }
 }
 

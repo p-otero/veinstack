@@ -1,0 +1,173 @@
+/// A saved answer of vstack that was too long for an agent's chat: read it by parts or search its lines.
+namespace vstack
+
+priv const ANSWER_READ_DEFAULT: u64 = 3_500
+priv const ANSWER_SNIPPET_BEFORE: u64 = 80
+priv const ANSWER_SNIPPET_MOST: u64 = 220
+
+priv fn answer_folder(home: str) -> str needs { std.sys.Fs } {
+    vstack.sources.resolve_path(vstack.board.child_path(home, "answers"))
+}
+
+priv fn plain_answer_name(given: str) -> bool {
+    if given.is_empty() { return false }
+    let raw: [u8] = given
+    for byte in raw {
+        if byte == '/' || byte == '\\' || byte == ':' { return false }
+    }
+    true
+}
+
+priv fn answer_outside(folder: str, given: str) -> vstack.contracts.VstackError {
+    vstack.contracts.VstackError { code: "answer_outside", message: "only answers inside $folder can be read: $given is outside" }
+}
+
+/// The answer file inside `$VSTACK_HOME/answers`; anything outside that folder is refused.
+priv fn answer_file(home: str, given: str) -> str needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let folder = answer_folder(home)
+    let candidate = if plain_answer_name(given) { vstack.sources.resolve_from(folder, given) } else { vstack.sources.resolve_path(given) }
+    if !vstack.sources.is_within(folder, candidate) { fail answer_outside(folder, given) }
+    let real_folder = vstack.sources.real_path(folder)
+    let real_candidate = vstack.sources.real_path(candidate)
+    if !vstack.sources.is_within(real_folder, real_candidate) { fail answer_outside(folder, given) }
+    if !vstack.sources.path_exists(candidate) {
+        fail vstack.contracts.VstackError { code: "not_found", message: "no answer '$given' in $folder" }
+    }
+    let info: Option<std.sys.Stat> = (try std.sys.Fs.stat(candidate)).ok()
+    if info is .Some(found) && found.kind is .Dir {
+        fail vstack.contracts.VstackError { code: "not_found", message: "$given is not an answer file" }
+    }
+    candidate
+}
+
+priv fn answer_text(file: str) -> str needs { std.sys.Fs } fails { vstack.contracts.VstackError } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(file)
+    let .Ok(raw) = read else { fail vstack.contracts.VstackError { code: "answer_unreadable", message: "$file cannot be read" } }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn boundary_before(text: str, at: u64) -> u64 {
+    let end = std.num.min(at, text.len())
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    end
+}
+
+priv fn answer_read(arg: str, text: str, from: u64, count: u64) -> str fails { UsageError } {
+    if from > text.len() { fail UsageError { message: "--from is past the end of $arg (${text.len()} bytes)" } }
+    let start = boundary_before(text, from)
+    let stop = boundary_before(text, std.num.min(start + count, text.len()))
+    let out = ""
+    if stop > start {
+        out.push(text[start..stop].clone())
+        if !out.ends_with("\n") { out.push("\n") }
+    }
+    if stop < text.len() {
+        out.push("(bytes $start-$stop of ${text.len()}; next: vstack answer $arg --from $stop --count $count)\n")
+    } else {
+        out.push("(bytes $start-$stop of ${text.len()}; end of answer)\n")
+    }
+    out
+}
+
+priv struct FoldedAnswer {
+    text: str,
+    origin: Vec<u64>,
+}
+
+/// The answer folded without case or accents, and for each folded byte the byte it came from.
+priv fn folded_answer(text: str) -> FoldedAnswer {
+    let folded = ""
+    let origin: Vec<u64> = []
+    let at = 0u64
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let piece = vstack.domain.fold_text(text[at..at + decoded.len])
+        let size = piece.len()
+        folded.push(piece)
+        for _ in 0..size { origin.push(at) }
+        at += decoded.len
+    }
+    origin.push(text.len())
+    FoldedAnswer { text: folded, origin }
+}
+
+priv fn answer_snippet(line: str, at: u64) -> str {
+    let start = if at > ANSWER_SNIPPET_BEFORE { boundary_before(line, at - ANSWER_SNIPPET_BEFORE) } else { 0 }
+    let end = boundary_before(line, std.num.min(start + ANSWER_SNIPPET_MOST, line.len()))
+    let lead = if start > 0 { "…" } else { "" }
+    let tail = if end < line.len() { "…" } else { "" }
+    "$lead${line[start..end]}$tail"
+}
+
+priv fn answer_search(arg: str, text: str, query: str, from: u64, count: u64) -> str fails { UsageError } {
+    if from > text.len() { fail UsageError { message: "--from is past the end of $arg (${text.len()} bytes)" } }
+    let needle = vstack.domain.fold_text(query)
+    if needle.is_empty() { fail UsageError { message: "--search needs text" } }
+    let start = boundary_before(text, from)
+    let folded = folded_answer(text)
+    let pos = 0u64
+    while pos < folded.text.len() {
+        if folded.origin[pos] >= start { break }
+        pos += std.text.decode_char(folded.text, pos).len
+    }
+    let raw: [u8] = text
+    let lines: Vec<str> = []
+    let used = 0u64
+    let printed = 0u64
+    let more: Option<u64> = .None
+    while pos < folded.text.len() {
+        let rel = folded.text[pos..].find(needle) ?? break
+        let hit = pos + rel
+        let orig = folded.origin[hit]
+        let newline = text[0..orig].rfind("\n") ?? orig
+        let line_start = if newline < orig { newline + 1 } else { 0 }
+        let rest = text[line_start..]
+        let line_end_raw = line_start + (rest.find("\n") ?? rest.len())
+        let line_end = if line_end_raw > line_start && raw[line_end_raw - 1] == '\r' { line_end_raw - 1 } else { line_end_raw }
+        let local = if orig >= line_start && orig <= line_end { orig - line_start } else { 0 }
+        let snippet = answer_snippet(text[line_start..line_end].clone(), local)
+        let item = "@$line_start: $snippet"
+        let cost = item.len() + 1
+        if printed > 0 && used + cost > count {
+            more = .Some(line_start)
+            break
+        }
+        lines.push(item)
+        used += cost
+        printed += 1
+        let next_orig = if line_end_raw < text.len() { line_end_raw + 1 } else { text.len() }
+        pos = hit
+        while pos < folded.text.len() {
+            if folded.origin[pos] >= next_orig { break }
+            pos += std.text.decode_char(folded.text, pos).len
+        }
+    }
+    if more is .Some(at) {
+        lines.push("(more matches from byte $at: vstack answer $arg --search \"$query\" --from $at)")
+    } else if printed == 0 {
+        lines.push("(no lines match \"$query\" in $arg)")
+    } else {
+        lines.push("($printed matching line${if printed == 1 { "" } else { "s" }})")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn answer(cli: Cli, argv: Vec<str>) needs { System } fails { UsageError, vstack.contracts.VstackError } {
+    let a = parse(argv, "answer", 1)?
+    let arg = a.pos(0, "answer")?
+    let file = answer_file(cli.home, arg)?
+    let text = answer_text(file)?
+    let from = (a.int("from")? ?? 0).to_u64()
+    let count_opt = a.int("count")?
+    if count_opt is .Some(n) && n <= 0 { fail UsageError { message: "--count must be at least 1" } }
+    let count = if count_opt is .Some(n) { n.to_u64() } else { ANSWER_READ_DEFAULT }
+    let search = a.text("search")
+    let out = if search is .Some(query) {
+        let asked = vstack.domain.js_trim(query)
+        if asked.is_empty() { fail UsageError { message: "--search needs text" } }
+        answer_search(arg, text, asked, from, count)?
+    } else {
+        answer_read(arg, text, from, count)?
+    }
+    write_out(out)
+}

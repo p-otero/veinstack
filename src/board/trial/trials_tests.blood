@@ -27,6 +27,32 @@ priv fn one_app(bench: TrialBench, app: TrialApp) -> TrialPlan {
 
 priv fn web_only(command: str) -> TrialApp { TrialApp { name: "Shop", parts: [Part { name: "web", kind: .Web, command: command.clone() }] } }
 
+/// Where tests look for ports: above those that vstack gives to worktrees.
+priv const TEST_PORTS: i64 = 20_000
+priv const TEST_PORTS_END: i64 = 40_000
+
+/// Ten ports in a row that nobody holds, from `from` on, for one test to use the first ones. It keeps
+/// them by listening on the last one, so a battery that runs at the same time takes another ten.
+priv fn claim_ports(from: i64, end: i64) -> (std.os.Fd, i64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let first = from
+    while first < end {
+        if !is_kept_block(first) {
+            let taken: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(loopback(first + 9), std.sys.ListenOptions {})
+            match move taken {
+                .Ok(claim) => {
+                    let open = true
+                    for port in first..first + 9 { if !is_open_port(port) { open = false } }
+                    if open { return (claim, first) }
+                    std.sys.Net.close_quiet(move claim)
+                }
+                .Err(_) => {}
+            }
+        }
+        first += 10
+    }
+    fail std.sys.io_of(std.os.EADDRINUSE, "no ten ports in a row are free")
+}
+
 /// Tests run at once, each with its own home, so nothing but this keeps their ports apart.
 priv fn port_bench(dir: str, first: i64) -> TrialBench needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, vstack.contracts.VstackError } {
     let bench = trial_bench(dir)?
@@ -142,7 +168,9 @@ test "two parts start and stop together, each with its port, and leave no proces
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9710)?
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
         for folder in ["web", "api"] {
             std.sys.Fs.make_dir_all(child_path(bench.worktree, folder))?
             write_file(child_path(bench.worktree, "$folder/serve.ps1"), SERVER)?
@@ -179,7 +207,9 @@ test "each part runs in its repository, and says which one it is" {
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9770)?
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
         let front = child_path(dir.path(), "front")
         for folder in [bench.worktree.clone(), front.clone()] { std.sys.Fs.make_dir_all(folder)?; write_file(child_path(folder, "serve.ps1"), SERVER)? }
         write_file(child_path(front, "whose.txt"), "page of the front")?
@@ -211,7 +241,9 @@ test "the phone gets every port of the app while it runs, and they are withdrawn
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9720)?
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
         write_file(child_path(bench.worktree, "serve.ps1"), SERVER)?
         write_file(child_path(dir.path(), "tailscale.cmd"), FAKE_TAILSCALE)?
         write_file(child_path(dir.path(), "status.json"), status_json("Running", "null"))?
@@ -276,8 +308,11 @@ test "a command that fails says its code and its last lines, and never sees vsta
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9740)?
-        let app = web_only("echo [%VSTACK_SECRET%%T3CODE_THREAD_ID%] %VSTACK_HOME%& echo boom 1>&2& exit 7")
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
+        // The two outputs are read apart: only a pause says which line came first.
+        let app = web_only("echo [%VSTACK_SECRET%%T3CODE_THREAD_ID%] %VSTACK_HOME%& ping -n 2 127.0.0.1 >nul& echo boom 1>&2& exit 7")
         assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
         keep_app(bench.caller, "TT-1")
         let .Some(run) = trial_run(bench.caller.home, "TT-1") else { assert false; return }
@@ -301,7 +336,9 @@ test "an app that never answers or listens somewhere else fails with what to do,
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9730)?
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
         bench.caller.env.push(EnvEntry { name: "VSTACK_TRY_READY_MS", value: "1500" })
         let app = web_only("ping -n 300 127.0.0.1")
         assert start_code(bench, one_app(bench, app), accepting(app)) == "ok"
@@ -325,7 +362,9 @@ test "nothing runs that the person has not accepted, and the phone accepts nothi
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9750)?
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
         write_file(child_path(dir.path(), "tailscale.cmd"), FAKE_TAILSCALE)?
         write_file(child_path(dir.path(), "status.json"), status_json("Running", "null"))?
         bench.caller.env.push(EnvEntry { name: "VSTACK_TAILSCALE_CLI", value: child_path(dir.path(), "tailscale.cmd") })
@@ -364,9 +403,12 @@ test "a fixed port is for the worktree the person chooses and the others use the
     provide { WindowsProcesses, vstack.sqlite.Sys, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("vstack-try")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let bench = port_bench(dir.path(), 9760)?
+        let (claim, first) = claim_ports(TEST_PORTS, TEST_PORTS_END)?
+        defer std.sys.Net.close_quiet(move claim)
+        let bench = port_bench(dir.path(), first)?
         let home = bench.caller.home.clone()
-        let app = app_with(Part { fixed_port: .Some(47613), ..web_part("npm run dev") })
+        let fixed = first + 5
+        let app = app_with(Part { fixed_port: .Some(fixed), ..web_part("npm run dev") })
         let plan = one_app(bench, app)
         let own = (plan.setup.clone() ?? { assert false; return }).place.clone()
         let others = own.clone()
@@ -375,16 +417,16 @@ test "a fixed port is for the worktree the person chooses and the others use the
         std.sys.Fs.make_dir_all(others.worktree)?
         let places: Vec<PlacePlan> = [PlacePlan { place: own, parts: app.parts.clone(), title: .Some("Berths") }, PlacePlan { place: others, parts: app.parts.clone() }]
         let before = project_environments(home, "TT", places)?
-        assert before.fixedPorts == [FixedPortView { port: 47613, part: "web", holder: .None, holderProject: .None }]
-        assert before.worktrees[0].url == .Some("http://tt-1.localhost:9760/")
-        give_fixed_port(home, 47613, .Some(before.worktrees[1].id.clone()))?
-        assert project_environments(home, "TT", places)?.worktrees[1].url == .Some("http://localhost:47613/")
-        give_fixed_port(home, 47613, .Some(before.worktrees[0].id.clone()))?
+        assert before.fixedPorts == [FixedPortView { port: fixed, part: "web", holder: .None, holderProject: .None }]
+        assert before.worktrees[0].url == .Some("http://tt-1.localhost:$first/")
+        give_fixed_port(home, fixed, .Some(before.worktrees[1].id.clone()))?
+        assert project_environments(home, "TT", places)?.worktrees[1].url == .Some("http://localhost:$fixed/")
+        give_fixed_port(home, fixed, .Some(before.worktrees[0].id.clone()))?
         let after = project_environments(home, "TT", places)?
         assert after.fixedPorts[0].holder == .Some(before.worktrees[0].id.clone())
         assert after.worktrees[0].ownUrl == before.worktrees[0].url && after.worktrees[1].url == before.worktrees[1].url
         assert start_code(bench, plan, accepting(app)) == "ok"
-        assert (trial_run(home, "TT-1") ?? { assert false; return }).url == .Some("http://localhost:47613/")
+        assert (trial_run(home, "TT-1") ?? { assert false; return }).url == .Some("http://localhost:$fixed/")
     }
 }
 

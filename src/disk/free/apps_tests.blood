@@ -1,0 +1,75 @@
+namespace vstack.disk
+
+priv const HEAVY: u64 = 20_000
+
+priv fn heavy() -> str { "cache".repeat(HEAVY / 5) }
+
+priv fn homes_in(base: str) -> Homes { Homes { user: "$base\\user", local: "$base\\user\\AppData\\Local", temp: "$base\\temp", roaming: "$base\\user\\AppData\\Roaming", windows: "$base\\Windows" } }
+
+/// Each app that can go with its folders, and each one that stays.
+priv fn told_apps(homes: Homes, users: Users) -> str needs { DiskSystem } {
+    let stopping = quiet_channel()
+    defer std.sync.Channel.release(move stopping)
+    let looked = Looked.new()
+    look_at_apps(homes, users, mut looked, stopping)
+    let out: Vec<str> = []
+    for one in looked.found {
+        assert one.thing.bytes >= HEAVY.to_i64() && one.thing.count == one.paths.len().to_i64()
+        let names: Vec<str> = [path[plain(homes.user).len() + 1..].clone() for path in one.paths]
+        names.sort()
+        out.push("${one.thing.name}, ${one.thing.place}: ${std.text.join(names, " + ")}")
+    }
+    for one in looked.kept { out.push("stays ${one.why.text()}: ${std.text.join(one.names, " ")} ${if one.bytes is .Some(_) { "measured" } else { "not measured" }}") }
+    std.text.join(out, "\n")
+}
+
+priv fn said_of(homes: Homes, path: str, users: Users) -> str needs { DiskSystem, std.sys.Fs } { loose_objection(homes, path, path, .Apps, users, NOW) ?? "goes" }
+
+test "only the caches of an app can go, and none of them while it is open" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsapps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let homes = homes_in(base)
+        let (chrome, edge, discord) = ("${homes.local}\\Google\\Chrome\\User Data", "${homes.local}\\Microsoft\\Edge\\User Data", "${homes.roaming}\\discord")
+        assert told_apps(homes, nobody()) == ""
+        for path in ["$chrome\\Default\\Cache\\Cache_Data\\f_1", "$chrome\\Profile 2\\Code Cache\\js\\a", "$chrome\\ShaderCache\\a", "$edge\\Default\\Cache\\a", "$discord\\Cache\\a"] { put(path, heavy())? }
+        // Nothing of this is a cache, and what is in no profile is of nobody knows whom.
+        for path in ["$chrome\\Default\\Login Data", "$chrome\\Default\\History", "$chrome\\Default\\Network\\Cookies", "$chrome\\Default\\Sessions\\a", "$chrome\\Mine\\Cache\\a", "$chrome\\Default\\Service Worker\\CacheStorage\\a", "$discord\\Local Storage\\a"] { put(path, heavy())? }
+        let (one, two, three) = ("AppData\\Local\\Google\\Chrome\\User Data", "AppData\\Local\\Microsoft\\Edge\\User Data", "AppData\\Roaming\\discord")
+        let of_chrome = "Chrome, Pages and images: $one\\Default\\Cache + $one\\Profile 2\\Code Cache + $one\\ShaderCache"
+        let of_edge = "Edge, Pages and images: $two\\Default\\Cache"
+        let of_discord = "Discord, Pictures and videos of chats: $three\\Cache"
+        assert told_apps(homes, nobody()) == "$of_chrome\n$of_edge\n$of_discord"
+        let open = Users { folders: [], programs: ["C:\\Program Files\\Google\\Chrome\\Application\\CHROME.exe", "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\msedgewebview2.exe"] }
+        assert told_apps(homes, open) == "$of_edge\n$of_discord\nstays used: Chrome measured"
+        open.programs.push("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+        assert told_apps(homes, open) == "$of_discord\nstays used: Chrome Edge measured"
+
+        assert said_of(homes, "$chrome\\Default\\Cache", nobody()) == "goes"
+        assert said_of(homes, "$chrome\\Default\\Cache", open) == "somebody is using it now"
+        assert said_of(homes, "$discord\\Cache", open) == "goes"
+        for path in ["$chrome", "$chrome\\Default", "$chrome\\Default\\History", "$chrome\\Default\\Network", "$chrome\\Mine\\Cache", "$discord\\Local Storage", "$base\\other\\Cache"] { assert said_of(homes, path, nobody()) == "nobody can say whether it is safe" }
+    } }
+}
+
+test "the shaders of a graphics card go one by one, and stay while a game of Steam is open" {
+    provide { std.sys.Host, WindowsDisk } { provide { DiskSystem.Windows } {
+        let temp = std.r#test.TempDir.with_prefix("vsapps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = base_of(temp)?
+        let homes = homes_in(base)
+        put("${homes.local}\\D3DSCache\\one\\a.bin", heavy())?
+        put("${homes.local}\\NVIDIA\\DXCache\\b.nvph", heavy())?
+        put("${homes.local}\\NVIDIA\\DXCache\\.vstack-going-x", heavy())?
+        put("${homes.local}\\NVIDIA\\other\\kept.bin", heavy())?
+        assert told_apps(homes, nobody()) == "Graphics card, Shaders of DirectX and NVIDIA: AppData\\Local\\D3DSCache\\one + AppData\\Local\\NVIDIA\\DXCache\\b.nvph"
+        let playing = Users { folders: [], programs: ["D:\\Games\\SteamLibrary\\steamapps\\common\\Night Courier\\courier.exe"] }
+        assert told_apps(homes, playing) == "stays used: Graphics card measured"
+        let own = "${homes.local}\\NVIDIA\\DXCache\\b.nvph"
+        assert loose_objection(homes, own, own, .Apps, nobody(), NOW) is .None
+        assert loose_objection(homes, own, own, .Apps, playing, NOW) is .Some(_)
+        let folder = "${homes.local}\\NVIDIA\\DXCache"
+        assert loose_objection(homes, folder, folder, .Apps, nobody(), NOW) is .Some(_)
+    } }
+}
